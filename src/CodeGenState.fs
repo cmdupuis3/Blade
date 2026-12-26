@@ -1675,6 +1675,12 @@ let fpReassocEnabled () : bool = not (fpReproEnabled ())
 let domainDiagonalEnabled () : bool =
     Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal <> Blade.Toolchain.SwitchOff
 
+/// BLADE_DOMAIN_DIAGONAL=single: one diagonal per inner run in the C++ lane, not groups of them.
+let domainDiagonalGroups () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal with
+    | Blade.Toolchain.SwitchOther w when w.ToLowerInvariant() = "single" -> false
+    | _ -> true
+
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
 /// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`
@@ -2484,6 +2490,9 @@ let noteDeferredUnstored (id: IRId) (name: string) : unit =
 let noteDeferredStored (id: IRId) : unit =
     let cell = deferredUnstoredCell ()
     if Map.containsKey id cell.Value then cell.Value <- Map.remove id cell.Value
+
+/// Is this binding deferred and not materialized so far: a name with no array behind it?
+let isDeferredUnstored (id: IRId) : bool = Map.containsKey id (deferredUnstoredCell ()).Value
 
 /// The deferred value of a module binding a callable may capture (the marker table,
 /// CppEmission.Tables.DeferredCaptureValues); None for anything else.

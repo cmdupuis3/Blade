@@ -1,0 +1,49 @@
+// TEST: AD Whole Sums Stay Folds
+import ad as ad
+// ============================================================================
+// Rule `ad-fold`. In `square_of_sum` the array is only summed: its cotangent is
+// one number (2 s) and no buffer. In `sum_and_cell` a cell of it is read beside
+// the sum, so its cotangent differs from cell to cell and the buffer stays. In
+// `twice` the same array is summed twice; in `matrix` the sum runs over two axes.
+// ============================================================================
+type I = Idx<4>
+type J = Idx<2>
+function square_of_sum(a: Array<Float64 like I>) -> Float64 = {
+    let d = method_for(a) <@> lambda(v) -> v * v |> compute
+    let s = reduce(d, (+))
+    s * s
+}
+function sum_and_cell(a: Array<Float64 like I>) -> Float64 = {
+    let d = method_for(a) <@> lambda(v) -> v * v |> compute
+    reduce(d, (+)) + 3.0 * d(1)
+}
+function twice(a: Array<Float64 like I>) -> Float64 = {
+    let d = method_for(a) <@> lambda(v) -> v * v |> compute
+    let s = reduce(d, (+))
+    let t = reduce(d, (+))
+    s * t
+}
+function matrix(a: Array<Float64 like I>, b: Array<Float64 like J>) -> Float64 = {
+    let d = method_for(a, b) <@> lambda(u, v) -> u * v |> compute
+    reduce(d, (+), axes = 2)
+}
+let a: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0]
+let b: Array<Float64 like J> = [3.0, 5.0]
+let mut g1: Array<Float64 like I> = [0.0, 0.0, 0.0, 0.0]
+let mut g2: Array<Float64 like I> = [0.0, 0.0, 0.0, 0.0]
+let mut g3: Array<Float64 like I> = [0.0, 0.0, 0.0, 0.0]
+let mut g4: Array<Float64 like I> = [0.0, 0.0, 0.0, 0.0]
+let mut gb: Array<Float64 like J> = [0.0, 0.0]
+let v1 = ad.grad(square_of_sum)(a, g1)
+let v2 = ad.grad(sum_and_cell)(a, g2)
+let v3 = ad.grad(twice)(a, g3)
+let v4 = ad.grad(matrix)(a, b, g4, gb)
+// EXPECT: v1 = 7225.0
+// EXPECT: g1 = [340.0, 680.0, 1360.0, 2720.0]
+// EXPECT: v2 = 97.0
+// EXPECT: g2 = [2.0, 16.0, 8.0, 16.0]
+// EXPECT: v3 = 7225.0
+// EXPECT: g3 = [340.0, 680.0, 1360.0, 2720.0]
+// EXPECT: v4 = 120.0
+// EXPECT: g4 = [8.0, 8.0, 8.0, 8.0]
+// EXPECT: gb = [15.0, 15.0]

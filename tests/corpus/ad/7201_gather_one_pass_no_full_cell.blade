@@ -1,0 +1,20 @@
+// TEST: AD Gather In One Pass, No Cell With Every Window
+import ad as ad
+// ============================================================================
+// Two windows of reach 5 over 6 cells: no cell is read at every offset, so the
+// whole pass is the guarded one.
+// ============================================================================
+type H = Idx<6>
+function f(x: Array<Float64 like H>, w: Array<Float64 like H>) -> Float64 = {
+    let d = method_for(halo<H, [-2, -1, 0, 1, 2]>) <@> lambda(q) ->
+        w(q(0)) * (x(q(-1)) * x(q(1)) + x(q(0)) * x(q(0)) * x(q(2)) - 0.5 * x(q(-2)) * x(q(-2))) |> compute
+    reduce(d, (+))
+}
+let x: Array<Float64 like H> = [1.0, 2.0, -1.0, 3.0, 0.5, 2.0]
+let w: Array<Float64 like H> = [1.0, 1.0, 2.0, -1.0, 3.0, 1.0]
+let mut dx: Array<Float64 like H> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let mut dw: Array<Float64 like H> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let fv = ad.grad(f)(x, w, dx, dw)
+// EXPECT: fv = -3.5
+// EXPECT: dx = [-2.0, 8.0, -2.5, -8.0, 3.0, -9.0]
+// EXPECT: dw = [0.0, 0.0, 6.0, 15.5, 0.0, 0.0]

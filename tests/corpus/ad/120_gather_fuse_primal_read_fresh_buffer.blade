@@ -1,0 +1,21 @@
+// TEST: AD Gather Fuse Of A Primal-Reading Stencil Beside A Fresh Buffer
+import ad as ad
+// ============================================================================
+// The taps read the PRIMAL (a product of neighbours): the fresh-buffer twin of
+// ad/046. `ad-gather-fuse v1` declined it, v2 takes the taps in one pass, and
+// `blade test access` pins that. A buffer that shares storage with the primal
+// is refused (BL4005, ad/046), so the per-tap passes and the one pass agree;
+// the value is d/dx of x0 x1 + x1 x2 + x2 x3.
+// ============================================================================
+type H = Idx<4>
+
+function f(x: Array<Float64 like H>) -> Float64 = {
+    let d = method_for(halo<H, [0, 1]>) <@> lambda(w) -> x(w(0)) * x(w(1)) |> compute
+    reduce(d, (+))
+}
+
+let a: Array<Float64 like H> = [1.0, 2.0, 3.0, 4.0]
+let mut da: Array<Float64 like H> = [0.0, 0.0, 0.0, 0.0]
+let z = ad.grad(f)(a, da)
+// EXPECT: z = 20.0
+// EXPECT: da = [2.0, 4.0, 6.0, 3.0]

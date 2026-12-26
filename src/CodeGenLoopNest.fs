@@ -357,7 +357,13 @@ let genDomainLoopHeader (level: LoopIndexBinding) (plan: DomainPlan) : string =
 /// region: for a given team size the value is a fixed function of the data,
 /// run to run. The outermost level's bounds are constants by construction
 /// (nothing encloses it), which is what lets it be partitioned up front.
-let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: DomainFoldOrder)
+///
+/// `jam` > 1 (a diagonal walk only) takes that many diagonals in one inner run, each with a sum of its own.
+/// Neighbouring diagonals share every row but the first and last few, so the run loads x(i) once for all of
+/// them, and the sums no longer wait for one chain of additions: g++ keeps one vector accumulator per
+/// reduction variable whatever the machine could have in flight. The rows only some of the group has are
+/// folded one diagonal at a time, as are the diagonals left over.
+let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: DomainFoldOrder) (jam: int)
         (name: string) (elemStr: string) (opStr: string) (threaded: bool)
         (prelude: string list) (peels: string list) (bodyExpr: string) : string list =
     let v = domainFieldVar level
@@ -407,13 +413,62 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
                 if isOuter then pad d $"for (int64_t {var} = __olo; {var} < __ohi; ++{var}) {{"
                 else pad d $"for (int64_t {var} = {lo}, {e} = {hi}; {var} <= {e}; ++{var}) {{"
             [ header ] @ nest (k + 1) (d + 1) @ [ pad d "}" ]
+    // The diagonals [kFrom, kEnd) in groups of `jam`; `whole` is a C++ condition under which a thread owns
+    // complete diagonals (a run cut among threads is not jammed).
+    let jammed (dg: DomainDiagonal) (kFrom: string) (kEnd: string) (whole: string option) (d: int) : string list =
+        let kv, iv = $"{level.IndexName}_k", v 0
+        let lo (k: string) = $"std::max<int64_t>({dg.ILo}LL, {k}{plus dg.JLo})"
+        let hi (k: string) = $"std::min<int64_t>({dg.IHi}LL, {k}{plus dg.JHi})"
+        let firstOfGroup, lastOfGroup = $"{kv}0", $"{kv}0 + {jam - 1}LL"
+        let sum q = $"__gsum{q}"
+        let ident = if opStr = "*" then $"static_cast<{elemStr}>(1)" else $"static_cast<{elemStr}>(0)"
+        let cell (d: int) (into: string) =
+            ($"const int64_t {v 1} = {iv} - {kv};" :: peels |> List.map (pad d)) @ [ pad d $"{into} = {into} {opStr} {bodyExpr};" ]
+        let sums = [ 0 .. jam - 1 ] |> List.map sum
+        [ pad d $"for (int64_t {kv}0 = {kFrom}; {kv}0 < {kEnd}; ) {{"
+          // the rows every diagonal of the group has: the last one's first row to the first one's last
+          pad (d + 1) $"const int64_t __glo = {lo lastOfGroup}, __ghi = {hi firstOfGroup};"
+          pad (d + 1) $"""const bool __group = {(match whole with Some w -> w + " && " | None -> "")}{kv}0 + {jam}LL <= {kEnd} && __glo <= __ghi;"""
+          pad (d + 1) $"for (int64_t __gk = 0; __gk < (__group ? {jam}LL : 1LL); ++__gk) {{"
+          pad (d + 2) $"const int64_t {kv} = {kv}0 + __gk;"
+          pad (d + 2) $"int64_t __from = {lo kv};"
+          pad (d + 2) $"int64_t __to = {hi kv};" ]
+        @ (match whole with
+           | Some w -> [ pad (d + 2) $"if (!{w} && __to >= __from) {{ const int64_t __s = __from, __len = __to - __s + 1; __from = __s + (__len * __rt) / __rnt; __to = __s + (__len * (__rt + 1)) / __rnt - 1; }}" ]
+           | None -> [])
+        @ [ // a group's own rows in front of the shared run and behind it; without a group the whole run, once
+            pad (d + 2) "for (int __side = 0; __side < (__group ? 2 : 1); ++__side) {"
+            pad (d + 3) "const int64_t __a = __side == 0 ? __from : __ghi + 1;"
+            pad (d + 3) "const int64_t __b = __group && __side == 0 ? __glo - 1 : __to;"
+            pad (d + 3) $"BLADE_OMP_SIMD_REDUCTION({opStr}:{acc})"
+            pad (d + 3) $"for (int64_t {iv} = __a; {iv} <= __b; ++{iv}) {{" ]
+        @ cell (d + 4) acc
+        @ [ pad (d + 3) "}"
+            pad (d + 2) "}"
+            pad (d + 1) "}"
+            pad (d + 1) "if (__group) {"
+            pad (d + 2) ($"{elemStr} " + (sums |> List.map (fun s -> $"{s} = {ident}") |> String.concat ", ") + ";")
+            pad (d + 2) $"""BLADE_OMP_SIMD_REDUCTION({opStr}:{String.concat ", " sums})"""
+            pad (d + 2) $"for (int64_t {iv} = __glo; {iv} <= __ghi; ++{iv}) {{" ]
+        @ (sums |> List.indexed |> List.collect (fun (q, s) ->
+            [ pad (d + 3) $"{{ const int64_t {kv} = {kv}0 + {q}LL;" ] @ cell (d + 4) s @ [ pad (d + 3) "}" ]))
+        @ [ pad (d + 2) "}"
+            pad (d + 2) (sums |> List.map (fun s -> $"{acc} = {acc} {opStr} {s};") |> String.concat " ")
+            pad (d + 1) "}"
+            pad (d + 1) $"{kv}0 += __group ? {jam}LL : 1LL;"
+            pad d "}" ]
+    let walk (d: int) : string list =
+        match order with
+        | DomainDiagonalOrder dg when jam > 1 ->
+            if threaded then jammed dg "__olo" "__ohi" (Some "__byOuter") d
+            else jammed dg $"{dg.KLo}LL" $"{dg.KHi + 1L}LL" None d
+        | _ -> nest 0 d
     if not threaded then
-        [ "{" ] @ (prelude |> List.map (pad 1)) @ nest 0 1 @ [ "}" ]
+        [ "{" ] @ (prelude |> List.map (pad 1)) @ walk 1 @ [ "}" ]
     else
         (ompApiUsedCell ()).Value <- true
         let ident = if opStr = "*" then $"static_cast<{elemStr}>(1)" else $"static_cast<{elemStr}>(0)"
         [ "{" ]
-        @ (prelude |> List.map (pad 1))
         @ [ pad 1 $"const int64_t __dlo = {outerLo}LL, __dn = {outerHi - outerLo + 1L}LL;"
             pad 1 "int __dT = blade_omp_get_max_threads();"
             pad 1 "if (__dT < 1) __dT = 1;"
@@ -437,7 +492,9 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
             // an omp body), so the copies are read-only in effect.
             pad 2 $"const {elemStr} __dacc = [=]() mutable -> {elemStr} {{"
             pad 3 $"{elemStr} __dacc = {ident};" ]
-        @ nest 0 3
+        // (inside: a pointer the closure held would be read again per cell, as `x.data` was)
+        @ (prelude |> List.map (pad 3))
+        @ walk 3
         @ [ pad 3 "return __dacc;"
             pad 2 "}();"
             pad 2 "if (__rt < __dT) __dpart[__rt] = __dacc;"
@@ -2615,12 +2672,41 @@ let private rank2BandStillValid (plan: Rank2BandPeels) (cg: LoopNestCodeGen) (na
     && (plan.Callees |> List.forall (fun (expr, cl) ->
         match resolveCallable expr with Some now -> obj.ReferenceEquals(now, cl) | None -> false))
 
+/// THE CAPTURED ARRAYS A FOLD'S CELL READS THROUGH A POINTER. A simd reduction keeps its partials in memory of
+/// its own, which g++ does not prove apart from a captured array's header, so it reads `x.data` again in every
+/// cell and turns contiguous loads into gathers. A captured plain rank-1 array that the kernel only subscripts
+/// is therefore read through its pool pointer: per array its id, the pointer's name and its declaration, which
+/// belongs INSIDE the team (a pointer the region captures would be shared memory again). `isStored` answers
+/// false for a name that is no Array here (a streamed variable); `own` are the kernel's parameters.
+let capturedCellPointers (isStored: string -> bool) (own: Set<IRId>) (nameMap: Map<IRId, string>) (kernelExpr: IRExpr) (tag: string option) : (IRId * string * string) list =
+    // by array: its type, how often the kernel names it, and how often as the array of a full subscript
+    let uses = System.Collections.Generic.Dictionary<IRId, int>()
+    let reads = System.Collections.Generic.Dictionary<IRId, IRType * int>()
+    iterIRExpr (function
+        | IRVar (v, _) -> uses[v] <- (match uses.TryGetValue v with | true, n -> n + 1 | _ -> 1)
+        | IRIndex (IRVar (v, t), [ _ ], _) -> reads[v] <- (match reads.TryGetValue v with | true, (t, n) -> (t, n + 1) | _ -> (t, 1))
+        | _ -> ()) kernelExpr
+    let inExtents = lazy (Blade.Optimize.embeddedExtentExprs kernelExpr |> List.map collectVarRefsIR |> Set.unionMany)
+    [ for KeyValue (id, (t, n)) in reads do
+        match IR.stripUnits t, Map.tryFind id nameMap with
+        | ArrayElem { IndexTypes = [ ix ]; IsVirtual = false; ElemType = et }, Some name
+            when ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone
+                 && isStored name && not (own.Contains id)
+                 // (a deferred array or a memoized one has no pool of its own under that name)
+                 && not (isDeferredCaptureMarker id) && not (isDeferredUnstored id) && (memoSlotOf id).IsNone
+                 && uses[id] = n && not (inExtents.Value.Contains id) -> (id, name, et)
+        | _ -> () ]
+    |> List.sortBy (fun (id, _, _) -> id)
+    |> List.mapi (fun k (id, name, et) ->
+        let ptr = match tag with Some tag -> $"__rcap{k}_{tag}" | None -> $"__rcap{k}"
+        (id, ptr, $"const {irTypeToCpp et}* const {ptr} = {name}.data;"))
+
 /// The fold team's prologue of genLoopNestStreamedCore (the G35 row slots or Path B): the region is opened and
 /// `depth` advances by 3; the ChunkSimd restrict aliases rename their operand positions.
 let private openNestFoldTeam (codeGen: LoopNestCodeGen) (streamed: Map<string, ProviderReadSpec>) (foldChunk: FoldChunkPlan option)
         (rowSlotsLive: bool) (rowSlots: (int64 * int64) option) (compoundArrays: Set<string>)
         (fcRn: string) (fcT: string) (fcSlot: string) (fcPart: string) (fcHad: string) (fcAcc: string) (fcHas: string)
-        (ind: int -> string) (lines: string list) (depth: int) (currentNames: Map<int, string>) =
+        (cellPointers: string list) (ind: int -> string) (lines: string list) (depth: int) (currentNames: Map<int, string>) =
     let mutable lines = lines
     let mutable depth = depth
     let mutable currentNames = currentNames
@@ -2700,8 +2786,8 @@ let private openNestFoldTeam (codeGen: LoopNestCodeGen) (streamed: Map<string, P
                 // ChunkSerial: value-initialized, never READ before __rhas turns
                 // true (the initializer only keeps -Wmaybe-uninitialized quiet).
                 // ChunkSimd: the operator's identity, the reduction's seed.
-                [ $"{plan.ElemCpp} {fcAcc} = {accSeed};"
-                  $"bool {fcHas} = false;" ]
+                ([ $"{plan.ElemCpp} {fcAcc} = {accSeed};"
+                   $"bool {fcHas} = false;" ] @ cellPointers)
         depth <- depth + 3
     | None -> ()
     (lines, depth, currentNames)
@@ -3477,8 +3563,15 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // open the explicit parallel region. Three scopes open here (block / non-
     // empty guard / parallel region) and are closed by the epilogue after the
     // nest, so `depth` advances by 3 before the first loop header.
+    let cellPointers =
+        match foldChunk with
+        | Some { ChunkForm = ChunkSimd _ } when windowReads.IsNone ->
+            capturedCellPointers (fun n -> not (Map.containsKey n streamed)) (codeGen.KernelParams |> List.map _.VarId |> Set.ofList)
+                (withCaptureNames EnclosingNamesWin codeGen.Captures outerNames) codeGen.KernelExpr (Some fcTag)
+        | _ -> []
     let (lines1, depth1, currentNames1) =
-        openNestFoldTeam codeGen streamed foldChunk rowSlotsLive rowSlots compoundArrays fcRn fcT fcSlot fcPart fcHad fcAcc fcHas ind lines depth currentNames
+        openNestFoldTeam codeGen streamed foldChunk rowSlotsLive rowSlots compoundArrays fcRn fcT fcSlot fcPart fcHad fcAcc fcHas
+            (cellPointers |> List.map (fun (_, _, decl) -> decl)) ind lines depth currentNames
     lines <- lines1
     depth <- depth1
     currentNames <- currentNames1
@@ -3764,6 +3857,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // same precedence rule as `captureForwardName`.
     let nameMap =
         withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
+    let nameMap = cellPointers |> List.fold (fun m (id, ptr, _) -> Map.add id ptr m) nameMap
 
     let writeRow = if soleLevelOut then Some outRowName else outRowDecl
     lines <- genNestKernelWrite windowReads codeGen nameMap paramFinalNames writeRow outRowName foldChunk fcSlot foldAccName fcHas cellStep ind depth lines

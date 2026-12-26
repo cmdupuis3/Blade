@@ -69,9 +69,11 @@ let s = reduce(method_for(range<Near>) <@> lambda(i, j) -> x((i : Pts)) * x((j :
 ```
 
 - A licensed `+` or `*` fold over a band walks it diagonal by diagonal, which keeps the inner loop
-  contiguous. `where omp` on the fold kernel also runs it on a thread team in the C++ lane. The
+  contiguous. The C++ lane takes four diagonals to a run when the kernel is small. `where omp` on the fold kernel also runs it on a thread team in the C++ lane. The
   conditions are in formalism §3.5 ("Diagonal order of a licensed band fold").
 - A table-enumerated domain cannot be folded unforced (BL7004); write `|> compute` first.
+- A cast such as `(i : Pts)` costs nothing here: the fields' bounds prove it, so it is not checked
+  (`[range-proof v1]` in `blade plan`). A cast they do not prove, `(i + 1 : Pts)`, is checked in every cell.
 - `blade plan` prints one `[domain-enum v1]` line per use: the bounds, the cell count, whether it
   streams or fills, and the order with its reason.
 

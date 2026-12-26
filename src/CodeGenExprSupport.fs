@@ -3854,9 +3854,11 @@ let foldVecExpr (subject: string) (where: string) (elemStr: string) (k: int) (ki
 /// Is `lvl` a plain rectangular sweep a fold may take a lane / simd / vector
 /// form over -- no bound dependencies, no strict offset, not a fused joint
 /// level, not a tabulated (compound / sparse) axis, no Reynolds body, no MPI
-/// slab, no halo-window slot? ONE predicate for the one-level licensed arm of
-/// `genReduceComputeBinding` and for the Path B chunk plan (M14), so the
-/// serial and the threaded forms admit exactly the same levels.
+/// slab, no window over a compound axis? (A DENSE halo's level is a plain
+/// sweep: the window's centre is the counter plus a constant.) ONE predicate
+/// for the one-level licensed arm of `genReduceComputeBinding` and for the
+/// Path B chunk plan (M14), so the serial and the threaded forms admit
+/// exactly the same levels.
 let laneableFoldLevel (cg: LoopNestCodeGen) (lvl: LoopIndexBinding) : bool =
     lvl.BoundDependencies.IsEmpty && lvl.StrictOffset = 0
     && lvl.FusedRank.IsNone
@@ -3867,7 +3869,7 @@ let laneableFoldLevel (cg: LoopNestCodeGen) (lvl: LoopIndexBinding) : bool =
     && (lvl.Elements
         |> List.forall (fun e ->
             match e.SlotTag with
-            | Some t -> not (t.StartsWith "__halowin")
+            | Some t -> not (t.StartsWith Blade.Types.haloWinTagPrefix) || t.StartsWith (Blade.Types.haloWinTagPrefix + "d:")
             | None -> true))
 
 /// The factor list of a DOT-CLASS kernel body over `lvl`'s peels: the body is

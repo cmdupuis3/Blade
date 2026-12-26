@@ -1,0 +1,25 @@
+// TEST: A Fold Over A Halo Map Stores Nothing
+// ============================================================================
+// `d` is read only by the fold behind it, so the stencil runs inside the fold
+// (`compute-elision`, evidence `halo-terminal v1`) and the licensed sum takes
+// the simd form, as a fold over a plain range does. `direct` writes the fold
+// over the map itself. `per_row` folds a stencil inside another map's kernel.
+// x(i) = 5 i mod 7, w(i) = i mod 3.
+// ============================================================================
+type I = Idx<12>
+type S = Idx<3>
+function laplacian_sum(x: Array<Float64 like I>) -> Float64 = {
+    let d = method_for(halo<I, [-1, 0, 1]>) <@> lambda(q) -> x(q(-1)) - 2.0 * x(q(0)) + x(q(1)) |> compute
+    reduce(d, (+))
+}
+function lagged(x: Array<Float64 like I>, w: Array<Float64 like I>) -> Float64 =
+    reduce(method_for(halo<I, [-2, 1]>) <@> lambda(q) -> w(q(0)) * x(q(-2)) * x(q(1)), (+), 0.0)
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 5) % 7) |> compute
+let w: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 3) |> compute
+let stored = laplacian_sum(x)
+let direct = lagged(x, w)
+let per_row = method_for(range<S>) <@> lambda(s) ->
+    reduce(method_for(halo<I, [-1, 0, 1]>) <@> lambda(q) -> (x(q(-1)) + x(q(1))) * Float64(Int64(s) + 1), (+), 0.0) |> compute
+// EXPECT: stored = 0.0
+// EXPECT: direct = 78.0
+// EXPECT: per_row = [60.0, 120.0, 180.0]

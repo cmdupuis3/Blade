@@ -214,6 +214,8 @@
     <Compile Include="src/GradPackUnroll.fs" />
     <Compile Include="src/GradNormalize.fs" />
     <Compile Include="src/GradSweeps.fs" />
+    <!-- Whole sums of a finished gradient written as folds (rule ad-fold). -->
+    <Compile Include="src/GradFolds.fs" />
     <Compile Include="src/Grad.fs" />
     <!-- OrbIdx storage/indexing bijections (docs/plan-orbidx-bijections.md
          Phase 2, pure-function layer): the §4 checked cardinality fold, the §5
@@ -276,6 +278,9 @@
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
+    <!-- Integer ranges of IR expressions: the query (`intervalOf`, `kernelEnvs`) the generators may call,
+         and the pass that drops the run-time checks they prove (rule range-proof). -->
+    <Compile Include="src/OptimizeRanges.fs" />
     <Compile Include="src/OptimizeCse.fs" />
     <Compile Include="src/OptimizePoolReuse.fs" />
     <Compile Include="src/OptimizeFreezeIdiom.fs" />

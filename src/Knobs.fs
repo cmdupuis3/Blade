@@ -213,7 +213,10 @@ let adHaloGather =
         "The reverse-mode rule of a halo stencil map: the gather adjoint, or (0/off) lowered into the construction loop and scattered."
 let adGatherFuse =
     gateOn "BLADE_AD_GATHER_FUSE" []
-        "Runs a sole-halo stencil's gather adjoint taps as ONE loop over the input ordinal instead of one pass per tap."
+        "Runs a sole-halo stencil's gather adjoint taps as ONE loop over the input ordinal, unguarded where every window exists, instead of one guarded pass per tap."
+let adFold =
+    gateOn "BLADE_AD_FOLD" []
+        "A gradient's whole sums stay folds: the forward `reduce(d, (+))`, and one number instead of a cotangent buffer that would hold it in every cell."
 let adCheckpoint =
     gateOptIn "BLADE_AD_CHECKPOINT"
         [ v "1 / on / auto" "checkpoint a tape over 4096 cells, K = ceil(sqrt(T - 1))"
@@ -246,6 +249,9 @@ let poolEarlyRelease =
 let collapseRows =
     gateOn "BLADE_COLLAPSE_ROWS" []
         "A fully licensed rectangular nest threads its outer levels only, when they alone have 128 iterations, so the innermost loop vectorizes."
+let rangeProof =
+    gateOn "BLADE_RANGE_PROOF" []
+        "Drops a run-time check (a subscript or cast in range, BL8006) that index sets, loop bounds and branch conditions prove."
 let hoist =
     gateOn "BLADE_HOIST" []
         "Kernel-invariant hoisting: an invariant subexpression or array call is evaluated once before the nest."
@@ -452,8 +458,8 @@ let orbitFold =
     armOn "BLADE_ORBIT_FOLD" []
         "A licensed (+) fold over a compact array's logical cells is one orbit-class pass over the packed pool."
 let domainDiagonal =
-    armOn "BLADE_DOMAIN_DIAGONAL" []
-        "A licensed fold over a band domain walks it by diagonal in unit-stride runs; 0/off is the row-major nest."
+    armOn "BLADE_DOMAIN_DIAGONAL" [ v "single" "one diagonal per inner run, not four (the C++ lane)" ]
+        "A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest."
 let foldLanes =
     armOn "BLADE_FOLD_LANES" [ v "4 / 8" "force that lane count K (default 8)" ]
         "The explicit K-lane vector form of a licensed dot-class fold; 0/off is the single-accumulator form."
@@ -738,8 +744,8 @@ let grDir =
 /// last.
 let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
-      adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
-      collapseRows; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
+      adHaloGather; adGatherFuse; adFold; adCheckpoint; adReplayPrune; blockFloat
+      collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps

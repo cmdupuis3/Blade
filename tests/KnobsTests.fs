@@ -723,6 +723,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.collapseRowsEnabled", K16bFn ("Blade.OptimizeGates", "collapseRowsEnabled", [  ]), "BLADE_COLLAPSE_ROWS", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.rangeProofEnabled", K16bFn ("Blade.OptimizeGates", "rangeProofEnabled", [  ]), "BLADE_RANGE_PROOF", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hoistEnabled", K16bFn ("Blade.OptimizeGates", "hoistEnabled", [  ]), "BLADE_HOIST", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hotRowEnabled", K16bFn ("Blade.OptimizeGates", "hotRowEnabled", [  ]), "BLADE_HOT_ROW", [  ],
@@ -875,6 +877,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "false"; "true" ], "000100000000000000000000000000000000000000000000000000000000")
       ("GradCommon.haloGatherEnabled", K16bFn ("Blade.GradCommon", "haloGatherEnabled", [  ]), "BLADE_AD_HALO_GATHER", [  ],
        [ "true"; "false" ], "000010111010110000000000000000000000000000000000000000000000")
+      ("GradCommon.adFoldEnabled", K16bFn ("Blade.GradCommon", "adFoldEnabled", [  ]), "BLADE_AD_FOLD", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("GradCommon.adGatherFuseEnabled", K16bFn ("Blade.GradCommon", "adGatherFuseEnabled", [  ]), "BLADE_AD_GATHER_FUSE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("GradCommon.adCheckpointMode", K16bFn ("Blade.GradCommon", "adCheckpointMode", [  ]), "BLADE_AD_CHECKPOINT", [  ],

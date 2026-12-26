@@ -1,0 +1,24 @@
+// TEST: A Band Fold Takes Four Diagonals To A Run
+// ============================================================================
+// The licensed fold of a band walks it by diagonal, k = i - j, four diagonals
+// to an inner run (`blade plan`: fold-form). The rows that only some of the four
+// have, and the diagonals left over, are folded one by one. Widths 11 = 4 + 4 + 3,
+// 23 (up to a corner of the square, where the group's shared run is short) and
+// 3 (no group). x(i) = 3 i mod 8, n = 23; the values are sums of whole numbers
+// and halves, so every order gives the same bits.
+// ============================================================================
+let static n: Int64 = 23
+type P = Idx<n>
+static struct Near { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where abs(i - j) <= 5
+static struct Skew { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where i - j <= 20 && j - i <= 2
+static struct Tri { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where i - j <= 22 && i >= j
+static struct Thin { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where abs(i - j) <= 1
+let x: Array<Float64 like P> = method_for(range<P>) <@> lambda(i) -> Float64((Int64(i) * 3) % 8) |> compute
+let near = reduce(method_for(range<Near>) <@> lambda(i, j) -> Float64(1 + (i - j)) * x((i : P)) * x((j : P)), (+))
+let skew = reduce(method_for(range<Skew>) <@> lambda(i, j) -> x((i : P)) + 2.0 * x((j : P)), (+))
+let tri = reduce(method_for(range<Tri>) <@> lambda(i, j) -> x((i : P)) * x((j : P)) * Float64(i - j), (+))
+let thin = reduce(method_for(range<Thin>) <@> lambda(i, j) -> x((i : P)) - 0.5 * x((j : P)), (+))
+// EXPECT: near = 2697.0
+// EXPECT: skew = 3248.0
+// EXPECT: tri = 23180.0
+// EXPECT: thin = 117.5

@@ -446,6 +446,13 @@ let internal adGatherFuseEnabled () : bool =
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 
+/// Whole sums of a gradient stay folds (GradFolds, rule `ad-fold v1`). OFF:
+/// the loops and buffers the sweeps write. Read per call; an optimizer gate.
+let internal adFoldEnabled () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.adFold with
+    | Blade.Toolchain.SwitchOff -> false
+    | _ -> true
+
 /// CHECKPOINTED recurrence reverse sweep (PM40, round 4 wave 4 J1; rule
 /// `ad-checkpoint v1`, GradSweeps.checkpointCarries). OPT-IN since wave 5
 /// (the stop rule: the second review of the replay-input class found three

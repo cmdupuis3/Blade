@@ -663,10 +663,17 @@ let private g78Pins () : bool list =
     // block from the repo root, or from a directory that links `bench`
     let benchFile = Path.Combine("bench", "kernels", "haloadjoint", "haloadjoint.blade")
     let bench = if File.Exists benchFile then Ok (File.ReadAllText benchFile) else Error $"missing {benchFile} (run from the repo root)"
-    [ g78Case "g78_llvm_frees_halo_grad_linear" (corpusSource "030_halo_stencil_grad_linear.blade") [ "bl_f__grad" ]
-      g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ]
+    // The gradients whose arrays are only summed allocate nothing since `ad-fold` (BLADE_AD_FOLD): these three
+    // witnesses watch the frees, so they are built with the tape and the cotangent buffer.
+    let withTape (f: unit -> bool) : bool =
+        let var = "BLADE_AD_FOLD"
+        let previous = System.Environment.GetEnvironmentVariable var
+        System.Environment.SetEnvironmentVariable(var, "0")
+        try f () finally System.Environment.SetEnvironmentVariable(var, previous)
+    [ withTape (fun () -> g78Case "g78_llvm_frees_halo_grad_linear" (corpusSource "030_halo_stencil_grad_linear.blade") [ "bl_f__grad" ])
+      withTape (fun () -> g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ])
       // the saved full-size shape (n = 1,000,003): the tape d and its cotangent
-      g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ]
+      withTape (fun () -> g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ])
       g78HandoffOwned 1 true false
       g78HandoffOwned 2 true false
       g78HandoffOwned 5 true false
@@ -1017,11 +1024,10 @@ let private replayPrunePins () : bool list =
                     && not (System.Text.RegularExpressions.Regex.IsMatch(targets, @"_unused\b"))
                 if ok then resultLine Pass name seen else resultLine Fail name $"saw {seen}"
                 yield ok ]
-    // ad/120 (round 4 wave 9, A1): the fresh-buffer twin of ad/046 -- the
-    // gather fuse declines a primal-reading stencil statically, whatever
-    // the buffer (ad/046 itself is the G190 (c) refusal witness)
-    @ [ let name = "ad_gather_fuse_declines: ad/120 a primal-reading tap keeps the per-tap passes"
-        match corpusSource "120_gather_fuse_declines_primal_read_fresh_buffer.blade" with
+    // ad/120: taps that read the primal are one pass too since v2 -- a buffer
+    // that shares the primal's storage is refused at lowering (ad/046)
+    @ [ let name = "ad_gather_fuse_primal: ad/120 primal-reading taps are one pass"
+        match corpusSource "120_gather_fuse_primal_read_fresh_buffer.blade" with
         | Error e -> resultLine Fail name e; false
         | Ok src ->
             Blade.Effects.Decisions.start ()
@@ -1038,9 +1044,8 @@ let private replayPrunePins () : bool list =
                 let seen = ds |> List.map Blade.Effects.Decisions.render |> String.concat " | "
                 let ok =
                     ds.Length = 1
-                    && (match ds.Head.Outcome with
-                        | Blade.Effects.Declined why -> why.Contains "a tap reads storage or may fail"
-                        | _ -> false)
+                    && ds.Head.Outcome = Blade.Effects.Applied
+                    && ds.Head.Evidence |> List.exists (_.Contains("2 taps"))
                 if ok then resultLine Pass name seen else resultLine Fail name $"saw {seen}"
                 ok ]
 

@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-737 hand-written IR walkers in src/: 194 in state 2, 523 in state 3, 20 open findings, 0 unclassified.
+744 hand-written IR walkers in src/: 196 in state 2, 528 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -119,6 +119,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenBinding.fs | `genReduceComputeBindingCore/resolveDeferred` | 7 | 3 | spine -- follows a deferred-alias chain for the orbit planners; default = the node, safe because they answer NotOrbit / StrictNotWalk and genReduceComputeNest runs or refuses |
 | src/CodeGenBinding.fs | `tryReduceJoinEncoding` | 23 | 3 | spine -- recognises tuple kernel + tuple / let-wrapped tuple seed; default ValueNone = "not a join", safe because genReduceComputeBindingCore's later attempts refuse a tuple kernel (coded) |
 | src/CodeGenBinding.fs | `genReduceComputeNest/collectLeaves` | 4 | 3 | spine -- leaves of a fusion tree through deferred names; default [other] = "a leaf", safe because genReduceComputeNest refuses unless every leaf is an IRApplyCombinator |
+| src/CodeGenBinding.fs | `genReduceLanesDomain/size` | 11 | 2 | generic descent |
 | src/CodeGenBinding.fs | `genReduceJoinCore/resolveDeferred` | 7 | 3 | spine -- follows a deferred-alias chain; default = the node, safe because collectLeaves treats it as a leaf |
 | src/CodeGenBinding.fs | `genReduceJoinCore/collectLeaves` | 9 | 3 | spine -- join leaves (named apply keeps its id); default [(other, None)] = "an unnamed leaf", safe because genReduceJoinCore refuses unless every leaf is an apply |
 | src/CodeGenBinding.fs | `genReduceJoinCore/substVar` | 5 | 2 | generic descent |
@@ -672,7 +673,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/rootVar` | 5 | 3 | spine -- assignment target's root id for the assigned census; default None = "no id of this module", safe because only an IRVar root can name a let ceNotAssigned asks about |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/plainExtent` | 10 | 3 | whitelist -- extent forms that cannot fail or write (literals, non-callable non-deferred names, extent reads, + - * and negation); default false, safe because the producer admission (and innerProducerOk) then declines |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/descend` | 6 | 3 | spine -- enters nested spines (let, if arms, match arms); default e unchanged = "no spine", safe because compute elision is optional: an unvisited \\|> compute stays materialized |
-| src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/processSpine` | 305 | 3 | spine -- one let spine's compute-to-consumer candidates; every unlisted let value, consumer or operand shape declines or keeps the statement as written, so the default is "no elision" |
+| src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/processSpine` | 306 | 3 | spine -- one let spine's compute-to-consumer candidates; every unlisted let value, consumer or operand shape declines or keeps the statement as written, so the default is "no elision" |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#1` | 4 | 3 | spine -- a let spine to its tail; default (lets, t) = "the tail", safe because processSpine drops only a let it proved, rewrites the tail only as that let's consumer and rebuilds the chain on it |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#2` | 4 | 3 | spine -- the rebuilt top-level spine's lets; default [] = "the IRLit false sentinel tail", safe because the spine is built over that sentinel and processSpine never rewrites a tail that reads nothing |
 | src/OptimizeCse.fs | `cseModule/unroll` | 9 | 3 | spine -- a body's let spine, nested let values flattened in order; default ([], e) = "the return value", safe because rewriteBody shares values only among the listed lets and rebuilds them in front of the return |
@@ -708,6 +709,12 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizePrivateMemo.fs | `planModuleFull/binderTotal` | 64 | 3 | whitelist -- a deferred binder whose whole fill is proved unable to fail (an alias of a total one, or a map whose kernel Blade.IRTotality.auditModuleMap admits over operands proved stored (storedArrayProof, evaluatedAtBinding) / total deferred / plain ranges with literal or stored-scalar bounds, every array the kernel captures total or proved stored too -- the Lowering binderTotal reading); default false = "may fail", safe because the fill then stays lazy or locked at the first executed use (never eager) |
 | src/OptimizePrivateMemo.fs | `planModuleFull/boundOk` | 7 | 3 | whitelist -- a range bound proved unable to fail (literals, evaluated names, stored arrays' lengths, their sums and products); default false = "may fail", safe because the slot then stays lazy or locked |
 | src/OptimizePrivateSpool.fs | `scalarBody` | 6 | 3 | whitelist -- admits Float64 literals, listed Float64 vars and + - * / and negation of them; default false = "not admitted", safe because tryPlan's kernel pattern then fails and the private spool plan is not formed |
+| src/OptimizeRanges.fs | `intervalOf` | 55 | 3 | evaluator -- integer interval arithmetic; default = the range of the node's own type (or None), which holds for every value of it |
+| src/OptimizeRanges.fs | `narrow` | 24 | 3 | spine -- pushes a bound through x + c to a name; default = the environment unchanged, a fact not used |
+| src/OptimizeRanges.fs | `assume` | 24 | 3 | evaluator -- the facts of a condition; default = the environment unchanged, a fact not used |
+| src/OptimizeRanges.fs | `decide` | 25 | 3 | evaluator -- a condition's truth; default None = undecided, so the check stays |
+| src/OptimizeRanges.fs | `assignedNames/rootOf` | 6 | 3 | spine -- an assignment target's head; default = every name under it, safe because more names assigned only removes facts |
+| src/OptimizeRanges.fs | `walk` | 54 | 2 | generic descent |
 | src/OptimizeRecFold.fs | `wrAuditRegion/walk` | 39 | 2 | generic descent |
 | src/OptimizeRecFold.fs | `wrTryRegion/find` | 30 | 2 | generic descent |
 | src/OptimizeRecFold.fs | `wrTryRegion/go` | 7 | 2 | generic descent |

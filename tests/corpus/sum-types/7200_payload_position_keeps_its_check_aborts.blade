@@ -1,0 +1,9 @@
+// TEST: A Variant's Integer Payload Is Not The Kernel's Parameter (aborts)
+// ABORT: BL8006
+// `k` is the payload 7, whatever range the kernel's parameter i has: the check of `x(k)` stays.
+type I = Idx<3>
+type S = Far : Int64 | Near
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let w: Int64 = Int64(extents(x)) + 4
+let y = method_for(range<I>) <@> lambda(i) -> (match Far(w) with | Far(k) -> x(k) | Near -> x(i)) |> compute
+// WARN: BL4003  (a computed position into a named axis)

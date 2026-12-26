@@ -45,8 +45,8 @@ let fixedNames : string list = [
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
     "__fb_t"; "__ffirst"; "__first"; "__fk"; "__fnbody_group_n"; "__fp_cells"; "__fr_i"
-    "__fr_held"; "__fr_pool"; "__fr_pools"; "__fr_value"; "__g"; "__g249"; "__gacc"; "__gath"; "__gi"; "__gj"; "__gjr"; "__gk"; "__global__"; "__gone"
-    "__gres"; "__growi"; "__growj"; "__gspan"; "__gv_base"; "__gx"; "__halowin"; "__has_include"; "__hi"
+    "__fr_held"; "__fr_pool"; "__fr_pools"; "__fr_value"; "__from"; "__g"; "__g249"; "__gacc"; "__gath"; "__ghi"; "__gi"; "__gj"; "__gjr"; "__gk"; "__global__"; "__glo"; "__gone"
+    "__gres"; "__group"; "__growi"; "__growj"; "__gspan"; "__gv_base"; "__gx"; "__halowin"; "__has_include"; "__hi"
     "__hi0"; "__hi1"; "__host__"; "__hr"; "__i"; "__i0"; "__i1"; "__ib"; "__ie"; "__into"; "__j"; "__ja0"; "__jb"
     "__is_new"; "__je"; "__jk"; "__jm"; "__jn"; "__k"; "__ka"; "__kb"; "__ki"; "__lambda"; "__launch_"; "__len"
     "__lo"; "__lo0"; "__lo1"; "__ma"; "__mbrow"; "__mcrow"; "__mi"; "__mj"; "__mp"; "__ms"; "__mt"; "__n"
@@ -60,9 +60,9 @@ let fixedNames : string list = [
     "__rec"; "__retdef"; "__rhad"; "__rhas"; "__rhi"; "__ri"; "__rj"; "__rk"; "__rlane"; "__rlo"; "__rlo0"
     "__rn"; "__rnt"; "__row_base"; "__row_dest"; "__row_owned"; "__row_value"; "__rowc"; "__rowd"; "__rows"; "__rowv"; "__rp_emit"; "__rp_first"; "__rp_i0"; "__rp_k"
     "__rp_row"; "__rpart"; "__rrow"; "__rsi"; "__rt"; "__run_hi"; "__run_lo"; "__run_next"; "__run_remaining"
-    "__run_step"; "__rv"; "__rx"; "__s"; "__sbig"; "__seg"
+    "__run_step"; "__rv"; "__rx"; "__s"; "__sbig"; "__seg"; "__side"
     "__sf"; "__si"; "__sib_c"; "__sj"; "__sk"; "__skk"; "__sm"; "__so"; "__sp"; "__sparse_r"; "__ss"; "__st"
-    "__sx"; "__sxt"; "__sy_i"; "__sy_j"; "__sz"; "__t"; "__t0"; "__t1"; "__tbase"; "__tbytes"; "__tn"; "__tt"
+    "__sx"; "__sxt"; "__sy_i"; "__sy_j"; "__sz"; "__t"; "__t0"; "__t1"; "__tbase"; "__tbytes"; "__tn"; "__to"; "__tt"
     "__tab_base"; "__tab_key"; "__tab_rhs"; "__tab_trail"; "__tv"; "__ui"; "__v"; "__view"; "__w"; "__w_hi"; "__w_lo"; "__whi"; "__wi"; "__wlo"; "__x" ]
 
 /// OPEN families (outside the reserved prefixes). Holes: `#` the emitter fills
@@ -79,7 +79,7 @@ let familyPatterns : string list = [
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
     "__dc@_n"; "__dc@_p"; "__dc@_p#"; "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
     "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fe#"; "__fp_@"; "__f#_#"
-    "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__into_@"; "__i#"
+    "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__gsum#"; "__g#"; "__hr_@"; "__hrc_@"; "__into_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
     "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"
     "__oa#"; "__oc#"; "__odc@_c"; "__odc@_#"; "__oend_*_#"; "__ohi_*_#"; "__omp_maxth_*"; "__omp_seen_*"
@@ -87,7 +87,7 @@ let familyPatterns : string list = [
     "__pa#"; "__pg#"; "__pg#_made"; "__pr#"; "__p#"; "__p#_a#"
     "__rT_*"; "__racc_*"; "__range#"; "__range#_r#"; "__range#_@"; "__retv#"; "__ret#"; "__rev#"; "__rhad_*"
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
-    "__rsn_#"; "__rsnt_#"; "__rspart_#"; "__rsrc#"; "__rsrc#_*"; "__rsslot_#"; "__rsum#"; "__r#"
+    "__rcap#"; "__rcap#_*"; "__rsn_#"; "__rsnt_#"; "__rspart_#"; "__rsrc#"; "__rsrc#_*"; "__rsslot_#"; "__rsum#"; "__r#"
     "__sf_*"; "__sga#_first"; "__sga#_k"; "__sga#_state"; "__sibpf#"; "__sibpf#_#"; "__sk#_*"; "__sk@_#"
     "__spool_*"; "__sq@_#"; "__srun_*"; "__tab_trail#"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
     "__wrap_#"; "__wrap_#_*"; "__wsrc#"; "__z#"; "__@_bound"; "__@_k"; "__@_x" ]

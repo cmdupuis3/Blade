@@ -95,6 +95,9 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // this stage to optimized IR, retain the established lifetime regions.
     if (modul.Functions |> List.exists (fun f -> containsPoolLifetimeEvent f.Body))
        || (modul.Bindings |> List.exists (fun b -> containsPoolLifetimeEvent b.Value)) then modul else
+    // the checks that index sets and conditions prove go first: a body without
+    // one is total, and the passes below admit it
+    let modul = OptimizeRanges.proveRangeChecksModule programFuncs (defaultArg foreignCensus Set.empty) (foldConstMatchesModule modul)
     recordGramApplyAdvisory modul
     recordSegmentStreaming modul
     // call elision first: a jointly lowered call leaves a fused fold or a

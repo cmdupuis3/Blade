@@ -628,6 +628,9 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let stmtsCk, finalCk, cotsCk, revCk =
         checkpointCarries rc hasGradBuffers arrayParams scalarParams paramTys allParams
             stmts finalE (localDecls @ scalarCots) (seed @ reverse)
+    // the names the caller gets back are read behind the last statement
+    let returned = scalarDiff |> List.map (fun p -> dName p) |> Set.ofList
+    let stmtsCk, cotsCk, revCk = Blade.GradFolds.foldWholeSums rc returned stmtsCk cotsCk revCk
     // assemble: forward + primal + cot decls + seed + reverse + return
     let primalName = "__primal"
     letAnnotationOwner.Value <- fname

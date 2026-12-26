@@ -158,6 +158,52 @@ let gatherTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred
              "the gathered array is not an operand of the gather (no alias overlap)" ]
     | _ -> Error "more than one subscript could each be the producer's only failure (ambiguous)"
 
+/// THE HALO TERMINAL CERTIFICATE (`halo-terminal v1`, under the gather terminal's rule and its gate): a stencil
+/// `method_for(halo<I, [..]>) <@> lambda(w) -> .. A(w(k)) ..` read only by the fold behind it. Its window reads
+/// are not on the totality whitelist, but only the arrays' lengths can make them fail, and those are compared
+/// once, in front of the walk (BL8009). So:
+///   * every use of the window is a read `A(w(k))`, k a literal in the declared reach, of a stored rank-1
+///     array whose declared extent is the halo's inner extent;
+///   * with those reads as unknown scalars the kernel passes the totality whitelist.
+/// The caller asks for the rest: the fold is the next statement (the length test stays in its place) and is
+/// itself total.
+let private haloTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred: IRId -> bool)
+                                    (p: ApplyInfo) (pkc: IRCallable) : Result<string list, string> option =
+    match p.Arrays, pkc.Params with
+    | [ IRRange ([ ix ], None) ], [ w ] ->
+        match ix.Tag |> Option.bind Blade.Types.haloAccessOfTag, ix.Extent with
+        | Some h, IRLit (IRLitInt m) when not h.IsCompound ->
+            let isWin (e: IRExpr) = match e with IRVar (id, _) -> id = w.VarId | _ -> false
+            let inner = m + h.Shrink
+            let heldBy (aty: IRType) =
+                match stripUnits aty with
+                | ArrayElem { IndexTypes = [ ax ]; IsVirtual = false } ->
+                    ax.Rank = 1 && ax.Symmetry = SymNone && ax.IxKind = IxKPlain && Blade.IRTotality.evalInt ax.Extent = Some inner
+                | _ -> false
+            let isRead (e: IRExpr) =
+                match e with
+                | IndexOfNamed (a, aty, [ _ ], _) when not (isDeferred a) && heldBy aty ->
+                    (match Blade.IRAccess.windowReadsOf isWin e with
+                     | r :: _ when obj.ReferenceEquals (r.Node, e) -> r.Offset |> Option.exists (Blade.Types.haloOffsetInReach h)
+                     | _ -> false)
+                | _ -> false
+            // a certified read is an unknown scalar of the element's type: proved safe, its value unknown
+            let mutable reads = 0
+            let body =
+                rewriteTopDown (fun e ->
+                    if not (isRead e) then ValueNone else
+                    reads <- reads + 1
+                    ValueSome (IRVar (-2000000 - reads, typeOf e))) pkc.Body
+            if existsIRExpr isWin body then Some (Error "the window is used outside reads of stored arrays at literal offsets in its reach")
+            elif reads = 0 then None
+            else
+                match Blade.IRTotality.auditCallable resolve (fun _ -> None) isDeferred { pkc with Body = body } [] with
+                | Error why -> Some (Error $"the stencil's kernel is not proved total beside its window reads ({why})")
+                | Ok () ->
+                    Some (Ok [ $"halo-terminal v1: the stencil's {reads} window read(s) lie in arrays of extent {inner}, which the length test in front of the walk holds them to (BL8009); the rest of its kernel is total" ])
+        | _ -> None
+    | _ -> None
+
 /// THE PROGRAM-WIDE VALUE-REFERENCE CENSUS (wave 3 B, P4 remainder (b): a
 /// callee in ANOTHER module). `elideCallsModule` sees one module's bindings,
 /// so a callable another module passes AS A VALUE (an alias, an argument, a
@@ -221,7 +267,11 @@ let private ceProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: I
         let notTotal = $"the producer kernel is not proved total ({why})"
         match kind with
         | Choice1Of3 _ when why.Contains "BL8006" ->
-            (match gatherTerminalCertificate resolve deferredW p pkc with
+            (match haloTerminalCertificate resolve deferredW p pkc with
+             | Some (Ok ev) -> gatherEv.Value <- Some ev; Ok ()
+             | Some (Error h) -> Error $"{notTotal}; halo terminal: {h}"
+             | None ->
+             match gatherTerminalCertificate resolve deferredW p pkc with
              | Ok ev -> gatherEv.Value <- Some ev; Ok ()
              | Error g -> Error $"{notTotal}; gather terminal: {g}")
         | _ -> Error notTotal
@@ -666,6 +716,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 let common =
                     [ (match gatherEv.Value with
                        | None -> "producer total (IRTotality whitelist) and write-free"
+                       | Some (first :: _) when first.StartsWith "halo-terminal" -> "producer write-free; total beside its certified window reads"
                        | Some _ -> "producer write-free; total but for the one checked subscript the gather certificate names")
                       $"inputs unwritten between ({between.Length} intervening statement(s) and the consumer write-free, the shared write analysis)" ]
                     @ (if p.Arrays |> List.exists (function IRCompute _ -> true | _ -> false) then

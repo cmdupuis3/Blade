@@ -186,6 +186,10 @@ every iteration owns the cell it writes. The alternative, each output cell scatt
 gives the same bits; `BLADE_AD_HALO_GATHER=0` selects it, and it is also what a computed offset
 such as `w(0 - i)` uses.
 
+The collecting is one pass over the input. Between the edges it has no condition and reads each value it
+needs once. An array that is only summed, like `d` here, costs nothing in reverse: its derivative is the
+same number in every cell, so there is no buffer for it, and the forward sum runs inside the stencil.
+
 Both directions read one record of the window, `HaloAccess` in `src/Types.fs`: which inputs an output
 range needs, and which outputs read an input. The extent checks and the stencil's rolling buffer use
 the same record. An access it cannot describe is "unknown", which every user of it must decline; it is

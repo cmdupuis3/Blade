@@ -416,64 +416,78 @@ let internal adjointOfInit (rc: RevCtx) (denv: Map<string, int list>) (xname: st
                 NFor (j, iLit 0L, iLit (int64 n),
                       [ NLet (i, false, sub (v j) (iLit (int64 k)))
                         NAssign (cell, syn (ExprIf (inRange, collected, cell))) ]))
-        // PM38 (ad-gather-fuse v1): the taps' passes as ONE loop. Each tap's
-        // statement keeps its own guarded window (`i` scoped in its block), in
-        // the descending-offset order the passes ran, so every cell sees the
-        // same updates in the same order; the gathers read only the halo
-        // map's cotangent and primal values, never a gradient they write.
-        // ADMISSION (fail closed; Codex review round 1): the taps may be
-        // interleaved only when no tap reads storage another tap writes and
-        // none can fail. A caller may pass the primal and its gradient buffer
-        // as ONE array (`ad.grad(f)(identity(a), a)`), so a tap reading a
-        // primal array may read a cell an earlier tap of the same cell row
-        // already updated. Admitted: every addend and temp is arithmetic
-        // (+ - * /, negation) over literals, the cotangent cell `c` and the
-        // temps -- the linear stencil's reverse rule; anything else (an array
-        // read, a call, a cast, another name) keeps the per-tap passes.
-        let tempNames = temps |> List.map (fun (nm, _, _) -> nm) |> Set.ofList
-        let rec cotOnly (e: Expr) : bool =
-            match e.Kind with
-            | ExprKind.ExprLit (LitFloat _) | ExprKind.ExprLit (LitInt _) -> true
-            | ExprKind.ExprVar n -> n = c || tempNames.Contains n
-            | ExprKind.ExprTyped (inner, _) -> cotOnly inner
-            | ExprKind.ExprUnaryOp (OpNeg, inner) -> cotOnly inner
-            | ExprKind.ExprBinOp (Elementwise, (OpAdd | OpSub | OpMul | OpDiv), l, r) -> cotOnly l && cotOnly r
-            | _ -> false
-        let fusable =
-            (temps |> List.forall (fun (_, _, e) -> cotOnly e))
-            && (assigns |> List.forall (fun (_, rhs) -> match addend rhs with Some a -> cotOnly a | None -> true))
-        let gathers =
-            match gathers with
-            | _ :: _ :: _ when adGatherFuseEnabled () && not fusable ->
-                Blade.Effects.Decisions.record
-                    { Blade.Effects.Rule = "ad-gather-fuse"; Version = 1; Span = noSpan; Subject = rc.Fname
-                      Outcome = Blade.Effects.Declined "a tap reads storage or may fail (only taps over the cotangent and literals are interleaved: a caller may pass a primal and its gradient as one array)"
-                      Evidence = [] }
-                gathers
-            | _ :: _ :: _ when adGatherFuseEnabled () ->
-                let taps =
-                    assigns
-                    |> List.choose (fun (t, rhs) ->
-                        windowTarget t |> Option.bind (fun (g, k) -> addend rhs |> Option.map (fun a -> (g, k, a))))
-                    |> List.sortByDescending (fun (_, k, _) -> k)
-                let stmts =
-                    taps |> List.map (fun (g, k, a) ->
+        // ONE PASS (PM38, rule `ad-gather-fuse v2`). The passes above become one
+        // over the input ordinal, cut where windows are missing: between the
+        // largest and the smallest offset's edges every window exists, so that
+        // loop has no guard, binds each window's cotangent and the few values
+        // its taps need once, and writes each buffer once per cell as
+        // `((g + a_K1) + a_K0) + ..`, the order the passes ran in. The cells
+        // before and behind it keep the guarded statements.
+        //
+        // Interleaving is sound because a buffer shares no storage with what
+        // the callee reads (BL4005 at lowering, G190 (c)), and cannot move a
+        // failure: every tap evaluates the kernel's own reads and operations
+        // at windows the forward map has already evaluated (haloGatherPlan
+        // admits no call), and derivative arithmetic is total.
+        let taps =
+            assigns
+            |> List.choose (fun (t, rhs) ->
+                windowTarget t |> Option.bind (fun (g, k) -> addend rhs |> Option.map (fun a -> (g, k, a))))
+            |> List.sortByDescending (fun (_, k, _) -> k)
+        // the temporaries `exprs` need, in their own order
+        let neededTemps (exprs: Expr list) =
+            let reads = exprs |> List.fold (fun acc e -> Set.union acc (allVarsDeep e)) Set.empty
+            List.foldBack (fun (nm, mt, e) (reads, kept) ->
+                if Set.contains nm reads then (Set.union reads (allVarsDeep e), (nm, mt, e) :: kept) else (reads, kept)) temps (reads, [])
+            |> snd
+        let fused () : Result<NStmt list, string> =
+            let guarded (lo: int) (hi: int) =
+                if lo >= hi then [] else
+                // (a window that exists at none of these cells has no statement)
+                [ NFor (j, iLit (int64 lo), iLit (int64 hi),
+                        taps |> List.filter (fun (_, k, _) -> k < hi && lo < m + k) |> List.map (fun (g, k, a) ->
+                            let cell = syn (ExprApp (v g, [ v j ]))
+                            let lets = neededTemps [ a ] |> List.map (fun (nm, _, e) -> letOf nm e)
+                            let collected = syn (ExprBlock (letOf c cotRead :: lets, Some (add cell a)))
+                            NAssign (cell, syn (ExprBlock ([ letOf i (sub (v j) (iLit (int64 k))) ],
+                                                           Some (syn (ExprIf (inRange, collected, cell)))))))) ]
+            let offsets = taps |> List.map (fun (_, k, _) -> k) |> List.distinct
+            let first, last = List.head offsets, m + List.last offsets
+            if first >= last then Ok (guarded 0 n) else
+            // one window: its ordinal, its cotangent and its temporaries, under
+            // names of their own
+            let window (k: int) =
+                let own = taps |> List.filter (fun (_, k', _) -> k' = k)
+                let kept = neededTemps (own |> List.map (fun (_, _, a) -> a))
+                let ren = (i :: c :: (kept |> List.map (fun (nm, _, _) -> nm))) |> List.map (fun nm -> (nm, fresh ctx "__hw")) |> Map.ofList
+                let lets = NLet (i, false, sub (v j) (iLit (int64 k))) :: NLet (c, false, cotRead) :: (kept |> List.map NLet)
+                renameNStmts ren lets |> Result.bind (fun lets ->
+                own |> traverseR (fun (g, _, a) -> renameExpr ren a |> Result.map (fun a -> (g, a)))
+                |> Result.map (fun adds -> (lets, adds)))
+            offsets |> traverseR window |> Result.map (fun windows ->
+                let adds = windows |> List.collect snd
+                let writes =
+                    adds |> List.map fst |> List.distinct |> List.map (fun g ->
                         let cell = syn (ExprApp (v g, [ v j ]))
-                        let collected = syn (ExprBlock (letOf c cotRead :: tempLets, Some (add cell a)))
-                        NAssign (cell, syn (ExprBlock ([ letOf i (sub (v j) (iLit (int64 k))) ],
-                                                       Some (syn (ExprIf (inRange, collected, cell)))))))
-                Blade.Effects.Decisions.record
-                    { Blade.Effects.Rule = "ad-gather-fuse"; Version = 1; Span = noSpan; Subject = rc.Fname
-                      Outcome = Blade.Effects.Applied
-                      Evidence = [ $"the halo gather's {taps.Length} taps ({wname}) accumulate into the caller's gradient in ONE pass over the input ordinal (was one pass per tap)"
-                                   "per cell the same updates in the same descending-offset order, the incoming gradient first: the same parenthesized sum" ] }
-                [ NFor (j, iLit 0L, iLit (int64 n), stmts) ]
-            | _ :: _ :: _ ->
-                Blade.Effects.Decisions.record
-                    { Blade.Effects.Rule = "ad-gather-fuse"; Version = 1; Span = noSpan; Subject = rc.Fname
-                      Outcome = Blade.Effects.Declined "disabled by BLADE_AD_GATHER_FUSE"; Evidence = [] }
-                gathers
-            | _ -> gathers
+                        NAssign (cell, adds |> List.filter (fun (g', _) -> g' = g) |> List.fold (fun acc (_, a) -> add acc a) cell))
+                guarded 0 first
+                @ [ NFor (j, iLit (int64 first), iLit (int64 last), (windows |> List.collect fst) @ writes) ]
+                @ guarded last n)
+        let record outcome evidence =
+            Blade.Effects.Decisions.record
+                { Blade.Effects.Rule = "ad-gather-fuse"; Version = 2; Span = noSpan; Subject = rc.Fname; Outcome = outcome; Evidence = evidence }
+        (match taps with
+         | _ :: _ :: _ when adGatherFuseEnabled () ->
+             record Blade.Effects.Applied
+                 [ $"the halo gather's {taps.Length} taps ({wname}) accumulate into the caller's gradient in ONE pass over the input ordinal (was one pass per tap)"
+                   "per cell the same updates in the same descending-offset order, the incoming gradient first: the same parenthesized sum"
+                   "the cells whose windows all exist run without a guard; the boundary cells keep theirs" ]
+             fused ()
+         | _ :: _ :: _ ->
+             record (Blade.Effects.Declined "disabled by BLADE_AD_GATHER_FUSE") []
+             Ok gathers
+         | _ -> Ok gathers)
+        |> Result.map (fun gathers ->
         let scalars = assigns |> List.filter (fun (t, _) -> isScalarTarget t)
         let scalarLoop =
             if scalars.IsEmpty then []
@@ -482,7 +496,7 @@ let internal adjointOfInit (rc: RevCtx) (denv: Map<string, int list>) (xname: st
                         NLet (c, false, cotRead)
                         :: (temps |> List.map (fun (nm, mt, e) -> NLet (nm, mt, e)))
                         @ (scalars |> List.map NAssign)) ]
-        Ok (gathers @ scalarLoop)))
+        gathers @ scalarLoop)))
     let accumInto (aname: string) (mkIdx: Expr list -> Expr list) (dims: int list) (cotAt: Expr list -> Expr) =
         if Set.contains aname rc.Diff then
             accumLoop ctx dims (fun idx -> syn (ExprApp (v (dName aname), mkIdx idx))) cotAt
@@ -760,7 +774,7 @@ let internal freshLocalsOf (arrays: Set<string>) (stmts: NStmt list) : Set<strin
     let ok, bad = go (Set.empty, Set.empty) stmts
     Set.difference ok bad
 
-let rec private stmtReads (s: NStmt) : Set<string> =
+let rec internal stmtReads (s: NStmt) : Set<string> =
     match s with
     | NLet (_, _, value) -> allVarsDeep value
     | NAssign (lhs, rhs) ->
@@ -775,7 +789,7 @@ let rec private stmtReads (s: NStmt) : Set<string> =
     | NFor (_, lo, hi, body) ->
         body |> List.fold (fun acc b -> Set.union acc (stmtReads b)) (Set.union (allVarsDeep lo) (allVarsDeep hi))
 
-let rec private stmtTargets (s: NStmt) : Set<string> =
+let rec internal stmtTargets (s: NStmt) : Set<string> =
     match s with
     | NLet (n, _, _) -> Set.singleton n
     | NAssign ({ Kind = ExprKind.ExprVar n }, _) -> Set.singleton n

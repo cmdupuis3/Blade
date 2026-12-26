@@ -18,7 +18,8 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Reuses the memory of a finished array for the next one of its size | `pool-reuse` | `BLADE_POOL_REUSE` |
 | Hands a dense array to a file writer without a copy | | |
 | Skips an array that is only read once | `compute-elision` | `BLADE_COMPUTE_ELIDE` |
-| Folds a map without storing it | `fold-form` | |
+| Folds a map without storing it, a halo map too | `fold-form` | |
+| Drops range checks that index sets, loop bounds and conditions prove | `range-proof` | `BLADE_RANGE_PROOF` |
 | Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
 | Reads the rows a kernel takes straight from the array's cells, without the row table | `direct-rows` | `BLADE_DIRECT_ROWS` |
 | Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |

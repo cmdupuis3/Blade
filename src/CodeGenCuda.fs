@@ -3661,7 +3661,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
 // on exactly that shape inside the kernel body. Targets whose emitted
 // name is unknown here (not in ctx.VarNames) are skipped rather than
 // guessed -- fail-open, never an undeclared identifier in the guard.
-let private applyHaloExtentGuard (ctx: CodeGenContext) (tempCtx: CodeGenContext) (ind: string) (info: ApplyInfo) (preCode: string list) : string list =
+let internal applyHaloExtentGuard (ctx: CodeGenContext) (tempCtx: CodeGenContext) (ind: string) (info: ApplyInfo) (preCode: string list) : string list =
     let mutable preCode = preCode
     (let haloDecl =
         info.Arrays

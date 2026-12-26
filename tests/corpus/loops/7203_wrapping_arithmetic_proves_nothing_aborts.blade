@@ -1,0 +1,9 @@
+// TEST: Arithmetic That Wraps Proves No Range (aborts)
+// ABORT: BL8006
+// For i = 1 the product passes the largest Int64 and wraps to a negative number, whose remainder is
+// negative: `% 6` of it is not a position. Read as exact arithmetic the operand would look non-negative.
+type I = Idx<6>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+let big: Int64 = 9223372036854775807
+let y = method_for(range<I>) <@> lambda(i) -> x((Int64(i) * 9223372036854775807 + Int64(i)) % 6) |> compute
+// WARN: BL4003  (a computed position into a named axis)

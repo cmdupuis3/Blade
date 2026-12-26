@@ -10055,7 +10055,9 @@ and private genReduceComputeNest (ctx: CodeGenContext) (binding: IRBinding) (bui
                     { cg with OutputType = callable.RetType; FoldWrapper = Some wname; FoldOmpDecline = writes }
                 match infos with
                 | [single] ->
-                    genReduceComputeSingleLeaf ctx binding ind name ctx' compExpr seedExpr orbitWhy scatterPlan callable wrapperLines wname elemStr seedStr foldCg single
+                    let lines, after = genReduceComputeSingleLeaf ctx binding ind name ctx' compExpr seedExpr orbitWhy scatterPlan callable wrapperLines wname elemStr seedStr foldCg single
+                    // (a fold over a halo map walks windows as the stored map does, under the same length test)
+                    (applyHaloExtentGuard ctx ctx ind single [] @ lines, after)
                 | _ :: _ ->
                     genReduceComputeFusedTree ctx ind name ctx' callable wrapperLines wname elemStr seedStr seedExpr foldCg infos
                 | [] ->
@@ -10782,6 +10784,14 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
         |> Map.fold (fun acc k v -> Map.add k v acc) ctx.VarNames
     let nameMap =
         withCaptureNames EnclosingNamesWin cg.Captures nameMap
+    // A closed-form domain has no operand to alias: its cells read CAPTURED arrays, through pointers bound
+    // where each thread's walk starts (genDomainFoldCpp).
+    // A window's cells read captured arrays too.
+    let isDomain = (domainPlanOfLevel lvl).IsSome
+    let isWindow = lvl.Elements |> List.exists (fun e -> match e.SlotTag with Some t -> t.StartsWith haloWinTagPrefix | None -> false)
+    let cellPtrs = if isDomain || isWindow then capturedCellPointers (fun n -> not (Map.containsKey n ctx.StreamedArrays)) (cg.KernelParams |> List.map _.VarId |> Set.ofList) nameMap cg.KernelExpr None else []
+    if not isDomain then aliasDecls <- aliasDecls @ (cellPtrs |> List.map (fun (_, _, decl) -> decl))
+    let nameMap = cellPtrs |> List.fold (fun m (id, ptr, _) -> Map.add id ptr m) nameMap
     // A closed-form domain's cell code renders `Float64(Int64)` as the
     // vectorizable split (CodeGenExprSupport, "WHERE `Float64(x)`").
     let bodyExpr =
@@ -10820,7 +10830,7 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
         else []
     match domainPlanOfLevel lvl with
     | Some plan ->
-        genReduceLanesDomain ind name elemStr callable cg chunkNote aliasDecls peels bodyExpr lvl plan
+        genReduceLanesDomain ind name elemStr callable cg chunkNote (cellPtrs |> List.map (fun (_, _, decl) -> decl)) peels bodyExpr lvl plan
     | None ->
     match dotClass lvl with
     | Some (kind, ops) ->
@@ -10842,7 +10852,7 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
 // inner loop in OpenMP canonical form. A level that
 // also peels a REAL array needs the counter
 // (`R.data[__iL]`) and keeps the serial nest.
-and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (lvl: LoopIndexBinding) (plan: DomainPlan) : string list option =
+and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (chunkNote: string list) (cellPtrs: string list) (peels: string list) (bodyExpr: string) (lvl: LoopIndexBinding) (plan: DomainPlan) : string list option =
     let realOperand = lvl.Elements |> List.exists (_.Virtual.IsRealArray)
     match fpReassocSimdOp callable elemStr with
     | Some opStr when not realOperand ->
@@ -10860,9 +10870,27 @@ and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) 
         // kernel, in a build that emits teams.
         let mapSafe = domainMapKernelPure cg.KernelExpr
         let threaded = callable.IsOmpParallel && ompThreadEmissionEnabled () && mapSafe
+        // Four diagonals share an inner run (genDomainFoldCpp). The cell is written once per diagonal, so
+        // only a small one is: g++ inlines a function called five times only while it is short.
+        let jam =
+            let rec size (depth: int) (e: IRExpr) : int =
+                let mutable n = 0
+                iterIRExpr (fun x ->
+                    n <- n + 1
+                    match x with
+                    | CallOfNamed (_, _, _, _) when depth < 3 ->
+                        (match x with
+                         | IRApp (f, _, _) -> (match resolveCallable f with Some c -> n <- n + size (depth + 1) c.Body | None -> ())
+                         | _ -> ())
+                    | _ -> ()) e
+                n
+            match order with
+            | DomainDiagonalOrder _ when domainDiagonalGroups () && size 0 cg.KernelExpr <= 80 -> 4
+            | _ -> 1
         let walk =
             match order with
             | DomainDiagonalOrder dg ->
+                (if jam > 1 then $"{jam} diagonals to a run, " else "") +
                 $"band walked by diagonal, k = {(plan.Levels[0].Field)} - {(plan.Levels[1].Field)} in [{dg.KLo}, {dg.KHi}], simd on the {(plan.Levels[0].Field)} run"
             | DomainLexOrder _ -> "affine nest, simd on the innermost field"
         let outerName =
@@ -10892,7 +10920,7 @@ and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) 
         Some (
             chunkNote @ ompNote @
             [ $"{ind}/* reduce over computation: closed-form domain {plan.Name} ({plan.Card} cells), {walkNote}, omp simd reduction on the innermost run (licensed reorder){teamNote} */" ]
-            @ (genDomainFoldCpp lvl plan order name elemStr opStr threaded aliasDecls peels bodyExpr
+            @ (genDomainFoldCpp lvl plan order jam name elemStr opStr threaded cellPtrs peels bodyExpr
                |> List.map (fun s -> ind + s)))
     | _ -> None
 

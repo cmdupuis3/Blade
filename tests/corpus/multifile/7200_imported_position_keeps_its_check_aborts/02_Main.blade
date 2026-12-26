@@ -1,0 +1,12 @@
+// TEST: An Imported Constant Is Not The Kernel's Parameter (aborts)
+// MODULE: Main
+// ABORT: BL8006
+// WARN: BL4003  (a computed position into a named axis)
+// The range proof knows that the kernel's one parameter lies in 0 .. 2. The qualified name `L.far`
+// must not take that range: 7 is outside, and the check of `x(L.far)` stays.
+module Main
+import Lib as L
+
+type I = Idx<3>
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let y = method_for(range<I>) <@> lambda(i) -> x(L.far) + x(i) |> compute
