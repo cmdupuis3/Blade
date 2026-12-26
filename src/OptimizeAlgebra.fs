@@ -373,10 +373,16 @@ let run (builder: IRBuilder) (functions: IRCallable list) foreign (m: IRModule) 
             None
         match proof.Simpler with
         | None -> keep "no cheaper admitted scalar expression"
-        | Some _ when strict || repro || k.IsRepro -> keep "reproducible evaluation"
+        // An integer ring identity is exact modulo the width: the same bits as
+        // written, so a reproducible build has nothing to veto.
+        | Some _ when fp && (strict || repro || k.IsRepro) -> keep "reproducible evaluation"
         | Some _ when a.HasReynolds || k.IsCudaKernel || k.IsMpiParallel -> keep "special execution policy"
         | Some _ when k.Params |> List.exists (fun p -> p.Type <> IRTScalar et) -> keep "different input widths or units"
         | Some _ when fp && request.IsNone -> keep "float cancellation requires explicit algebra"
+        // Owner ruling 2026-12-25: do not rewrite what the back end rewrites
+        // anyway. g++ and LLVM fold an integer ring identity inside one cell.
+        // A request still rewrites it, for the interpreter.
+        | Some _ when request.IsNone -> keep "an integer cell identity is left to the compiled lanes, which fold it; mark the map to rewrite it"
         | Some _ when fp && proof.Bound.IsNone -> keep "finite integral range not proven"
         | Some candidate when fp && (match candidate with IRVar _ -> false | _ -> true) ->
             keep "float factoring and constant replacement require a separate stability proof"
@@ -424,7 +430,8 @@ let run (builder: IRBuilder) (functions: IRCallable list) foreign (m: IRModule) 
                         | _ -> false
                     let admission =
                         OptimizeGates.admission {
-                            do! OptimizeGates.require (not (strict || repro || ko.IsRepro || ki.IsRepro)) "reproducible evaluation"
+                            // Integers: the projection is exact modulo the width, so reproducible builds take it too.
+                            do! OptimizeGates.require (not fp || not (strict || repro || ko.IsRepro || ki.IsRepro)) "reproducible evaluation"
                             do! OptimizeGates.require (shape.Levels |> List.forall (fun l -> plus l.Fold)) "requires two licensed additive folds"
                             do! OptimizeGates.require (isZeroSeed et shape.Levels[1].Seed) "nonzero inner seed"
                             do! OptimizeGates.require (not (ki.IsCudaKernel || ko.IsCudaKernel || ki.IsMpiParallel || ko.IsMpiParallel)) "special execution policy"

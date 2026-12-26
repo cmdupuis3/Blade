@@ -4285,22 +4285,33 @@ per kernel. See `BLADE_ALGEBRA` in [the knob notes](reference/knob-notes.md).
 Automatic work may decline on exhaustion. An explicit request reports a
 limit at the source even if automatic optimization is off.
 
-The proof fragment is addition, subtraction, multiplication and negation
-over parameters and numeric literals. Other operations remain opaque.
-Normalization establishes identities. Emission keeps the source when a
-cheaper permitted expression is unavailable. Integers use their existing
-wrapping semantics. Under a full additive reduction over a complete strict
-pair orbit, mirrored odd terms cancel and the diagonal still contributes
-the kernel at zero. A row alone has no such permission. Separable products
-can produce advice but never change the requested traversal.
+The marker is a request for work, as `|> compute` is, and never a change of
+meaning for integers. The proof fragment is addition, subtraction,
+multiplication and negation over parameters and numeric literals. Other
+operations remain opaque. Normalization establishes identities. Emission
+keeps the source when a cheaper permitted expression is unavailable.
 
-Only explicit requests can authorize new floating-point identities.
-The first version restricts these to bounded integral-valued inputs,
-a scalar result equal to an existing input, or projection onto even terms
-of a complete antisymmetric pair. Put the marker on the inner map of
-the two additive folds for that projection. Ordinary folds retain their
-existing licenses. Reproducible evaluation vetoes these rewrites.
-`blade plan` reports the decision independently of the backend schedule.
+Integer rewrites give the bits of the written program (integers wrap), in
+every build, the reproducible one included:
+
+- Under a full additive reduction over a complete strict pair orbit,
+  mirrored odd terms cancel and the diagonal still contributes the kernel at
+  zero. This needs no marker. A row alone has no such permission.
+- An identity inside one cell is rewritten on request only. Without the
+  marker it is analysed and left to the compiled lanes, which fold it.
+
+Separable products can produce advice but never change the requested
+traversal.
+
+**Floats are provisional.** No floating-point rule of this section is part
+of the arithmetic contract of §2.4 yet. The experimental build rewrites a
+float cell only under the marker, only over integral-valued inputs with a
+bound read from literal arrays, and only to an existing input or to the even
+terms of a complete antisymmetric pair fold (the marker on the inner map).
+Reproducible evaluation vetoes it. The rules that are to replace it, and how
+compensated arithmetic is kept, are in
+[the plan](plans/plan-indexed-algebra.md#rulings-and-direction-2026-12-25).
+`blade plan` reports every decision independently of the backend schedule.
 This gives no promise of global optimality or correctly rounded sums.
 
 ### 10.2 Parallel and product

@@ -152,6 +152,15 @@ The program still says `r` is stored.
 A pass that crosses a write, a print or another failing statement between the two must decline, as it does today for a
 producer that may stop.
 
+**Scoped algebra runs before all of this** ([plan-indexed-algebra.md](plan-indexed-algebra.md), "Order, and NaN";
+experimental, not on master). It is the first optimizer pass of lowering and it rewrites cell arithmetic only: no
+store, cell or axis goes away, so the list of 2.1 stands and the tests go on the program it leaves. Its own rule is
+that a float rewrite needs finite operands and proved ranges on both paths, and keeps the source otherwise. So it
+neither makes a NaN nor removes one, clause (b) of the failure contract holds, and the `opt-diff` check of section 10
+needs no exception. The facts of section 6 are the ranges it needs, so the two plans share one pass. One proposal in
+that plan drops the range for the odd terms of a licensed fold over an antisymmetric pair. It then misses a NaN as a
+reassociated fold does (4.1, second row), and it stands or falls with the licence sentence of 1.1.
+
 A comparison with an unproven operand does not become "may abort" in `irNodeMayAbort`. It sets a flag that belongs to
 its statement. Inside the statement it may move and be vectorized. It may not be hoisted out of an arm or a guarded
 body, because that would raise the flag for a branch never taken. The effect on `omp` is an OR reduction, on licensed

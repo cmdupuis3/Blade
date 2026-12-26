@@ -1,12 +1,290 @@
 # Scoped algebra over typed index domains
 
-Status: EXPERIMENTAL 2026-12-22. Initial implementation on
-`codex/alias-float-correspondence`. Baseline `fa9173e4`.
+Status: EXPERIMENTAL 2026-12-22, reviewed 2026-12-25. Not on master. The first
+implementation (`codex/alias-float-correspondence`, baseline `fa9173e4`) is
+merged with master `2cc77d2b` on `claude/indexed-algebra-review`. The owner's
+rulings of 2026-12-25 are in the next section. Where the older sections
+below disagree with it, the next section holds.
+
+## Rulings and direction, 2026-12-25
+
+The owner's rulings, after the review of the first implementation:
+
+1. **The marker is a request, as `|> compute` is.** In the end compiled code
+   applies every admitted rewrite without it. `|> algebra` stays useful where
+   a lane does not do the work by itself: the interpreter, a notebook cell.
+   The name may be a misnomer for now.
+2. **Do not rewrite what the back end rewrites anyway.** The layer is for
+   accuracy that g++ and LLVM cannot deliver, and it should grow well past
+   identities inside one cell.
+3. **Compensated arithmetic is not to be sacrificed unnecessarily.** Balance
+   the two, or marry them.
+4. **Algebra runs early**, and this plan is reconciled with
+   [NaN as poison](plan-nan-poison.md).
+
+### The design session behind this plan
+
+The plan came out of a discussion between the owner and ChatGPT on
+2026-12-21 and 22 ("Floating Point Philosophy"), read on 2026-12-25 from the
+owner's export. What it settled, and where the plan below moved away from it:
+
+- **The aim, in the owner's words.** "I'm not especially concerned about
+  conforming to IEEE results of dense array reductions, for example, versus
+  a symmetric reduction with deduced values. What I mean is, if we can use
+  e.g. antisymmetry to prove that some element should be 0, then we can use
+  that directly rather than hope that the dense result would have its ulps
+  cancel. Likewise with something like (1 + 1e16) - 1e16 yielding 1 or 0."
+  The machinery is to reach "higher accuracy than ordinary, without
+  conforming to the usual standards".
+- **Scope: levels 1 and 2.** Local identities and cancellation; polynomial
+  equivalence, factoring, symmetry decomposition. Numerical stability
+  analysis "sparingly, where needed". General symbolic mathematics is not a
+  goal. The question the layer answers is whether an expression has a
+  property that permits a transformation, not what its simplest form is.
+  Everything outside the ring stays an opaque atom.
+- **Structure is rigid, algebra is flexible.** The owner, on a separable sum
+  over a product: it "should maybe not be refactored automagically, because
+  part of the value in Blade is the compiler feedback from iterating
+  incorrectly". So the layer removes work the declared structure makes
+  redundant, and it never chooses the structure. A change of algorithm is
+  advice. This is the "Contract" section below.
+- **The marker is an effort scope.** `|> algebra |> compute` asks for
+  complete normalization of that computation, while the program as a whole
+  may run under a fast budget. Fast and thorough say how hard the compiler
+  looks. They do not say what is legal, and they are independent of
+  reproducibility.
+- **Three numerical policies** (ChatGPT's proposal, inside a direction the
+  owner called excellent; not ruled one by one): *algebraic*, the default,
+  permits mathematically justified transformations; *accurate* adds stronger
+  accumulation and error guarantees; *reproducible* keeps the written order
+  and rounding.
+- **Rounding boundaries.** The layer's vocabulary was to include "explicit
+  rounding and conversion boundaries", and rules for NaN, infinities and
+  signed zero were to be kept "separate from the freedom to reassociate
+  ordinary finite arithmetic".
+
+The session's design therefore has the algebraic policy as the default, and
+the marker gives no permission. The plan then made the marker double as the
+permission for a float rewrite, as a conservative release policy that it
+proposed for review ("Evidence and numerical policy" below). Ruling 1 above
+is the session's design again. The rest of this
+section follows it: reproducible is `where repro` (C1), a rounding boundary
+is C2, accurate is C3.
+
+### What the layer rewrites
+
+| Rewrite | Who else can do it | This layer |
+|---|---|---|
+| An integer ring identity inside one cell, `(x + 7) - 7` | g++ and LLVM, in every compiled build | Analysed and left alone. Rewritten on request, for the interpreter. BUILT 2026-12-25 |
+| Odd terms over a complete antisymmetric pair fold | Nobody: it needs the index type | Automatic for integers, in every build. BUILT. Floats: see below |
+| A float identity, `(x + 1.0e16) - 1.0e16` | Nobody: IEEE arithmetic forbids it without a licence | The purpose of the layer. Today behind the marker and a literal range. PROVISIONAL |
+
+### What is built, and what is provisional
+
+- **Built and exact:** the integer rewrites above. They give the same bits as
+  the written program, so a reproducible build takes them too (since
+  2026-12-25; before that `BLADE_FP_REPRO=1` declined them, and `test
+  opt-diff` and `test interp` never saw the pass).
+- **Provisional: the float rule.** The delivery sequence below said to decide
+  the float policy before any rewrite that changes rounding. The first
+  implementation did both at once, and formalism 10.1 described the result as
+  the language's rule. It has not been ruled. As built, a float rewrite needs
+  the marker, and integral inputs below 1e300 (1e35 for Float32) read from
+  literal arrays in the source. It therefore fires on test programs only. It
+  proves a real-polynomial identity, which the float pair law round rejected
+  as a proof of a float law. It stays as a witness until the three kinds below
+  replace it.
+- **Open from the review:** a declined request says nothing at compile time
+  (only `blade plan` does); `BLADE_ALGEBRA=off` leaves marked maps rewritten,
+  so `test opt-diff` cannot compare them; `OptimizerPlans.AlgebraRegions` is
+  written and never read; `plus` in `OptimizeAlgebra.fs` repeats
+  `foldKernelBuiltinOp` and `foldReorderLicensed`; the float witnesses are in
+  `tests/check-algebra.py`, outside the harness and CI.
+
+### Floats: three kinds of rewrite
+
+The first implementation put all three behind one marker and one range rule.
+They need different permissions.
+
+| Kind | Example | Permission |
+|---|---|---|
+| 1. The same bits | `(x + 4.0) - 4.0` where `x` is an integer below 2^53: every intermediate is exact | None. A range proof is enough. Automatic |
+| 2. A licensed sum, regrouped | Odd terms of a mixed kernel over an antisymmetric pair fold | The fold's own reorder licence, and one new clause (below). Automatic. `where repro` keeps the written form |
+| 3. A different, more accurate value | `(x + 1.0e16) - 1.0e16` to `x` | Changes the answer. Depends on the rule for compensated arithmetic (below) |
+
+**Kind 1** needs ranges. The source is the fact pass of
+[NaN as poison, section 6](plan-nan-poison.md#6-proving-it-away): a literal,
+`Float64(i)`, an index and `Float64<min=a, max=b>` are finite with known
+bounds. One pass serves both plans. It replaces `bounds` in
+`OptimizeAlgebra.fs`, which reads literal arrays only.
+
+**Kind 2** is exact in the worst case if parity is read off the kernel TREE,
+as `parityOf` in `OrbitFold.fs` does, and not off the normalized polynomial.
+`+`, `-` and `*` round the same way for `x` and `-x`. So a term that is odd as
+written has exactly opposite values at the two mirrored cells, and the pair
+sums to exactly zero. Dropping the pair is then one association of the sum.
+The clause the contract needs:
+
+> A licensed `+` fold may regroup the top-level summands of its map kernel
+> together with its own terms.
+
+Contraction already crosses that boundary (a fold's `+` fused with the
+kernel's `*`). With the clause, the float projection needs no marker. For
+finite terms it needs no range either. The one difference left is an odd
+term that is infinite: it gives `inf - inf` as written and nothing when
+dropped. Whether the range may go for that case is decided in "Order, and
+NaN". The lemma belongs in `proofs/floats/BladeFloatMirror.v`.
+
+**Kind 3** is where accuracy and compensated arithmetic meet.
+
+### Compensated arithmetic
+
+The same real-number identity that recovers `(x + 1.0e16) - 1.0e16 = x` also
+deletes error-free transformations. `(a + b) - a` is how a program reads back
+the part of `b` that survived the sum; its difference from `b` is the
+rounding error that Kahan summation carries. As polynomials both are trivial.
+Neither shape nor range tells the two apart: the rounding trick
+`(x + 6755399441055744.0) - 6755399441055744.0` and the owner's example are
+the same expression in the same range.
+
+So intent has to come from the program. Proposed rules, to be ruled:
+
+- **C1. `where repro` keeps arithmetic as written.** Built. It is already
+  what such code needs, because contraction can change a product's error
+  term today.
+- **C2. A shared float intermediate is a rounding boundary.** A `let` used
+  more than once, a parameter, a stored cell and another map's cell are atoms
+  of the polynomial. Every error-free transformation uses the rounded sum
+  twice (once as the result, once to measure it), so the usual spellings of
+  two-sum, Kahan and Neumaier are kept by construction, with no pattern
+  matching. Today the analysis is stricter: any `let` in a kernel makes the
+  cell opaque.
+- **C3. Compensated arithmetic becomes first-class.** `two_sum(a, b)` and
+  `two_prod(a, b)` as tuple-valued intrinsics beside `fma`, and a compensated
+  form of the `+` fold. Each lane emits them with a rounding boundary. The
+  layer knows what they mean (the sum, and its exact error), keeps them, and
+  may introduce them. This is the marriage: an identity removed and a
+  compensation added are two ways to the same real value, and the layer
+  picks the more accurate one.
+- **C4. What is left** is a probe written as one expression with nothing
+  shared, such as `((A + B) - A) - B` lifted over two arrays. Kind 3 turns it
+  into zeros. The design session and ruling 1 both make the marker an effort
+  scope and no permission, so kind 3 becomes automatic once C2 and C3 exist,
+  and such a probe is then written with `two_sum` or under `where repro`.
+  Until C2 and C3 are built, kind 3 keeps the marker. To confirm with the
+  owner: that a single-expression probe then needs one of those two
+  spellings.
+
+### Accuracy rewrites worth building
+
+Each is something a C++ compiler may not do, or cannot see. Herbie (Panchekha
+et al., PLDI 2015) is the prior art for the cell-level ones; it ranks
+candidates by sampled error, which the worst-case ruling of 2026-12-21 does
+not allow, so each rule here needs a proved worst-case error bound that is
+no larger than the written form's.
+
+| Rewrite | Kind | Needs |
+|---|---|---|
+| Odd terms over an antisymmetric pair fold, floats | 2 | Tree parity; the clause |
+| The orbit sum itself, simplified: write out the contributions of one orbit and normalize them, so that even and odd kernels are two cases of one rule. From the design session, its first step | 2 | The clause. Rank two is built for polynomials; higher ranks and other groups are not |
+| An integrand that is odd under exchange of its bound indices, with no antisymmetric array in sight; a contraction of a symmetric with an antisymmetric array, which is zero | 2 | The Reynolds and parity deductions that exist, read at the fold. From the design session |
+| `sum(x + c)` as `sum(x) + n * c` | 2 | The clause |
+| A telescoping sum `sum(a(i + 1) - a(i))` as two cells | - | Advice first: it removes the traversal, and the session's rule for borderline cases is compiler feedback |
+| `x * x - y * y` as `(x - y) * (x + y)` | 3 | Nothing new. Also removes the NaN that contraction makes in `sqrt(x * x - y * y)` at `x = y` (NaN as poison, 4.1) |
+| `a * b - c * d` through `fma` | 3 | `fma` exists |
+| A licensed `+` fold as a compensated or pairwise sum where the facts cannot bound its condition; a sum accumulated exactly and rounded once | 3 | C3. The session's "accurate" policy |
+| A sum of integer-valued floats as an exact sum | 1 | The fact pass |
+| `log(1.0 + x)`, `exp(x) - 1.0`, `sqrt(x * x + y * y)` as `log1p`, `expm1`, `hypot` | 3 | The intrinsics in every lane |
+| Never expand a factored form: `(x - m) ^ 2` stays, `x * x - 2.0 * m * x + m * m` is advice | - | Built: emission reuses written subtrees only |
+
+### Order, and NaN
+
+The first plan already fixes both. Its words are in "Delivery sequence", step
+2, and in "Evidence and numerical policy", items 1 and 4, below. This section
+holds them against [NaN as poison](plan-nan-poison.md) and the failure
+contract of formalism 2.4.
+
+- **Position (step 2).** After the write rules
+  (`refuseDeferredWritesAndUnorderedIfs`), width adaptation, seed resolution
+  and deferred extent resolution. Before `Optimize.fuseSelectedTerminalModule`
+  can consume a region. The code agrees: `OptimizeAlgebra.run` is the first
+  optimizer pass in `Lowering.lowerTypedProgramWith`, and the kernels it
+  clones join the program's callables before the next pass reads them. It
+  runs before the lanes split, so the interpreter evaluates the rewritten
+  program too. It stays there. The design session put it the same way:
+  cancel "before performing any floating-point arithmetic", and exhaust the
+  algebra "before committing to an execution strategy", in the context of
+  the map's consumer.
+- **Failures are kept (the contract, and item 1).** "Preserve the source
+  diagnosis even when the answer simplifies to zero." A read that may fail
+  still runs when it is multiplied by zero. Algebra declines across writes,
+  unproved calls, guards and rounding conversions.
+- **NaN (item 4).** A float rewrite needs finite operands, and range evidence
+  for every affected intermediate **on both paths**. With unknown ranges the
+  source stays. So where algebra fires, no NaN exists on either path: it
+  neither makes one nor removes one.
+
+Item 4 is the rule that fits NaN as poison, and it needs nothing new. Once a
+NaN that reaches a store is a failure (BL8018), clause (b) of the failure
+contract applies: a program whose statement fails under the reference
+reading fails there, in every lane and build. A rewrite that removed the
+NaN would break it. Item 4 cannot.
+
+What follows:
+
+- **Stores are untouched.** Algebra never drops a store, a cell or an axis.
+  The list of tested stores in NaN as poison 2.1 does not change, and its
+  tests go on the program algebra leaves.
+- **Laundering points are opaque.** Comparisons, `^`, sort keys and the rest
+  of NaN as poison 2.2 are not ring nodes, so no arithmetic moves across one.
+- **The differentials need no exception.** NaN as poison 10 has `test
+  opt-diff` check that a program stops at the same statement with every pass
+  off. `test opt-diff` and `test interp` pin a reproducible build. There no
+  float rewrite runs today, and only kind 1 will: it has a range proof by
+  definition.
+- **One fact pass.** The facts of NaN as poison 6 are the range evidence of
+  item 4. They replace `bounds` in `OptimizeAlgebra.fs`.
+
+Where the proposals of this section stand against item 4:
+
+| Proposal | Against item 4 |
+|---|---|
+| Kind 1 | Inside it |
+| Kind 3, cell rewrites | Inside it, and it stays there. A worst-case error bound needs the same ranges. `x * x - y * y` as `(x - y) * (x + y)` with proved ranges changes no stop: the NaN of NaN as poison 4.1 comes from contraction, not from the written arithmetic |
+| Kind 3 on unbounded data | Needs the guarded variant item 4 defers: test the range once, keep the written evaluation on the other branch. Not built |
+| Kind 2 with no range | **Outside it.** An odd term that is infinite (a stored `inf`, or a cube that overflows) gives `inf - inf` as written and nothing when dropped. The program then completes where the written one stops |
+
+Kind 2 with no range is the case a reassociated fold already is: the second
+row of the table in NaN as poison 4.1. It is allowed only by the licence
+sentence of NaN as poison 1.1 ("a licence covers the NaN too"), which is
+that plan's proposal and is not ruled. So kind 2 follows that ruling. If a
+licensed fold may miss a NaN, the projection may, and needs no range. If
+not, the projection keeps item 4's range, as built.
+
+The orbit fold on master sides with item 4 today. For a kernel proved odd it
+still computes the half sum and adds its negation, so that an infinity
+still shows (`OrbitFold.fs`, the header). The design session named the
+alternative, "given appropriate domain guarantees, we could simply emit
+zero", and asked for the rules on infinities to be explicit.
+
+### Next steps
+
+1. The owner rules on the clause of kind 2 and on the licence sentence of
+   NaN as poison 1.1, which decides whether kind 2 may run without a range.
+   C4 has its direction from the design session; the owner confirms it.
+2. Kind 2 by tree parity, replacing the marker and range rule for the orbit
+   projection; the lemma in the float mirror model.
+3. C2, with corpus witnesses of two-sum, Kahan and Neumaier that must keep
+   their values in every build.
+4. The fact pass, shared with NaN as poison; kind 1.
+5. C3, then the fold and cell rewrites of the table.
+6. The review's open items, and `tests/check-algebra.py` moved into the
+   harness.
 
 ## Implementation checkpoint
 
 The shipped subset is described in [formalism §10.1](../formalism.md#101-core).
-The sections below retain the broader design and rollout criteria.
+The sections below retain the first design and its rollout criteria.
 
 - [AlgebraRing.fs](../../src/AlgebraRing.fs) and [OrbitWalk.fs](../../src/OrbitWalk.fs)
   supply the exact algebra and the existing logical walk recognition.
@@ -47,7 +325,7 @@ survives. Leave the choice of a different algorithm to the author.
 
 | Candidate | Decision in v1 |
 |---|---|
-| Collect like terms, cancel opposites, extract a common scalar factor within a cell | Eligible after arithmetic and effect checks |
+| Collect like terms, cancel opposites, extract a common scalar factor within a cell | Integers: on request only, since the compiled lanes fold them (ruling 2). Floats: provisional |
 | Remove odd contributions over a complete antisymmetric orbit | Eligible with proof of closure and multiplicities |
 | Reuse an invariant scalar | Let existing hoisting decide placement |
 | Split a Cartesian sum into separate reductions, change the folded axes or introduce a new intermediate reduction | Advice only, including under explicit `algebra` |
@@ -208,6 +486,10 @@ term, x = 1 and y = 1e16. Expect 1 under the proposed algebraic policy and
 ## Delivery sequence
 
 Each step should be independently reviewable. Keep emission unchanged through step 2.
+
+(2026-12-25: the first implementation built steps 1 to 3 in one commit, the
+float rewrite included, before the float policy was decided. "Rulings and
+direction" above says what stands.)
 
 ### 1. Freeze the baseline and build the analysis
 

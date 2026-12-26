@@ -111,7 +111,11 @@ let plain = method_for(xs) <@> lambda(x) -> (x + 1.0e16) - 1.0e16 |> compute
     medium = " * ".join(["x"] * 20)
     small = "let data = [1, 2]\nlet v = method_for(data) <@> lambda(x) -> " + medium + " + x - x |> compute"
     expect(invoke("plan", small), "partial")
-    expect(invoke("plan", small, BLADE_ALGEBRA="thorough"), "thorough", "scalar ring identity")
+    # An unmarked integer cell is analysed and left alone: the compiled lanes
+    # fold it. The same map, marked, is rewritten.
+    expect(invoke("plan", small, BLADE_ALGEBRA="thorough"), "thorough", "left to the compiled lanes")
+    expect(invoke("plan", small.replace(" |> compute", " |> algebra |> compute")),
+           "explicit", "scalar ring identity")
     chain = " * ".join(["x"] * 129)
     heavy = "let data = [1, 2]\nlet v = method_for(data) <@> lambda(x) -> " + chain
     expect(invoke("plan", heavy + " |> compute\n" + scalar), "partial", "scalar ring identity")
