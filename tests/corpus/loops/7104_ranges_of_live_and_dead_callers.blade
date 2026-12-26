@@ -1,0 +1,34 @@
+// TEST: A Caller That Runs Keeps Its Say In What A Function May Assume
+// ============================================================================
+// `rest` divides unsigned only where no running call passes it a negative number
+// (rule `sign-free-division`, OptimizeRanges). `unused` calls it and is never
+// called, so it has no say. `shifted` is reached only through a kernel, `size` only
+// through the length of a range: both pass negative numbers, and both keep the
+// signed remainder.
+function rest(k: Int64) -> Int64 = k % 4
+function rest_small(k: Int64) -> Int64 = k % 4
+function rest_size(k: Int64) -> Int64 = k % 8
+function unused(k: Int64) -> Int64 = rest_small(k * 3) + rest(k)
+function shifted(k: Int64) -> Int64 = rest(k - 5)
+function size(k: Int64) -> Int64 = 10 + rest_size(k - 20)
+type I = Idx<8>
+let a = method_for(range<I>) <@> lambda(i) -> shifted(Int64(i)) |> compute
+let b = method_for(range<I>) <@> lambda(i) -> rest_small(Int64(i)) |> compute
+let c = method_for(0..size(9)) <@> lambda(i) -> Int64(i) |> compute
+// `fill` is written out where it is called (call-elision: more than 512 cells, folded
+// below), so its calls of `cell` stand in copies of its kernel; those count too.
+type J = Idx<1009>
+function cell(k: Int64, seed: Int64) -> Int64 = (k + seed) % 8
+function fill(seed: Int64) -> Array<Int64 like J> = {
+    method_for(range<J>) <@> lambda(i) -> cell(Int64(i), seed) |> compute
+}
+let (below, above) = {
+    let p = fill(-100)
+    let q = fill(7)
+    (reduce(p, (+)), reduce(q, (+)))
+}
+// EXPECT: a = [-1, 0, -3, -2, -1, 0, 1, 2]
+// EXPECT: b = [0, 1, 2, 3, 0, 1, 2, 3]
+// EXPECT: c = [0, 1, 2, 3, 4, 5, 6]
+// EXPECT: below = 2828
+// EXPECT: above = 3535

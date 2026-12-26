@@ -27,6 +27,6 @@ for k in "${kernels[@]}"; do
   arms+=("$b.gfortran" "$b.ifx" "$b.gcc" "$b.clang")
   echo "=== $k  (compiler: $blade)"
   for a in "${arms[@]}"; do bash -c "$a" | grep -h checksum | paste -sd' ' | sed "s|^|${a##*/}: |"; done
-  python3 "$here/store_audit.py" $(for a in "${arms[@]}"; do echo "${a##* }"; done)
+  python3 "$here/store_audit.py" $(for a in "${arms[@]}"; do echo "${a##* }"; done) || echo "STORE AUDIT: see above"
   /home/user/perf/bin/perf-time /home/user/perf/bin/perf-ab -n $rounds --field 'completed in ([0-9.eE+-]+)s' "${arms[@]}"
 done

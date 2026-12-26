@@ -8718,6 +8718,13 @@ let private blockedSweepCases () : bool list =
       plan "decision_blocked_sweep_disabled" [ ("BLADE_BLOCKED_SWEEP", "0") ]
           (unlicensed.Replace("let a = inputs(1.0)", "let a = method_for(range<Ix>) <@> lambda(i) -> Float64(i) + 1.0 |> compute")) "blocked-sweep"
           (declinedMentioning "disabled by BLADE_BLOCKED_SWEEP") "declined: disabled by BLADE_BLOCKED_SWEEP"
+      // the calls of `fill` are written out; the function they leave behind passes `cell` an
+      // unknown k, and must not widen what `cell` may assume (OptimizeRanges.moduleFacts)
+      plan "decision_sign_free_behind_a_written_out_call" on
+          ("type Ix = Idx<1009>\nfunction cell(k: Int64, seed: Int64) -> Float64 = Float64((k + seed) % 8)\n"
+           + "function fill(seed: Int64) -> Array<Float64 like Ix> = {\n    method_for(range<Ix>) <@> lambda(i) where omp -> cell(Int64(i), seed) |> compute\n}\n"
+           + "let (s, t) = {\n    let a = fill(3)\n    let b = fill(5)\n    (reduce(a, (+)), reduce(b, (+)))\n}\n") "sign-free-division"
+          (fun d -> d.Subject = "cell" && applied d) "applied to cell: k is an index and seed one of two literals"
       withGates on (fun () ->
           match cppOfSource "blocked_sweep_short_arrays_keep_the_calls" short with
           | Ok cpp when not (cpp.Contains "__bk") && cpp.Contains "= inputs(1.0)" ->

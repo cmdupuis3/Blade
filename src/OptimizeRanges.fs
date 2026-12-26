@@ -447,19 +447,55 @@ let private Readings = 3
 /// The facts every callable of the module may assume at its entry, and the names assigned anywhere.
 /// `foreignRefs` are the ids that other modules name.
 let private moduleFacts (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : Map<IRId, RangeEnv> * RangeEnv * HashSet<IRId> =
-    let roots = compactionRoots programFuncs modul
+    // The module's own functions first: a pass that wrote a call out put the kernel it copied, and the new
+    // body of the caller, there and nowhere else. `programFuncs` is the program as it was before.
+    let everyFunction =
+        let own = modul.Functions |> List.map _.Id |> Set.ofList
+        modul.Functions @ (programFuncs |> List.filter (fun f -> not (own.Contains f.Id)))
+    let roots = compactionRoots everyFunction modul
     let code =
         roots |> List.choose (function
             | RootBindingValue b -> Some b.Value
             | RootSideOperand (_, _, e) -> Some e
             | RootFunctionBody f -> Some f.Body
             | RootType _ | RootSourceRef _ | RootNameRef _ -> None)
-    let assigned = assignedNames (Seq.append code (programFuncs |> Seq.map _.Body))
+    let assigned = assignedNames (Seq.append code (Seq.append programFuncs everyFunction |> Seq.map _.Body))
     for b in modul.LetMutBinders do assigned.Add b |> ignore
     let callables = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     // the module's own constants (a `let` of an integer that nothing assigns), in binding order
     let constants =
         modul.Bindings |> List.fold (fun env b -> if b.IsMutable || assigned.Contains b.Id then env else bindLet env b.Id b.Value) emptyEnv
+    // A function that nothing running can reach says nothing about the arguments its callees get: a
+    // call written out in its caller (`call-elision`) leaves such a function behind, with parameters of
+    // no known range. Only a NAMED function counts as left behind, with the kernels that it alone
+    // names: a kernel that nothing in the module names may live in a plan table (OptimizePlans).
+    // (`programFuncs` still holds a kernel that a pass has dropped from the module, and the roots walk it)
+    let known = everyFunction |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let live = HashSet<IRId> ()
+    let dead = HashSet<IRId> ()
+    let rec mark (seen: HashSet<IRId>) (skip: HashSet<IRId>) (e: IRExpr) =
+        let named (x: IRExpr) =
+            for id in collectVarRefsIR x do
+                match Map.tryFind id known with
+                | Some c when not (skip.Contains id) && seen.Add id ->
+                    mark seen skip c.Body
+                    for t in c.RetType :: (c.Params |> List.map _.Type) do irTypeExtentExprs t |> List.iter (mark seen skip)
+                | _ -> ()
+        named e
+        embeddedExtentExprs e |> List.iter named
+    let reach = mark live (HashSet<IRId> ())
+    for root in roots do
+        match root with
+        | RootBindingValue b -> reach b.Value
+        | RootSideOperand (_, _, e) -> reach e
+        | RootType (_, t) -> irTypeExtentExprs t |> List.iter reach
+        | RootSourceRef (_, id) -> reach (IRVar (id, IRTUnit))
+        | RootFunctionBody f when f.IsStatic || foreignRefs.Contains f.Id -> reach (IRVar (f.Id, IRTUnit))
+        | RootFunctionBody _ -> ()
+        // (a name, not an id: whatever carries it stays)
+        | RootNameRef (_, name) -> for f in modul.Functions do if f.Name = name || f.SourceName = name then reach (IRVar (f.Id, IRTUnit))
+    for f in modul.Functions do
+        if not (live.Contains f.Id || f.Name.StartsWith "__lambda_") then mark dead live (IRVar (f.Id, IRTUnit))
     let mutable entries : Map<IRId, RangeEnv> = Map.empty
     let mutable go = true
     let mutable n = 0
@@ -470,6 +506,7 @@ let private moduleFacts (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
         for root in roots do
             match root with
             | RootBindingValue b -> walk w ignore constants b.Value |> ignore
+            | RootFunctionBody f when dead.Contains f.Id -> ()
             | RootFunctionBody f -> walk w ignore (Map.tryFind f.Id entries |> Option.defaultValue constants) f.Body |> ignore
             | RootSideOperand (_, _, e) -> escapeAll e
             | RootSourceRef (_, id) -> w.Escaped.Add id |> ignore
@@ -482,6 +519,9 @@ let private moduleFacts (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
         n <- n + 1
     (entries, constants, assigned)
 
+/// A call that only a dead named function makes is not among a callee's uses, so `modul` must still name every
+/// live named function (its kernels may live in a plan table: they are never taken for dead on their own).
+///
 /// THE QUERY for a generator: what the body of each callable of `modul` may assume of its parameters and
 /// captured integers. Walk down to the expression with `loopEnv`, `bindLet` (never for an assigned name)
 /// and `assume`, then ask `intervalOf`.

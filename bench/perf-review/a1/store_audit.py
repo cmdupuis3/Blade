@@ -10,7 +10,8 @@ def faults(a):
     return resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt - b
 bad = 0
 for a in sys.argv[1:]:
-    k = os.path.basename(a).split('.')[0]; f = faults(a); need = CELLS[k]*8/16384
+    # (the least of three: the kernel falls back to 4 KB pages when it has no 16 KB ones at hand, which only adds faults)
+    k = os.path.basename(a).split('.')[0]; f = min(faults(a) for _ in range(3)); need = CELLS[k]*8/16384
     ok = need <= f <= need + 400; bad += not ok       # 400: loader, libstdc++, stacks; less than half of the smallest array here (977)
     print(f"{os.path.basename(a):22s} faults {f:6d}  expected {need:6.0f} + start-up  {'stored' if ok else 'NOT AS EXPECTED'}")
 sys.exit(bad != 0)
