@@ -1853,6 +1853,9 @@ let runSyrkTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
@@ -2357,6 +2360,9 @@ let runRowContractionTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError

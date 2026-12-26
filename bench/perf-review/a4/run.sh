@@ -38,6 +38,10 @@ tiles)     # the tile drivers alone against OpenBLAS (UNEQUAL: a library)
   fi ;;
 small)     # products written as maps
   blade "$here/mm.blade" "$OUT/mm" r; "$TIME" "$AB" -n 9 --field "$F" "$OUT/mm"
+  for x in mm_3_5_7 mm_8_8_8 mm_16_16_16; do   # the crossover: the i-t-j loop against the tile
+    BLADE_GEMM_TILE=0 blade "$here/$x.blade" "$OUT/$x.loop" s; blade "$here/$x.blade" "$OUT/$x.tile" s
+    echo "== $x"; "$TIME" "$AB" -n 21 --field "$F" "$OUT/$x.loop" "$OUT/$x.tile"
+  done
   for n in 8:200000 10:100000 24:20000; do s=${n#*:}; n=${n%:*}
     blade "$here/m$n.blade" "$OUT/m$n" s
     "$TC/fbin/gfortran" -O3 -march=native -ffp-contract=fast -fopenmp-simd -cpp -DNN=$n -DNS=$s -J"$OUT" -o "$OUT/f$n" "$here/small.f90" $RP

@@ -598,6 +598,9 @@ static void run() {
         for (const G& g : shapes)
             for (Data d : {Random, Cancel, Zeros, Subnormal, NonFinite, Positive}) {
                 if (g.m * g.n > 200000 && d != Random && d != Cancel) continue;
+                // A step on subnormal numbers takes a slow path in the CPU, some 60 times a normal
+                // one: at most a million multiply-adds of them (29 x 1001 has the split K blocks).
+                if (d == Subnormal && g.m * g.m * g.n > 1000000) continue;
                 for (bool th : {false, true})
                     for (size_t G : {1u, 4u}) {
                         char buf[128];

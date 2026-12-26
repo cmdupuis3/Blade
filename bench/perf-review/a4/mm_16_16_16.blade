@@ -1,0 +1,20 @@
+import math as m
+type P = Array<Float64 like Idx<16>, Idx<16>>
+type Q = Array<Float64 like Idx<16>, Idx<16>>
+let A: Array<Float64 like Idx<16>, Idx<16>> = method_for(range<Idx<16>, Idx<16>>) <@> lambda(i, t) -> 1.0 / Float64(Int64(i) + 2 * Int64(t) + 3) |> compute
+let C: Array<Float64 like Idx<16>, Idx<16>> = method_for(range<Idx<16>, Idx<16>>) <@> lambda(t, i) -> 1.0 / Float64(3 * Int64(i) + Int64(t) + 5) |> compute
+let p0: P = method_for(range<Idx<16>, Idx<16>>) <@> lambda(t, j) -> 1.0 / Float64(Int64(t) + Int64(j) + 1) |> compute
+function step(p: P) -> P = {
+    let q = m.matmul(A, p)
+    let r = m.matmul(C, q)
+    r + p0 |> compute
+}
+type Step = Idx<40000>
+let s = {
+    let rec x: Array<Float64 like Step, Idx<16>, Idx<16>> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: p0
+        | prefix :: n -> prefix :: step(prefix(n - 1))
+    reduce(x(39999), (+), axes = 2)
+}

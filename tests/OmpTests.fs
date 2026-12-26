@@ -535,6 +535,20 @@ let private emissionShapeCases : (string * string * string list * string list) l
         "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
         "let B: M57 = [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]]\n" +
         "let P = m.matmul(A, B)\n"
+    // 3 x 5 x 2 is 30 multiply-adds, under the 48 from which the register tile
+    // takes a product (packedGemmWorth): the i-t-j loop is emitted for these.
+    let smallMatmulSrc =
+        "import math as m\n" +
+        "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
+        "type M52 = Array<Float64 like Idx<5>, Idx<2>>\n" +
+        "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
+        "let B: M52 = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]\n" +
+        "let P = m.matmul(A, B)\n"
+    // the same product as matmulSrc, written as a map that asks for threads
+    let productMapSrc =
+        "let A = Float64([[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]])\n" +
+        "let B = Float64([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]])\n" +
+        "let P = method_for(range<Idx<3>, Idx<7>>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<Idx<5>>) <@> lambda(t) -> A(i, t) * B(t, j), (+), 0.0) |> compute\n"
     let gramSrc =
         "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
         "type M45 = Array<Float64 like Idx<4>, Idx<5>>\n" +
@@ -563,7 +577,7 @@ let private emissionShapeCases : (string * string * string list * string list) l
         "let k = lambda(x, y, z) where comm(x, y, z), omp(x: 1) -> x * y * z + x + y + z\n" +
         "let R = L <@> k |> compute\n"
     [ // ---- matmul: i-t-j, in-place row accumulation, threaded outer ----------
-      ("matmul_native_arm_reordered_i_t_j", matmulSrc,
+      ("matmul_native_arm_reordered_i_t_j", smallMatmulSrc,
        [ // outer level threaded (via the portable macro -- see
          // cpp/blade_portability.hpp for why this is not a `#pragma` line:
          // these emitters' output can be space-joined into a one-line IIFE).
@@ -573,7 +587,7 @@ let private emissionShapeCases : (string * string * string list * string list) l
          // the accumulator is the output row itself, hoisted and restrict-qualified
          "double* BLADE_RESTRICT __mcrow = &P[__mi][0];"
          // ... which therefore has to be zeroed first, at the literal n
-         "for (size_t __mj = 0; __mj < 7; __mj++) { __mcrow[__mj] = double(); }"
+         "for (size_t __mj = 0; __mj < 2; __mj++) { __mcrow[__mj] = double(); }"
          // t OUTSIDE j: this ordering IS the change. Literal `5` = A's trailing
          // extent, baked from A's own index record rather than read at runtime.
          "for (size_t __mt = 0; __mt < 5; __mt++) {"
@@ -589,6 +603,15 @@ let private emissionShapeCases : (string * string * string list * string list) l
          // runtime extent reads for bounds the operand types already pin
          "__mt < A.extents[1]"
          "__mj < B.extents[1]" ])
+      // ---- the register tile: extents in the type, the last argument asks for a team
+      // (the driver opens one from 2^18 multiply-adds a thread on) --------------
+      ("matmul_tile_arm_typed_and_threaded", matmulSrc,
+       [ "blade_pgemm::dgemm_nn<3, 5, 7>((A).data, (B).data, P.data, true);" ],
+       [ "__mcrow"; "__ma = " ])
+      ("product_map_tile_keeps_its_omp_licence", productMapSrc,
+       [ "blade_pgemm::contract<3, 5, 7, false, false, false, double>("
+         "0, (double)(0.0), true);" ],
+       [ "requested but emitted serial" ])
       // ---- gram: both arms threaded, rows hoisted, order UNCHANGED -----------
       ("gram_native_arms_threaded_and_hoisted", gramSrc,
        [ // same-array arm is triangular (inner span `3 - __gi`), so dynamic
@@ -975,9 +998,9 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
       ("knob_native_matmul_gram_macros_suppressed",
        "import math as m\n" +
        "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
-       "type M57 = Array<Float64 like Idx<5>, Idx<7>>\n" +
+       "type M52 = Array<Float64 like Idx<5>, Idx<2>>\n" +
        "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
-       "let B: M57 = [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]]\n" +
+       "let B: M52 = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]\n" +
        "let P = m.matmul(A, B)\nlet G = gram(A, A)\n",
        [ "/* [omp] thread pragma suppressed: BLADE_OMP_THREADS=1"
          // the loops themselves are untouched -- only the macro line moved
@@ -986,6 +1009,15 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
          // ivdep is a VECTORIZATION assertion, not a thread construct: it stays
          "BLADE_IVDEP" ],
        [ "BLADE_OMP_PARALLEL_FOR"; "#pragma omp parallel"; "omp_get_" ]) ]
+
+/// The register tile under BLADE_OMP_THREADS=1: its team is a run-time argument, false here.
+let private tileThreadsOffCases : (string * string * string) list =
+    let rows = "let A = Float64([[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]])\nlet B = Float64([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]])\n"
+    [ ("tile_threads_off_matmul", "import math as m\n" + rows + "let P = m.matmul(A, B)\n",
+       "blade_pgemm::dgemm_nn<3, 5, 7>((A).data, (B).data, P.data, false);")
+      ("tile_threads_off_product_map",
+       rows + "let P = method_for(range<Idx<3>, Idx<7>>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<Idx<5>>) <@> lambda(t) -> A(i, t) * B(t, j), (+), 0.0) |> compute\n",
+       "0, (double)(0.0), false);") ]
 
 /// The length cutoff (BLADE_OMP_MIN_LENGTH, ledger G430): (name, cutoff, source, must contain, must not contain).
 let private ompMinLengthCases : (string * string * string * string list * string list) list =
@@ -1883,6 +1915,16 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
             else
                 passed <- passed + 1
                 resultLine Pass name "serial emission as expected"
+    for (name, src, call) in tileThreadsOffCases do
+        let emitted =
+            use _knob = pinEnv "BLADE_OMP_THREADS" "1"
+            cppOf name src
+        match emitted with
+        | Error e -> fail name e
+        | Ok cpp when not (cpp.Contains call) -> fail name $"knob-on C++ lacks: {call}"
+        | Ok _ ->
+            passed <- passed + 1
+            resultLine Pass name "the tile is told to stay on one thread"
     // ---- and the same programs with the knob OFF still get their pragma ----
     // Without this pair the arms above could pass by the SOURCE having lost its
     // licence rather than by the knob suppressing it.
