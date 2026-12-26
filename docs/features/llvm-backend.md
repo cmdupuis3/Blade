@@ -84,6 +84,9 @@ wrong one. `BLADE_LLVM_FACTS=<class>:off` leaves out one class:
 | `flatten` | a loop nest over a whole array is one loop, because the array is one block |
 | `independent` | the cells of a recurrence's front do not depend on each other |
 
+A loop that calls `exp`, `log`, `log10`, `^`, `sin`, `cos`, `tanh`, `sinh`, `cosh`, `atan` or `atan2` is vectorized with
+the C++ back end's vector functions, which give the bits of the scalar ones (`BLADE_VECTOR_MATH`).
+
 A loop whose cells can stop the program (a conversion to an integer, an index nothing bounds) runs first as a
 copy that only notes a failure, which can be vectorized. If a cell failed, the loop runs again as written, and
 stops the program with the same message. `BLADE_CHECK_REPLAY=off` turns this off.

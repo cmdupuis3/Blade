@@ -1154,7 +1154,12 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
     | "row-dest" when d.Evidence |> List.exists (fun e -> e.Contains Blade.CodeGenSmallStorage.mapRowEvidence) ->
         declined "C++-lane row-dest: this lane copies the row a map's kernel returns" []
     | "vector-math" ->
-        declined "C++-lane vector-math: this lane's calls are the scalar libm's" []
+        // The same functions in both lanes (blade_vecmath.h); this one finds them by the call's attribute.
+        (match d.Outcome with
+         | Blade.Effects.Applied when (match Build.resolveClang () with Some clang -> Build.clangVecmathLanes clang <> [] | None -> false) ->
+            { d with Evidence = [ "a loop that clang vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (LLVM lane)" ] }
+         | Blade.Effects.Applied -> declined "clang's target has no vector forms (they need x86-64 Linux with glibc, AVX2 and FMA)" []
+         | Blade.Effects.Declined _ -> d)
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims

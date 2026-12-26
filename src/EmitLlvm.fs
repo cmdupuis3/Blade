@@ -249,6 +249,25 @@ let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
 let inlineSourceFileName = "blade_llvm_inline.c"
 let inlineSymbols = [ "blade_gkmap_group_llvm"; "blade_gkmap_record_llvm"; "blade_member_has_i64"; "blade_compact1_rank" ]
 
+/// The math functions with a vector form (src/cpp/blade_llvm_vecmath.c over the
+/// C++ lane's blade_vecmath.h): the scalar symbol the `.ll` calls, the vector
+/// symbol of `lanes` cells (the names of the x86-64 vector ABI), and the
+/// attribute that joins them at the call. The attribute alone changes nothing:
+/// Build.compileLlvmProgram declares the vector symbols where the target has
+/// them, and only then can clang use them.
+let vecmathSourceFileName = "blade_llvm_vecmath.c"
+let vecmathIncludedHeaders = [ "blade_vecmath.h"; "blade_vecmath_body.h" ]
+let vecmathIsBinary (fn: string) = fn = "pow" || fn = "atan2"
+let vecmathScalar (fn: string) = "blade_libm_" + fn
+let vecmathVector (fn: string) (lanes: int) =
+    let isa = if lanes = 8 then "e" else "d"
+    let args = if vecmathIsBinary fn then "vv" else "v"
+    $"_ZGV{isa}N{lanes}{args}_{fn}"
+let private vecmathAttr (fn: string) : string =
+    let args = if vecmathIsBinary fn then "vv" else "v"
+    let form (lanes: int) = $"_ZGV_LLVM_N{lanes}{args}_{vecmathScalar fn}({vecmathVector fn lanes})"
+    $" \"vector-function-abi-variant\"=\"{form 4},{form 8}\""
+
 /// The `-ffp-contract=` the tile object is compiled with: the C spelling of
 /// THIS lane's per-instruction `contract` policy (`contractLicensed`), so the
 /// tile contracts exactly where the IR it replaces would -- fused under the
@@ -2004,6 +2023,15 @@ let private stringGlobal (c: Ctx) (s: string) : string =
         c.Out.StringPool[s] <- name
         name
 
+/// Does a call of libm's `fn` name its vector forms (BLADE_VECTOR_MATH)?
+let private usesVecmath (fn: string) : bool =
+    factEnabled factLibm && Blade.OptimizeGates.vectorMathEnabled ()
+    && List.contains fn Blade.CodeGenExprSupport.vectorMathFunctions
+
+let private vecmathDeclaration (c: Ctx) (fn: string) : string =
+    let args = String.concat ", " (List.replicate (if vecmathIsBinary fn then 2 else 1) $"double{(paramAttr ())}")
+    $"declare double @{vecmathScalar fn}({args}){(attrRef c grpLibm)}"
+
 /// The arithmetic contract's helpers as DEFINITIONS in the emitted module
 /// (`BLADE_LLVM_FACTS=arith:off` calls the shim's instead). The shim is a C
 /// object compiled on its own, so a call into it is opaque: a cell that
@@ -2065,6 +2093,19 @@ let private inlineArith (c: Ctx) (name: string) : string option =
         | "blade_f2i64" -> Some (toInt "i64" "fptosi" "oge" -9223372036854775808.0 9223372036854775808.0)
         | "blade_f2i32" -> Some (toInt "i32" "fptosi" "oge" -2147483648.0 2147483648.0)
         | "blade_f2n64" -> Some (toInt "i64" "fptoui" "ogt" -1.0 18446744073709551616.0)
+        // x * x at an exponent of exactly 2, else libm's pow, which is total and
+        // has no effects: both are computed, so a loop has no branch.
+        | "blade_fpow" when usesVecmath "pow" ->
+            need c (vecmathDeclaration c "pow")
+            Some (String.concat "\n"
+                    [ "define internal double @blade_fpow(double %x, double %e) alwaysinline nounwind {"
+                      "entry:"
+                      "  %square = fmul double %x, %x"
+                      "  %power = call double @" + vecmathScalar "pow" + "(double %x, double %e)" + vecmathAttr "pow"
+                      $"  %%two = fcmp oeq double %%e, {f64Const 2.0}"
+                      "  %r = select i1 %two, double %square, double %power"
+                      "  ret double %r"
+                      "}" ])
         | "blade_f2n32" -> Some (toInt "i32" "fptoui" "ogt" -1.0 4294967296.0)
         | _ -> None
 
@@ -2732,7 +2773,10 @@ let private libmNoFold : Set<string> =
 /// Every libm function this lane calls: with `libm` facts on, each is a function
 /// of its arguments and nothing else.
 let private libmSymbols : Set<string> =
-    Set.union libmNoFold (libmUnary |> Map.toSeq |> Seq.map snd |> Set.ofSeq)
+    Set.unionMany
+        [ libmNoFold
+          libmUnary |> Map.toSeq |> Seq.map snd |> Set.ofSeq
+          Blade.CodeGenExprSupport.vectorMathFunctions |> List.map vecmathScalar |> Set.ofList ]
 
 /// The integer literal an IR operand IS (`3`, `-1`), if it is one.
 let private literalIntOf (e: IRExpr) : int64 option =
@@ -5524,6 +5568,12 @@ and private libmIntrinsic (c: Ctx) (fn: string) (arg: Val) : Val option =
 and private libmGroup () : int = if factEnabled factLibm then grpLibm else grpExternReturns
 
 and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
+    if usesVecmath fn then
+        need c (vecmathDeclaration c fn)
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ (ScF64, arg.Reg) ] } + vecmathAttr fn)
+        { Reg = dest; Ty = ScF64 }
+    else
     need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ (ScF64, arg.Reg) ] }
@@ -5531,6 +5581,12 @@ and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
     { Reg = dest; Ty = ScF64 }
 
 and private callLibm2 (c: Ctx) (fn: string) (a: Val) (b: Val) : Val =
+    if usesVecmath fn then
+        need c (vecmathDeclaration c fn)
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] } + vecmathAttr fn)
+        { Reg = dest; Ty = ScF64 }
+    else
     need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] }
@@ -15518,7 +15574,7 @@ let deployShim (outputDir: string) : unit =
     // `.ll` that calls the core, so deploying them is a write, not a compile.
     // The headers the shim itself includes (shimIncludedHeaders: the
     // membership core) are deployed the same way.
-    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; inlineSourceFileName ] @ shimIncludedHeaders do
+    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; inlineSourceFileName; vecmathSourceFileName ] @ vecmathIncludedHeaders @ shimIncludedHeaders do
         let dest = System.IO.Path.Combine(outputDir, name)
         let text = Blade.CodeGenLoopNest.readCppRuntimeHeader name
         let current =

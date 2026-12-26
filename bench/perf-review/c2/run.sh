@@ -4,8 +4,8 @@
 #   PERF_BLADE  the compiler measured (default: this worktree's build)
 #   PERF_BASE   a second compiler, for "before" columns (default: none)
 #   PERF_CLANG  a second clang for the LLVM lane, e.g. /home/user/perf/tc/llvm/bin/clang (default: none)
-#   ARMS        extra settings of PERF_BLADE's LLVM lane, space separated, each one a BLADE_LLVM_FACTS value,
-#               e.g. ARMS="vecwidth:off sums:off faults:off"
+#   ARMS        extra settings of PERF_BLADE's LLVM lane, space separated, each one a BLADE_LLVM_FACTS value
+#               or a setting: ARMS="sums:off arith:off BLADE_VECTOR_MATH=off BLADE_VECTOR_WIDTH=256 BLADE_CHECK_REPLAY=off"
 # One value is printed by each program, so no array output is timed. Run it alone on a quiet core:
 #   /home/user/perf/bin/perf-time ./run.sh dot recur      (the build runs under the lock too; build first with BUILD_ONLY=1)
 set -uo pipefail
@@ -33,7 +33,10 @@ for k in "${names[@]}"; do
     build "$PERF_BASE" "BLADE_LLVM=" cpp-before "$k" "$src"; build "$PERF_BASE" "$L" llvm-before "$k" "$src"; tags+=(cpp-before llvm-before)
   fi
   build "$new" "$L" llvm "$k" "$src"; tags+=(llvm)
-  for a in ${ARMS:-}; do build "$new" "$L BLADE_LLVM_FACTS=$a" "llvm-${a//:/-}" "$k" "$src"; tags+=("llvm-${a//:/-}"); done
+  for a in ${ARMS:-}; do
+    set_to="BLADE_LLVM_FACTS=$a"; [[ $a == *=* ]] && set_to=$a; t="llvm-${a//[:=]/-}"
+    build "$new" "$L $set_to" "$t" "$k" "$src"; tags+=("$t")
+  done
   if [ -n "${PERF_CLANG:-}" ]; then build "$new" "BLADE_LLVM=1 BLADE_LLVM_CLANG=$PERF_CLANG" llvm-clang2 "$k" "$src"; tags+=(llvm-clang2); fi
   [ -n "${BUILD_ONLY:-}" ] && continue
   cmds=(); for t in "${tags[@]}"; do [ -x "$out/$k.$t" ] && cmds+=("$out/$k.$t"); done

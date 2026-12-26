@@ -1946,7 +1946,7 @@ let internal clangLibmArg = if Platforms.os = Platforms.Windows then "" else " -
 /// perturb the key. One subprocess per clang path per run; empty on failure,
 /// the same choice `nativeTargetIdentity` makes.
 let private clangFacts =
-    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option * bool)>()
+    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option)>()
 
 /// The major version in what clang prints about itself ("Ubuntu clang version
 /// 18.1.3 (1ubuntu1)" is 18), or None when it names none.
@@ -1954,10 +1954,9 @@ let internal clangMajorIn (text: string) : int option =
     let m = System.Text.RegularExpressions.Regex.Match(text, @"\bclang version (\d+)")
     if m.Success then Some (int m.Groups[1].Value) else None
 
-/// The `-###` line's answers: the native target's identity (above), the
-/// compiler's major version, which clang prints ahead of it, and whether the
-/// native target has AVX512-BF16 (clangWidthFlag).
-let private clangFactsOf (clang: string) : struct (string * int option * bool) =
+/// The `-###` line's two answers: the native target's identity (above) and the
+/// compiler's major version, which clang prints ahead of it.
+let private clangFactsOf (clang: string) : struct (string * int option) =
     clangFacts.GetOrAdd(clang, fun clang ->
         try
             let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
@@ -1987,11 +1986,11 @@ let private clangFactsOf (clang: string) : struct (string * int option * bool) =
                     sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
                     |> Array.map _.ToString("x2")
                     |> String.concat ""
-            struct (identity, clangMajorIn err.Result, Array.contains "-target-feature +avx512bf16" selected)
-        with _ -> struct ("", None, false))
+            struct (identity, clangMajorIn err.Result)
+        with _ -> struct ("", None))
 
 let private clangNativeTargetIdentity (clang: string) : string =
-    let struct (identity, _, _) = clangFactsOf clang
+    let struct (identity, _) = clangFactsOf clang
     identity
 
 /// The first clang major version whose SLP vectorizer this lane trusts.
@@ -2009,28 +2008,55 @@ let internal clangSlpFlagFor (major: int option) : string =
     | _ -> " -fno-slp-vectorize"
 
 let internal clangSlpFlag (clang: string) : string =
-    let struct (_, major, _) = clangFactsOf clang
+    let struct (_, major) = clangFactsOf clang
     clangSlpFlagFor major
+
+let private clangMacros = System.Collections.Concurrent.ConcurrentDictionary<struct (string * string), Set<string>>()
+
+/// The macros clang predefines for the target this lane compiles for
+/// (`-march=` included): what a runtime header would test with `#if`. One run
+/// of the preprocessor per clang and setting; empty on failure.
+let private clangTargetMacros (clang: string) : Set<string> =
+    let march = marchFlag ()
+    clangMacros.GetOrAdd(struct (clang, march), fun _ ->
+        try
+            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
+            // features.h (by way of math.h) says whether the C library is glibc
+            let psi = ProcessStartInfo(clang, $"-E -dM{march} -x c -include math.h {devNull}")
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            let err = Blade.Runtime.readToEndOffPool proc.StandardError
+            let out = proc.StandardOutput.ReadToEnd()
+            proc.WaitForExit(10000) |> ignore
+            err.Wait()
+            out.Split('\n')
+            |> Array.choose (fun l -> match l.Split(' ', 3) with | [| "#define"; name; _ |] | [| "#define"; name |] -> Some name | _ -> None)
+            |> Set.ofArray
+        with _ -> Set.empty)
+
+/// The vector forms blade_vecmath.h has on clang's target, as cells per call:
+/// none, four (AVX2 and FMA) or four and eight (AVX-512). The header's own test.
+let internal clangVecmathLanes (clang: string) : int list =
+    let has = clangTargetMacros clang
+    if not (List.forall has.Contains [ "__linux__"; "__GLIBC__"; "__x86_64__"; "__AVX2__"; "__FMA__" ]) then []
+    elif has.Contains "__AVX512F__" then [ 4; 8 ]
+    else [ 4 ]
 
 /// 512-bit vectors for the program's own code (BLADE_VECTOR_WIDTH). LLVM, like
 /// g++, prefers 256 bits on every Intel CPU with AVX-512, by the tuning feature
 /// `prefer-256-bit`; a `.ll` takes no `-mprefer-vector-width` (that is an
 /// option of the C front end), so the feature is taken off instead. `auto`: on
-/// a native target with AVX512-BF16, the C++ lane's rule for the target
-/// (blade_portability.hpp). For the whole program, where the C++ lane chooses
+/// a target with AVX512-BF16, the C++ lane's rule (blade_portability.hpp). For the whole program, where the C++ lane chooses
 /// loop by loop: g++ loses on a loop that reads across rows, because it finds
 /// each row through a table of pointers; this lane's arrays are flat.
 let internal clangWidthFlag (clang: string) : string =
-    let x86 =
-        match System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
-        | System.Runtime.InteropServices.Architecture.X64 | System.Runtime.InteropServices.Architecture.X86 -> true
-        | _ -> false
-    let native () =
-        let struct (_, _, bf16) = clangFactsOf clang
-        bf16 && (marchFlag ()).Contains "native"
+    let target (macro: string) = (clangTargetMacros clang).Contains macro
     match Knobs.vectorWidthMode () with
-    | Knobs.Width512 when x86 -> " -Xclang -target-feature -Xclang -prefer-256-bit"
-    | Knobs.WidthAuto when x86 && native () -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | Knobs.Width512 when target "__x86_64__" -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | Knobs.WidthAuto when target "__AVX512BF16__" -> " -Xclang -target-feature -Xclang -prefer-256-bit"
     | _ -> ""
 
 
@@ -2217,6 +2243,48 @@ let private buildLlvmInlineBitcode (clang: string) (outputDir: string) : Result<
                 elif File.Exists tmp then Ok (tmp, key)
                 else Error (BuildFailure.fileStepFailed bc "vanished" $"llvm inline runtime vanished after compiling {src}")
 
+/// Build (or reuse) the object of the math functions the program calls
+/// (blade_llvm_vecmath.c, one BLADE_VEC_<FN> each) in `outputDir`.
+let private buildLlvmVecmathObject (clang: string) (outputDir: string) (functions: string list) : Result<string * string, BuildFailure> =
+    let dir = Path.GetFullPath outputDir
+    let src = Path.Combine(dir, EmitLlvm.vecmathSourceFileName)
+    let hdrs = EmitLlvm.vecmathIncludedHeaders |> List.map (fun h -> Path.Combine(dir, h))
+    if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
+        Error (BuildFailure.toolMissing "llvm vector math" $"llvm vector math source missing at {src} (EmitLlvm.deployShim should have written it)")
+    else
+        let defines = functions |> List.map (fun fn -> $" -DBLADE_VEC_{fn.ToUpperInvariant ()}") |> String.concat ""
+        // no contraction: the bodies write out every fused operation themselves
+        let flags = $"-c -x c -std=gnu11 {(llvmOptFlags ())} -ffp-contract=off{(clangSlpFlag clang)}{defines}"
+        let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
+        let obj = Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.vecmathSourceFileName + "-" + key.Substring(0, 16) + Platforms.objExtension)
+        if File.Exists obj then Ok (obj, key)
+        else
+            let tmp = obj + "." + Guid.NewGuid().ToString("N") + ".tmp"
+            match runProc clang $"{flags} -I \"{dir}\" -o \"{tmp}\" \"{src}\"" 120000 with
+            | Error e -> Error e
+            | Ok () ->
+                (try File.Move(tmp, obj, true) with _ -> ())
+                if File.Exists obj then Ok (obj, key)
+                elif File.Exists tmp then Ok (tmp, key)
+                else Error (BuildFailure.fileStepFailed obj "vanished" $"llvm vector math object vanished after compiling {src}")
+
+/// What the emitted module does not say, because it depends on the target: the
+/// vector forms of the math functions it calls. LLVM looks for them by name in
+/// the module, and drops a declaration nothing uses unless it is kept.
+let internal vecmathDeclarations (lanes: int list) (functions: string list) : string =
+    if List.isEmpty lanes || List.isEmpty functions then ""
+    else
+        let forms = [ for fn in functions do for n in lanes -> fn, n ]
+        let declared =
+            forms |> List.map (fun (fn, n) ->
+                let v = $"<{n} x double>"
+                let args = if EmitLlvm.vecmathIsBinary fn then $"{v}, {v}" else v
+                $"declare {v} @{EmitLlvm.vecmathVector fn n}({args}) nofree nosync nounwind willreturn memory(none)")
+        let kept = forms |> List.map (fun (fn, n) -> $"ptr @{EmitLlvm.vecmathVector fn n}") |> String.concat ", "
+        String.concat "\n"
+            ([ ""; "; the vector forms on this target (Build.vecmathDeclarations)" ] @ declared
+             @ [ $"@llvm.compiler.used = appending global [{forms.Length} x ptr] [{kept}], section \"llvm.metadata\""; "" ])
+
 /// Compile and link a `.ll` the LLVM lane emitted into an executable.
 ///
 /// ONE clang invocation does the whole back half -- textual IR in, native
@@ -2233,7 +2301,18 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
     | None -> Error (BuildFailure.skipped "BLADE_LLVM is on but no clang was found (set BLADE_LLVM_CLANG)")
     | Some clang ->
         let dir = Path.GetFullPath outputDir
-        let llFull = Path.GetFullPath llFile
+        let llFull, vecmathFunctions =
+            let given = Path.GetFullPath llFile
+            let text = try File.ReadAllText given with _ -> ""
+            let functions =
+                Blade.CodeGenExprSupport.vectorMathFunctions
+                |> List.filter (fun fn -> text.Contains $"@{EmitLlvm.vecmathScalar fn}(")
+            match vecmathDeclarations (if functions.IsEmpty then [] else clangVecmathLanes clang) functions with
+            | "" -> given, functions
+            | more ->
+                let full = Path.Combine(dir, Blade.Nullness.fileStem llFile + ".target.ll")
+                File.WriteAllText(full, text + more)
+                full, functions
         let exeFull = Path.Combine(dir, Blade.Nullness.fileStem llFile + Platforms.exeExtension)
         // The tile core (M6) links only into programs that call it; its key
         // joins the exe cache key below (the object path in `args` lives in a
@@ -2247,9 +2326,16 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
                 EmitLlvm.factEnabled EmitLlvm.factInline
                 && (try (let t = File.ReadAllText llFull in EmitLlvm.inlineSymbols |> List.exists (fun s -> t.Contains ("@" + s + "("))) with _ -> false)
             if callsOne then buildLlvmInlineBitcode clang dir |> Result.map Some else Ok None
-        match tiles, inlined with
-        | Error e, _ | _, Error e -> Error e
-        | Ok tiles, Ok inlined ->
+        let vecmath =
+            if vecmathFunctions.IsEmpty then Ok None
+            else buildLlvmVecmathObject clang dir vecmathFunctions |> Result.map Some
+        match tiles, inlined, vecmath with
+        | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+        | Ok tiles, Ok inlined, Ok vecmath ->
+        let vecmathArg, vecmathIdentity =
+            match vecmath with
+            | Some (obj, key) -> $" \"{obj}\"", $"\nvecmath:{key}"
+            | None -> "", ""
         // (its path lives in a per-run directory: the key identifies it)
         let inlineArg, inlineIdentity =
             match inlined with
@@ -2264,7 +2350,7 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         | Ok (shimObj, shimIdentity) ->
             let flatten = if EmitLlvm.factEnabled EmitLlvm.factFlatten then llvmLoopFlattenFlag else ""
             let args =
-                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{(clangWidthFlag clang)}{llvmOrderedReductionsFlag}{flatten} -Wno-override-module{inlineArg} -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
+                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{(clangWidthFlag clang)}{llvmOrderedReductionsFlag}{flatten} -Wno-override-module{inlineArg} -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{vecmathArg}{clangLibmArg}"
             // A key that cannot be built (unreadable .ll) just skips the
             // cache, never the compile.
             let cacheSlot =
@@ -2276,10 +2362,10 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
                         // The paths of the extra link inputs lie in this run's own
                         // folder; their keys are in the identity below.
                         let keyArgs =
-                            [ inlineArg; tilesArg ]
+                            [ inlineArg; tilesArg; vecmathArg ]
                             |> List.filter (fun a -> a <> "")
                             |> List.fold (fun (t: string) a -> t.Replace(a, "")) args
-                        Some (cdir, llvmExeCacheKey clang keyArgs llText (shimIdentity + tilesIdentity + inlineIdentity) shimObj exeFull llFull)
+                        Some (cdir, llvmExeCacheKey clang keyArgs llText (shimIdentity + tilesIdentity + inlineIdentity + vecmathIdentity) shimObj exeFull llFull)
                     with _ -> None
             match cacheSlot with
             | Some (cdir, key) when tryExeCacheHit cdir key exeFull -> Ok exeFull

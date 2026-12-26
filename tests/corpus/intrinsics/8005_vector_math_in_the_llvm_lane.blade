@@ -1,0 +1,57 @@
+// TEST: The vector forms of the math functions give the scalar function's bits, map against recurrence
+// A map over 203 cells is vectorized and calls the four-cell and eight-cell
+// forms; the recurrence beside it cannot be, and calls the scalar function
+// cell by cell. Equal bits are counted. The map's length leaves a rest, which
+// is scalar in both.
+type I = Idx<203>
+let x = method_for(range<I>) <@> lambda(i) -> (Float64(Int64(i)) - 99.0) * 0.171 |> compute
+let p = method_for(x) <@> lambda(v) -> v * v + 0.001 |> compute
+
+let ve = method_for(x) <@> lambda(v) -> exp(v) + sin(v) |> compute
+let rec se: Array<Float64 like I> =
+    match se with
+    | zero -> zero
+    | prefix :: n -> prefix :: exp(x(n)) + sin(x(n)) + 0.0 * prefix(n - 1)
+
+// `where repro` changes no call: the vector forms have the scalar bits
+function pinned(v: Array<Float64 like I>) where repro -> Array<Float64 like I> =
+    method_for(v) <@> lambda(t) -> exp(t) + sin(t) |> compute
+let vr = pinned(x)
+
+let vl = method_for(p) <@> lambda(v) -> log(v) - cos(v) |> compute
+let rec sl: Array<Float64 like I> =
+    match sl with
+    | zero -> zero
+    | prefix :: n -> prefix :: log(p(n)) - cos(p(n)) + 0.0 * prefix(n - 1)
+
+let vh = method_for(x) <@> lambda(v) -> tanh(v) * 3.0 + sinh(v / 9.0) - cosh(v / 9.0) |> compute
+let rec sh: Array<Float64 like I> =
+    match sh with
+    | zero -> zero
+    | prefix :: n -> prefix :: tanh(x(n)) * 3.0 + sinh(x(n) / 9.0) - cosh(x(n) / 9.0) + 0.0 * prefix(n - 1)
+
+let vp = method_for(p) <@> lambda(v) -> v ^ 1.7 + log10(v) |> compute
+let rec sp: Array<Float64 like I> =
+    match sp with
+    | zero -> zero
+    | prefix :: n -> prefix :: p(n) ^ 1.7 + log10(p(n)) + 0.0 * prefix(n - 1)
+
+// a run-time exponent: exactly 2 is a product, everything else is pow
+let e = method_for(range<I>) <@> lambda(i) -> if Int64(i) % 3 == 0 then 2.0 else 0.5 + Float64(Int64(i)) * 0.01 |> compute
+let vq = method_for(zip(p, e)) <@> lambda(a, b) -> a ^ b |> compute
+let rec sq: Array<Float64 like I> =
+    match sq with
+    | zero -> zero
+    | prefix :: n -> prefix :: p(n) ^ e(n) + 0.0 * prefix(n - 1)
+
+let same = method_for(range<I>) <@> lambda(i) ->
+    (if ve(i) == se(i) then 1 else 0) + (if vl(i) == sl(i) then 1 else 0) + (if vh(i) == sh(i) then 1 else 0)
+    + (if vr(i) == se(i) then 1 else 0) + (if vp(i) == sp(i) then 1 else 0) + (if vq(i) == sq(i) then 1 else 0) |> compute
+let total = reduce(same, (+))
+// arguments outside the vector bodies: each goes to the scalar function
+let edge: Array<Float64 like Idx<8>> = [0.0, 800.0, -800.0, 1.0e-310, 1.0, 709.7, -745.0, 30.0]
+let ee = method_for(edge) <@> lambda(v) -> exp(v) |> compute
+let el = method_for(edge) <@> lambda(v) -> log(v + 1.0e-310) |> compute
+// EXPECT: total = 1218
+// EXPECT: ee = [1.0, inf, 0.0, 1.0, 2.71828182845905, 1.65498402768026e+308, 4.94065645841247e-324, 10686474581524.5]
+// EXPECT: el = [-713.801378828154, 6.68461172766793, nan, -713.108231647594, 0.0, 6.56484234553094, nan, 3.40119738166216]

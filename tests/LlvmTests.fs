@@ -1117,7 +1117,7 @@ let smoothed = (method_for(range<I>) <@> lambda(i) -> {
     u / z
 }) |> compute
 """
-    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @exp(" 1
+    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @blade_libm_exp(" 1
     let slotShareSource = """
 type I = Idx<6>
 let ph: Array<Float64 like I> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
@@ -1126,8 +1126,8 @@ let ct = cos <@> ph
 let st = sin <@> ph
 let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(ct, ct), prodsum(ct, st))
 """
-    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @cos(" 1
-    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @sin(" 1
+    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @blade_libm_cos(" 1
+    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @blade_libm_sin(" 1
 
     printSubHeader "function and parameter attributes"
     check "a non-recursive module claims termination" [] licensedFoldSource
@@ -1205,19 +1205,31 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
     // Int ^ Int stays the exact blade_ipow. The VALUES are pinned bit for bit
     // by corpus basic/501, which the differential below sweeps.
     check "float ^ int squares in the shim, float ^ float is libm" [] powKindsSource
-        [ "call double @blade_fpowi("; "call double @pow("; "call i64 @blade_ipow(" ]
+        [ "call double @blade_fpowi("; "call double @blade_libm_pow("; "call i64 @blade_ipow(" ]
         [ "llvm.powi" ]
     check "a literal integer exponent is its products, in the shim's order" [] literalPowSource
-        [ "fmul contract double" ] [ "@blade_fpowi("; "@pow("; "llvm.powi" ]
+        [ "fmul contract double" ] [ "@blade_fpowi("; "_pow("; "llvm.powi" ]
     check "arith:off calls the shim again" [ ("BLADE_LLVM_FACTS", Some "arith:off") ] literalPowSource
         [ "call double @blade_fpowi(" ] [ "@pow("; "llvm.powi" ]
 
     printSubHeader "library math without side effects"
     check "sqrt is the intrinsic at its own width, exp has no side effects" [] mathCallsSource
-        [ "call double @llvm.sqrt.f64("; "call float @llvm.sqrt.f32("; "call double @exp("; "willreturn memory(none)" ]
+        [ "call double @llvm.sqrt.f64("; "call float @llvm.sqrt.f32("; "call double @blade_libm_exp("; "willreturn memory(none)"
+          "_ZGV_LLVM_N8v_blade_libm_exp(_ZGVeN8v_exp)" ]
         [ "@sqrt(" ]
     check "libm:off calls libm as before" [ ("BLADE_LLVM_FACTS", Some "libm:off") ] mathCallsSource
         [ "call double @sqrt("; "call double @exp(" ] [ "llvm.sqrt"; "memory(none)" ]
+    // A vector symbol that is declared but not defined would be taken from
+    // glibc's libmvec, whose bits are others: only what the target has is named.
+    (let name = "the vector forms declared are those of the target"
+     let four = Build.vecmathDeclarations [ 4 ] [ "exp"; "atan2" ]
+     let both = Build.vecmathDeclarations [ 4; 8 ] [ "exp" ]
+     if four.Contains "@_ZGVdN4v_exp(<4 x double>)" && four.Contains "@_ZGVdN4vv_atan2(<4 x double>, <4 x double>)"
+        && not (four.Contains "_ZGVe") && both.Contains "@_ZGVeN8v_exp(<8 x double>)" && Build.vecmathDeclarations [] [ "exp" ] = ""
+     then pass name "4 lanes, 4 and 8 lanes, none"
+     else fail name (four + both))
+    check "BLADE_VECTOR_MATH=off calls libm's exp" [ ("BLADE_VECTOR_MATH", Some "off") ] mathCallsSource
+        [ "call double @exp("; ") nobuiltin" ] [ "_ZGV"; "@blade_libm_exp(" ]
     check "a checked conversion and a run-time divisor are bodies in the module" [] arithBodiesSource
         [ "define internal i64 @blade_f2i64("; "define internal i64 @blade_idiv("
           "error[BL8013]: integer division by zero"; "error[BL8014]: float-to-integer" ]
