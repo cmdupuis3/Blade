@@ -1,33 +1,33 @@
 rocq_name	status	lean_ref	note
-upd_same	todo		
-SP_const	todo		
-SP_proj	todo		
-SP_add	todo		
-SP_mul	todo		
-SP_sum	todo		
-SP_pev	todo		
-peval_all_zero	todo		
-list_root_dec	todo		
-univariate_nonroot	todo		
-SP_box	todo		
-SP_ext	todo		
-SP_opp	todo		
-ptab_nth	todo		
-ptab_ext	todo		
-phi_ext	todo		
-phi_S	todo		
-phi_psum	todo		
-SP_ptab	todo		
-SP_phi	todo		
-phi_onto	todo		
-nth_bl	todo		
-bl_length	todo		
-bl_small	todo		
-ones_bl	todo		
-peval_abs_bound	todo		
-perturbed_roots_multi	todo		
-lstN_ext	todo		
-chamber_family	todo		
-nth_qr	todo		
-nonzero_at_admissible_array	todo		
-closure_refused_R_polynomial	todo		
+upd_same	ported	Blade.Reals.RealDensity.upd_same	
+SP_const	ported	Blade.Reals.RealDensity.SP_const	SP is the Rocq definition, with coefficient lists and peval
+SP_proj	ported	Blade.Reals.RealDensity.SP_proj	
+SP_add	ported	Blade.Reals.RealDensity.SP_add	
+SP_mul	ported	Blade.Reals.RealDensity.SP_mul	
+SP_sum	ported	Blade.Reals.RealDensity.SP_sum	Rsumf f n is ∑ i ∈ Finset.range n, f i
+SP_pev	ported	Blade.Reals.RealDensity.SP_pev	
+peval_all_zero	ported	Blade.Reals.RealDensity.peval_all_zero	Forall is a bounded quantifier over membership
+list_root_dec	ported	Blade.Reals.RealDensity.list_root_dec	a classical case distinction
+univariate_nonroot	ported	Blade.Reals.RealDensity.univariate_nonroot	
+SP_box	ported	Blade.Reals.RealDensity.SP_box	the chain a <= b <= c is a conjunction
+SP_ext	ported	Blade.Reals.RealDensity.SP_ext	
+SP_opp	ported	Blade.Reals.RealDensity.SP_opp	
+ptab_nth	ported	Blade.Reals.RealDensity.ptab_nth	
+ptab_ext	ported	Blade.Reals.RealDensity.ptab_ext	
+phi_ext	ported	Blade.Reals.RealDensity.phi_ext	
+phi_S	ported	Blade.Reals.RealDensity.phi_S	
+phi_psum	ported	Blade.Reals.RealDensity.phi_psum	through Newton.newton_identities
+SP_ptab	ported	Blade.Reals.RealDensity.SP_ptab	
+SP_phi	ported	Blade.Reals.RealDensity.SP_phi	
+phi_onto	ported	Blade.Reals.RealDensity.phi_onto	
+nth_bl	ported	Blade.Reals.RealDensity.nth_bl	
+bl_length	ported	Blade.Reals.RealDensity.bl_length	
+bl_small	ported	Blade.Reals.RealDensity.bl_small	Forall is a bounded quantifier over membership
+ones_bl	ported	Blade.Reals.RealDensity.ones_bl	
+peval_abs_bound	ported	Blade.Reals.RealDensity.peval_abs_bound	
+perturbed_roots_multi	ported	Blade.Reals.RealDensity.perturbed_roots_multi	
+lstN_ext	ported	Blade.Reals.RealDensity.lstN_ext	
+chamber_family	ported	Blade.Reals.RealDensity.chamber_family	
+nth_qr	ported	Blade.Reals.RealDensity.nth_qr	
+nonzero_at_admissible_array	ported	Blade.Reals.RealDensity.nonzero_at_admissible_array	not identically zero is semantic, as in Rocq: nonzero at some r-vector of reals
+closure_refused_R_polynomial	ported	Blade.Reals.RealDensity.closure_refused_R_polynomial	

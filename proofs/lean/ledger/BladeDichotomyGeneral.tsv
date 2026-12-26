@@ -1,78 +1,78 @@
 rocq_name	status	lean_ref	note
-is_perm_length	todo		
-is_perm_in	todo		
-is_perm_nth	todo		
-is_perm_NoDup	todo		
-is_perm_id	todo		
-pact_length	todo		
-pact_nth	todo		
-pact_id	todo		
-pact_seq	todo		
-pact_assoc	todo		
-is_perm_pact	todo		
-pos_nth	todo		
-pos_lt	todo		
-nth_pos	todo		
-inv_perm_length	todo		
-inv_perm_nth	todo		
-pact_inv_l	todo		
-pact_inv_r	todo		
-is_perm_inv	todo		
-inv_perm_bound	todo		
-pact_inj	todo		
-inbox_seq	todo		
-inbox_pact	todo		
-insert_everywhere_length	todo		
-insert_everywhere_perm	todo		
-all_perms_perm	todo		
-length_flat_map_uniform	todo		
-all_perms_length	todo		
-in_insert_everywhere_app	todo		
-all_perms_complete	todo		
-NoDup_app_disjoint	todo		
-NoDup_map_cons	todo		
-insert_everywhere_NoDup	todo		
-remove_first_insert	todo		
-NoDup_flat_map_disjoint	todo		
-all_perms_NoDup	todo		
-perms_length	todo		
-perms_NoDup	todo		
-perms_spec	todo		
-perms_nth_perm	todo		
-perms_nth_inj	todo		
-perms3_is_perm	todo		
-perm3_in_perms3	todo		
-perms_4_card	todo		
-perms_5_card	todo		
-nleqb_iff	todo		
-inb_iff	todo		
-inb_perms_pact	todo		
-nleqb_pact	todo		
-indic_sym	todo		
-indic_fiber	todo		
-bounded_choice	todo		
-factorial_component_access	todo		
-is_perm_read	todo		
-free_cell_needs_factorial	todo		
-free_cell_width_bound	todo		
-factorial_scheme_sound	todo		
-minimal_width_is_factorial	todo		
-ksum_pad	todo		
-sound_pad	todo		
-fact_le_2_iff	todo		
-width2_iff_rank_le_2	todo		
-width2_refuted_at_every_rank_ge_3	todo		
-cells6_shape	todo		
-firstn_exact	todo		
-skipn_exact	todo		
-inbox3	todo		
-firstn3_app	todo		
-skipn3_app	todo		
-diag_symb3_of_box	todo		
-part_b_hypothesis_refuted_via_general	todo		
-minimal_width_over_Z	todo		
-width2_iff_rank_le_2_over_Z	todo		
-tuples_card	todo		
-cell_accounting_general_3_3_3	todo		
-cell_accounting_4_2_2	todo		
-cell_accounting_4_2_3	todo		
+is_perm_length	ported	Blade.DichotomyGeneral.is_perm_length	
+is_perm_in	ported	Blade.DichotomyGeneral.is_perm_in	
+is_perm_nth	ported	Blade.DichotomyGeneral.is_perm_nth	
+is_perm_NoDup	ported	Blade.DichotomyGeneral.is_perm_NoDup	
+is_perm_id	ported	Blade.DichotomyGeneral.is_perm_id	
+pact_length	ported	Blade.DichotomyGeneral.pact_length	
+pact_nth	ported	Blade.DichotomyGeneral.pact_nth	
+pact_id	ported	Blade.DichotomyGeneral.pact_id	
+pact_seq	ported	Blade.DichotomyGeneral.pact_seq	
+pact_assoc	ported	Blade.DichotomyGeneral.pact_assoc	
+is_perm_pact	ported	Blade.DichotomyGeneral.is_perm_pact	
+pos_nth	ported	Blade.DichotomyGeneral.pos_nth	through the bridge pos_eq_idxOf
+pos_lt	ported	Blade.DichotomyGeneral.pos_lt	
+nth_pos	ported	Blade.DichotomyGeneral.nth_pos	
+inv_perm_length	ported	Blade.DichotomyGeneral.inv_perm_length	
+inv_perm_nth	ported	Blade.DichotomyGeneral.inv_perm_nth	
+pact_inv_l	ported	Blade.DichotomyGeneral.pact_inv_l	
+pact_inv_r	ported	Blade.DichotomyGeneral.pact_inv_r	
+is_perm_inv	ported	Blade.DichotomyGeneral.is_perm_inv	
+inv_perm_bound	ported	Blade.DichotomyGeneral.inv_perm_bound	
+pact_inj	ported	Blade.DichotomyGeneral.pact_inj	
+inbox_seq	ported	Blade.DichotomyGeneral.inbox_seq	Forall is a bounded quantifier over membership
+inbox_pact	ported	Blade.DichotomyGeneral.inbox_pact	
+insert_everywhere_length	ported	Blade.DichotomyGeneral.insert_everywhere_length	
+insert_everywhere_perm	ported	Blade.DichotomyGeneral.insert_everywhere_perm	
+all_perms_perm	ported	Blade.DichotomyGeneral.all_perms_perm	
+length_flat_map_uniform	ported	Blade.DichotomyGeneral.length_flat_map_uniform	
+all_perms_length	ported	Blade.DichotomyGeneral.all_perms_length	through the bridge all_perms_eq: all_perms is List.permutations'; fact is Nat.factorial
+in_insert_everywhere_app	ported	Blade.DichotomyGeneral.in_insert_everywhere_app	
+all_perms_complete	ported	Blade.DichotomyGeneral.all_perms_complete	
+NoDup_app_disjoint	ported	Blade.DichotomyGeneral.NoDup_app_disjoint	
+NoDup_map_cons	ported	Blade.DichotomyGeneral.NoDup_map_cons	
+insert_everywhere_NoDup	ported	Blade.DichotomyGeneral.insert_everywhere_NoDup	
+remove_first_insert	ported	Blade.DichotomyGeneral.remove_first_insert	
+NoDup_flat_map_disjoint	ported	Blade.DichotomyGeneral.NoDup_flat_map_disjoint	
+all_perms_NoDup	ported	Blade.DichotomyGeneral.all_perms_NoDup	
+perms_length	ported	Blade.DichotomyGeneral.perms_length	fact is Nat.factorial
+perms_NoDup	ported	Blade.DichotomyGeneral.perms_NoDup	
+perms_spec	ported	Blade.DichotomyGeneral.perms_spec	
+perms_nth_perm	ported	Blade.DichotomyGeneral.perms_nth_perm	
+perms_nth_inj	ported	Blade.DichotomyGeneral.perms_nth_inj	
+perms3_is_perm	ported	Blade.DichotomyGeneral.perms3_is_perm	
+perm3_in_perms3	ported	Blade.DichotomyGeneral.perm3_in_perms3	
+perms_4_card	ported	Blade.DichotomyGeneral.perms_4_card	
+perms_5_card	ported	Blade.DichotomyGeneral.perms_5_card	
+nleqb_iff	ported	Blade.DichotomyGeneral.nleqb_iff	
+inb_iff	ported	Blade.DichotomyGeneral.inb_iff	
+inb_perms_pact	ported	Blade.DichotomyGeneral.inb_perms_pact	
+nleqb_pact	ported	Blade.DichotomyGeneral.nleqb_pact	
+indic_sym	ported	Blade.DichotomyGeneral.indic_sym	
+indic_fiber	ported	Blade.DichotomyGeneral.indic_fiber	
+bounded_choice	ported	Blade.DichotomyGeneral.bounded_choice	the default d is an argument as in Rocq; proved with Classical.choice
+factorial_component_access	ported	Blade.DichotomyGeneral.factorial_component_access	
+is_perm_read	ported	Blade.DichotomyGeneral.is_perm_read	
+free_cell_needs_factorial	ported	Blade.DichotomyGeneral.free_cell_needs_factorial	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+free_cell_width_bound	ported	Blade.DichotomyGeneral.free_cell_width_bound	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+factorial_scheme_sound	ported	Blade.DichotomyGeneral.factorial_scheme_sound	ring_theory record is CommRing K; ksumf f m is a Finset.sum over range m
+minimal_width_is_factorial	ported	Blade.DichotomyGeneral.minimal_width_is_factorial	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+ksum_pad	ported	Blade.DichotomyGeneral.ksum_pad	ring_theory record is CommRing K; ksumf f m is a Finset.sum over range m
+sound_pad	ported	Blade.DichotomyGeneral.sound_pad	ring_theory record is CommRing K; ksumf f m is a Finset.sum over range m
+fact_le_2_iff	ported	Blade.DichotomyGeneral.fact_le_2_iff	
+width2_iff_rank_le_2	ported	Blade.DichotomyGeneral.width2_iff_rank_le_2	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+width2_refuted_at_every_rank_ge_3	ported	Blade.DichotomyGeneral.width2_refuted_at_every_rank_ge_3	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+cells6_shape	ported	Blade.DichotomyGeneral.cells6_shape	
+firstn_exact	mathlib	List.take_left	Lean core; firstn is List.take
+skipn_exact	mathlib	List.drop_left	Lean core; skipn is List.drop
+inbox3	ported	Blade.DichotomyGeneral.inbox3	
+firstn3_app	mathlib	List.take_left'	Lean core, at n = 3
+skipn3_app	mathlib	List.drop_left'	Lean core, at n = 3
+diag_symb3_of_box	ported	Blade.DichotomyGeneral.diag_symb3_of_box	
+part_b_hypothesis_refuted_via_general	ported	Blade.DichotomyGeneral.part_b_hypothesis_refuted_via_general	stronger: the ring_theory record is CommRing K and k1 <> k0 is a hypothesis; the Rocq section's integral-domain and decidable-equality hypotheses are not needed (Mathlib's strong rank condition, le_of_fin_injective); ksumf f m is a Finset.sum over range m
+minimal_width_over_Z	ported	Blade.DichotomyGeneral.minimal_width_over_Z	the instance at CommRing Int; ksumf f m is a Finset.sum over range m
+width2_iff_rank_le_2_over_Z	ported	Blade.DichotomyGeneral.width2_iff_rank_le_2_over_Z	the instance at CommRing Int; ksumf f m is a Finset.sum over range m
+tuples_card	ported	Blade.DichotomyGeneral.tuples_card	vm_compute is decide +kernel
+cell_accounting_general_3_3_3	ported	Blade.DichotomyGeneral.cell_accounting_general_3_3_3	vm_compute is decide +kernel after dc_sumr_eq, which counts double cosets through sorted pair-code lists; dc_sumr itself is the literal Rocq definition; Cb is Nat.choose
+cell_accounting_4_2_2	ported	Blade.DichotomyGeneral.cell_accounting_4_2_2	as cell_accounting_general_3_3_3
+cell_accounting_4_2_3	ported	Blade.DichotomyGeneral.cell_accounting_4_2_3	as cell_accounting_general_3_3_3

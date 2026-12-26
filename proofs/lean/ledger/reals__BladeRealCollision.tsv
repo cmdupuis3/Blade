@@ -1,31 +1,31 @@
 rocq_name	status	lean_ref	note
-peval_continuous	todo		
-finite_choice	todo		
-finite_lower	todo		
-finite_upper	todo		
-lstN_length	todo		
-In_lstN	todo		
-lstN_In	todo		
-NoDup_lstN	todo		
-rt_mono	todo		
-EN_0	todo		
-EN_S	todo		
-tau_below	todo		
-tau_above	todo		
-tau_lt	todo		
-tau_gt	todo		
-tau_le	todo		
-tau_pos	todo		
-factor_pos	todo		
-factor_neg	todo		
-EN_same_side	todo		
-EN_sign_change	todo		
-EN_tau_nonzero	todo		
-sign_stable	todo		
-perturbed_roots	todo		
-R_char0	todo		
-ideal_partner	todo		
-closure_refused_R_at_point	todo		
-harmonic_roots	todo		
-power_never_closes_R_at_threshold	todo		
-closure_refused_R_at_threshold	todo		
+peval_continuous	ported	Blade.Reals.RealCollision.peval_continuous	Rocq's continuity (continuity_pt at every point) is Mathlib's Continuous
+finite_choice	ported	Blade.Reals.RealCollision.finite_choice	proved with Classical.choice
+finite_lower	ported	Blade.Reals.RealCollision.finite_lower	
+finite_upper	ported	Blade.Reals.RealCollision.finite_upper	
+lstN_length	ported	Blade.Reals.RealCollision.lstN_length	
+In_lstN	ported	Blade.Reals.RealCollision.In_lstN	
+lstN_In	ported	Blade.Reals.RealCollision.lstN_In	
+NoDup_lstN	ported	Blade.Reals.RealCollision.NoDup_lstN	
+rt_mono	ported	Blade.Reals.RealCollision.rt_mono	through strictMono_nat_of_lt_succ; only rt_incr is used
+EN_0	ported	Blade.Reals.RealCollision.EN_0	
+EN_S	ported	Blade.Reals.RealCollision.EN_S	
+tau_below	ported	Blade.Reals.RealCollision.tau_below	
+tau_above	ported	Blade.Reals.RealCollision.tau_above	
+tau_lt	ported	Blade.Reals.RealCollision.tau_lt	
+tau_gt	ported	Blade.Reals.RealCollision.tau_gt	
+tau_le	ported	Blade.Reals.RealCollision.tau_le	
+tau_pos	ported	Blade.Reals.RealCollision.tau_pos	
+factor_pos	ported	Blade.Reals.RealCollision.factor_pos	
+factor_neg	ported	Blade.Reals.RealCollision.factor_neg	
+EN_same_side	ported	Blade.Reals.RealCollision.EN_same_side	
+EN_sign_change	ported	Blade.Reals.RealCollision.EN_sign_change	
+EN_tau_nonzero	ported	Blade.Reals.RealCollision.EN_tau_nonzero	
+sign_stable	ported	Blade.Reals.RealCollision.sign_stable	
+perturbed_roots	ported	Blade.Reals.RealCollision.perturbed_roots	the intermediate value theorem is Mathlib's intermediate_value_Ioo; the chain a < b < c is a conjunction
+R_char0	mathlib	Nat.cast_add_one_ne_zero	at ℝ; ofnat n is the cast of n, so ofnat (S n) is (n : ℝ) + 1
+ideal_partner	ported	Blade.Reals.RealCollision.ideal_partner	
+closure_refused_R_at_point	ported	Blade.Reals.RealCollision.closure_refused_R_at_point	
+harmonic_roots	ported	Blade.Reals.RealCollision.harmonic_roots	INR is the cast
+power_never_closes_R_at_threshold	ported	Blade.Reals.RealCollision.power_never_closes_R_at_threshold	rpow is the power
+closure_refused_R_at_threshold	ported	Blade.Reals.RealCollision.closure_refused_R_at_threshold	
