@@ -2875,7 +2875,7 @@ let private nativeFuncBody (builder: IRBuilder) (funcDef: IRFuncDef) (names: Map
         let real = match p.Type with ArrayElem at when at.ElemType = IRTScalar ETFloat32 || at.ElemType = IRTScalar ETComplex64 -> "float" | _ -> "double"
         let a = Map.tryFind p.VarId names |> Option.defaultValue (sanitizeCppName p.Name)
         let result (elem: string) (dims: int64 list) =
-            let name = $"__ret{builder.FreshId ()}"
+            let name = $"__ret{builder.FreshId()}"
             let text = dims |> List.map string |> String.concat ", "
             (name, [ $"{ind}static constexpr const size_t {name}_extents[{dims.Length}] = {{ {text} }};"
                      $"{ind}Array<{elem}, {dims.Length}> {name} = {{ allocate<typename promote<{elem}, {dims.Length}>::type, nullptr>({name}_extents), {name}_extents }};" ])
