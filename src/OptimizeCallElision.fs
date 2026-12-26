@@ -942,6 +942,27 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
 // callee with a clause (omp, cuda, mpi), captures or type variables is left alone.
 // ===========================================================================
 
+/// The names of this module that hold a waiting map (`let p = method_for(m) <@> k`, not computed): reading one runs its
+/// kernel, which may answer a whole row, so a fold here takes only stored arrays and maps over stored arrays.
+let private waitingNames (modul: IRModule) : System.Collections.Generic.HashSet<IRId> =
+    let ids = System.Collections.Generic.HashSet<IRId>()
+    let lets (e: IRExpr) = iterIRExpr (fun n -> match n with IRLet (id, v, _) when isDeferredForm v -> ids.Add id |> ignore | _ -> ()) e
+    for f in modul.Functions do lets f.Body
+    for b in modul.Bindings do
+        if isDeferredForm b.Value then ids.Add b.Id |> ignore
+        lets b.Value
+    ids
+
+/// A map that reads or captures no waiting map.
+let private readsStored (waiting: System.Collections.Generic.HashSet<IRId>) (kernelOf: IRExpr -> IRCallable option) (map: IRExpr) : bool =
+    match map with
+    | IRApplyCombinator info | IRCompute (IRApplyCombinator info) ->
+        info.Arrays |> List.forall (function IRVar (id, _) -> not (waiting.Contains id) | _ -> true)
+        && (match kernelOf info.Kernel with
+            | Some k -> k.Captures |> List.forall (fun c -> not (waiting.Contains c.Id))
+            | None -> false)
+    | _ -> false
+
 /// What a call of `c` with these arguments becomes: the parameter given a map, or None.
 let private foldCalleeBody (kernelOf: IRExpr -> IRCallable option) (mint: IRExpr -> IRExpr) (foldId: IRId) (mayWrite: IRExpr -> bool) (c: IRCallable) (args: IRExpr list) : (string * IRExpr) option =
     let isMap (e: IRExpr) = match e with IRApplyCombinator _ | IRCompute (IRApplyCombinator _) -> true | _ -> false
@@ -1024,6 +1045,11 @@ let inlineFoldCallees (builder: IRBuilder) (programFuncs: IRCallable list) (modu
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let kernelOf (e: IRExpr) = match e with IRVar (id, _) -> Map.tryFind id funcs | _ -> None
     let mayWrite (e: IRExpr) : bool = scheduleMayWriteIn programFuncs modul e
+    let waiting = waitingNames modul
+    let stored (e: IRExpr) =
+        match e with
+        | IRApplyCombinator _ | IRCompute (IRApplyCombinator _) -> readsStored waiting kernelOf e
+        | _ -> true
     let minted = ResizeArray<IRCallable>()
     let mutable changed = false
     let mint (k: IRExpr) : IRExpr =
@@ -1043,7 +1069,7 @@ let inlineFoldCallees (builder: IRBuilder) (programFuncs: IRCallable list) (modu
             match e with
             | IRApp (IRVar (fid, _), args, _) ->
                 (match Map.tryFind fid funcs with
-                 | Some c when plain c && c.Params.Length = args.Length ->
+                 | Some c when plain c && c.Params.Length = args.Length && List.forall stored args ->
                      (match foldCalleeBody kernelOf mint (builder.FreshId()) mayWrite c args with
                       | Some (param, body) ->
                           recordCallElision $"{caller}: {c.SourceName}(<map>)" Blade.Effects.Applied
@@ -1054,7 +1080,7 @@ let inlineFoldCallees (builder: IRBuilder) (programFuncs: IRCallable list) (modu
             // `reduce(abs(x), lambda(a, b) -> if a > b then a else b)`: a maximum or minimum with no seed has one, which
             // no cell can tell from none (compute elision's rule), so the map is folded as it is made
             | IRReduce ((IRApplyCombinator info | IRCompute (IRApplyCombinator info)) as map, k, None)
-                when (match kernelOf k with Some { Body = IRIf _ } -> true | _ -> false) && not (mayWrite map) ->
+                when (match kernelOf k with Some { Body = IRIf _ } -> true | _ -> false) && stored map && not (mayWrite map) ->
                 (match elidedFoldSeed false info.OutputType (kernelOf k) None with
                  | Ok (seed, note) ->
                      recordCallElision $"{caller}: reduce(<map>)" Blade.Effects.Applied [ note; "the fold reads the map in place: no pool" ]
@@ -1085,6 +1111,9 @@ let foldNestsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
     else
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let mayWrite (e: IRExpr) : bool = scheduleMayWriteIn programFuncs modul e
+    let waiting = waitingNames modul
+    let decline (subject: string) (why: string) =
+        recordCallElision $"{subject}: fold over several axes" (Blade.Effects.Declined why) [ "the accumulator loops stay" ]
     let minted = ResizeArray<IRCallable>()
     let lambda (subject: string) (name: string) (elem: IRType) (count: int) (body: IRExpr list -> IRExpr) =
         let ids = List.init count (fun _ -> builder.FreshId())
@@ -1111,6 +1140,7 @@ let foldNestsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                  && (match info.Kernel with
                      | IRVar (k, _) -> (match Map.tryFind k funcs with Some c -> not c.IsOmpParallel && c.Parallelism.IsEmpty | None -> false)
                      | _ -> false)
+                 && readsStored waiting (function IRVar (k, _) -> Map.tryFind k funcs | _ -> None) value
                  && not (mayWrite value) -> Some info
         | _ -> None
     let rewrite (subject: string) (inRepro: bool) (root: IRExpr) =
@@ -1122,13 +1152,20 @@ let foldNestsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                  | Some (levels, acc3, comb) when acc3 = acc && levels.Length >= 2 ->
                      let cells (rd: IRExpr) =
                          match rd with
-                         | IRIndex ((IRVar (_, ArrayElem at) as arr), ixs, _)
-                             when at.IndexTypes.Length = levels.Length && ixs.Length = levels.Length
-                                  && at.ElemType = accTy && at.ElemType.IsIRTScalar
-                                  && List.forall2 (fun ix (i, _) -> match ix with IRVar (v, _) -> v = i | _ -> false) ixs levels
-                                  && List.forall2 (fun (ix: IRIndexType) (_, n) ->
-                                         ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Extent = IRLit (IRLitInt n))
-                                         at.IndexTypes levels -> Some (arr, at)
+                         | IRIndex (IRVar (id, _), _, _) when waiting.Contains id ->
+                             decline subject "the folded name is a waiting map whose kernel answers rows, or reads its arrays in a form the fused fold does not take; it is computed at its first read"
+                             None
+                         | IRIndex (IRVar (id, ty), ixs, _) ->
+                             // an axis that the kernel of the array's own map contributed (its rows) is one the fold walks too
+                             (match operandAxes ty with
+                              | ArrayElem at as walked
+                                  when at.IndexTypes.Length = levels.Length && ixs.Length = levels.Length
+                                       && at.ElemType = accTy && at.ElemType.IsIRTScalar
+                                       && List.forall2 (fun ix (i, _) -> match ix with IRVar (v, _) -> v = i | _ -> false) ixs levels
+                                       && List.forall2 (fun (ix: IRIndexType) (_, n) ->
+                                              ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Extent = IRLit (IRLitInt n))
+                                              at.IndexTypes levels -> Some (IRVar (id, walked), at)
+                              | _ -> None)
                          | _ -> None
                      let fused (arr: IRExpr, at: IRArrayType) (kernel: IRExpr) =
                          let same = lambda subject "lambda" at.ElemType 1 List.head
