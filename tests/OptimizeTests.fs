@@ -549,17 +549,17 @@ let private joinShareReadByDirectFold () =
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         // One in the lifted kernel body, one in the share's per-iteration const.
-        let exps = System.Text.RegularExpressions.Regex.Matches(cpp, @"blade_libm::exp\(").Count
+        let exps = System.Text.RegularExpressions.Regex.Matches(cpp, @"blade_own::exp\(").Count
         let shared = cpp.Contains "sharing e per iteration"
         // Wrapper call (repro build) or the vectorized join's builtin update
         // (the 2026-10-17 default): either way the leg reads the share `e`.
         let legReadsShare =
             System.Text.RegularExpressions.Regex.IsMatch(cpp, @"_j0\(\w+_0, e\);|(\w+_0) = \1 \+ \(e\);")
         if exps = 2 && shared && legReadsShare then
-            resultLine Pass name "2 blade_libm::exp sites (kernel body + share const); the fold leg reads `e`"
+            resultLine Pass name "2 blade_own::exp sites (kernel body + share const); the fold leg reads `e`"
             true
         else
-            resultLine Fail name ($"expected 2 blade_libm::exp sites, the share note and `_j0(.., e)`; got exps={exps}, shared={shared}, legReadsShare={legReadsShare}")
+            resultLine Fail name ($"expected 2 blade_own::exp sites, the share note and `_j0(.., e)`; got exps={exps}, shared={shared}, legReadsShare={legReadsShare}")
             false
 
 /// `reduce(method_for(q, k) <@> lambda(a, b) -> f(a, b), (+))` under the
@@ -585,7 +585,7 @@ let private outerProductPartialFoldStreams () =
         // The wrapper form (repro build) or the vectorized fold's builtin
         // update (the 2026-10-17 default); both fold the exp in the row kernel.
         let fusedFold =
-            System.Text.RegularExpressions.Regex.IsMatch(cpp, @"= __wrap_\d+_\w+\(\w+, blade_libm::exp\(|(\w+) = \1 \+ blade_libm::exp\(")
+            System.Text.RegularExpressions.Regex.IsMatch(cpp, @"= __wrap_\d+_\w+\(\w+, blade_own::exp\(|(\w+) = \1 \+ blade_own::exp\(")
         if pools = 0 && not rowMode && fusedFold then
             resultLine Pass name "no rank-2 pool, no row-mode scaffolding; exp folded inside the wrapper"
             true
@@ -851,14 +851,14 @@ let private fusionRepeatedParamBoundOnce () =
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         // The fused nest is the line writing `z`; the inner map's own lifted
-        // kernel (`return blade_libm::exp(...)`) is emitted separately.
-        let nest = cpp.Split('\n') |> Array.filter (fun l -> l.Contains "z[") |> Array.filter (fun l -> l.Contains "blade_libm::exp(")
-        let perLine = nest |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"blade_libm::exp\(").Count)
+        // kernel (`return blade_own::exp(...)`) is emitted separately.
+        let nest = cpp.Split('\n') |> Array.filter (fun l -> l.Contains "z[") |> Array.filter (fun l -> l.Contains "blade_own::exp(")
+        let perLine = nest |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"blade_own::exp\(").Count)
         if nest.Length >= 1 && perLine |> Array.forall (fun c -> c = 1) then
             resultLine Pass name "the fused nest evaluates exp once per cell"
             true
         else
-            resultLine Fail name ($"expected one blade_libm::exp per fused cell; got per-line counts {perLine}")
+            resultLine Fail name ($"expected one blade_own::exp per fused cell; got per-line counts {perLine}")
             false
 
 /// Let-level CSE: `reduce(y, (+))` computed twice in one body (once for the

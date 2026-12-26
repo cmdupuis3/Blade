@@ -314,6 +314,12 @@ let narrowWidthOf (v: StaticValue) : Blade.Types.ElemType option =
 let private litIntDefault (n: int64) : Blade.Types.ElemType = Blade.Types.LiteralDefaults.intDefault n
 let private litFloatDefault (f: float) : Blade.Types.ElemType = Blade.Types.LiteralDefaults.floatDefault f
 
+/// A real intrinsic in a static fold: the function the running program calls (formalism 2.4), so Blade's own where the
+/// build has it, else `f`, the platform library's. A static value belongs to the BUILD: a `where repro` function that
+/// reads one reads this value.
+let private mathOfBuild (name: string) (f: float -> float) : float -> float =
+    if List.contains name Blade.BladeMath.names && not (Blade.Toolchain.platformMath ()) then Blade.BladeMath.apply name else f
+
 let private litMathNames : Set<string> =
     Set.union Blade.GradCommon.mathIntrinsics (set [ "abs"; "atan2"; "log_base"; "complex" ])
 
@@ -2088,11 +2094,12 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
             | "sinh" -> sinh | "cosh" -> cosh | "tanh" -> tanh
             | "asin" -> asin | "acos" -> acos | "atan" -> atan
             | "floor" -> floor | _ -> ceil
-        Ok (narrowMath fn x)
+        Ok (narrowMath (mathOfBuild name fn) x)
     | "atan2", [ SVFloat32 y; SVFloat32 x ] -> Ok (SVFloat32 (float32 (atan2 (float y) (float x))))
     | "log_base", [ SVFloat32 x; SVFloat32 b ] ->
         // each log rounded to float, then the float quotient (blade_libm's
         // float overloads, the interpreter's log_base arm)
+        let log = mathOfBuild "log" log
         Ok (SVFloat32 (float32 (log (float x)) / float32 (log (float b))))
     | "fma", [ SVFloat32 a; SVFloat32 b; SVFloat32 c ] -> Ok (SVFloat32 (System.MathF.FusedMultiplyAdd (a, b, c)))
     | "abs", [ SVFloat32 f ] -> Ok (SVFloat32 (abs f))
@@ -2127,11 +2134,11 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
         let mathFns2 : Map<string, float -> float -> float> =
             Map.ofList [
                 "atan2", (fun y x -> atan2 y x)
-                "log_base", (fun x b -> log x / log b)
+                "log_base", (let log = mathOfBuild "log" log in fun x b -> log x / log b)
             ]
         match name, argVals with
         | _, [v] when (Map.containsKey name mathFns) && (asFloat v).IsSome ->
-            Ok (SVFloat (mathFns[name] (asFloat v).Value))
+            Ok (SVFloat (mathOfBuild name mathFns[name] (asFloat v).Value))
         | _, [a; b] when (Map.containsKey name mathFns2) && (asFloat a).IsSome && (asFloat b).IsSome ->
             Ok (SVFloat (mathFns2[name] (asFloat a).Value (asFloat b).Value))
         // fma: the same correctly-rounded FusedMultiplyAdd the interpreter

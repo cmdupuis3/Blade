@@ -62,19 +62,23 @@ type IRBinOpMode =
 /// divide unsigned. That mark IS part of the identity: two divisions of the
 /// same text, one proved and one not, must never be merged.
 [<AllowNullLiteral>]
-type SrcLoc(span: Blade.Ast.Span, signFree: bool) =
-    new(span: Blade.Ast.Span) = SrcLoc(span, false)
+type SrcLoc(span: Blade.Ast.Span, signFree: bool, platformMath: bool) =
+    new(span: Blade.Ast.Span) = SrcLoc(span, false, false)
+    new(span: Blade.Ast.Span, signFree: bool) = SrcLoc(span, signFree, false)
     member _.Span = span
     member _.SignFree = signFree
+    /// On a `^` with a floating exponent: the platform libm's pow, not Blade's own (what `libmMark` is to the names of
+    /// `IRMath`). Part of the identity, as SignFree is.
+    member _.PlatformMath = platformMath
     /// The anonymous location: no file, no line. Synthesized nodes (an
     /// optimizer's rebuild, an elaborator's generated arithmetic) carry it.
     static member Nowhere = SrcLoc(Blade.Ast.noSpan)
     static member Of(span: Blade.Ast.Span) = SrcLoc(span)
     override _.Equals(other: obj) =
         match other with
-        | :? SrcLoc as o -> o.SignFree = signFree
-        | _ -> not signFree
-    override _.GetHashCode() = if signFree then 1 else 0
+        | :? SrcLoc as o -> o.SignFree = signFree && o.PlatformMath = platformMath
+        | _ -> not signFree && not platformMath
+    override _.GetHashCode() = (if signFree then 1 else 0) + (if platformMath then 2 else 0)
     override _.ToString() =
         match span.File with
         | Some f when span.StartLine > 0 -> $"{f}:{span.StartLine}"
@@ -82,13 +86,27 @@ type SrcLoc(span: Blade.Ast.Span, signFree: bool) =
     interface System.IComparable with
         member _.CompareTo(other: obj) =
             match other with
-            | :? SrcLoc as o -> compare signFree o.SignFree
-            | _ -> compare signFree false
+            | :? SrcLoc as o -> compare (signFree, platformMath) (o.SignFree, o.PlatformMath)
+            | _ -> compare (signFree, platformMath) (false, false)
     // Its key text (StableKey.text) is its location, as the percent-A keys it
     // replaced printed it: a key over-distinguishes locations (never merges two
     // values a cache keeps apart), so the caches keyed on types dedupe as before.
     interface Blade.StableKey.IStableKey with
-        member this.StableKeyText = (if signFree then "@+" else "@") + Blade.StableKey.quote (this.ToString())
+        member this.StableKeyText = (if signFree then "@+" else "@") + (if platformMath then "p" else "") + Blade.StableKey.quote (this.ToString())
+
+/// The functions Blade defines itself (src/BladeMath.fs, src/cpp/blade_math.h): in `IRMath name` the plain name is
+/// Blade's function. The lowering puts `libmMark` before the name of a call that keeps the platform libm's value: one in
+/// a `where repro` function, and every call under BLADE_FP_REPRO=1 or BLADE_MATH=libm. The mark is part of the name, so
+/// it survives inlining and no pass merges the two. Over a COMPLEX operand both names are the C library's function.
+let [<Literal>] libmMark = "libm."
+let ownMathNames : string list = Blade.BladeMath.names
+let mathBaseName (name: string) : string = if name.StartsWith libmMark then name.Substring libmMark.Length else name
+/// Is this call Blade's own function (over a real operand)?
+let isOwnMath (name: string) : bool = List.contains name ownMathNames
+/// The name the lowering gives a call of `name`.
+let markMath (inRepro: bool) (name: string) : string =
+    // (`log_base` is a quotient of two logs: marked, both are the libm's)
+    if (List.contains name ownMathNames || name = "log_base") && (inRepro || Blade.Toolchain.platformMath ()) then libmMark + name else name
 
 /// Unary operations
 type IRUnaryOp =

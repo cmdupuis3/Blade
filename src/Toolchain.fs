@@ -142,6 +142,15 @@ let fpReproEnabled () : bool =
     Knobs.flag Knobs.fpRepro false
     || Knobs.switch Knobs.fpReassoc = Knobs.Parse.Off
 
+/// Does this build take the PLATFORM LIBM's exp & co. everywhere (BLADE_MATH=libm, or a repro build) instead of Blade's
+/// own (docs/formalism.md section 2.4)? Read once, by the lowering, which writes the answer into each call's name
+/// (`IR.libmMark`). Per call, never cached.
+let platformMath () : bool =
+    fpReproEnabled ()
+    || (match Knobs.raw Knobs.math with
+        | null -> false
+        | s -> s.Trim().Equals("libm", System.StringComparison.OrdinalIgnoreCase))
+
 /// One key of BLADE_TILE_TUNE, the SPEED-ONLY parameter list (`key=value`
 /// pairs separated by commas, spaces or semicolons; unknown keys ignored, a
 /// malformed value = `dflt`). The one parser: the emitters' keys

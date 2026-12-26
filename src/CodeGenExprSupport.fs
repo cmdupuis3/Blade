@@ -160,7 +160,8 @@ let renderMath2 (name: string) (lStr: string) (rStr: string) : string =
     // contract, docs/formalism.md section 2.4; blade_runtime.hpp).
     let q (fn: string) = if inCudaDeviceDialect () then fn else "blade_libm::" + fn
     match name with
-    | "log_base" -> $"""({(q "log")}({lStr}) / {(q "log")}({rStr}))"""
+    | "log_base" when not (inCudaDeviceDialect ()) -> $"(blade_own::log({lStr}) / blade_own::log({rStr}))"
+    | "log_base" | "libm.log_base" -> $"""({(q "log")}({lStr}) / {(q "log")}({rStr}))"""
     | _ -> $"{(q name)}({lStr}, {rStr})"
 
 /// Convert unary operator to C++ string
@@ -184,7 +185,7 @@ let unaryOpToCpp = function
     // Interp/Numerics.fs lgammaLanczos / digammaSeries.
     | IRMath "lgamma" -> "blade_rt::lgamma"
     | IRMath "digamma" -> "blade_rt::digamma"
-    | IRMath name -> "std::" + name  // function-call form via the generic
+    | IRMath name -> "std::" + mathBaseName name  // function-call form via the generic
                                      // `op(expr)` unary arm
     // Explicit numeric cast. Complex targets use the constructor form
     // (std::complex<T>(x) -- also the licensed spelling for the EXPLICIT
@@ -338,11 +339,11 @@ let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : str
             | IRReal -> $"({inner}).real()"
             | IRImag -> $"({inner}).imag()"
             | IRArg -> $"thrust::arg({inner})"
-            | IRMath name -> $"thrust::{name}({inner})"
+            | IRMath name -> $"thrust::{mathBaseName name}({inner})"
             | _ -> $"{(unaryOpToCpp op)}({inner})"
         else
             match op with
-            | IRMath name -> $"{name}({inner})"
+            | IRMath name -> $"{mathBaseName name}({inner})"
             | _ -> $"{(unaryOpToCpp op)}({inner})"
     else
         match op, scalarElemOf operandTy with
@@ -373,15 +374,18 @@ let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : str
         // section 2.4), mirrored by Interp/Numerics.evalMath. Real sqrt/floor/
         // ceil keep std::: correctly rounded, so a fold is the run-time value,
         // and sqrt must stay the vectorizable builtin.
-        | IRMath name, et when libmRuntimeNames.Contains name
+        // exp in the default regime is Blade's own (blade_math.h), as Numerics.math1.
+        | IRMath name, et when isOwnMath name && not (et |> Option.exists isComplexElem) ->
+            $"blade_own::{name}({inner})"
+        | IRMath name, et when libmRuntimeNames.Contains (mathBaseName name)
                                && not (et |> Option.exists isComplexElem) ->
-            $"blade_libm::{name}({inner})"
+            $"blade_libm::{mathBaseName name}({inner})"
         // A transcendental on a COMPLEX operand: blade_libm::'s complex
         // overloads, the C99 library function behind the same barrier (the
         // contract covers complex intrinsics too; complex<float> evaluates in
         // double and rounds each component once).
-        | IRMath name, Some et when isComplexElem et && complexLibmRuntimeNames.Contains name ->
-            $"blade_libm::{name}({inner})"
+        | IRMath name, Some et when isComplexElem et && complexLibmRuntimeNames.Contains (mathBaseName name) ->
+            $"blade_libm::{mathBaseName name}({inner})"
         // A Complex64's magnitude and phase follow the same rule: evaluated
         // over the Complex128 widening (the interpreter's complexAbs / atan2
         // in double), the magnitude rounded once to its Float32 node type --
@@ -601,8 +605,11 @@ let renderContractBinOp
                     Some $"blade_libm::pow({(coerceComplexOperand resElem le lStr)}, {(coerceComplexOperand resElem re rStr)})"
                 | _ -> None
             elif not (isReal le && isReal re) then None
-            elif le = ETFloat64 || re = ETFloat64 then Some $"blade_arith::fpow({lStr}, {rStr})"
-            else Some $"blade_arith::fpowf({lStr}, {rStr})"
+            else
+                // Blade's own pow, or the platform's where the lowering marked the call
+                let ns = if loc.PlatformMath then "blade_arith" else "blade_own"
+                if le = ETFloat64 || re = ETFloat64 then Some $"{ns}::fpow({lStr}, {rStr})"
+                else Some $"{ns}::fpowf({lStr}, {rStr})"
         | _ -> None
     | _ -> None
 

@@ -2099,9 +2099,19 @@ let runVectorMathTests () : BlockResult =
            ("vecmath_pow_and_sin", None, mapOf "u ^ 1.5 + sin(u)", [ "#define BLADE_VEC_POW"; "#define BLADE_VEC_SIN"; inc ], [ "#define BLADE_VEC_EXP" ])
            ("vecmath_no_call", None, mapOf "sqrt(u) + tan(u)", [], [ inc; "#define BLADE_VEC" ])
            ("vecmath_knob_off", Some "0", mapOf "exp(u)", [ "blade_libm::exp(" ], [ inc; "#define BLADE_VEC" ]) ]
-     for (name, knob, src, must, mustNot) in cases do
+     // Blade's own functions: the default regime (the cases above are the platform libm's, BLADE_MATH=libm)
+     let own = "#include \"blade_math.h\""
+     let ownCases =
+         [ ("math_own_exp", None, mapOf "exp(u)", [ "#define BLADE_MATH_EXP"; own; "blade_own::exp(" ], [ inc; "#define BLADE_MATH_LOG"; "blade_libm::exp(" ])
+           ("math_own_pow_beside_tanh", None, mapOf "u ^ 1.5 + tanh(u)", [ "#define BLADE_MATH_POW"; own; "blade_own::fpow("; "#define BLADE_VEC_TANH"; inc ], [ "#define BLADE_VEC_POW" ])
+           ("math_own_no_vectors", Some "0", mapOf "exp(u)", [ "#define BLADE_MATH_SCALAR_ONLY"; "#define BLADE_MATH_EXP"; own ], [ inc ])
+           ("math_repro_function", None, mapOf "exp(u)" + "function keep(u: Float64) where repro -> Float64 = log(u) + u ^ 1.5\nlet z = method_for(x) <@> keep |> compute\n",
+            [ "blade_own::exp("; "blade_libm::log("; "blade_arith::fpow("; "#define BLADE_VEC_LOG" ], [ "blade_own::log("; "blade_own::fpow(" ]) ]
+     for (regime, (name, knob, src, must, mustNot)) in (cases |> List.map (fun c -> "libm", c)) @ (ownCases |> List.map (fun c -> "own", c)) do
          let pin = pinEnv "BLADE_VECTOR_MATH" (match knob with Some v -> v | None -> null)
+         let pinRegime = pinEnv "BLADE_MATH" regime
          let r = cppOf false name src
+         pinRegime.Dispose()
          pin.Dispose()
          match r with
          | Error e -> fail name e
@@ -2151,6 +2161,79 @@ let runVectorMathTests () : BlockResult =
                         else pass name $"every cell has the scalar bits; {accepted.Trim()}"
                     | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
             | _, o, e -> fail $"raw-bit contract={mode}" $"compile failed: {(o + e).Trim()}"
+        // ---- Blade's own functions (blade_math.h): the lanes against each other, the error against libquadmath, the
+        // exact cases; and the F# twin's hash of the same results. One process a function.
+        let ownSrc = Path.Combine(cppDir, "blade_math_tests.c")
+        let ownDefines = Blade.IR.ownMathNames |> List.map (fun fn -> $" -DBLADE_MATH_{fn.ToUpperInvariant ()}") |> String.concat ""
+        let quad = if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then "" else " -lquadmath"
+        let twinHash (fn: string) (seed: uint64) (lo: float) (hi: float) (exponents: float) (n: int) : uint64 =
+            let mutable state = seed
+            let next () =
+                state <- state + 0x9e3779b97f4a7c15UL
+                let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+                let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+                z ^^^ (z >>> 31)
+            let argument (lo: float) (hi: float) =
+                let z = next ()
+                if lo > hi then BitConverter.UInt64BitsToDouble z
+                else
+                    let t = (hi - lo) * (float (z >>> 11) * (1.0 / 9007199254740992.0))
+                    lo + t
+            let mutable h = 0xcbf29ce484222325UL
+            for _ in 1 .. n do
+                let x = argument lo hi
+                let y = if fn = "pow" then Blade.BladeMath.pow x (argument -exponents exponents) else Blade.BladeMath.apply fn x
+                h <- (h ^^^ (if Double.IsNaN y then 0x7ff8000000000000UL else BitConverter.DoubleToUInt64Bits y)) * 0x100000001b3UL
+            h
+        // the F# fused multiply-add in integers against the instruction, where this processor has it
+        (let mutable state = 80UL
+         let next () =
+            state <- state + 0x9e3779b97f4a7c15UL
+            let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+            let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+            z ^^^ (z >>> 31)
+         let any () = BitConverter.UInt64BitsToDouble (next ())
+         let near (e: int) = Math.ScaleB (1.0 + float (next () >>> 12) / 4503599627370496.0, e) * (if next () &&& 1UL = 0UL then 1.0 else -1.0)
+         let mutable other = 0
+         for i in 1 .. 1000000 do
+            let struct (a, b, c) =
+                match i % 3 with
+                | 0 -> struct (any (), any (), any ())
+                | 1 -> (let a, b = near 0, near 0 in struct (a, b, -a * b * (1.0 + near -50)))
+                | _ -> struct (near -500, near (-520 - int (next () % 40UL)), near (-1015 - int (next () % 60UL)))
+            let x, y = Blade.BladeMath.softFma a b c, Math.FusedMultiplyAdd (a, b, c)
+            if not (x.Equals y) || (x = 0.0 && Double.IsNegative x <> Double.IsNegative y) then other <- other + 1
+         if other = 0 then pass "fused multiply-add in integers (F#)" "1000000 triples, the bits of Math.FusedMultiplyAdd"
+         else fail "fused multiply-add in integers (F#)" $"{other} of 1000000 triples differ")
+        let arguments = 4000000
+        for (what, flags) in [ ("this machine", "-march=native -ffp-contract=fast"); ("no fused multiply-add", "-march=x86-64 -ffp-contract=off") ] do
+            // (the second build is for the bits alone: fewer arguments, and the C library's fma is slow)
+            if what = "this machine" || RuntimeInformation.ProcessArchitecture = Architecture.X64 then
+                let n = if what = "this machine" then arguments else arguments / 40
+                let exe = Path.Combine(work, "own_" + (if what = "this machine" then "native" else "plain") + exeExt)
+                match runProc "g++" $"-x c -std=gnu11 -O2 {flags}{ownDefines} -o \"{exe}\" \"{ownSrc}\"{quad} -lm" None with
+                | Some 0, _, _ ->
+                    let results =
+                        Blade.IR.ownMathNames @ [ "special" ] |> List.toArray
+                        |> Array.Parallel.map (fun fn -> fn, runProc exe $"{n} {fn}" None)
+                    for (fn, r) in results do
+                        let name = $"own {fn}, {what}"
+                        match r with
+                        | Some 0, out, _ when out.Contains "BLADE MATH TESTS: all as stated" ->
+                            let rows = out.Split('\n') |> Array.filter (fun l -> l.Contains " hash ")
+                            let after (key: string) (l: string) = ((l.Substring (l.IndexOf (" " + key + " ") + key.Length + 2)).Split(' ')[0]).Trim()
+                            let ofHex (t: string) = UInt64.Parse (t, Globalization.NumberStyles.HexNumber)
+                            let other =
+                                rows |> Array.filter (fun l ->
+                                    let d (k: string) = BitConverter.UInt64BitsToDouble (ofHex (after k l))
+                                    let e = Double.Parse ((after "exponents" l), Globalization.CultureInfo.InvariantCulture)
+                                    twinHash fn (UInt64.Parse ((after "seed" l))) (d "lo") (d "hi") e n <> ofHex (after "hash" l))
+                            if other.Length > 0 then fail name $"the F# twin (src/BladeMath.fs) has other bits: {other[0]}"
+                            else
+                                for l in rows do printfn "      %s" ((l.Split('|')[0]).Trim())
+                                pass name $"the bounds hold over {n} arguments a range, every lane has the same bits, and the F# twin's"
+                        | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+                | _, o, e -> fail $"own functions, {what}" $"compile failed: {(o + e).Trim()}"
         // ---- the names: g++ picks a variant by the vector mode of a loop, a remainder a narrower one than its
         // loop. A name the header does not define would come from libmvec, whose values differ, without a word from the
         // linker. So: every vector name the program calls is defined in its own unit, at every width.
@@ -2171,42 +2254,50 @@ let runVectorMathTests () : BlockResult =
             @ [ "let f = method_for(Float32(x1002)) <@> lambda(u) -> exp(u) + sin(u) |> compute"
                 "let s = reduce(method_for(x1001) <@> lambda(u) -> log(u) + exp(u), (+))" ]
             |> String.concat "\n"
-        let pin = pinEnv "BLADE_VECTOR_MATH" null
-        let emitted = cppOf false "vecmath_names" (program + "\n")
-        pin.Dispose()
-        match emitted with
-        | Error e -> fail "vector names" e
-        | Ok cpp ->
-            let src = Path.Combine(work, "names.cpp")
-            let asm = Path.Combine(work, "names.s")
-            File.WriteAllText(src, cpp)
-            for flags in [ "-march=native"; "-march=native -mprefer-vector-width=512"; "-march=native -mprefer-vector-width=128"
-                           "-march=x86-64-v3"; "-march=x86-64-v4 -mprefer-vector-width=512"; "-march=x86-64-v2" ] do
-                let name = $"vector names {flags}"
-                match runProc "g++" $"-std=c++17 -O3 {flags} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -I\"{cppDir}\" -S -o \"{asm}\" \"{src}\"" None with
-                | Some 0, _, _ ->
-                    let lines = File.ReadAllLines asm
-                    let mutable defined = Set.empty
-                    let mutable named = Set.empty
-                    let mutable called = Set.empty
-                    let mutable current = ""
-                    for l in lines do
-                        let label = anyLabel.Match l
-                        if label.Success then
-                            current <- label.Groups[1].Value
-                            if (abiLabel.Match l).Success then defined <- Set.add current defined
-                        elif not (l.TrimStart().StartsWith '.') then
-                            for m in abiName.Matches l |> Seq.cast<System.Text.RegularExpressions.Match> do
-                                named <- Set.add m.Value named
-                                if not ((abiName.Match current).Success) then called <- Set.add (m.Groups[1].Value) called
-                    let missing = Set.difference named defined
-                    let expected = if defined.IsEmpty then Set.empty else Set.ofList Blade.CodeGenExprSupport.vectorMathFunctions
-                    let list (names: Set<string>) = String.concat ", " names
-                    if not missing.IsEmpty then fail name $"called, and left for libmvec to define: {list missing}"
-                    elif called <> expected then fail name $"the loops call the vector forms of [{list called}], expected [{list expected}]"
-                    elif defined.IsEmpty then pass name "no vector bodies on this target: every call is scalar"
-                    else pass name $"{named.Count} vector names called, each defined in the unit ({defined.Count} definitions); all {called.Count} functions reached from the program's loops"
-                | _, o, e -> fail name $"-S failed: {(o + e).Trim()}"
+        for regime in [ "own"; "libm" ] do
+            let pin = pinEnv "BLADE_VECTOR_MATH" null
+            let pinRegime = pinEnv "BLADE_MATH" regime
+            let emitted = cppOf false "vecmath_names" (program + "\n")
+            pinRegime.Dispose()
+            pin.Dispose()
+            match emitted with
+            | Error e -> fail "vector names" e
+            | Ok cpp ->
+                let src = Path.Combine(work, "names.cpp")
+                let asm = Path.Combine(work, "names.s")
+                File.WriteAllText(src, cpp)
+                for flags in [ "-march=native"; "-march=native -mprefer-vector-width=512"; "-march=native -mprefer-vector-width=128"
+                               "-march=x86-64-v3"; "-march=x86-64-v4 -mprefer-vector-width=512"; "-march=x86-64-v2" ] do
+                    let name = $"vector names, BLADE_MATH={regime}, {flags}"
+                    match runProc "g++" $"-std=c++17 -O3 {flags} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -I\"{cppDir}\" -S -o \"{asm}\" \"{src}\"" None with
+                    | Some 0, _, _ ->
+                        let lines = File.ReadAllLines asm
+                        let mutable defined = Set.empty
+                        let mutable named = Set.empty
+                        let mutable called = Set.empty
+                        let mutable current = ""
+                        for l in lines do
+                            let label = anyLabel.Match l
+                            if label.Success then
+                                current <- label.Groups[1].Value
+                                if (abiLabel.Match l).Success then defined <- Set.add current defined
+                            elif not (l.TrimStart().StartsWith '.') then
+                                for m in abiName.Matches l |> Seq.cast<System.Text.RegularExpressions.Match> do
+                                    named <- Set.add m.Value named
+                                    if not ((abiName.Match current).Success) then called <- Set.add (m.Groups[1].Value) called
+                        let missing = Set.difference named defined
+                        let expected =
+                            if defined.IsEmpty then Set.empty
+                            else
+                                Blade.CodeGenExprSupport.vectorMathFunctions
+                                |> List.map (fun fn -> if regime = "own" && List.contains fn Blade.IR.ownMathNames then "blade_own_" + fn else fn)
+                                |> Set.ofList
+                        let list (names: Set<string>) = String.concat ", " names
+                        if not missing.IsEmpty then fail name $"called, and left for libmvec to define: {list missing}"
+                        elif called <> expected then fail name $"the loops call the vector forms of [{list called}], expected [{list expected}]"
+                        elif defined.IsEmpty then pass name "no vector bodies on this target: every call is scalar"
+                        else pass name $"{named.Count} vector names called, each defined in the unit ({defined.Count} definitions); all {called.Count} functions reached from the program's loops"
+                    | _, o, e -> fail name $"-S failed: {(o + e).Trim()}"
         (try Directory.Delete(work, true) with _ -> ())
     printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
     { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }

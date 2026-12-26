@@ -503,6 +503,11 @@ let isArrayWrapperValue (v: IRExpr) : bool =
          | _ -> false)
     | _ -> false
 
+/// The location a binary operation carries. A `^` that keeps the platform libm's pow is marked there
+/// (`SrcLoc.PlatformMath`), as `markMath` marks a call's name; the mark says nothing where the exponent is an integer.
+let private mathSite (env: TypedLowerEnv) (op: IRBinOp) (loc: SrcLoc) : SrcLoc =
+    if op = IRCaret && (env.InRepro || Blade.Toolchain.platformMath ()) then SrcLoc (loc.Span, loc.SignFree, true) else loc
+
 // Every let of the body, wherever it stands: the statement spine, and a block
 // in an EXPRESSION position too -- a call argument, an operand, a fold seed, a
 // condition (K10 finding F11: the walk stopped at those; IRLift floats most
@@ -1248,7 +1253,7 @@ and private lowerTypedUnary env (texpr: TypedExpr) op (operand: TypedExpr) : IRE
     | OpReal -> IRUnaryOp (IRReal, e)
     | OpImag -> IRUnaryOp (IRImag, e)
     | OpArg -> IRUnaryOp (IRArg, e)
-    | OpMath name -> IRUnaryOp (IRMath name, e)
+    | OpMath name -> IRUnaryOp (IRMath (markMath env.InRepro name), e)
     | OpCast name ->
         // The name is a numericCastTargets key (TypeCheck's cast arm) or a
         // type variable (inferTypeVarCast); a cast target is resolved to its
@@ -1858,7 +1863,7 @@ and lowerTypedSection env (op: BinOp) (funcTy: IRType) : IRExpr =
         // SECTION syntax reaches them (they are call-shaped, not operators),
         // but map them anyway so the `_ -> IRAdd` fallback below can never
         // silently turn one into an addition.
-        | OpMath2 name -> (IRMath2 name, false)
+        | OpMath2 name -> (IRMath2 (markMath env.InRepro name), false)
         | OpEq -> (IREq, true) | OpNeq -> (IRNeq, true)
         | OpLt -> (IRLt, false) | OpLe -> (IRLe, false)
         | OpGt -> (IRGt, false) | OpGe -> (IRGe, false)
@@ -1882,7 +1887,7 @@ and lowerTypedSection env (op: BinOp) (funcTy: IRType) : IRExpr =
                 | SIdx _ | SIdxVirt _ -> IRTScalar ETFloat64
             (first, r)
         | _ -> (IRTScalar ETFloat64, IRTScalar ETFloat64)
-    let body = IRBinOp(IRElementwise, irOp, IRVar (aId, paramTy), IRVar (bId, paramTy), SrcLoc.Nowhere)
+    let body = IRBinOp(IRElementwise, irOp, IRVar (aId, paramTy), IRVar (bId, paramTy), mathSite env irOp SrcLoc.Nowhere)
     let parms : IRParam list =
         [{ Name = "a"; Type = paramTy; Index = 0; VarId = aId; Stated = [] }
          { Name = "b"; Type = paramTy; Index = 1; VarId = bId; Stated = [] }]
@@ -1933,7 +1938,7 @@ and lowerTypedPartialAppWith env (op: BinOp) (argExpr: IRExpr) (isLeft: bool) (f
         // without this arm a broadcast `atan2(A, c)` that ever reached lowering
         // directly would emit `A + c`. TypeCheck re-synthesizes the array forms
         // as an explicit kernel today, so this is a backstop, not a live path.
-        | OpMath2 name -> IRMath2 name
+        | OpMath2 name -> IRMath2 (markMath env.InRepro name)
         | _ -> IRAdd
     // Same resolved-type extraction as lowerTypedSection: pull the partial
     // application's param/return scalar types from the typed function type
@@ -1950,8 +1955,8 @@ and lowerTypedPartialAppWith env (op: BinOp) (argExpr: IRExpr) (isLeft: bool) (f
             (p, r)
         | _ -> (IRTScalar ETFloat64, IRTScalar ETFloat64)
     let body =
-        if isLeft then IRBinOp (IRElementwise, irOp, argExpr, IRVar (paramId, paramTy), SrcLoc.Nowhere)
-        else IRBinOp (IRElementwise, irOp, IRVar (paramId, paramTy), argExpr, SrcLoc.Nowhere)
+        if isLeft then IRBinOp (IRElementwise, irOp, argExpr, IRVar (paramId, paramTy), mathSite env irOp SrcLoc.Nowhere)
+        else IRBinOp (IRElementwise, irOp, IRVar (paramId, paramTy), argExpr, mathSite env irOp SrcLoc.Nowhere)
     let parms : IRParam list =
         [{ Name = "x"; Type = paramTy; Index = 0; VarId = paramId; Stated = [] }]
     let retType =
@@ -1995,7 +2000,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
                    | OpEq -> IREq | OpNeq -> IRNeq
                    | OpLt -> IRLt | OpLe -> IRLe | OpGt -> IRGt | OpGe -> IRGe
                    | OpAnd -> IRAnd | OpOr -> IROr
-                   | OpMath2 name -> IRMath2 name | _ -> IRAdd
+                   | OpMath2 name -> IRMath2 (markMath env.InRepro name) | _ -> IRAdd
         // A kernel param takes its operand's element type: the primitive
         // (through a unit annotation or index tag, which erase), or -- inside
         // a generic body -- the signature's element VARIABLE, kept open so HM
@@ -2119,7 +2124,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
     | OpMul -> IRBinOp (irMode, IRMul, l, r, loc)
     | OpDiv -> IRBinOp (irMode, IRDiv, l, r, loc)
     | OpMod -> IRBinOp (irMode, IRMod, l, r, loc)
-    | OpCaret -> IRBinOp (irMode, IRCaret, l, r, loc)
+    | OpCaret -> IRBinOp (irMode, IRCaret, l, r, mathSite env IRCaret loc)
     | OpEq -> IRBinOp (irMode, IREq, l, r, loc)
     | OpNeq -> IRBinOp (irMode, IRNeq, l, r, loc)
     | OpLt -> IRBinOp (irMode, IRLt, l, r, loc)
@@ -2128,7 +2133,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
     | OpGe -> IRBinOp (irMode, IRGe, l, r, loc)
     | OpAnd -> IRBinOp (irMode, IRAnd, l, r, loc)
     | OpOr -> IRBinOp (irMode, IROr, l, r, loc)
-    | OpMath2 name -> IRBinOp (irMode, IRMath2 name, l, r, loc)
+    | OpMath2 name -> IRBinOp (irMode, IRMath2 (markMath env.InRepro name), l, r, loc)
 
     | OpApply ->
         // For <@>, symmetry info should already be in TExprApply

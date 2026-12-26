@@ -1451,7 +1451,7 @@ let rec private readsAtUnitStride (vectorMath: bool) (fuel: int) (inner: Set<IRI
     | IRConstraintCheck _ -> false
     // A function of the math library keeps the loop scalar unless it has a vector
     // form (blade_vecmath.h: Float64, 4 and 8 lanes). The first four are instructions.
-    | IRUnaryOp (IRMath name, _) when not (List.contains name [ "sqrt"; "abs"; "floor"; "ceil" ] || vectorMath && List.contains name vectorMathFunctions) -> false
+    | IRUnaryOp (IRMath name, _) when not (List.contains name [ "sqrt"; "abs"; "floor"; "ceil" ] || vectorMath && List.contains (mathBaseName name) vectorMathFunctions) -> false
     | IRBinOp (_, IRMath2 name, _, _, _) when not (vectorMath && List.contains name vectorMathFunctions) -> false
     // `^` by a whole literal is multiplications; by a float it is libm's pow; between integers a loop
     | IRBinOp (_, IRCaret, _, exponent, _)
@@ -6845,6 +6845,10 @@ let runtimeHeaderNames : string list =
       // (CodeGen.vectorMathIncludes); deployed unconditionally like the rest.
       "blade_vecmath.h"
       "blade_vecmath_body.h"
+      // Blade's own math functions, scalar and vector, likewise.
+      "blade_math.h"
+      "blade_math_body.h"
+      "blade_math_constants.h"
       // Dense linear-algebra dispatch: blade_gemm / blade_syrk plus the
       // gram/matmul adapters, resolving to cblas under -DBLADE_HAS_BLAS and to
       // native fallbacks otherwise. INCLUDED only by programs that actually

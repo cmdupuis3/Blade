@@ -267,14 +267,15 @@ may differ from the other lanes where the C++ compiler fuses `a * b + c`
 | Float `%` (two floats of one width) | C's `fmod`: the remainder of the division truncated toward zero, so it has the sign of the LEFT operand (a zero one too: `-4.0 % 2.0` is `-0.0`), as Int `%` has. EXACT, never rounded, at any size of the quotient -- not `a - trunc(a / b) * b`, which rounds twice. A zero divisor or an infinite left operand gives NaN, with no panic; an infinite divisor gives the left operand. Float32 uses the float operation. An integer beside a float is refused (BL3020), and a complex operand has no remainder (BL3001) |
 | Int `^` Int | EXACT, wrapping like `*` (square-and-multiply modulo 2ʷ); `0 ^ 0 = 1`; a negative exponent PANICS **BL8013** (`integer power with a negative exponent`) — convert to Float64 first for a real power |
 | Real or complex `^` Int | the exponent is NOT converted: the power is the BASE's type, computed by repeated squaring over a 64-bit exponent in one fixed order (libgcc's `__powidf2`, libstdc++'s `pow(complex, int)`: start at `x` for an odd exponent, else 1; each later set bit multiplies in the running square). A negative exponent is the reciprocal of the positive power, `1 / x^|n|` -- no panic (`2.0 ^ -2` is `0.25`; `2.0 ^ -1074` is `1 / ∞ = 0.0`). Float32 / Complex64 evaluate in double / Complex128 and round once. Never libm `pow`, so the value is exact-order IEEE arithmetic every lane (and a compile-time fold) reproduces bit for bit |
-| Real `^` Real | `x * x` when the exponent is exactly 2.0, otherwise the platform libm's `pow` in double; a Float32 result is rounded once from the double. An integer base beside a floating exponent is refused (BL3020), whether literal or variable; write a float base or convert it explicitly |
+| Real `^` Real | `x * x` when the exponent is exactly 2.0, otherwise `pow` in double, Blade's own or the platform libm's by the rule for `exp` below; a Float32 result is rounded once from the double. An integer base beside a floating exponent is refused (BL3020), whether literal or variable; write a float base or convert it explicitly |
 | float → int cast (`Int64(floor(x))`) | truncation of a value the target can hold; NaN, ±∞, or anything outside `[-2ʷ⁻¹, 2ʷ⁻¹)` PANICS **BL8014** — never a saturated value or a platform sentinel |
 | Int64 → Int32 cast | wraps (two's complement) |
 | any integer → Nat32 cast (`Nat32(k)`) | wraps modulo 2³²: `Nat32(-1)` is 4294967295 |
 | any integer → Nat64 cast (`Nat64(k)`, `Nat(k)`) | wraps modulo 2⁶⁴: `Nat64(-1)` is 2⁶⁴ - 1 |
 | Nat32 / Nat64 → signed cast (`Int64(n)`, `Int32(n)`) | wraps: every Nat32 fits Int64, `Int64(n)` of a Nat64 from 2⁶³ up is negative, `Int32(n)` of a value from 2³¹ up wraps |
 | float → Nat32 / Nat64 cast (`Nat32(floor(x))`) | truncation of a value in `[0, 2³²)` / `[0, 2⁶⁴)`; NaN, ±∞ and anything outside PANICS **BL8014** |
-| transcendental intrinsics (`exp log log10 sin cos tan sinh cosh tanh asin acos atan atan2`, and `pow`) | the PLATFORM libm's value, computed AT RUN TIME — never folded at compile time, so a literal argument and the same value read from an array agree. A Float32 operand is evaluated by the double function and rounded once to Float32; an integer operand widens to double |
+| `exp` `log` `sin` `cos` and `pow` (a real `^` with a floating exponent), real operands | BLADE'S OWN functions: one sequence of IEEE operations each (`src/cpp/blade_math.h`, `src/BladeMath.fs`), so the same bits in every lane, on every system, at every place in an array, and in a constant the compiler folds. Off from the correctly rounded value by at most 0.65 (`exp`), 0.8 (`log`), 0.85 (`sin`, `cos`) and 0.7 (`pow`) units in the last place, and 0.85 for a subnormal result; these are bounds on measurement, not proofs (below). Exact: `exp(0)`, `log(1)`, `sin(±0)`, `cos(0)`, `x ^ 0.0`, `x ^ 1.0`; `sin` is odd and `cos` even. Under `where repro`, `BLADE_FP_REPRO=1` and `BLADE_MATH=libm`: the PLATFORM libm's value, as the next row. Float32 and integer operands as there |
+| the other transcendental intrinsics (`log10 tan sinh cosh tanh asin acos atan atan2`) | the PLATFORM libm's value, computed AT RUN TIME — never folded at compile time, so a literal argument and the same value read from an array agree. A Float32 operand is evaluated by the double function and rounded once to Float32; an integer operand widens to double |
 | complex transcendental intrinsics (`exp log sqrt sin cos tan sinh cosh tanh asin acos atan` on a complex operand) and complex `^` | the PLATFORM C library's complex functions (`cexp clog csqrt csin ccos ctan csinh ccosh ctanh casin cacos catan cpow` — libmingwex's on Windows), computed AT RUN TIME under the same barrier, so a constant operand and a run-time one agree bit for bit. Complex `^` a floating or complex exponent (an integer one squares, above) is libstdc++'s algorithm over those functions: complex ^ complex is `cpow`; complex ^ real is `pow(re, y)` for a positive real base, else `polar(exp(y · log(z).re), y · log(z).im)`; real ^ complex is `polar(pow(x, w.re), w.im · log(x))` for `x > 0`, else `cpow`. A Complex64 operand is evaluated by the Complex128 function and each component rounded once to Float32 |
 | `sqrt` `floor` `ceil` `abs` `fma` (real operand) | IEEE correctly rounded (so a compile-time fold is the run-time value); Float32 operands use the float operation |
 | Float32 `+` `-` `*` `/` (and every Float32 operation above) | ONE float32 rounding per operation in every lane -- the C++ lane's `float`, the LLVM lane's `f32`, the interpreter's float32, a `let static` fold -- never a double intermediate (`fma` of three Float32s is `fmaf`, one rounding of the exact `a * b + c`) |
@@ -307,9 +308,18 @@ the libm functions are declared `const` under a non-builtin name
 (`blade_libm::`, `src/cpp/blade_runtime.hpp`), so a loop-invariant call is
 still hoisted — only the fold is gone. A vectorized loop may compute `exp`,
 `log`, `log10`, `sin`, `cos`, `sinh`, `cosh`, `tanh`, `atan`, `atan2` and a real `^` several cells at a time, by bodies that give
-the scalar function's bits (`src/cpp/blade_vecmath.h`; the program checks this
-when it starts, and calls the scalar functions where the platform's libm has
-other bits).
+the scalar function's bits: Blade's own functions by their definition, the
+platform's by `src/cpp/blade_vecmath.h` (the program checks this when it
+starts, and calls the scalar functions where the platform's libm has other
+bits).
+
+**The error of Blade's own functions** is measured by `blade test vector-math`
+against libquadmath (113 bits) over 4 million random arguments in each of five
+ranges per function, any bit pattern at all among them; the worst cases of 60
+million a range are in `docs/features/math-functions.md`. Nothing here depends
+on whether the processor has a fused multiply-add: every fused operation is
+written out, and a build without the instruction computes it with integers,
+to the same bits.
 
 **Which failure a failing statement reports.** The interpreter's reading of a
 statement is the REFERENCE: operands left to right; an `if` / `match` arm, the

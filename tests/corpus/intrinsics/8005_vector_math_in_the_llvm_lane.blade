@@ -3,6 +3,12 @@
 // forms; the recurrence beside it cannot be, and calls the scalar function
 // cell by cell. Equal bits are counted. The map's length leaves a rest, which
 // is scalar in both.
+// In the default regime exp, sin, cos, log and `^` are Blade's own functions, so
+// `total` says that their vector form has their scalar form's bits; the platform
+// libm's bits are asserted for tanh, sinh, cosh and log10, and for exp and sin
+// under `where repro`. Under BLADE_MATH=libm and in a repro build the same count
+// says it of every function. `near` bounds the distance between the two regimes;
+// `blade test vector-math` measures the error against a 113-bit reference.
 type I = Idx<203>
 let x = method_for(range<I>) <@> lambda(i) -> (Float64(Int64(i)) - 99.0) * 0.171 |> compute
 let p = method_for(x) <@> lambda(v) -> v * v + 0.001 |> compute
@@ -13,10 +19,16 @@ let rec se: Array<Float64 like I> =
     | zero -> zero
     | prefix :: n -> prefix :: exp(x(n)) + sin(x(n)) + 0.0 * prefix(n - 1)
 
-// `where repro` changes no call: the vector forms have the scalar bits
+// under `where repro` exp and sin are the platform libm's (formalism 2.4), and
+// their vector forms have the scalar bits too
 function pinned(v: Array<Float64 like I>) where repro -> Array<Float64 like I> =
     method_for(v) <@> lambda(t) -> exp(t) + sin(t) |> compute
 let vr = pinned(x)
+function pinned_cell(t: Float64) where repro -> Float64 = exp(t) + sin(t)
+let rec sr: Array<Float64 like I> =
+    match sr with
+    | zero -> zero
+    | prefix :: n -> prefix :: pinned_cell(x(n)) + 0.0 * prefix(n - 1)
 
 let vl = method_for(p) <@> lambda(v) -> log(v) - cos(v) |> compute
 let rec sl: Array<Float64 like I> =
@@ -46,12 +58,16 @@ let rec sq: Array<Float64 like I> =
 
 let same = method_for(range<I>) <@> lambda(i) ->
     (if ve(i) == se(i) then 1 else 0) + (if vl(i) == sl(i) then 1 else 0) + (if vh(i) == sh(i) then 1 else 0)
-    + (if vr(i) == se(i) then 1 else 0) + (if vp(i) == sp(i) then 1 else 0) + (if vq(i) == sq(i) then 1 else 0) |> compute
+    + (if vr(i) == sr(i) then 1 else 0) + (if vp(i) == sp(i) then 1 else 0) + (if vq(i) == sq(i) then 1 else 0) |> compute
 let total = reduce(same, (+))
+// Blade's own exp and sin beside the platform's: the two bounds (0.65 and 0.85 units in the last place), an error
+// below one unit in each of the platform's, and the rounding of the two sums
+let near = reduce(method_for(zip(x, ve, vr)) <@> lambda(v, a, b) -> if abs(a - b) <= 1.2e-15 * (exp(v) + 1.0) then 1 else 0, (+))
 // arguments outside the vector bodies: each goes to the scalar function
 let edge: Array<Float64 like Idx<8>> = [0.0, 800.0, -800.0, 1.0e-310, 1.0, 709.7, -745.0, 30.0]
 let ee = method_for(edge) <@> lambda(v) -> exp(v) |> compute
 let el = method_for(edge) <@> lambda(v) -> log(v + 1.0e-310) |> compute
 // EXPECT: total = 1218
+// EXPECT: near = 203
 // EXPECT: ee = [1.0, inf, 0.0, 1.0, 2.71828182845905, 1.65498402768026e+308, 4.94065645841247e-324, 10686474581524.5]
 // EXPECT: el = [-713.801378828154, 6.68461172766793, nan, -713.108231647594, 0.0, 6.56484234553094, nan, 3.40119738166216]

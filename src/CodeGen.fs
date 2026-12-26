@@ -2531,7 +2531,7 @@ let private panicFreeNamespaces =
       // real `^`, the run-time libm); its faulting forms live in blade_rt.
       // Both are in blade_runtime.hpp, whose tripwire (tests/Test_Diagnostics.fs)
       // checks that neither namespace names a panic.
-      "blade_arith::"; "blade_libm::"
+      "blade_arith::"; "blade_libm::"; "blade_own::"
       "blade_dense::"; "blade_fft::" ]
 
 /// Call-shaped tokens in emitted C++: an optionally-qualified `ns::name(`,
@@ -6419,16 +6419,34 @@ let private vectorMathIncludes (lines: string list) : string list =
         forms |> List.filter (fun (_, calls) ->
             lines |> List.exists (fun line -> calls |> List.exists (fun (c: string) -> line.Contains c)))
         |> List.map fst
+    // Blade's own functions: their header holds the definition itself, so the knob takes only its vector forms away
+    let own = Blade.IR.ownMathNames |> List.filter (fun fn -> lines |> List.exists (fun line -> line.Contains $"blade_own::{fn}(" || fn = "pow" && line.Contains "blade_own::fpow"))
+    let kept = called |> List.filter (fun fn -> List.contains fn Blade.IR.ownMathNames)
+    if not own.IsEmpty then
+        recordCodegenDecision "math-functions" (String.concat ", " own) Blade.Effects.Applied
+            [ "Blade's own function: the same bits in every lane, on every system and at every place in an array" ]
+    if not kept.IsEmpty then
+        let why =
+            if Blade.Toolchain.fpReproEnabled () then "a repro build takes the platform libm's value"
+            elif Blade.Toolchain.platformMath () then "BLADE_MATH=libm"
+            else "a call in a `where repro` function, or over a complex number, takes the platform library's value"
+        recordCodegenDecision "math-functions" (String.concat ", " kept) (Blade.Effects.Declined why) []
+    let ownLines =
+        if own.IsEmpty then [] else
+        (if Blade.OptimizeGates.vectorMathEnabled () then [] else [ "#define BLADE_MATH_SCALAR_ONLY" ])
+        @ (own |> List.map (fun fn -> $"#define BLADE_MATH_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_math.h\"" ]
     let names = String.concat ", " called
-    if called.IsEmpty then []
-    elif not (Blade.OptimizeGates.vectorMathEnabled ()) then
-        recordCodegenDecision "vector-math" names (Blade.Effects.Declined "disabled by BLADE_VECTOR_MATH")
-            [ "every call is the scalar libm's" ]
-        []
-    else
-        recordCodegenDecision "vector-math" names Blade.Effects.Applied
-            [ "a loop that g++ vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (x86-64 glibc, AVX2 and FMA; elsewhere the calls stay scalar)" ]
-        (called |> List.map (fun fn -> $"#define BLADE_VEC_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_vecmath.h\"" ]
+    let vectorLines =
+        if called.IsEmpty then []
+        elif not (Blade.OptimizeGates.vectorMathEnabled ()) then
+            recordCodegenDecision "vector-math" names (Blade.Effects.Declined "disabled by BLADE_VECTOR_MATH")
+                [ "every call is the scalar libm's" ]
+            []
+        else
+            recordCodegenDecision "vector-math" names Blade.Effects.Applied
+                [ "a loop that g++ vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (x86-64 glibc, AVX2 and FMA; elsewhere the calls stay scalar)" ]
+            (called |> List.map (fun fn -> $"#define BLADE_VEC_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_vecmath.h\"" ]
+    ownLines @ vectorLines
 
 /// Assemble ONE (possibly merged) module into a translation unit. Every
 /// per-program emission cell was reset by the caller,

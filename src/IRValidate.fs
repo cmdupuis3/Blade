@@ -302,7 +302,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
      | IRUnaryOp (IRMath name, x) ->
          (match tyOf x |> Option.bind nonNumeric with
           | Some k ->
-              addError ctx $"BL3007: {name} expects a numeric operand, and this one is a {k} value (a generic function instantiated at a non-numeric type)"
+              addError ctx $"BL3007: {mathBaseName name} expects a numeric operand, and this one is a {k} value (a generic function instantiated at a non-numeric type)"
           | None -> ())
      | IRBinOp (_, IRMath2 name, l, r, _) ->
          (match (tyOf l |> Option.bind nonNumeric), (tyOf r |> Option.bind nonNumeric) with
@@ -339,7 +339,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
               let name =
                   match e with
                   | IRUnaryOp (IRReal, _) -> "real" | IRUnaryOp (IRImag, _) -> "imag" | IRUnaryOp (IRArg, _) -> "arg" | _ -> "conj"
-              addError ctx $"BL3007: {name} expects a numeric operand, and this one is a {k} value (a generic function instantiated at a non-numeric type)"
+              addError ctx $"BL3007: {mathBaseName name} expects a numeric operand, and this one is a {k} value (a generic function instantiated at a non-numeric type)"
           | None -> ())
      // The logical mirror, for an operand that is a non-numeric value other
      // than a Bool (a generic `!x` instantiated at a tuple, a struct, a

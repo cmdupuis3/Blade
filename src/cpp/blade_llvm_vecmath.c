@@ -16,6 +16,24 @@
 #define BLADE_VECMATH_CLANG 1
 #include "blade_vecmath.h"
 
+/* Blade's own functions (blade_own_<fn>, scalar and vector) under -DBLADE_VEC_OWN_<FN>. */
+#if defined(BLADE_VEC_OWN_EXP)
+#define BLADE_MATH_EXP
+#endif
+#if defined(BLADE_VEC_OWN_LOG)
+#define BLADE_MATH_LOG
+#endif
+#if defined(BLADE_VEC_OWN_SIN)
+#define BLADE_MATH_SIN
+#endif
+#if defined(BLADE_VEC_OWN_COS)
+#define BLADE_MATH_COS
+#endif
+#if defined(BLADE_VEC_OWN_POW)
+#define BLADE_MATH_POW
+#endif
+#include "blade_math.h"
+
 #define BLADE_SCALAR1(fn) double blade_libm_##fn(double x) { return fn(x); }
 #if defined(BLADE_VEC_EXP)
 BLADE_SCALAR1(exp)

@@ -304,7 +304,7 @@ let rec private exprOps (resolve: IRExpr -> IRCallable option) (visiting: Set<IR
         | IRNeg | IRNot | IRCast _ -> all [ a ] (opsOne 1L [])
         | IRMath ("abs" | "floor" | "ceil") -> all [ a ] (opsOne 1L [])
         | IRMath "sqrt" -> all [ a ] (opsOne divisionOps [ "division-class `sqrt`" ])
-        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{f}`" ])
+        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{mathBaseName f}`" ])
         | _ -> Error "a complex accessor (model v1 prices real scalar arithmetic only)"
     | IRFma (a, b, c) -> all [ a; b; c ] (opsOne 2L [])
     | IRIf (c, a, b) ->

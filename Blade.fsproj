@@ -126,6 +126,10 @@
          by every gate that used to read only process env (BLAS/LAPACK tiers,
          NETCDF_DIR, MSMPI_BIN). Written by the future `blade setup`. -->
     <Compile Include="src/Toolchain.fs" />
+    <!-- Blade's own exp & co. in F# (the twin of cpp/blade_math_body.h) and
+         their constants, written by tools/blade-math/generate.py. -->
+    <Compile Include="src/BladeMathConstants.fs" />
+    <Compile Include="src/BladeMath.fs" />
     <!-- The print selection (BLADE_PRINT, the print flag): one parser and the
          conservative pre-qualification resolver every optimizer plan and
          printer reads (gap G200). Dependency-free. -->
@@ -1095,6 +1099,22 @@
     </None>
     <None Include="tests/runtime/private_spool_tests.cpp">
       <Link>cpp/private_spool_tests.cpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math.h">
+      <Link>cpp/blade_math.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_body.h">
+      <Link>cpp/blade_math_body.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_constants.h">
+      <Link>cpp/blade_math_constants.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_tests.c">
+      <Link>cpp/blade_math_tests.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/vecmath_tests.c">

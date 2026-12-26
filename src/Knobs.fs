@@ -198,6 +198,12 @@ let fpRepro =
         [ v "1 / on" "the reproducible build: every fold keeps the ascending serial association the interpreter evaluates" ]
         Cleared EnvOnly true
         "The reproducible build: every fold keeps the ascending serial association the interpreter evaluates."
+let math =
+    knob "BLADE_MATH" Policy [ Compiler ] "own"
+        [ v "own" "exp, log, sin, cos and `^` of real numbers are Blade's own functions: the same digits on every system, vectors in a loop (the default)"
+          v "libm" "the platform libm's value, as under `where repro` and BLADE_FP_REPRO=1" ]
+        Cleared EnvOnly true
+        "Whose exp, log, sin, cos and `^`: Blade's own functions, or the platform libm's, which `where repro` and BLADE_FP_REPRO=1 always take."
 let fpReassoc =
     knob "BLADE_FP_REASSOC" Policy [ Compiler ] "on: the licensed fast fold forms"
         [ v "0 / off" "the compatibility spelling of BLADE_FP_REPRO=1"
@@ -800,7 +806,7 @@ let grDir =
 /// Every knob, in the order of the notes table, the undocumented ones
 /// last.
 let all : Knob list =
-    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
+    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; math; fpReassoc
       adHaloGather; adGatherFuse; adFold; adCheckpoint; adReplayPrune; blockFloat
       signFreeDivision; collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport

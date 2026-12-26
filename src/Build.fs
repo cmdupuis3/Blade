@@ -2306,7 +2306,7 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
             let given = Path.GetFullPath llFile
             let text = try File.ReadAllText given with _ -> ""
             let functions =
-                Blade.CodeGenExprSupport.vectorMathFunctions
+                EmitLlvm.vecmathFunctions
                 |> List.filter (fun fn -> text.Contains $"@{EmitLlvm.vecmathScalar fn}(")
             match vecmathDeclarations (if functions.IsEmpty then [] else clangVecmathLanes clang) functions with
             | "" -> given, functions

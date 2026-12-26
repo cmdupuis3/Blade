@@ -312,7 +312,7 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
                    | _ -> refuse "integer ^ with a possibly negative exponent")
               | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe | IRAnd | IROr -> ok ()
               // the binary math NAMES are enumerated: only these two are audited total
-              | IRMath2 ("atan2" | "log_base") when isReal ea && isReal eb -> ok ()
+              | IRMath2 ("atan2" | "log_base" | "libm.log_base") when isReal ea && isReal eb -> ok ()
               | _ -> Error $"the body applies `{(operatorFunctionName op)}` outside the row-slot whitelist")
          | _ -> Error "the body has array-level arithmetic (only scalar arithmetic is admitted)")
     | IRCompute _ | IRApplyCombinator _ when moduleMap.IsSome -> rowOf e |> Result.map (fun (_, _, steps) -> steps)
@@ -339,7 +339,7 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
              Error "body may panic (float -> int cast)"
          | IRNeg when real -> go a
          | IRNot when operand = Some ETBool -> go a
-         | IRMath f when real && totalMath.Contains f -> go a
+         | IRMath f when real && totalMath.Contains (mathBaseName f) -> go a
          | IRCast ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64), _) when real -> go a
          | _ -> refuseOp ())
     | IRIf (c, a, b) -> all [ c; a; b ]

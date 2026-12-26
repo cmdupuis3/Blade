@@ -259,13 +259,17 @@ let inlineSymbols = [ "blade_gkmap_group_llvm"; "blade_gkmap_record_llvm"; "blad
 /// Build.compileLlvmProgram declares the vector symbols where the target has
 /// them, and only then can clang use them.
 let vecmathSourceFileName = "blade_llvm_vecmath.c"
-let vecmathIncludedHeaders = [ "blade_vecmath.h"; "blade_vecmath_body.h" ]
-let vecmathIsBinary (fn: string) = fn = "pow" || fn = "atan2"
-let vecmathScalar (fn: string) = "blade_libm_" + fn
+let vecmathIncludedHeaders = [ "blade_vecmath.h"; "blade_vecmath_body.h"; "blade_math.h"; "blade_math_body.h"; "blade_math_constants.h" ]
+/// Blade's own functions (blade_math.h) stand beside the libm's under `own_<fn>`, in the same file.
+let [<Literal>] private ownPrefix = "own_"
+let vecmathFunctions = Blade.CodeGenExprSupport.vectorMathFunctions @ (Blade.IR.ownMathNames |> List.map (fun fn -> ownPrefix + fn))
+let vecmathIsBinary (fn: string) = List.contains fn [ "pow"; "atan2"; ownPrefix + "pow" ]
+let vecmathScalar (fn: string) = (if fn.StartsWith ownPrefix then "blade_" else "blade_libm_") + fn
 let vecmathVector (fn: string) (lanes: int) =
     let isa = if lanes = 8 then "e" else "d"
     let args = if vecmathIsBinary fn then "vv" else "v"
-    $"_ZGV{isa}N{lanes}{args}_{fn}"
+    let name = if fn.StartsWith ownPrefix then vecmathScalar fn else fn
+    $"_ZGV{isa}N{lanes}{args}_{name}"
 let private vecmathAttr (fn: string) : string =
     let args = if vecmathIsBinary fn then "vv" else "v"
     let form (lanes: int) = $"_ZGV_LLVM_N{lanes}{args}_{vecmathScalar fn}({vecmathVector fn lanes})"
@@ -2032,8 +2036,7 @@ let private stringGlobal (c: Ctx) (s: string) : string =
 
 /// Does a call of libm's `fn` name its vector forms (BLADE_VECTOR_MATH)?
 let private usesVecmath (fn: string) : bool =
-    factEnabled factLibm && Blade.OptimizeGates.vectorMathEnabled ()
-    && List.contains fn Blade.CodeGenExprSupport.vectorMathFunctions
+    factEnabled factLibm && Blade.OptimizeGates.vectorMathEnabled () && List.contains fn vecmathFunctions
 
 let private vecmathDeclaration (c: Ctx) (fn: string) : string =
     let args = String.concat ", " (List.replicate (if vecmathIsBinary fn then 2 else 1) $"double{(paramAttr ())}")
@@ -2783,7 +2786,7 @@ let private libmSymbols : Set<string> =
     Set.unionMany
         [ libmNoFold
           libmUnary |> Map.toSeq |> Seq.map snd |> Set.ofSeq
-          Blade.CodeGenExprSupport.vectorMathFunctions |> List.map vecmathScalar |> Set.ofList ]
+          vecmathFunctions |> List.map vecmathScalar |> Set.ofList ]
 
 /// The integer literal an IR operand IS (`3`, `-1`), if it is one.
 let private literalIntOf (e: IRExpr) : int64 option =
@@ -5361,6 +5364,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
+            | _ when not loc.PlatformMath -> coerce c ScF32 (ownPow c (coerce c ScF64 a0) (coerce c ScF64 b0))
             | IRLit (IRLitFloat32 e) when factEnabled factLibm ->
                 coerce c ScF32 (callLibm2 c "pow" (coerce c ScF64 a0) { Reg = f64Const (float e); Ty = ScF64 })
             | _ ->
@@ -5389,11 +5393,12 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a.Reg; Rhs = a.Reg })
                 { Reg = dest; Ty = ScF64 }
+            | _ when not loc.PlatformMath -> ownPow c a b
             // a literal exponent is not 2 here: the shim's test is decided, and
             // what is left is libm's pow
             | IRLit (IRLitFloat _) when factEnabled factLibm -> callLibm2 c "pow" a b
             | _ -> callShim c "blade_fpow" ScF64 [ ScF64, a.Reg; ScF64, b.Reg ]
-    | IRMath2 "log_base" ->
+    | IRMath2 ("log_base" | "libm.log_base" as name) ->
         // No libm log_base; the quotient IS the definition, matching
         // CodeGenExprSupport.renderMath2. Two Float32 operands: each log is
         // the double log rounded once to float (blade_libm's float overload)
@@ -5401,8 +5406,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         let av = emitExpr c l
         let bv = emitExpr c r
         let w = if av.Ty = ScF32 && bv.Ty = ScF32 then ScF32 else ScF64
-        let a = coerce c w (callLibm1 c "log" (coerce c ScF64 av))
-        let b = coerce c w (callLibm1 c "log" (coerce c ScF64 bv))
+        let log = if name = "log_base" then ownPrefix + "log" else "log"
+        let a = coerce c w (callLibm1 c log (coerce c ScF64 av))
+        let b = coerce c w (callLibm1 c log (coerce c ScF64 bv))
         let dest = freshReg c
         ln c (renderBin { Dest = dest; Opcode = "fdiv"; Flags = fmfFor c w; Ty = w; Lhs = a.Reg; Rhs = b.Reg })
         { Reg = dest; Ty = w }
@@ -5532,9 +5538,10 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
     | IRImag -> { Reg = f64Const 0.0; Ty = ScF64 }
     | IRArg -> refuse "arg() (complex phase)"
     | IRMath name ->
-        (match Map.tryFind name libmUnary with
+        (match Map.tryFind (Blade.IR.mathBaseName name) libmUnary with
          | Some fn ->
              let v = emitExpr c x
+             let fn = if Blade.IR.isOwnMath name then ownPrefix + fn else fn
              match name, v.Ty with
              | "abs", (ScN64 | ScN32) -> v
              // abs of an INTEGER is the integer magnitude at the operand's
@@ -5639,10 +5646,10 @@ and private libmIntrinsic (c: Ctx) (fn: string) (arg: Val) : Val option =
 and private libmGroup () : int = if factEnabled factLibm then grpLibm else grpExternReturns
 
 and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
-    if usesVecmath fn then
+    if usesVecmath fn || fn.StartsWith ownPrefix then
         need c (vecmathDeclaration c fn)
         let dest = freshReg c
-        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ (ScF64, arg.Reg) ] } + vecmathAttr fn)
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ (ScF64, arg.Reg) ] } + (if usesVecmath fn then vecmathAttr fn else ""))
         { Reg = dest; Ty = ScF64 }
     else
     need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
@@ -5651,11 +5658,23 @@ and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
           + (if libmNoFold.Contains fn then " nobuiltin" else ""))
     { Reg = dest; Ty = ScF64 }
 
+/// `x ^ e` in the default regime (blade_own::fpow): x * x at an exponent of exactly 2, else Blade's own pow. Both are
+/// total and without effects, so both are computed and a loop has no branch.
+and private ownPow (c: Ctx) (a: Val) (b: Val) : Val =
+    let step (rhs: string) =
+        let r = freshReg c
+        ln c $"{r} = {rhs}"
+        r
+    let square = step $"fmul double {a.Reg}, {a.Reg}"
+    let power = callLibm2 c (ownPrefix + "pow") a b
+    let two = step $"fcmp oeq double {b.Reg}, {(f64Const 2.0)}"
+    { Reg = step $"select i1 {two}, double {square}, double {power.Reg}"; Ty = ScF64 }
+
 and private callLibm2 (c: Ctx) (fn: string) (a: Val) (b: Val) : Val =
-    if usesVecmath fn then
+    if usesVecmath fn || fn.StartsWith ownPrefix then
         need c (vecmathDeclaration c fn)
         let dest = freshReg c
-        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] } + vecmathAttr fn)
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] } + (if usesVecmath fn then vecmathAttr fn else ""))
         { Reg = dest; Ty = ScF64 }
     else
     need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c (libmGroup ()))}")

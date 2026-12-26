@@ -279,6 +279,8 @@ let private bladeRt1 (name: string) (x: float) : float =
 
 /// Apply a single-argument real intrinsic through its selected backend.
 let math1 (name: string) (x: float) : float =
+    if isOwnMath name then Blade.BladeMath.apply name x else
+    let name = mathBaseName name
     match Map.tryFind name mathBackend with
     | Some Ucrt -> ucrt1 name x
     | Some BladeRt -> bladeRt1 name x
@@ -569,11 +571,12 @@ let intPow32At (loc: SrcLoc) (b: int32) (e: int32) : int32 =
         n <- n >>> 1
     int32 r
 
-/// Real `^`: x * x at an exponent of exactly 2, else the platform libm pow
-/// (blade_arith::fpow). The test is on the VALUE, so a computed 2 agrees with
+/// Real `^`: x * x at an exponent of exactly 2, else Blade's own pow
+/// (blade_own::fpow), or the platform libm's where the call is marked
+/// (`SrcLoc.PlatformMath`, blade_arith::fpow). The test is on the VALUE, so a computed 2 agrees with
 /// the literal one codegen constant-propagates.
-let realPow (b: float) (e: float) : float =
-    if e = 2.0 then b * b else mathPow b e
+let realPow (loc: SrcLoc) (b: float) (e: float) : float =
+    if e = 2.0 then b * b elif loc.PlatformMath then mathPow b e else Blade.BladeMath.pow b e
 
 /// Real `^` an INTEGER exponent: repeated squaring (blade_arith::fpowi), the
 /// one algorithm every lane runs -- StaticEval.floatPowInt is the definition.
@@ -1324,8 +1327,8 @@ let private evalArith (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value 
                      // Evaluated in float, like `s * 2` (blade_arith::fpowf):
                      // the double pow rounded ONCE to float, then widened to
                      // the node type if that is Float64.
-                     convertTo resElem (VFloat32 (float32 (realPow (asF64 l) (asF64 r))))
-                 | _ -> convertTo resElem (VFloat (realPow (asF64 l) (asF64 r))))
+                     convertTo resElem (VFloat32 (float32 (realPow loc (asF64 l) (asF64 r))))
+                 | _ -> convertTo resElem (VFloat (realPow loc (asF64 l) (asF64 r))))
             | _ ->
                 let comp = cppArithElem le re
                 convertTo resElem (computeReal loc op comp l r)
@@ -1467,11 +1470,12 @@ let evalBinOpAt (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value =
         (match l, r with
          | VFloat32 _, VFloat32 _ -> VFloat (float (float32 v))
          | _ -> VFloat v)
-    | IRMath2 "log_base" ->
+    | IRMath2 ("log_base" | "libm.log_base" as name) ->
+        let log = if name = "log_base" then "log" else libmMark + "log"
         let lg (v: Value) =
             match v with
-            | VFloat32 f -> float (float32 (math1 "log" (float f)))
-            | _ -> math1 "log" (asF64 v)
+            | VFloat32 f -> float (float32 (math1 log (float f)))
+            | _ -> math1 log (asF64 v)
         let q = lg l / lg r
         (match l, r with
          | VFloat32 _, VFloat32 _ -> VFloat (float (float32 q))
@@ -1505,10 +1509,10 @@ let evalMath (name: string) (v: Value) : Value =
     if name = "abs" then evalAbs v
     else
         match v with
-        | VComplex (r, i) -> let (xr, xi) = complexMath name r i in VComplex (xr, xi)
+        | VComplex (r, i) -> let (xr, xi) = complexMath (mathBaseName name) r i in VComplex (xr, xi)
         // A Complex64: the Complex128 function, each part rounded once
         // (blade_libm's complex<float> overloads).
-        | VComplex64 (r, i) -> let (xr, xi) = complexMath name (float r) (float i) in VComplex64 (float32 xr, float32 xi)
+        | VComplex64 (r, i) -> let (xr, xi) = complexMath (mathBaseName name) (float r) (float i) in VComplex64 (float32 xr, float32 xi)
         // A Float32 operand: the double function at the widened operand,
         // rounded ONCE to float -- blade_libm's float overload for the
         // transcendentals, and exactly std::sqrt/floor/ceil(float) for the

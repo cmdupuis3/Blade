@@ -406,7 +406,7 @@ let private evalBin (op: BinOp) (a: ZVal) (b: ZVal) : ZVal option =
         | OpSub -> Some (ZF (roundTo et (x - y), et))
         | OpMul -> Some (ZF (roundTo et (x * y), et))
         | OpDiv -> Some (ZF (roundTo et (x / y), et))
-        | OpCaret -> Some (ZF (roundTo et (System.Math.Pow (x, y)), et))
+        | OpCaret -> Some (ZF (roundTo et (Blade.BladeMath.powOfBuild x y), et))
         | OpMath2 "atan2" -> Some (ZF (roundTo et (System.Math.Atan2 (x, y)), et))
         // a NaN compares false both ways; `compare` would order it
         | OpEq -> Some (ZB (x = y)) | OpNeq -> Some (ZB (x <> y))
