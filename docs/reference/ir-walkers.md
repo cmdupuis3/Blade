@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-780 hand-written IR walkers in src/: 209 in state 2, 551 in state 3, 20 open findings, 0 unclassified.
+782 hand-written IR walkers in src/: 211 in state 2, 551 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -320,7 +320,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `emitRaw` | 538 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
 | src/EmitLlvm.fs | `emitForRange/lastStmt` | 5 | 3 | spine -- follows a cell loop body's let chain to its last unit-valued statement; default None = "not the planned store", safe because emitForRange then declines the cell-epilogue chain (records the decline) |
 | src/EmitLlvm.fs | `emitProdSum` | 79 | 3 | whitelist -- marks the deferred module inputs of an inline-map operand (or the lift's let of one); default () = "not an inline map, nothing to mark", safe because every operand is then consumed by consumeArrOperandAllTotal as before |
-| src/EmitLlvm.fs | `emitBinOp` | 193 | 2 | exhaustive (no default arm) |
+| src/EmitLlvm.fs | `emitBinOp` | 196 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `emitCallOf` | 291 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `blockLetStatement` | 22 | 3 | whitelist -- forces the IRVar entries of a let's force list; default () = "not a module name, nothing to force", safe because the list holds only the IRVar nodes collectPositionalReadsLl and stepAliasSources record (setSpine) |
 | src/EmitLlvm.fs | `forceComputeOperandsAtTop` | 22 | 3 | rule -- only a `\|> compute` value forces its deferred array operands here; the default does nothing, safe because every other value is read where it stands (the lane's behaviour before this rule) and the function descends into nothing itself |
@@ -695,8 +695,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#1` | 4 | 3 | spine -- a let spine to its tail; default (lets, t) = "the tail", safe because processSpine drops only a let it proved, rewrites the tail only as that let's consumer and rebuilds the chain on it |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#2` | 4 | 3 | spine -- the rebuilt top-level spine's lets; default [] = "the IRLit false sentinel tail", safe because the spine is built over that sentinel and processSpine never rewrites a tail that reads nothing |
 | src/OptimizeCopyElision.fs | `storeRoot` | 5 | 3 | spine -- an assignment target down to its name; default None = "no name", which declines |
-| src/OptimizeCopyElision.fs | `elideLocalCopies/storesWithin` | 21 | 3 | channel -- the bodies of the callables an expression names; the expression itself is walked whole (iterIRExpr), so the default is "this node stores nothing" |
-| src/OptimizeCopyElision.fs | `elideLocalCopies/results` | 9 | 3 | spine -- the result of a scope; default = "not this name" |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/storesWithin` | 24 | 3 | channel -- the bodies of the callables an expression names; the expression itself is walked whole (iterIRExpr), so the default is "this node stores nothing" |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/holds` | 9 | 3 | whitelist -- numbers and stored fresh arrays hold nothing (a call may hand back its argument); default = "holds what it names", which declines |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/kernel` | 6 | 2 | exhaustive (no default arm) |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/left` | 16 | 2 | generic descent |
 | src/OptimizeCopyElision.fs | `elideLocalCopies/distance` | 11 | 2 | generic descent |
 | src/OptimizeCopyElision.fs | `elideLocalCopies/apart` | 19 | 2 | generic descent |
 | src/OptimizeCse.fs | `cseModule/unroll` | 9 | 3 | spine -- a body's let spine, nested let values flattened in order; default ([], e) = "the return value", safe because rewriteBody shares values only among the listed lets and rebuilds them in front of the return |
