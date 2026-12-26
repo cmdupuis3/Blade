@@ -1,102 +1,102 @@
 rocq_name	status	lean_ref	note
-lr_buf_length	todo		
-lr_buf_extends	todo		
-rec_build_stable	todo		
-rec_build_last	todo		
-prefix_read_spec	todo		
-prefix_read_at	todo		
-letrec_is_wf_fixpoint	todo		
-rec_build_beyond	todo		
-letrec_prefix_stable	todo		
-letrec_unique	todo		
-letrec_fixpoint_self	todo		
-zread_outside	todo		
-letrec_respects_zero_history	todo		
-letrec_zero_history	todo		
-prefix_read_negative	todo		
-prefix_read_not_yet	todo		
-seeded_zero	todo		
-lr_sweep_run	todo		
-lr_sweep_trace	todo		
-letrec_work	todo		
-sweep_correct	todo		
-lr_buf_agree_below	todo		
-letrec_lower_bound	todo		
-local_in_perturbable	todo		
-letrec_work_optimal	todo		
-letrec_work_optimal_causal	todo		
-fib_pin	todo		
-my_map_flat_map	todo		
-enum_rank1	todo		
-enumShape_lead	todo		
-scanon_lead	todo		
-block_perm_lead	todo		
-shape_dense_lead	todo		
-groupCard_lead	todo		
-tbuf_length	todo		
-tbuf_extends	todo		
-tbuf_nth	todo		
-tprefix_is_qread	todo		
-tprefix_outside	todo		
-traj_veval	todo		
-traj_storage	todo		
-dbuf_length	todo		
-dbuf_extends	todo		
-dbuf_nth	todo		
-scanon_idem	todo		
-dense_is_canonical	todo		
-dense_agrees_with_quotient	todo		
-qread_traj_is_plain_read	todo		
-letrec_commutes_with_quotient	todo		
-orb_inv_gives_sym	todo		
-rd_dense_ext_gives_sym	todo		
-tprefix_inv_reader	todo		
-inv_reader_of_agree	todo		
-prefix_agree_from	todo		
-dense_is_canonical_sym	todo		
-dense_prefix_is_orbit_invariant	todo		
-dense_agrees_with_quotient_sym	todo		
-qread_traj_is_plain_read_sym	todo		
-letrec_commutes_with_quotient_sym	todo		
-orb_inv_needed_pin	todo		
-my_NoDup_app	todo		
-my_NoDup_list_prod	todo		
-slice_ask_run	todo		
-slice_ask_trace	todo		
-tsweep_run	todo		
-tsweep_trace	todo		
-letrec_work_shape	todo		
-tbuf_agree_below	todo		
-letrec_work_shape_lower_bound	todo		
-letrec_work_shape_optimal	todo		
-first_false_le	todo		
-first_false_true	todo		
-first_false_false	todo		
-first_false_full	todo		
-nth_repeat_tail	todo		
-gstop_S	todo		
-gbuf_spec	todo		
-gstop_le	todo		
-letrec_guard_total	todo		
-letrec_guard_prefix_agrees	todo		
-letrec_guard_frozen	todo		
-letrec_guard_budget	todo		
-letrec_guard_stops	todo		
-letrec_seeded_guard	todo		
-guard_frozen_pin	todo		
-seeded_guard_pin	todo		
-my_map_nth_seq	todo		
-letrec_veval	todo		
-letrec_scalar_is_shape_nil	todo		
-rec_arr_pin	todo		
-sym_traj_pin	todo		
-sym_dense_pin	todo		
-sym_step_not_orb_inv	todo		
-sym_step_not_rd_dense_ext	todo		
-ind_lsum_perm	todo		
-single_dense	todo		
-single_block_perm	todo		
-dense_tuple_rev	todo		
-sym_step_orb_inv_sym	todo		
-sym_step_rd_dense_ext_sym	todo		
-sym_step_commutes_with_quotient	todo		
+lr_buf_length	ported	Blade.Induction.lr_buf_length	
+lr_buf_extends	ported	Blade.Induction.lr_buf_extends	
+rec_build_stable	ported	Blade.Induction.rec_build_stable	
+rec_build_last	ported	Blade.Induction.rec_build_last	
+prefix_read_spec	ported	Blade.Induction.prefix_read_spec	
+prefix_read_at	ported	Blade.Induction.prefix_read_at	
+letrec_is_wf_fixpoint	ported	Blade.Induction.letrec_is_wf_fixpoint	
+rec_build_beyond	ported	Blade.Induction.rec_build_beyond	
+letrec_prefix_stable	ported	Blade.Induction.letrec_prefix_stable	
+letrec_unique	ported	Blade.Induction.letrec_unique	
+letrec_fixpoint_self	ported	Blade.Induction.letrec_fixpoint_self	
+zread_outside	ported	Blade.Induction.zread_outside	
+letrec_respects_zero_history	ported	Blade.Induction.letrec_respects_zero_history	
+letrec_zero_history	ported	Blade.Induction.letrec_zero_history	
+prefix_read_negative	ported	Blade.Induction.prefix_read_negative	
+prefix_read_not_yet	ported	Blade.Induction.prefix_read_not_yet	
+seeded_zero	ported	Blade.Induction.seeded_zero	
+lr_sweep_run	ported	Blade.Induction.lr_sweep_run	
+lr_sweep_trace	ported	Blade.Induction.lr_sweep_trace	
+letrec_work	ported	Blade.Induction.letrec_work	
+sweep_correct	ported	Blade.Induction.sweep_correct	
+lr_buf_agree_below	ported	Blade.Induction.lr_buf_agree_below	
+letrec_lower_bound	ported	Blade.Induction.letrec_lower_bound	the section variable K (the law class) is an explicit argument
+local_in_perturbable	ported	Blade.Induction.local_in_perturbable	bump tests m = n0 as a Prop
+letrec_work_optimal	ported	Blade.Induction.letrec_work_optimal	
+letrec_work_optimal_causal	ported	Blade.Induction.letrec_work_optimal_causal	
+fib_pin	ported	Blade.Induction.fib_pin	
+my_map_flat_map	mathlib	List.map_flatMap	Lean core; flat_map is List.flatMap
+enum_rank1	ported	Blade.Compute.enum1_singletons	the same statement as BladeCompute's enum1_singletons; not proved twice
+enumShape_lead	ported	Blade.Induction.enumShape_lead	
+scanon_lead	ported	Blade.Induction.scanon_lead	
+block_perm_lead	ported	Blade.Induction.block_perm_lead	
+shape_dense_lead	ported	Blade.Induction.shape_dense_lead	
+groupCard_lead	ported	Blade.Induction.groupCard_lead	
+tbuf_length	ported	Blade.Induction.tbuf_length	
+tbuf_extends	ported	Blade.Induction.tbuf_extends	
+tbuf_nth	ported	Blade.Induction.tbuf_nth	
+tprefix_is_qread	ported	Blade.Induction.tprefix_is_qread	
+tprefix_outside	ported	Blade.Induction.tprefix_outside	
+traj_veval	ported	Blade.Induction.traj_veval	
+traj_storage	ported	Blade.Induction.traj_storage	
+dbuf_length	ported	Blade.Induction.dbuf_length	
+dbuf_extends	ported	Blade.Induction.dbuf_extends	
+dbuf_nth	ported	Blade.Induction.dbuf_nth	
+scanon_idem	ported	Blade.Induction.scanon_idem	
+dense_is_canonical	ported	Blade.Induction.dense_is_canonical	proved from the _sym version, through orb_inv_gives_sym and rd_dense_ext_gives_sym
+dense_agrees_with_quotient	ported	Blade.Induction.dense_agrees_with_quotient	proved from the _sym version
+qread_traj_is_plain_read	ported	Blade.Induction.qread_traj_is_plain_read	proved from the _sym version
+letrec_commutes_with_quotient	ported	Blade.Induction.letrec_commutes_with_quotient	proved from the _sym version; concat is List.flatten; index_of is List.idxOf
+orb_inv_gives_sym	ported	Blade.Induction.orb_inv_gives_sym	
+rd_dense_ext_gives_sym	ported	Blade.Induction.rd_dense_ext_gives_sym	
+tprefix_inv_reader	ported	Blade.Induction.tprefix_inv_reader	
+inv_reader_of_agree	ported	Blade.Induction.inv_reader_of_agree	
+prefix_agree_from	ported	Blade.Induction.prefix_agree_from	
+dense_is_canonical_sym	ported	Blade.Induction.dense_is_canonical_sym	
+dense_prefix_is_orbit_invariant	ported	Blade.Induction.dense_prefix_is_orbit_invariant	
+dense_agrees_with_quotient_sym	ported	Blade.Induction.dense_agrees_with_quotient_sym	
+qread_traj_is_plain_read_sym	ported	Blade.Induction.qread_traj_is_plain_read_sym	
+letrec_commutes_with_quotient_sym	ported	Blade.Induction.letrec_commutes_with_quotient_sym	concat is List.flatten; index_of is List.idxOf
+orb_inv_needed_pin	ported	Blade.Induction.orb_inv_needed_pin	
+my_NoDup_app	mathlib	List.Nodup.append	the disjointness premise is List.Disjoint, by definition the same
+my_NoDup_list_prod	mathlib	List.Nodup.product	list_prod is List.product
+slice_ask_run	ported	Blade.Induction.slice_ask_run	
+slice_ask_trace	ported	Blade.Induction.slice_ask_trace	
+tsweep_run	ported	Blade.Induction.tsweep_run	
+tsweep_trace	ported	Blade.Induction.tsweep_trace	list_prod is List.product, the same order
+letrec_work_shape	ported	Blade.Induction.letrec_work_shape	list_prod is List.product, the same order
+tbuf_agree_below	ported	Blade.Induction.tbuf_agree_below	
+letrec_work_shape_lower_bound	ported	Blade.Induction.letrec_work_shape_lower_bound	
+letrec_work_shape_optimal	ported	Blade.Induction.letrec_work_shape_optimal	
+first_false_le	ported	Blade.Induction.first_false_le	
+first_false_true	ported	Blade.Induction.first_false_true	
+first_false_false	ported	Blade.Induction.first_false_false	
+first_false_full	ported	Blade.Induction.first_false_full	
+nth_repeat_tail	ported	Blade.Induction.nth_repeat_tail	repeat x k is List.replicate k x
+gstop_S	ported	Blade.Induction.gstop_S	by rfl, as in Rocq
+gbuf_spec	ported	Blade.Induction.gbuf_spec	gstop n =? n is decide (gstop n = n); repeat is List.replicate
+gstop_le	ported	Blade.Induction.gstop_le	
+letrec_guard_total	ported	Blade.Induction.letrec_guard_total	
+letrec_guard_prefix_agrees	ported	Blade.Induction.letrec_guard_prefix_agrees	
+letrec_guard_frozen	ported	Blade.Induction.letrec_guard_frozen	
+letrec_guard_budget	ported	Blade.Induction.letrec_guard_budget	
+letrec_guard_stops	ported	Blade.Induction.letrec_guard_stops	
+letrec_seeded_guard	ported	Blade.Induction.letrec_seeded_guard	
+guard_frozen_pin	ported	Blade.Induction.guard_frozen_pin	
+seeded_guard_pin	ported	Blade.Induction.seeded_guard_pin	
+my_map_nth_seq	ported	Blade.Optimal.tab_nth	the same statement as BladeOptimal's tab_nth; not proved twice
+letrec_veval	ported	Blade.Induction.letrec_veval	
+letrec_scalar_is_shape_nil	ported	Blade.Induction.letrec_scalar_is_shape_nil	
+rec_arr_pin	ported	Blade.Induction.rec_arr_pin	
+sym_traj_pin	ported	Blade.Induction.sym_traj_pin	
+sym_dense_pin	ported	Blade.Induction.sym_dense_pin	
+sym_step_not_orb_inv	ported	Blade.Induction.sym_step_not_orb_inv	
+sym_step_not_rd_dense_ext	ported	Blade.Induction.sym_step_not_rd_dense_ext	
+ind_lsum_perm	mathlib	List.Perm.sum_eq	lsum is List.sum
+single_dense	ported	Blade.Induction.single_dense	
+single_block_perm	ported	Blade.Induction.single_block_perm	
+dense_tuple_rev	ported	Blade.Induction.dense_tuple_rev	
+sym_step_orb_inv_sym	ported	Blade.Induction.sym_step_orb_inv_sym	
+sym_step_rd_dense_ext_sym	ported	Blade.Induction.sym_step_rd_dense_ext_sym	
+sym_step_commutes_with_quotient	ported	Blade.Induction.sym_step_commutes_with_quotient	

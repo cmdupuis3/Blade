@@ -1,104 +1,104 @@
 rocq_name	status	lean_ref	note
-rle_cons	todo		
-push_gmerge	todo		
-rle_nil	todo		
-push_nonnil	todo		
-rle_app	todo		
-rle_hd	todo		
-push_app	todo		
-last_name_cons	todo		
-rle_app_clean	todo		
-dense_shape_app	todo		
-out_shape_app_clean	todo		
-out_shape_app	todo		
-out_shape_app_nocomm	todo		
-shapeCard_app	todo		
-block_perm_app	todo		
-shapeCard_product_clean	todo		
-nondecr_cons_intro	todo		
-in_firstn'	todo		
-in_skipn'	todo		
-nondecr_firstn	todo		
-nondecr_skipn	todo		
-enum_split_incl	todo		
-groupCard_merge_le	todo		
-gmerge_snoc	todo		
-shapeCard_concat_map	todo		
-dshape_merge	todo		
-merge_card_le	todo		
-gmerge_nil_r	todo		
-shapeCard_product_seam	todo		
-den_shape_comp	todo		
-bind_names_app	todo		
-method_product_transport	todo		
-bind_names_names	todo		
-zip_transport	todo		
-pipe_typed_inv	todo		
-pipe_transport	todo		
-pipe_typed_transport	todo		
-pipe_object_prog	todo		
-scanon_length_w	todo		
-par_group_product	todo		
-apply_kernel_canon_meet	todo		
-fuse_meet	todo		
-fuse_is_par	todo		
-pbind_run	todo		
-pbind_trace	todo		
-par_prog_spec	todo		
-fusion_one_traversal	todo		
-fusion_traversals_never_cost	todo		
-fuse_object_prog	todo		
-pair_sound	todo		
-enum_group_in_dshape	todo		
-enum_out_in_dense	todo		
-quotient_never_costs	todo		
-fusion_evaluations	todo		
-agree_refl	todo		
-agree_veval	todo		
-agree_nth	todo		
-vals_agree	todo		
-shapes_of_agree	todo		
-stage_den_shape	todo		
-stage_ops_agree	todo		
-mat_fst	todo		
-stage_queries_length	todo		
-oracle_ok_tail	todo		
-pipe_prog_trace_gen	todo		
-pipe_prog_work	todo		
-pipe_prog_correct_gen	todo		
-Forall2_agree_veval	todo		
-pipeline_attains_orbit_work	todo		
-rle_rename	todo		
-out_shape_rename	todo		
-vals_rename	todo		
-stage_env_is_surface	todo		
-tr_C_n_1	todo		
-shapeCard_idx	todo		
-two_node_pipeline_work_env	todo		
-two_node_pipeline_work	todo		
-two_node_bound_is_orbit_work	todo		
-two_node_attained	todo		
-pipe_prog_shape_only	todo		
-tr_prog_run	todo		
-tr_prog_trace	todo		
-isort2	todo		
-two_node_translation	todo		
-three_stage_orbit_work	todo		
-three_stage_run	todo		
-fused_work_pin	todo		
-seam_merge_pin	todo		
-group_of_typed	todo		
-group_of_den	todo		
-group_of_laws	todo		
-src_name_inj	todo		
-lookup_ops	todo		
-bind_arrs_ops	todo		
-lookup_shapes	todo		
-bind_names_shapes	todo		
-env_ok_shapes	todo		
-stage_is_surface	todo		
-pipe_ok_stages_typed	todo		
-d1_not_built_pin	todo		
-typed_work_not_optimal_pin	todo		
-fusion_mismatch_pin	todo		
-meet_necessary_pin	todo		
+rle_cons	ported	Blade.Transport.rle_cons	
+push_gmerge	ported	Blade.Transport.push_gmerge	gmerge is one match on both lists instead of three nested ones; the same function
+rle_nil	ported	Blade.Transport.rle_nil	
+push_nonnil	ported	Blade.Transport.push_nonnil	
+rle_app	ported	Blade.Transport.rle_app	gmerge is one match on both lists instead of three nested ones; the same function
+rle_hd	ported	Blade.Transport.rle_hd	
+push_app	ported	Blade.Transport.push_app	
+last_name_cons	ported	Blade.Transport.last_name_cons	hd_error (rev l) is l.reverse.head?
+rle_app_clean	ported	Blade.Transport.rle_app_clean	
+dense_shape_app	ported	Blade.Transport.dense_shape_app	
+out_shape_app_clean	ported	Blade.Transport.out_shape_app_clean	
+out_shape_app	ported	Blade.Transport.out_shape_app	
+out_shape_app_nocomm	ported	Blade.Transport.out_shape_app_nocomm	
+shapeCard_app	ported	Blade.Transport.shapeCard_app	
+block_perm_app	ported	Blade.Transport.block_perm_app	
+shapeCard_product_clean	ported	Blade.Transport.shapeCard_product_clean	
+nondecr_cons_intro	ported	Blade.Transport.nondecr_cons_intro	Forall is a bounded quantifier over membership
+in_firstn'	mathlib	List.mem_of_mem_take	Lean core; firstn is List.take
+in_skipn'	mathlib	List.mem_of_mem_drop	Lean core; skipn is List.drop
+nondecr_firstn	ported	Blade.Transport.nondecr_firstn	
+nondecr_skipn	ported	Blade.Transport.nondecr_skipn	
+enum_split_incl	ported	Blade.Transport.enum_split_incl	
+groupCard_merge_le	ported	Blade.Transport.groupCard_merge_le	
+gmerge_snoc	ported	Blade.Transport.gmerge_snoc	
+shapeCard_concat_map	ported	Blade.Transport.shapeCard_concat_map	fold_right Nat.mul 1 is List.prod
+dshape_merge	ported	Blade.Transport.dshape_merge	
+merge_card_le	ported	Blade.Transport.merge_card_le	
+gmerge_nil_r	ported	Blade.Transport.gmerge_nil_r	
+shapeCard_product_seam	ported	Blade.Transport.shapeCard_product_seam	
+den_shape_comp	ported	Blade.Transport.den_shape_comp	
+bind_names_app	ported	Blade.Transport.bind_names_app	
+method_product_transport	ported	Blade.Transport.method_product_transport	
+bind_names_names	ported	Blade.Transport.bind_names_names	
+zip_transport	ported	Blade.Transport.zip_transport	
+pipe_typed_inv	ported	Blade.Transport.pipe_typed_inv	
+pipe_transport	ported	Blade.Transport.pipe_transport	
+pipe_typed_transport	ported	Blade.Transport.pipe_typed_transport	
+pipe_object_prog	ported	Blade.Transport.pipe_object_prog	
+scanon_length_w	ported	Blade.Transport.scanon_length_w	
+par_group_product	ported	Blade.Transport.par_group_product	
+apply_kernel_canon_meet	ported	Blade.Transport.apply_kernel_canon_meet	
+fuse_meet	ported	Blade.Transport.fuse_meet	
+fuse_is_par	ported	Blade.Transport.fuse_is_par	
+pbind_run	ported	Blade.Transport.pbind_run	
+pbind_trace	ported	Blade.Transport.pbind_trace	
+par_prog_spec	ported	Blade.Transport.par_prog_spec	
+fusion_one_traversal	ported	Blade.Transport.fusion_one_traversal	combine is List.zip
+fusion_traversals_never_cost	ported	Blade.Transport.fusion_traversals_never_cost	
+fuse_object_prog	ported	Blade.Transport.fuse_object_prog	combine is List.zip
+pair_sound	ported	Blade.Transport.pair_sound	star is Blade.Surface.star
+enum_group_in_dshape	ported	Blade.Transport.enum_group_in_dshape	
+enum_out_in_dense	ported	Blade.Transport.enum_out_in_dense	
+quotient_never_costs	ported	Blade.Transport.quotient_never_costs	
+fusion_evaluations	ported	Blade.Transport.fusion_evaluations	
+agree_refl	ported	Blade.Transport.agree_refl	
+agree_veval	ported	Blade.Transport.agree_veval	
+agree_nth	ported	Blade.Transport.agree_nth	Forall2 is List.Forall₂
+vals_agree	ported	Blade.Transport.vals_agree	
+shapes_of_agree	ported	Blade.Transport.shapes_of_agree	
+stage_den_shape	ported	Blade.Transport.stage_den_shape	
+stage_ops_agree	ported	Blade.Transport.stage_ops_agree	
+mat_fst	ported	Blade.Transport.mat_fst	
+stage_queries_length	ported	Blade.Transport.stage_queries_length	
+oracle_ok_tail	ported	Blade.Transport.oracle_ok_tail	nth_error l i is l[i]?
+pipe_prog_trace_gen	ported	Blade.Transport.pipe_prog_trace_gen	
+pipe_prog_work	ported	Blade.Transport.pipe_prog_work	
+pipe_prog_correct_gen	ported	Blade.Transport.pipe_prog_correct_gen	Forall2 is List.Forall₂
+Forall2_agree_veval	ported	Blade.Transport.Forall2_agree_veval	
+pipeline_attains_orbit_work	ported	Blade.Transport.pipeline_attains_orbit_work	
+rle_rename	ported	Blade.Transport.rle_rename	
+out_shape_rename	ported	Blade.Transport.out_shape_rename	
+vals_rename	ported	Blade.Transport.vals_rename	
+stage_env_is_surface	ported	Blade.Transport.stage_env_is_surface	
+tr_C_n_1	mathlib	Nat.choose_one_right	C is Nat.choose
+shapeCard_idx	ported	Blade.Transport.shapeCard_idx	
+two_node_pipeline_work_env	ported	Blade.Transport.two_node_pipeline_work_env	
+two_node_pipeline_work	ported	Blade.Transport.two_node_pipeline_work	
+two_node_bound_is_orbit_work	ported	Blade.Transport.two_node_bound_is_orbit_work	nodup qry_dec is List.dedup, the same elements; chash as in Lean's OrbitWork
+two_node_attained	ported	Blade.Transport.two_node_attained	
+pipe_prog_shape_only	ported	Blade.Transport.pipe_prog_shape_only	
+tr_prog_run	ported	Blade.Transport.tr_prog_run	
+tr_prog_trace	ported	Blade.Transport.tr_prog_trace	
+isort2	ported	Blade.Transport.isort2	
+two_node_translation	ported	Blade.Transport.two_node_translation	chash as in Lean's OrbitWork (the pairing function of Optimal/OrbitWork)
+three_stage_orbit_work	ported	Blade.Transport.three_stage_orbit_work	
+three_stage_run	ported	Blade.Transport.three_stage_run	
+fused_work_pin	ported	Blade.Transport.fused_work_pin	
+seam_merge_pin	ported	Blade.Transport.seam_merge_pin	
+group_of_typed	ported	Blade.Transport.group_of_typed	
+group_of_den	ported	Blade.Transport.group_of_den	
+group_of_laws	ported	Blade.Transport.group_of_laws	
+src_name_inj	ported	Blade.Transport.src_name_inj	
+lookup_ops	ported	Blade.Transport.lookup_ops	
+bind_arrs_ops	ported	Blade.Transport.bind_arrs_ops	incl is List.Subset
+lookup_shapes	ported	Blade.Transport.lookup_shapes	
+bind_names_shapes	ported	Blade.Transport.bind_names_shapes	
+env_ok_shapes	ported	Blade.Transport.env_ok_shapes	
+stage_is_surface	ported	Blade.Transport.stage_is_surface	
+pipe_ok_stages_typed	ported	Blade.Transport.pipe_ok_stages_typed	
+d1_not_built_pin	ported	Blade.Transport.d1_not_built_pin	
+typed_work_not_optimal_pin	ported	Blade.Transport.typed_work_not_optimal_pin	nodup qry_dec is List.dedup, the same elements
+fusion_mismatch_pin	ported	Blade.Transport.fusion_mismatch_pin	
+meet_necessary_pin	ported	Blade.Transport.meet_necessary_pin	
