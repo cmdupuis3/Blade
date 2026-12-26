@@ -1,0 +1,75 @@
+// TEST: a second name of an array stays where a length or another instance still names it
+// Gap G1318: copy elision spells `let b = a` as a. It cannot follow b into the length of a range or of an array, or into
+// a kernel that the instances of a pack function share.
+type I = Idx<6>
+type A = Array<Float64 like I>
+struct Two { u: A, v: A }
+// a member of a pack, its length and a kernel; one, two and three arrays
+function firsts(xs: Poly<T^1>) = {
+    let x0 = xs[0]
+    let r = method_for(0..extents(x0)) <@> lambda(a) -> 2.0 * x0(a) |> compute
+    let q = method_for(0..arity(xs)) <@> lambda(a) -> x0(a) |> compute
+    (reduce(r, (+)), reduce(q, (+)))
+}
+// the kernel alone, no length
+function shared_kernel(xs: Poly<T^1>) = {
+    let x0 = xs[0]
+    reduce(method_for(range<Idx<2>>) <@> lambda(a) -> x0(a) * 3.0, (+))
+}
+// no pack: the length of a second name of a parameter, in a range and in the arrays made over it
+function own_length(x: T^1) -> Float64 = {
+    let b = x
+    let r = method_for(0..extents(b)) <@> lambda(a) -> b(a) * 2.0 |> compute
+    let twice = r + r |> compute
+    reduce(twice, (+)) + Float64(extents(b))
+}
+// instances of a generic function at two lengths and two widths
+function generic(x: T^1, k: T^0) -> T^0 = {
+    let b = x
+    reduce(b * b, (+)) + k
+}
+// a member of a tuple, a field of a struct, each with a second name
+function members(p: (A, A), s: Two) -> Float64 = {
+    let a = p[0]
+    let b = a
+    let c = s.v
+    let d = c
+    reduce(b, (+)) + 10.0 * reduce(d, (+)) + reduce(method_for(0..extents(d)) <@> lambda(i) -> d((i : I)), (+))
+}
+// a mask with a second name, beside a second name of its array
+function selected(x: A) -> Float64 = {
+    let b = x
+    let m = mask(b, lambda(t) -> t > 2.0)
+    let n = m
+    reduce(method_for(zip(b, n)) <@> lambda(t, keep) -> if keep then t else 0.0, (+))
+}
+// a row of an array made here, and its length
+function row_length(k: Float64) -> Float64 = {
+    let t = method_for(range<Idx<3>>, range<I>) <@> lambda(i, j) -> k * Float64(i) + Float64(j) |> compute
+    let r = t(1)
+    let b = r
+    reduce(method_for(0..extents(b)) <@> lambda(j) -> b((j : I)), (+))
+}
+let x: A = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+let y: Array<Float64 like Idx<4>> = [1.0, 1.0, 2.0, 3.0]
+let f: Array<Float32 like Idx<3>> = Float32([1.0, 2.0, 4.0])
+let r1 = firsts(x)
+let r2 = firsts(x, y)
+let r3 = firsts(y, x, x)
+let r4 = (shared_kernel(x), shared_kernel(y, x), shared_kernel(x, y, y))
+let r5 = (own_length(x), own_length(y))
+let r6 = (generic(x, 1.0), generic(y, 2.0))
+let r7 = generic(f, Float32(0.5))
+let r8 = members((x, x * 2.0 |> compute), Two { u = x, v = x * 3.0 |> compute })
+let r9 = selected(x)
+let r10 = row_length(10.0)
+// EXPECT: r1 = (42.0, 1.0)
+// EXPECT: r2 = (42.0, 3.0)
+// EXPECT: r3 = (14.0, 4.0)
+// EXPECT: r4 = (9.0, 6.0, 9.0)
+// EXPECT: r5 = (90.0, 32.0)
+// EXPECT: r6 = (92.0, 17.0)
+// EXPECT: r7 = 21.5
+// EXPECT: r8 = 714.0
+// EXPECT: r9 = 18.0
+// EXPECT: r10 = 75.0

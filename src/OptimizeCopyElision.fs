@@ -34,6 +34,11 @@ open Blade.OptimizeTranspose
 //     reads row n - 1 while it writes row n;
 //   * b does not leave under its own name: it is no result, no member of a tuple
 //     or a struct, nothing is assigned from it;
+//   * the renaming reaches every use of b. It walks the scope and the kernels that
+//     capture b. It does not reach a length inside a type (`0..extents(b)`: the
+//     range's index type holds it), the module's side tables (what a `compound`, a
+//     `sparse` or a random fill of a body reads), or a kernel that two functions
+//     share, as the instances of one over a pack do (gap G1318);
 //   * no loop, call or contraction names both: two arrays and one array twice
 //     are different index spaces to `comm`.
 // Anything else keeps the copy.
@@ -145,6 +150,43 @@ let elideLocalCopies (programFuncs: IRCallable list) (modul: IRModule) : IRModul
                 names a n && names b n
             | IRApp (_, args, _) -> args |> List.exists (names a) && args |> List.exists (names b)
             | _ -> false)
+    // WHERE THE RENAMING DOES NOT REACH (gap G1318). Ids named by a length in some type of the
+    // module, or by a side table.
+    let outOfReach =
+        lazy (
+            let ids = System.Collections.Generic.HashSet<IRId>()
+            let add (e: IRExpr) = for id in collectVarRefsIR e do ids.Add id |> ignore
+            let lengths (e: IRExpr) = for x in embeddedExtentExprs e do add x
+            let ofType (t: IRType) = for x in irTypeExtentExprs t do (add x; lengths x)
+            let payload (e: IRExpr) = add e; lengths e
+            for f in all do
+                lengths f.Body
+                ofType f.RetType
+                for p in f.Params do ofType p.Type
+                for c in f.Captures do ofType c.Type
+            for b in modul.Bindings do lengths b.Value; ofType b.Type
+            for KeyValue(_, (dense, mask)) in modul.CompoundInits do payload dense; payload mask
+            for KeyValue(_, values) in modul.SparseInits do payload values
+            for KeyValue(_, fill) in modul.RandomInits do
+                match fill with
+                | FillModulus m -> payload m
+                | RandGen (_, key, pars, weights, address) ->
+                    payload key
+                    List.iter payload pars
+                    weights |> Option.iter (fst >> payload)
+                    address |> Option.iter (fun (stream, offset) -> payload stream; payload offset)
+            for KeyValue(_, w) in modul.ProviderWrites do ids.Add w.SourceId |> ignore
+            ids)
+    // How many bodies bind each id: the instances of one function share the ids of its lets, and its kernels.
+    let binders =
+        lazy (
+            let count = System.Collections.Generic.Dictionary<IRId, int>()
+            let visit (e: IRExpr) =
+                for id in (letsOf e).Keys do
+                    count[id] <- (match count.TryGetValue id with | true, n -> n + 1 | _ -> 1)
+            for f in all do visit f.Body
+            for b in modul.Bindings do visit b.Value
+            count)
     // the kernels that read b as a capture are spelled anew with it
     let mutable functions = modul.Functions
     let captures (id: IRId) (f: IRCallable) = f.Captures |> List.exists (fun c -> c.Id = id)
@@ -201,6 +243,10 @@ let elideLocalCopies (programFuncs: IRCallable list) (modul: IRModule) : IRModul
             Error "the array is not a plain or compact stored one"
         elif not (parameters.Contains a || lets.ContainsKey a) then Error "the array is a module's, or one a closure reads: a copy the function keeps is stored for its loops, the array is not"
         elif deferred a then Error "the array it copies is a waiting map"
+        elif outOfReach.Force().Contains b then
+            Error "a length in a type or a side table of the module names the copy, and the renaming does not reach those"
+        elif binders.Force()[b] > 1 && functions |> List.exists (captures b) then
+            Error "instances of one function share the kernel that reads the copy"
         elif leaves b scope then Error "the copy leaves its scope, or is a member of something that may"
         elif together a b scope then Error "a loop or a call names both arrays, which are two index spaces"
         elif functions |> List.exists (fun f -> (captures b f && captures a f) || (not (captures b f) && f.Id <> self && names b f.Body)) then
