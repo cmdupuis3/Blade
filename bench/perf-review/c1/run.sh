@@ -25,7 +25,7 @@ echo "== bench kernels: old, new"
 for k in dot saxpy fusedchain onepass stencil twofir st05_cheap antisym gram pm53_triad_omp tensorop recur groupagg; do
   s=$root/bench/kernels/$k/$k.blade
   "$old" compile "$s" -o "$out/${k}_old" >/dev/null && "$new" compile "$s" -o "$out/${k}_new" >/dev/null || exit 1
-  [ "$("$out/${k}_old" | grep -a checksum)" = "$("$out/${k}_new" | grep -a checksum)" ] || echo "$k: checksums differ"
+  [ "$("$out/${k}_old" | grep -a checksum)" = "$("$out/${k}_new" | grep -a checksum)" ] || echo "$k: checksums differ (sums may be reordered): $("$out/${k}_old" | grep -a ^checksum) old, $("$out/${k}_new" | grep -a ^checksum) new"
   time_them "$out/${k}_old" "$out/${k}_new"
 done
 echo "== the new compiler against itself: exp and sin at 256 and 512 bits, transpose through the row tables and by destination rows"
