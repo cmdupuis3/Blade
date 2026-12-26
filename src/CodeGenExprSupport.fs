@@ -553,6 +553,14 @@ let renderContractBinOp
         | Some le, Some re when isInt le && isInt re ->
             let w = wOf le re
             match op, intLiteralOf r with
+            // A dividend proved non-negative divides unsigned (rule `sign-free-division`):
+            // the same quotient and remainder without the correction for a negative
+            // dividend. g++ finds that only where it still sees the operand's range, which
+            // it loses in the body of a parallel loop (an outlined function).
+            | (IRDiv | IRMod), Some n when n > 0L && loc.SignFree ->
+                let sym = if op = IRDiv then "/" else "%"
+                if w = "64" then Some $"static_cast<int64_t>(static_cast<uint64_t>({lStr}) {sym} {n}ULL)"
+                else Some $"static_cast<int32_t>(static_cast<uint32_t>({lStr}) {sym} {n}U)"
             | (IRDiv | IRMod), Some n when n <> 0L && n <> -1L -> None
             | IRDiv, _ -> Some $"blade_rt::idiv{w}({lStr}, {rStr}, {at})"
             | IRMod, _ -> Some $"blade_rt::imod{w}({lStr}, {rStr}, {at})"

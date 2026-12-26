@@ -134,6 +134,10 @@ let rec intervalOf (env: RangeEnv) (e: IRExpr) : Interval option =
                                Hi = (if a.Hi <= bigint 0 then bigint 0 else min a.Hi m) }
               | _ -> whole.Value)
          | _ -> whole.Value)
+    // the length of a range is what it says; no array's length is negative
+    | IRExtent (IRRange (ixs, _), d) when d >= 0 && d < ixs.Length && ixs |> List.forall (fun ix -> ix.Rank = 1) ->
+        intervalOf env ixs[d].Extent |> Option.map (fun n -> meet { n with Lo = bigint 0 } int64Range) |> Option.orElse whole.Value
+    | IRExtent _ -> whole.Value |> Option.map (fun w -> { w with Lo = bigint 0 })
     | IRLet (id, v, body) -> intervalOf (bindLet env id v) body
     | IRIf (c, t, f) ->
         (match intervalOf (assume env c true) t, intervalOf (assume env c false) f with
@@ -295,14 +299,17 @@ let private applicationIntervals (env: RangeEnv) (cl: IRCallable) (info: ApplyIn
     // (a Reynolds sum hands the kernel its operands in every order)
     if fits && not info.HasReynolds then Some given else None
 
-/// One walk over a module's code. `onCheck` sees every check with its verdict; `rewrite` drops proved ones.
+/// One walk over a module's code. `onCheck` sees every check with its verdict; `rewrite` drops proved ones
+/// (the walk that marks divisions leaves the checks alone).
 type private Walk =
     { Callables: Map<IRId, IRCallable>
       Assigned: HashSet<IRId>
       /// Per callable, what each of its uses says of its parameters and captures.
       Sites: Dictionary<IRId, ResizeArray<Interval option list * Map<IRId, Interval>>>
       /// Callables used in a way that says nothing: a value, a fold's kernel, another module's.
-      Escaped: HashSet<IRId> }
+      Escaped: HashSet<IRId>
+      /// Asked of every `/` and `%` by a positive literal, with the dividend's range: the node's new location.
+      OnDivision: (Interval option -> SrcLoc -> SrcLoc) option }
 
 let private assignedNames (bodies: IRExpr seq) : HashSet<IRId> =
     let s = HashSet<IRId>()
@@ -356,14 +363,14 @@ let rec private walk (w: Walk) (onCheck: bool -> unit) (env: RangeEnv) (e: IRExp
     let bind id v = if w.Assigned.Contains id then forget env [ id ] else bindLet env id v
     match e with
     | IRLet (id, (IRConstraintCheck (c, code, msg, sp)), rest) ->
-        let proved = decide env c = Some true
+        let proved = w.OnDivision.IsNone && decide env c = Some true
         onCheck proved
         let c' = go env c
         let rest' = go (assume env c true) rest
         if proved && not (existsIRExpr (function IRVar (v, _) -> v = id | _ -> false) rest) then rest'
         else IRLet (id, IRConstraintCheck ((if proved then IRLit (IRLitBool true) else c'), code, msg, sp), rest')
     | IRConstraintCheck (c, code, msg, sp) ->
-        let proved = decide env c = Some true
+        let proved = w.OnDivision.IsNone && decide env c = Some true
         onCheck proved
         if proved then IRConstraintCheck (IRLit (IRLitBool true), code, msg, sp)
         else IRConstraintCheck (go env c, code, msg, sp)
@@ -379,6 +386,10 @@ let rec private walk (w: Walk) (onCheck: bool -> unit) (env: RangeEnv) (e: IRExp
     | IRIf (c, t, f) -> IRIf (go env c, go (assume env c true) t, go (assume env c false) f)
     | IRBinOp (IRElementwise, IRAnd, l, r, loc) -> IRBinOp (IRElementwise, IRAnd, go env l, go (assume env l true) r, loc)
     | IRBinOp (IRElementwise, IROr, l, r, loc) -> IRBinOp (IRElementwise, IROr, go env l, go (assume env l false) r, loc)
+    | IRBinOp (IRElementwise, (IRDiv | IRMod as op), l, (SizedIntLit n as r), loc) when n > 0L ->
+        let l' = go env l
+        let loc = match w.OnDivision with Some mark -> mark (intervalOf env l) loc | None -> loc
+        IRBinOp (IRElementwise, op, l', r, loc)
     | IRForRange (id, lo, hi, body) ->
         let inner = if w.Assigned.Contains id then forget env [ id ] else loopEnv env id lo hi
         IRForRange (id, go env lo, go env hi, go inner body)
@@ -454,7 +465,7 @@ let private moduleFacts (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
     let mutable go = true
     let mutable n = 0
     while go && n < Readings do
-        let w = { Callables = callables; Assigned = assigned; Sites = Dictionary (); Escaped = HashSet () }
+        let w = { Callables = callables; Assigned = assigned; Sites = Dictionary (); Escaped = HashSet (); OnDivision = None }
         for id in foreignRefs do w.Escaped.Add id |> ignore
         let escapeAll (e: IRExpr) = iterIRExpr (function IRVar (id, _) when callables.ContainsKey id -> w.Escaped.Add id |> ignore | _ -> ()) e
         for root in roots do
@@ -490,7 +501,7 @@ let proveRangeChecksModule (programFuncs: IRCallable list) (foreignRefs: Set<IRI
     let order = ResizeArray<string>()
     let over (subject: string) (env: RangeEnv) (e: IRExpr) : IRExpr =
         if not (hasCheck e) then e else
-        let w = { Callables = callables; Assigned = assigned; Sites = Dictionary (); Escaped = HashSet () }
+        let w = { Callables = callables; Assigned = assigned; Sites = Dictionary (); Escaped = HashSet (); OnDivision = None }
         let mutable proved, all = 0, 0
         let e' = walk w (fun ok -> all <- all + 1; if ok then proved <- proved + 1) env e
         (match found.TryGetValue subject with
@@ -508,4 +519,49 @@ let proveRangeChecksModule (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                  elif not enabled then Blade.Effects.Declined "disabled by BLADE_RANGE_PROOF"
                  else Blade.Effects.Applied)
               Evidence = (if proved = 0 then [] else [ $"{proved} of {all} run-time check(s) proved by the index sets, loop bounds and branch conditions around them" ]) }
+    { modul with Functions = functions; Bindings = bindings }
+
+/// Marks every integer `/` and `%` by a positive literal whose dividend is proved non-negative
+/// (`SrcLoc.SignFree`; rule `sign-free-division v1`, BLADE_SIGN_FREE_DIVISION), so that the compiled lanes
+/// divide unsigned. No value changes: for a dividend >= 0 both divisions agree.
+///
+/// Why it is worth a pass: `x % 2147483648` is one `and` when x >= 0 and five operations when x may be
+/// negative. g++ proves it only while it sees where x comes from, and the body of a parallel loop is a
+/// function of its own, which knows neither the loop's bounds nor what a captured integer holds.
+///
+/// It runs on the final tree, behind the passes that merge or move expressions: the proof holds at the node
+/// it stands on, and equality of nodes sees the mark.
+let markSignFreeModule (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : IRModule =
+    let divides (e: IRExpr) =
+        existsIRExpr (function IRBinOp (IRElementwise, (IRDiv | IRMod), _, SizedIntLit n, _) -> n > 0L | _ -> false) e
+    if not (modul.Functions |> List.exists (fun f -> divides f.Body) || modul.Bindings |> List.exists (fun b -> divides b.Value)) then modul else
+    let (entries, constants, assigned) = moduleFacts programFuncs foreignRefs modul
+    let callables = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let enabled = signFreeDivisionEnabled ()
+    let over (subject: string) (env: RangeEnv) (e: IRExpr) : IRExpr =
+        if not (divides e) then e else
+        let mutable proved, all = 0, 0
+        let mark (dividend: Interval option) (loc: SrcLoc) =
+            match dividend with
+            // (no range: not a signed integer division, so nothing to say of it)
+            | None -> loc
+            | Some i ->
+                all <- all + 1
+                if i.Lo >= bigint 0 then
+                    proved <- proved + 1
+                    SrcLoc (loc.Span, true)
+                else loc
+        let w = { Callables = callables; Assigned = assigned; Sites = Dictionary (); Escaped = HashSet (); OnDivision = Some mark }
+        let e' = walk w ignore env e
+        if all > 0 then
+            Blade.Effects.Decisions.record
+                { Blade.Effects.Rule = "sign-free-division"; Version = 1; Span = declSpanOf subject; Subject = subject
+                  Outcome =
+                    (if proved = 0 then Blade.Effects.Declined $"no dividend of the {all} integer division(s) by a literal is proved non-negative"
+                     elif not enabled then Blade.Effects.Declined "disabled by BLADE_SIGN_FREE_DIVISION"
+                     else Blade.Effects.Applied)
+                  Evidence = (if proved = 0 then [] else [ $"{proved} of {all} integer division(s) by a literal divide unsigned: the dividend is never negative" ]) }
+        if enabled && proved > 0 then e' else e
+    let functions = modul.Functions |> List.map (fun f -> { f with Body = over f.SourceName (Map.tryFind f.Id entries |> Option.defaultValue constants) f.Body })
+    let bindings = modul.Bindings |> List.map (fun b -> { b with Value = over b.Name constants b.Value })
     { modul with Functions = functions; Bindings = bindings }

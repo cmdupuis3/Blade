@@ -8543,6 +8543,13 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*BLADE_OMP_PARALLEL_FOR_COLLAPSE\(2\)\s*"
          + header 0 @"\1" + @"[^}]*?" + header 1 @"\2" ],
        [ @"__i\d < [uv]\.extents" ])
+      // sign-free-division v1: proved by the index set; a dividend that may be negative stays signed
+      ("sign_free_remainder_of_an_index", body "(Int64(i) * 7919 + 13) % 1024",
+       [ @"static_cast<int64_t>\(static_cast<uint64_t>\(.*7919LL\).* % 1024ULL\)" ], [ @" % 1024LL" ])
+      ("sign_free_declines_a_dividend_below_zero", body "(Int64(i) - 7919) % 1024",
+       [ @" % 1024LL" ], [ @" % 1024ULL" ])
+      ("sign_free_declines_a_product_that_may_wrap", body "(Int64(i) * 9007199254740993) % 1024",
+       [ @" % 1024LL" ], [ @" % 1024ULL" ])
       ("nest_bound_of_a_triangle_is_the_array's_own",
        arrays + "let r = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n",
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" + @"[^}]*?" + header 1 @"\1 - __i0" ],

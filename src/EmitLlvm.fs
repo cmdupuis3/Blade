@@ -5324,6 +5324,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         let dest = freshReg c
         let fl = isFloatSc common
         let un = isUnsignedSc common
+        let signFree = loc.SignFree && (match literalIntOf r with Some n -> n > 0L | None -> false)
         match op with
         | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe ->
             let kind = if fl then "fcmp" else "icmp"
@@ -5351,7 +5352,8 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 | _, true, IRAdd -> "add" | _, true, IRSub -> "sub"
                 | _, true, IRMul -> "mul"
                 // C++ integer division and `%` truncate toward zero: sdiv/srem.
-                | _, true, IRDiv -> (if un then "udiv" else "sdiv") | _, true, IRMod -> (if un then "urem" else "srem")
+                // (a dividend proved non-negative, by a positive literal: the unsigned forms)
+                | _, true, IRDiv -> (if un || signFree then "udiv" else "sdiv") | _, true, IRMod -> (if un || signFree then "urem" else "srem")
                 | _ -> refuse ($"arithmetic on {(llTy common)} operands")
             match common, op, literalIntOf r with
             // A zero or -1 divisor (or one not known) goes through the shim:

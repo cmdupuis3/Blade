@@ -246,6 +246,9 @@ let poolReuse =
 let poolEarlyRelease =
     gateOn "BLADE_POOL_EARLY_RELEASE" []
         "Early pool release: a scratch pool is released right after its last use instead of at scope exit."
+let signFreeDivision =
+    gateOn "BLADE_SIGN_FREE_DIVISION" []
+        "Integer `/` and `%` by a positive literal divide unsigned where the dividend is proved non-negative."
 let collapseRows =
     gateOn "BLADE_COLLAPSE_ROWS" []
         "A fully licensed rectangular nest threads its outer levels only, when they alone have 128 iterations, so the innermost loop vectorizes."
@@ -751,7 +754,7 @@ let grDir =
 let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adFold; adCheckpoint; adReplayPrune; blockFloat
-      collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
+      signFreeDivision; collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps; blockedSweep

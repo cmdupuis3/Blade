@@ -55,26 +55,40 @@ type IRBinOpMode =
 ///
 /// Zero run-time cost: the location is two constants emitted into the cold
 /// panic branch the guard already had; the hot path is unchanged.
+///
+/// It also carries ONE PROOF about an integer `/` or `%` by a positive literal:
+/// `SignFree` = the dividend is never negative at any run of this node (rule
+/// `sign-free-division`, OptimizeRanges.markSignFreeModule), so a generator may
+/// divide unsigned. That mark IS part of the identity: two divisions of the
+/// same text, one proved and one not, must never be merged.
 [<AllowNullLiteral>]
-type SrcLoc(span: Blade.Ast.Span) =
+type SrcLoc(span: Blade.Ast.Span, signFree: bool) =
+    new(span: Blade.Ast.Span) = SrcLoc(span, false)
     member _.Span = span
+    member _.SignFree = signFree
     /// The anonymous location: no file, no line. Synthesized nodes (an
     /// optimizer's rebuild, an elaborator's generated arithmetic) carry it.
     static member Nowhere = SrcLoc(Blade.Ast.noSpan)
     static member Of(span: Blade.Ast.Span) = SrcLoc(span)
-    override _.Equals(_: obj) = true
-    override _.GetHashCode() = 0
+    override _.Equals(other: obj) =
+        match other with
+        | :? SrcLoc as o -> o.SignFree = signFree
+        | _ -> not signFree
+    override _.GetHashCode() = if signFree then 1 else 0
     override _.ToString() =
         match span.File with
         | Some f when span.StartLine > 0 -> $"{f}:{span.StartLine}"
         | _ -> if span.StartLine > 0 then $"line {span.StartLine}" else "<no location>"
     interface System.IComparable with
-        member _.CompareTo(_: obj) = 0
+        member _.CompareTo(other: obj) =
+            match other with
+            | :? SrcLoc as o -> compare signFree o.SignFree
+            | _ -> compare signFree false
     // Its key text (StableKey.text) is its location, as the percent-A keys it
     // replaced printed it: a key over-distinguishes locations (never merges two
     // values a cache keeps apart), so the caches keyed on types dedupe as before.
     interface Blade.StableKey.IStableKey with
-        member this.StableKeyText = "@" + Blade.StableKey.quote (this.ToString())
+        member this.StableKeyText = (if signFree then "@+" else "@") + Blade.StableKey.quote (this.ToString())
 
 /// Unary operations
 type IRUnaryOp =

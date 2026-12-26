@@ -12424,6 +12424,11 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // pools), then the scratch-reuse plan over what remains. Gates:
         // BLADE_CSE, BLADE_POOL_REUSE (Optimize.cseEnabled/poolReuseEnabled).
         let irModule = Optimize.cseModule irModule
+        // Divisions whose dividend is never negative (OptimizeRanges.markSignFreeModule):
+        // behind CSE, which merges expressions, and ahead of the plans below, which
+        // copy them. A mark on the node; both compiled lanes read it, the
+        // interpreter needs none. Gate: BLADE_SIGN_FREE_DIVISION.
+        let irModule = OptimizeRanges.markSignFreeModule programFuncs foreignRefs irModule
         Optimize.planPoolReuse (Optimize.scheduleMayRetainIn programFuncs irModule) irModule
         // Hot-row fold scheduling (Blade.Optimize.planHotRowFolds): a side
         // table like the scratch-reuse plan, read by both emitters; the
