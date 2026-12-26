@@ -1,0 +1,20 @@
+rocq_name	status	lean_ref	note
+member_iff	todo		
+close_seed	todo		
+close_path	todo		
+worklist_exact	todo		
+prepend_edge	todo		
+reverse_mentions	todo		
+refs_in_domain	todo		
+mentions_correspond	todo		
+reads_cover	todo		
+print_correspond	todo		
+check_uses	todo		
+print_gate	todo		
+outside	todo		
+parent_complete	todo		
+certified_summary	todo		
+eval_depends	todo		
+recipe_depends	todo		
+footprint_adequate	todo		
+projected_elimination	todo		

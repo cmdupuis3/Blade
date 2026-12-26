@@ -1,0 +1,27 @@
+rocq_name	status	lean_ref	note
+nleqb_eq	todo		
+pact_pact	todo		
+pinv_correct	todo		
+sgn3_multiplicative	todo		
+cells6_2_card	todo		
+cells6_3_card	todo		
+witness_symmetric	todo		
+witness_nonzero	todo		
+witness_components_vanish	todo		
+naive_split_confuses_witness_with_zero	todo		
+indicators_symmetric	todo		
+indicator_matrix_is_identity	todo		
+det3_span2	todo		
+width2_scalar_access_refuted	todo		
+width2_refuted_over_Z	todo		
+Tcyc2	todo		
+Tswap02	todo		
+Tswap12	todo		
+Tid	todo		
+six_component_access	todo		
+stdmat_is_rep	todo		
+std_characters	todo		
+fourier_orthogonality_S3	todo		
+isotypic_access_r3	todo		
+cell_accounting_2_2	todo		
+cell_accounting_3_3	todo		

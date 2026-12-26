@@ -1,0 +1,17 @@
+rocq_name	status	lean_ref	note
+rpow_R	todo		
+ofnat_INR	todo		
+mex_is_shifted_sum	todo		
+prun_length	todo		
+crun_is_mean	todo		
+pow_ge1	todo		
+Ee_nonneg	todo		
+rc_rnd	todo		
+rc_mul	todo		
+Ee_mul	todo		
+fpow_rc	todo		
+mfl_rc	todo		
+shifted_moment_float_bound	todo		
+central_moment_float_bound	todo		
+pow_le_gamma	todo		
+shifted_moment_gamma_bound	todo		

@@ -1,0 +1,10 @@
+rocq_name	status	lean_ref	note
+plus_bits	todo		
+minus_bits	todo		
+mul_bits	todo		
+neg_bits	todo		
+machine_exact	todo		
+machine_triangle	todo		
+wrapping_int32	todo		
+wrapping_int64	todo		
+minimum_is_fixed	todo		

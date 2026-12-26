@@ -1,0 +1,11 @@
+rocq_name	status	lean_ref	note
+read_extend	todo		
+load_complete	todo		
+query_congruent	todo		
+widen_seed	todo		
+writes_complete	todo		
+conflict_complete	todo		
+call_preserves_read	todo		
+accepted_call_read	todo		
+indirect_conflict	todo		
+unresolved_frontier_fails_closed	todo		

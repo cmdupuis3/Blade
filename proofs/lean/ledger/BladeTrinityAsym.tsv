@@ -1,0 +1,15 @@
+rocq_name	status	lean_ref	note
+fm_app	todo		
+flat_map_map	todo		
+map_flat_map	todo		
+flat_map_flat_map	todo		
+concat_map_singleton	todo		
+Forall2_map_l	todo		
+sprod_unit_l	todo		
+sprod_cons	todo		
+sprod_unit_r	todo		
+sprod_assoc	todo		
+enumShape_cons	todo		
+ap_semantics_is_free_fold	todo		
+nary_generated_by_unary	todo		
+enumShape_monoid_hom	todo		

@@ -1,0 +1,18 @@
+rocq_name	status	lean_ref	note
+path_sound	todo		
+paths_agree	todo		
+stabilizer_fixed	todo		
+forward_contiguous	todo		
+emitted_read	todo		
+unique_slot	todo		
+strict_fold	todo		
+shifted_reversal	todo		
+triangle_covers	todo		
+triangle_once	todo		
+enumeration_agrees	todo		
+rank_agrees	todo		
+slot_readback	todo		
+stream_length	todo		
+generated_forward	todo		
+generated_exact	todo		
+shifted_exchange_stream	todo		

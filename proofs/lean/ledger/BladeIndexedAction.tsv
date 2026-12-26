@@ -1,0 +1,23 @@
+rocq_name	status	lean_ref	note
+compose_read	todo		
+compile_word	todo		
+read_congr	todo		
+word_semantics	todo		
+relative_word	todo		
+factor_sound	todo		
+exchange_twice	todo		
+exchange_fixed	todo		
+twisted_read	todo		
+sign_product	todo		
+sign_sum	todo		
+signed_outer	todo		
+shifted_outer	todo		
+shift_roundtrip	todo		
+shared_lossy_prefix	todo		
+combine_sound	todo		
+invert_sound	todo		
+normalize_sound	todo		
+delta_sound	todo		
+translation_mirror	todo		
+swap01_twice	todo		
+operation_order	todo		

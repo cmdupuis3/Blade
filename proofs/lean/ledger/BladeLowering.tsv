@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+output_symmetry_soundness	todo		
+invariant_id	todo		
+stabilizes_id	todo		
+invariant_compose	todo		
+stabilizes_compose	todo		
+output_antisymmetry_soundness	todo		
+f2_ext	todo		
+f2_swap_invariant	todo		
+swap_stab_const	todo		
+lower_2_1	todo		
+g_comm	todo		
+shared_units_insufficient	todo		
+E_sym	todo		
+input_symmetry_not_sufficient	todo		
+raise_1_2	todo		
+diagonal_group_law	todo		
+f2_swap_antiinvariant	todo		
+antisym_lower_2_1	todo		

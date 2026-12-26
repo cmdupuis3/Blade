@@ -1,0 +1,21 @@
+rocq_name	status	lean_ref	note
+g_S	todo		
+g_nonneg	todo		
+g_le_S	todo		
+g_mono	todo		
+g_1	todo		
+rnd_abs	todo		
+rnd_step	todo		
+Rasum_nonneg	todo		
+Rsum_abs	todo		
+fsum_error	todo		
+cond_nonneg	todo		
+exact_abs	todo		
+exact_closed	todo		
+cond_closed	todo		
+term_error	todo		
+original_error	todo		
+reduced_error	todo		
+reduction_rounded_distance	todo		
+pow_le_gamma	todo		
+g_le_gamma	todo		

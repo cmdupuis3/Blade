@@ -1,0 +1,17 @@
+rocq_name	status	lean_ref	note
+diagonal_swap_is_symmetry	todo		
+per_dim_swap_not_symmetry	todo		
+counting_lemma_r2	todo		
+counting_3_3	todo		
+reynolds_lat_swap	todo		
+reynolds_lon_swap	todo		
+reynolds_full_product_symmetry	todo		
+reynolds_canonical_access	todo		
+lj2_forward	todo		
+lj2_backward	todo		
+lj3_forward	todo		
+lj3_backward	todo		
+access_exact	todo		
+canon_identifies_orbit	todo		
+indexing_total	todo		
+versioning_explosion	todo		

@@ -1,0 +1,21 @@
+rocq_name	status	lean_ref	note
+lsum_const	todo		
+lsum_zero_len	todo		
+flat_map_length	todo		
+NoDup_seq	todo		
+NoDup_map_inj	todo		
+NoDup_app_disjoint	todo		
+NoDup_flat_map	todo		
+dmwf_equation	todo		
+enum_sound	todo		
+enum_complete	todo		
+enum_NoDup	todo		
+enum_length	todo		
+lj_correct	todo		
+unlj_correct	todo		
+dmwf_complete	todo		
+dmwf_index_level_kernel_independent	todo		
+tdim_relationality	todo		
+mscard1	todo		
+residual_not_constant	todo		
+enumShape_length	todo		

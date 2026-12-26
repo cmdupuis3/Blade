@@ -1,0 +1,15 @@
+rocq_name	status	lean_ref	note
+integer_right_inverse_col	todo		
+ksumf_ext	todo		
+ksumf_zero	todo		
+ksumf_add	todo		
+ksumf_scale	todo		
+ksumf_swap	todo		
+ksumf_single	todo		
+ksumf_skip	todo		
+kfind_nonzero	todo		
+elimination_identity_dom	todo		
+homogeneous_has_solution_dom	todo		
+factor_rows_dependent	todo		
+phi_zsumf	todo		
+left_kernel_transfer	todo		

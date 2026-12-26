@@ -1,0 +1,21 @@
+rocq_name	status	lean_ref	note
+pos_lt	todo		
+nth_pos	todo		
+pos_nth	todo		
+firstn_exact	todo		
+skipn_exact	todo		
+enum_elem_length	todo		
+enumShape_cons_inv	todo		
+enumShape_cons_intro	todo		
+groupCard_length	todo		
+shapeCard_cons	todo		
+shapeCard_is_length	todo		
+shapeCard_binom	todo		
+srank_cons	todo		
+sunrank_cons	todo		
+srank_in_range	todo		
+sunrank_srank	todo		
+sunrank_in	todo		
+srank_sunrank	todo		
+srank_injective	todo		
+mixed_radix_bijection	todo		

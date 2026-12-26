@@ -1,0 +1,8 @@
+rocq_name	status	lean_ref	note
+fold_mul_app	todo		
+enumShape_app	todo		
+enumShape_app_length	todo		
+trinity_fold_closure	todo		
+rew_rt	todo		
+nat_not_arrow	todo		
+output_family_not_constant	todo		

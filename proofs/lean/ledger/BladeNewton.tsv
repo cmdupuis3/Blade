@@ -1,0 +1,23 @@
+rocq_name	status	lean_ref	note
+cf_cons	todo		
+cf_zero	todo		
+elist_length	todo		
+peval_elist_cons	todo		
+peval_elist_zero	todo		
+peval_elist_root	todo		
+shift_sum	todo		
+newton_cons	todo		
+newton_ext	todo		
+newton_identities	todo		
+newton_difference	todo		
+kquot_length	todo		
+kquot_identity	todo		
+kquot_zero	todo		
+many_roots_dom	todo		
+coefficients_from_values	todo		
+peval_spike	todo		
+nth_spike	todo		
+peval_bump	todo		
+nth_bump	todo		
+bump_length	todo		
+ideal_pair_from_bump	todo		

@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+defined_forgets	todo		
+replay_scoped	todo		
+scoped_pass	todo		
+next_pass	todo		
+unroll_outer	todo		
+join_covers	todo		
+range_continuation	todo		
+scoped_range_elimination	todo		
+off_unchanged	todo		
+shortcut_test_spec	todo		
+decision_exact	todo		

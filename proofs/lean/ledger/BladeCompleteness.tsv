@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+lsum_perm	todo		
+lsum_zero_all	todo		
+lsum_ind_out	todo		
+lsum_ind_in	todo		
+fsum_ext	todo		
+map_s_perm	todo		
+fsum_max_symmetric	todo		
+stab_violation_core	todo		
+stab_violation_detected	todo		
+kernel_invariance_necessary	todo		
+license_exactness	todo		

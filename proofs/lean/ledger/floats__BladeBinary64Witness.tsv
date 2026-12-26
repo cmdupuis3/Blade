@@ -1,0 +1,11 @@
+rocq_name	status	lean_ref	note
+binary64_original_inexact	todo		
+binary64_reduced_inexact	todo		
+binary64_update_not_bitwise	todo		
+binary64_no_ordering_recovers_the_reduced_value	todo		
+binary64_reduced_overflows	todo		
+binary64_reduced_nan	todo		
+binary64_raw_moments_lose_the_variance	todo		
+binary64_two_pass_seed_first_moment	todo		
+binary64_zero_spread_normalization_nan	todo		
+binary64_negative_radicand_nan	todo		

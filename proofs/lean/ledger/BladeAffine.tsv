@@ -1,0 +1,9 @@
+rocq_name	status	lean_ref	note
+affine_arrow_correct	todo		
+affine_enum_NoDup	todo		
+dlj_correct	todo		
+dunlj_correct	todo		
+delta0_recovers_canonical	todo		
+delta1_recovers_scanonical	todo		
+delta0_recovers_storageOK	todo		
+delta1_recovers_astorageOK	todo		

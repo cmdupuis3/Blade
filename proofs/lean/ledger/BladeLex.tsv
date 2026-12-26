@@ -1,0 +1,13 @@
+rocq_name	status	lean_ref	note
+Forall_app_i	todo		
+SS_app	todo		
+SS_flat_map	todo		
+SS_map_cons	todo		
+SS_seq	todo		
+SS_filter	todo		
+enumA_lex_sorted	todo		
+enum_lex_sorted	todo		
+affine_lex_sorted	todo		
+compoundk_lex_sorted	todo		
+SS_nth	todo		
+enum_offset_respects_lex	todo		

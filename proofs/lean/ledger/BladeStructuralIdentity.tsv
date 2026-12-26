@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+transpose_key_involutive	todo		
+transpose_keeps_origin	todo		
+transpose_changes_oriented_key	todo		
+transpose_key_read	todo		
+symmetry_licenses_transpose_erasure	todo		
+alias_preserves_key	todo		
+alias_preserves_other_bindings	todo		
+alias_preserves_read	todo		
+sharing_partition_same	todo		
+sharing_partition_distinct	todo		
+sharing_partition_ignores_alias_spelling	todo		
+same_operand_selects_compact_layout	todo		
+distinct_operands_select_dense_layout	todo		
+ordinary_types_do_not_determine_result_layout	todo		
+shared_add_outer_is_symmetric	todo		
+distinct_add_outer_need_not_be_symmetric	todo		
+stable_source_allows_delayed_transpose	todo		
+mutation_distinguishes_snapshot_from_live_view	todo		

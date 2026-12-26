@@ -1,0 +1,15 @@
+rocq_name	status	lean_ref	note
+flat_map_ext	todo		
+arrow_dmwf_equation	todo		
+enumA_sound	todo		
+enumA_complete	todo		
+enumA_NoDup	todo		
+const_state_rectilinear	todo		
+sym_arrow_correct	todo		
+antisym_arrow_correct	todo		
+antisym_enum_sound	todo		
+antisym_enum_complete	todo		
+antisym_enum_NoDup	todo		
+alj_correct	todo		
+aunlj_correct	todo		
+compound_arrow_denotes_mask	todo		

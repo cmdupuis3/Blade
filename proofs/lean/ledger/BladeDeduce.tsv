@@ -1,0 +1,21 @@
+rocq_name	status	lean_ref	note
+mirror_comm_invariant	todo		
+mirror_antisym_antiinvariant	todo		
+signprod_neg_neg	todo		
+signprod_mixed	todo		
+signsum_joint	todo		
+chain_flip_once	todo		
+chain_flip_twice	todo		
+adj_perm_ctx	todo		
+adjacent_transpositions_generate	todo		
+exchange_law	todo		
+fold_right_permutation	todo		
+fold_base_swap	todo		
+packfold_fold_right	todo		
+packfold_head_swap	todo		
+packfold_interior_swap	todo		
+packF_adj	todo		
+packfold_permutation	todo		
+signed_exchange_collapse	todo		
+signed_exchange_impossible	todo		
+no_signed_exchange_Zsub	todo		

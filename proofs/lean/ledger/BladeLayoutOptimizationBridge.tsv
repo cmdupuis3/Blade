@@ -1,0 +1,11 @@
+rocq_name	status	lean_ref	note
+forward_reduction_certificate	todo		
+forward_canon_in_space	todo		
+forward_canon_minimal	todo		
+forward_canon_certificate	todo		
+zero_order_feasible_iff_selected_zero	todo		
+existing_canon_if_admissible	todo		
+minimum_stride_space_spec	todo		
+selected_realization_is_sound_and_forward	todo		
+layout_minimum_lifts_to_resource_dominance	todo		
+layout_replacement_in_cost_context	todo		

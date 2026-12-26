@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+add_zero_r	todo		
+neg_l	todo		
+group_idempotent_is_zero	todo		
+add_cancel_l	todo		
+rho_zero	todo		
+rho_neg	todo		
+neg_covariant	todo		
+sum_covariant	todo		
+diff_covariant	todo		
+scalar_scale_covariant	todo		
+inv_closure_binop	todo		
+const_invariant	todo		
+certified_call_sound	todo		
+certified_call_inv_arg_sound	todo		
+inv_call_inv	todo		
+branch_agree_sound	todo		
+equivariance_downward	todo		
+subgroup_action_and_representation	todo		

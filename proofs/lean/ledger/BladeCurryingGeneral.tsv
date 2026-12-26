@@ -1,0 +1,11 @@
+rocq_name	status	lean_ref	note
+positional_detection_example	todo		
+detects_arr_char	todo		
+detects_ker_char	todo		
+two_maximal_curryings_general	todo		
+method_spec_general_ok	todo		
+object_spec_general_ok	todo		
+all_same_local	todo		
+all_same_support	todo		
+comm_nonconst	todo		
+two_maximal_identity_comm	todo		

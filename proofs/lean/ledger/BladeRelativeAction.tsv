@@ -1,0 +1,26 @@
+rocq_name	status	lean_ref	note
+admitted_guard	todo		
+chosen_guard	todo		
+alias_read_sound	todo		
+constant_action	todo		
+neutral_read	todo		
+exchange_iff	todo		
+triangle_read	todo		
+diagonal_fixed	todo		
+strict_triangle	todo		
+derive_exchange	todo		
+mirror_order_two	todo		
+negative_product	todo		
+negative_sum	todo		
+negative_sum_zero	todo		
+mixed_commutes	todo		
+fixed_negation_is_insufficient	todo		
+proposed_layout_delta	todo		
+action_order_two	todo		
+relative_payload	todo		
+relative_sound	todo		
+relative_triangle	todo		
+nontrivial_common_frame	todo		
+row_neg_exchange	todo		
+antisymmetric_gram	todo		
+fixed_point_can_be_nonzero	todo		

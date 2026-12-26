@@ -1,0 +1,25 @@
+rocq_name	status	lean_ref	note
+Rsumf_le	todo		
+Rsumf_nonneg	todo		
+Rsumf_abs	todo		
+Rsumf_term_le	todo		
+Rsumf_minus	todo		
+Rsumf_scale_r	todo		
+dot_bound	todo		
+finite_delta	todo		
+Rabs_le_iff	todo		
+dist_nonneg	todo		
+dist_refl	todo		
+coord_le_dist	todo		
+diff_at_local	todo		
+diff_at_unique	todo		
+chain_rule	todo		
+smooth_rank_bound	todo		
+pow_two_point	todo		
+Ppow_diff	todo		
+Ppow_diff'	todo		
+IZR_zpow	todo		
+moment_summary_needs_r_smooth_coordinates	todo		
+squaring_needs_min_N_H_smooth_coordinates	todo		
+ofnat_R	todo		
+power_never_closes_R	todo		

@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+read_pack	todo		
+unaffected	todo		
+usable_read	todo		
+valid_join_l	todo		
+valid_join_r	todo		
+valid_bind	todo		
+valid_write	todo		
+sim_emit	todo		
+checked_execution	todo		
+borrow_elimination	todo		
+written_slots	todo		
+elision_saves_slots	todo		
+cache_survives	todo		
+private_compute_elimination	todo		
+detached_read_after_write	todo		
+dirty_use_witness	todo		
+snapshot_witness	todo		
+rebinding_loses_old_version	todo		

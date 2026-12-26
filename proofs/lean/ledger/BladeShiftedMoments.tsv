@@ -1,0 +1,22 @@
+rocq_name	status	lean_ref	note
+rpow_r1	todo		
+smom_aff	todo		
+smom_0	todo		
+smom_1	todo		
+unshift	todo		
+raw_from_shifted	todo		
+shifted_from_raw	todo		
+central_preserved	todo		
+mean_tracked	todo		
+smom_2_expand	todo		
+variance_numerator_shift_free	todo		
+variance_numerator_aff	todo		
+rho_invariant	todo		
+nth_qs	todo		
+rawobs_qs	todo		
+shifted_step	todo		
+shifted_certificate	todo		
+run_Fs_snd	todo		
+trace_Fs	todo		
+shifted_reduction_sound	todo		
+shifted_run_is_shifted_sums	todo		

@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+NoDup_filter'	todo		
+has_completion_witness	todo		
+compoundk_sound	todo		
+compoundk_complete	todo		
+compoundk_NoDup	todo		
+compoundk_denotation	todo		
+compound_enum_denotation	todo		
+compound_enum_NoDup	todo		
+compound_enum_pos	todo		
+compound_rank_zero_ignores_mask	todo		
+rank2_subsumed	todo		

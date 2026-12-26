@@ -1,0 +1,16 @@
+rocq_name	status	lean_ref	note
+join_below	todo		
+projected	todo		
+monotone	todo		
+stays_live	todo		
+live_fixed	todo		
+stable_after_one	todo		
+agrees_usable	todo		
+replay	todo		
+shortcut	todo		
+two_walks	todo		
+check_choose	todo		
+iterate_fixed	todo		
+loop_simulation	todo		
+dirty_domain_alone_insufficient	todo		
+second_walk_needed	todo		

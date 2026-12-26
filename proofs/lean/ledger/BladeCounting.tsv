@@ -1,0 +1,16 @@
+rocq_name	status	lean_ref	note
+canonical_repeat	todo		
+In_length_pos	todo		
+enum_nonempty	todo		
+MS_pos	todo		
+NoDup_list_prod	todo		
+fold_mul_pos	todo		
+fold_mul_ge2	todo		
+zipe_canonical	todo		
+zipe_inj	todo		
+witness_canonical	todo		
+witness_not_in_image	todo		
+two_factor	todo		
+counting_aux	todo		
+counting_general	todo		
+counting_general_C	todo		

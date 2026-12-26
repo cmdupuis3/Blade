@@ -1,0 +1,23 @@
+rocq_name	status	lean_ref	note
+position_spec	todo		
+position_prefix	todo		
+position_append	todo		
+finish_prefix	todo		
+number_stable	todo		
+class_witness	todo		
+classes_exact	todo		
+opaque_fresh	todo		
+opaque_unique	todo		
+odd_cons	todo		
+payload_parity	todo		
+normal_payload	todo		
+normal_perm	todo		
+checked_normalization	todo		
+compact_iff	todo		
+alias_substitution	todo		
+canonical_agrees_with_dense	todo		
+normalize_frozen_call	todo		
+double_swap_boundary	todo		
+perm_append	todo		
+payload_append	todo		
+structural_substitution	todo		

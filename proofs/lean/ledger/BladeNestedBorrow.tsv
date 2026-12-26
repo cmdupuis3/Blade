@@ -1,0 +1,7 @@
+rocq_name	status	lean_ref	note
+join_weaker_l	todo		
+join_weaker_r	todo		
+valid_weaken	todo		
+weaken	todo		
+nested_simulation	todo		
+nested_elimination	todo		

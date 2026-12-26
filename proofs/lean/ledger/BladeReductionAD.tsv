@@ -1,0 +1,25 @@
+rocq_name	status	lean_ref	note
+tan_is_dual	todo		
+pevD_is_tan	todo		
+tan_below	todo		
+pbelow_mono	todo		
+dot_accum	todo		
+dot_consume	todo		
+adj_pairing	todo		
+exec_below	todo		
+sweep_pairing	todo		
+dot_zero	todo		
+vacc_pairing	todo		
+vadj_pairing	todo		
+carry_pairing	todo		
+dual_env	todo		
+cert_value	todo		
+cert_tangent	todo		
+reduction_commutes_forward	todo		
+dot_ext	todo		
+dot_unit	todo		
+reduction_commutes_reverse	todo		
+compile_sound_dual	todo		
+ex_Gs_cases	todo		
+ex_certificate_dual	todo		
+ex_affine_reverse_commutes	todo		

@@ -1,0 +1,25 @@
+rocq_name	status	lean_ref	note
+seq_shift'	todo		
+nth_seq_id	todo		
+flat_map_singleton	todo		
+fm_ext_in	todo		
+firstn_exact	todo		
+skipn_exact	todo		
+enumShape_single_eq	todo		
+enum1_singletons	todo		
+veval_pval	todo		
+veval_not_injective	todo		
+enumShape_tuple_length	todo		
+rank0_convergence	todo		
+fuse2_pairs	todo		
+compose_apply_duality	todo		
+slot_interchange	todo		
+veval_wrap0	todo		
+unwrap_wrap0	todo		
+wrap0_idempotent	todo		
+vplus_zero_l	todo		
+vplus_zero_r	todo		
+vplus_assoc	todo		
+pipe_distributes	todo		
+raise_compose	todo		
+deduced_commutativity	todo		

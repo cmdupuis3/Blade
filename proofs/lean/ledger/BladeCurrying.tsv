@@ -1,0 +1,9 @@
+rocq_name	status	lean_ref	note
+enumShape_single	todo		
+rect_arrow_redundant	todo		
+sym_arrow_not_factorable	todo		
+identity_needs_every_position	todo		
+comm_needs_kernel	todo		
+two_maximal_curryings	todo		
+method_spec_ok	todo		
+object_spec_ok	todo		
