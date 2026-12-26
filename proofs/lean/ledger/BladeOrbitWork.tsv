@@ -34,10 +34,10 @@ nodes_are_the_classes	ported	Blade.OrbitWork.nodes_are_the_classes	list_prod is 
 two_node_orbit_work	ported	Blade.OrbitWork.two_node_orbit_work	nodup qry_dec is List.dedup; hash_inj, leaf_inj and sg_comm are explicit arguments, the other section hypotheses are not used
 two_node_fused_work	ported	Blade.OrbitWork.two_node_fused_work	list_prod is List.product
 two_node_optimal	ported	Blade.OrbitWork.two_node_optimal	
-chash_inj	ported	Blade.OrbitWork.chash_inj	the hash is built from Nat.pair, not Rocq's Cantor to_nat
+chash_inj	ported	Blade.OrbitWork.chash_inj	to_nat is Rocq Stdlib's Cantor pairing, from Blade.Optimal
 chash_cleaf	ported	Blade.OrbitWork.chash_cleaf	
 cfresh_cleaf	ported	Blade.OrbitWork.cfresh_cleaf	
 cfresh_chash	ported	Blade.OrbitWork.cfresh_chash	
-orbit_work_nat	ported	Blade.OrbitWork.orbit_work_nat	the free model chash is built from Nat.pair, not Cantor to_nat
-two_node_orbit_work_nat	ported	Blade.OrbitWork.two_node_orbit_work_nat	the free model chash is built from Nat.pair, not Cantor to_nat
+orbit_work_nat	ported	Blade.OrbitWork.orbit_work_nat	
+two_node_orbit_work_nat	ported	Blade.OrbitWork.two_node_orbit_work_nat	
 two_node_computed	ported	Blade.OrbitWork.two_node_computed	by decide

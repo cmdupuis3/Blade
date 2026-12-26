@@ -4,4 +4,4 @@ parity_ok	ported	Blade.FloatDecision.parity_ok
 diagonal_ok	ported	Blade.FloatDecision.diagonal_ok	
 sum_ok	ported	Blade.FloatDecision.sum_ok	
 fragment_ok	ported	Blade.FloatDecision.fragment_ok	
-strict_sound	ported	Blade.FloatDecision.strict_sound	
+strict_sound	ported	Blade.FloatDecision.strict_sound	the triple that inspect returns is right-nested, left-nested in Rocq

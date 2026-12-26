@@ -68,7 +68,7 @@ young_nest_attained	ported	Blade.Optimal.young_nest_attained
 uniform_optimality_young	ported	Blade.Optimal.uniform_optimality_young	
 svals_nth	ported	Blade.Optimal.svals_nth	
 shargs_is_Out	ported	Blade.Optimal.shargs_is_Out	
-to_nat_inj	mathlib	Nat.pair_eq_pair	the Cantor pairing to_nat is replaced by Nat.pair, another bijection from pairs to naturals
-cgrp_cD	ported	Blade.Optimal.cgrp_cD	cD a i is Nat.pair a i, not Rocq's Cantor to_nat (a, i); cgrp is the first component of Nat.unpair
-cD_inj	ported	Blade.Optimal.cD_inj	cD is Nat.pair, not Cantor to_nat
-uniform_optimality_young_nat	ported	Blade.Optimal.uniform_optimality_young_nat	the generic data cD is Nat.pair, not Cantor to_nat; any generic data serves
+to_nat_inj	ported	Blade.Optimal.to_nat_inj	to_nat and of_nat are Rocq Stdlib's Cantor pairing and its inverse, written out in the Lean file
+cgrp_cD	ported	Blade.Optimal.cgrp_cD	to_nat and of_nat are Rocq Stdlib's Cantor pairing and its inverse, written out in the Lean file
+cD_inj	ported	Blade.Optimal.cD_inj	to_nat and of_nat are Rocq Stdlib's Cantor pairing and its inverse, written out in the Lean file
+uniform_optimality_young_nat	ported	Blade.Optimal.uniform_optimality_young_nat	

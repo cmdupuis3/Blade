@@ -16,8 +16,8 @@ as many questions as its targets have distinct subterm classes modulo the laws; 
 evaluator asks exactly that many in the free model.
 
 Encoding: `nodup qry_dec` is `List.dedup`; `list_prod` is `List.product`; `incl` is `⊆`; the
-Cantor pairing `to_nat` is `Nat.pair`, as in `Blade.Optimal`. The section variables and the
-section hypotheses a theorem uses are explicit arguments, in the Rocq order.
+Cantor pairing `to_nat` is the one in `Blade.Optimal`. The section variables and the section
+hypotheses a theorem uses are explicit arguments, in the Rocq order.
 -/
 
 namespace Blade.OrbitWork
@@ -716,8 +716,8 @@ def cfresh : ℕ := 2
 
 /-- BladeOrbitWork.v `ccode`. -/
 def ccode : qry → ℕ
-  | Q1 s a => 2 * Nat.pair s a
-  | Q2 s a b => 2 * Nat.pair s (Nat.pair a b) + 1
+  | Q1 s a => 2 * to_nat (s, a)
+  | Q2 s a b => 2 * to_nat (s, to_nat (a, b)) + 1
 
 /-- BladeOrbitWork.v `chash`. -/
 def chash (q : qry) : ℕ := 3 * ccode q + 1
@@ -732,7 +732,8 @@ theorem chash_inj (q q' : qry) (e : chash q = chash q') : q = q' := by
     cases q' with
     | Q1 s' a' =>
       simp only [ccode] at ec
-      obtain ⟨rfl, rfl⟩ := Nat.pair_eq_pair.mp (show Nat.pair s a = Nat.pair s' a' by omega)
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj
+        (to_nat_inj _ _ (show to_nat (s, a) = to_nat (s', a') by omega))
       rfl
     | Q2 s' a' b' =>
       simp only [ccode] at ec
@@ -744,9 +745,9 @@ theorem chash_inj (q q' : qry) (e : chash q = chash q') : q = q' := by
       omega
     | Q2 s' a' b' =>
       simp only [ccode] at ec
-      obtain ⟨rfl, e2⟩ := Nat.pair_eq_pair.mp
-        (show Nat.pair s (Nat.pair a b) = Nat.pair s' (Nat.pair a' b') by omega)
-      obtain ⟨rfl, rfl⟩ := Nat.pair_eq_pair.mp e2
+      obtain ⟨rfl, e2⟩ := Prod.mk.inj (to_nat_inj _ _
+        (show to_nat (s, to_nat (a, b)) = to_nat (s', to_nat (a', b')) by omega))
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (to_nat_inj _ _ e2)
       rfl
 
 /-- BladeOrbitWork.v `chash_cleaf`. -/

@@ -20,10 +20,10 @@ perturbable classes then cost one query each, and the canonical enumeration atta
 Encoding: `insert` and `isort` keep the Rocq recursion and are tied to `List.orderedInsert` and
 `List.insertionSort` by `isort_eq_insertionSort`; `index_of` and `xindex` are `List.idxOf`;
 `seq a n` is `List.range' a n`; `nth i l d` is `l.getD i d`; `firstn` and `skipn` are `List.take`
-and `List.drop`. The Cantor pairing `to_nat` is Mathlib's `Nat.pair`, a different bijection
-`ℕ × ℕ → ℕ`. The section variables and the section hypotheses a theorem uses are explicit
-arguments (types implicit). Decidable equality on classes, a hypothesis of the Rocq sections, is
-not needed.
+and `List.drop`. The Cantor pairing `to_nat` and its inverse `of_nat` are written out as in Rocq's
+Stdlib; Mathlib's `Nat.pair` is a different bijection. The section variables and the section
+hypotheses a theorem uses are explicit arguments (types implicit). Decidable equality on classes,
+a hypothesis of the Rocq sections, is not needed.
 -/
 
 namespace Blade.Optimal
@@ -977,17 +977,71 @@ theorem shargs_is_Out (D : ℕ → ℕ → ℕ) (s : Blade.DMWF.Shape) (t : List
     f (shargs D s t) = Out f (sgrp 0 s) D (fun p => t.getD p 0) :=
   hf.1 _ _ fun p hp => svals_nth D s 0 t p hd hp
 
+/-- The triangular number in Rocq Stdlib's `Cantor.to_nat`: `0 + 1 + ... + n`. -/
+def cantor_tri : ℕ → ℕ
+  | 0 => 0
+  | i + 1 => (i + 1) + cantor_tri i
+
+/-- Rocq Stdlib's `Cantor.to_nat`: the diagonal pairing, `y + (0 + 1 + ... + (y + x))`. -/
+def to_nat (p : ℕ × ℕ) : ℕ := p.2 + cantor_tri (p.2 + p.1)
+
+/-- Rocq Stdlib's `Cantor.of_nat`: walk the diagonals. -/
+def of_nat : ℕ → ℕ × ℕ
+  | 0 => (0, 0)
+  | n + 1 =>
+    match of_nat n with
+    | (x + 1, y) => (x, y + 1)
+    | (0, y) => (y + 1, 0)
+
+theorem of_nat_of_eq : ∀ (n : ℕ) (p : ℕ × ℕ), to_nat p = n → of_nat n = p := by
+  intro n
+  induction n with
+  | zero =>
+    rintro ⟨x, y⟩ h
+    cases y with
+    | succ y => simp only [to_nat] at h; omega
+    | zero =>
+      cases x with
+      | zero => rfl
+      | succ x => simp only [to_nat, Nat.zero_add, cantor_tri] at h; omega
+  | succ n ih =>
+    rintro ⟨x, y⟩ h
+    cases y with
+    | succ y =>
+      have e : of_nat n = (x + 1, y) := ih (x + 1, y) (by
+        simp only [to_nat] at h ⊢
+        rw [show y + (x + 1) = y + 1 + x by omega]
+        omega)
+      simp only [of_nat, e]
+    | zero =>
+      cases x with
+      | zero => simp only [to_nat, cantor_tri, Nat.add_zero] at h; omega
+      | succ x =>
+        have e : of_nat n = (0, x) := ih (0, x) (by
+          have t : cantor_tri (0 + (x + 1)) = (x + 1) + cantor_tri x := by
+            rw [Nat.zero_add, cantor_tri]
+          simp only [to_nat, Nat.add_zero, t] at h ⊢
+          omega)
+        simp only [of_nat, e]
+
+/-- Rocq Stdlib's `Cantor.cancel_of_to`. -/
+theorem of_nat_to_nat (p : ℕ × ℕ) : of_nat (to_nat p) = p := of_nat_of_eq _ p rfl
+
+/-- BladeOptimal.v `to_nat_inj`. -/
+theorem to_nat_inj (p p' : ℕ × ℕ) (e : to_nat p = to_nat p') : p = p' := by
+  rw [← of_nat_to_nat p, ← of_nat_to_nat p', e]
+
 /-- BladeOptimal.v `cD`: generic data; the pairing tags every value with its array. -/
-def cD (a i : ℕ) : ℕ := Nat.pair a i
+def cD (a i : ℕ) : ℕ := to_nat (a, i)
 
 /-- BladeOptimal.v `cgrp`. -/
-def cgrp (v : ℕ) : ℕ := v.unpair.1
+def cgrp (v : ℕ) : ℕ := (of_nat v).1
 
 /-- BladeOptimal.v `cgrp_cD`. -/
-theorem cgrp_cD (a i : ℕ) : cgrp (cD a i) = a := by simp [cgrp, cD]
+theorem cgrp_cD (a i : ℕ) : cgrp (cD a i) = a := by rw [cgrp, cD, of_nat_to_nat]
 
 /-- BladeOptimal.v `cD_inj`. -/
-theorem cD_inj (a i j : ℕ) (e : cD a i = cD a j) : i = j := (Nat.pair_eq_pair.mp e).2
+theorem cD_inj (a i j : ℕ) (e : cD a i = cD a j) : i = j := congrArg Prod.snd (to_nat_inj _ _ e)
 
 /-- BladeOptimal.v `uniform_optimality_young_nat`: Part F with every hypothesis discharged. -/
 theorem uniform_optimality_young_nat (s : Blade.DMWF.Shape) {O : Type} (out : O → List ℕ → ℕ)

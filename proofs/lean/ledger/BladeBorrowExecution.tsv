@@ -8,7 +8,7 @@ valid_bind	ported	Blade.BorrowExecution.valid_bind
 valid_write	ported	Blade.BorrowExecution.valid_write	
 sim_emit	ported	Blade.BorrowExecution.sim_emit	
 checked_execution	ported	Blade.BorrowExecution.checked_execution	
-borrow_elimination	ported	Blade.BorrowExecution.borrow_elimination	
+borrow_elimination	ported	Blade.BorrowExecution.borrow_elimination	the triple that visible_state returns is right-nested, left-nested in Rocq
 written_slots	ported	Blade.BorrowExecution.written_slots	
 elision_saves_slots	ported	Blade.BorrowExecution.elision_saves_slots	
 cache_survives	ported	Blade.BorrowExecution.cache_survives	

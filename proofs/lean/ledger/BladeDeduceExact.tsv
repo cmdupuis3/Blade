@@ -11,7 +11,7 @@ teq_sym	ported	Blade.DeduceExact.teq_sym
 teq_ren	ported	Blade.DeduceExact.teq_ren	
 teq_sound	ported	Blade.DeduceExact.teq_sound	
 cq_Q2_inv	ported	Blade.DeduceExact.cq_Q2_inv	
-free_faithful	ported	Blade.DeduceExact.free_faithful	the free model chash is built from Nat.pair, not Cantor to_nat
+free_faithful	ported	Blade.DeduceExact.free_faithful	
 uniform_equality_exact	ported	Blade.DeduceExact.uniform_equality_exact	
 teq_trans	ported	Blade.DeduceExact.teq_trans	
 teqb_spec	ported	Blade.DeduceExact.teqb_spec	
