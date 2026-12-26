@@ -60,8 +60,10 @@ end Blade.Binomial
   bridging theorem and use Mathlib from there. Do not re-prove a Mathlib lemma under a Blade name.
 - No `sorry`, no `axiom`, no `admit`. A theorem that does not go through stays `todo`.
 - Computed pins use `decide` or `decide +kernel`. `native_decide` is allowed only where the kernel
-  cannot finish; the ledger note of such a row starts with `native:`. It adds the axioms
-  `Lean.ofReduceBool` and `Lean.trustCompiler`.
+  cannot finish; the ledger note of such a row starts with `native:`. Such a proof trusts Lean's
+  compiler, and `#print axioms` shows an axiom for it.
+- `python3 scripts/audit.py`, after `lake build`, checks all of this: every `lean_ref` exists,
+  every ported theorem's axioms, no `sorry`, the ledgers in step with the `.v` files.
 - Every other theorem may depend on `propext`, `Classical.choice` and `Quot.sound` and on nothing
   else. The Rocq tower depends on no axiom at all; the Lean layer does not keep that property,
   because Mathlib is classical.
