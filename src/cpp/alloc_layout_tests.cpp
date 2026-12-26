@@ -42,9 +42,9 @@ using namespace nested_array_utilities;
 //
 // Replacing the global array operators is legal here because this is a
 // standalone binary. It gives the one property the teardown tests need and that
-// values cannot show: that every heap block allocate<> made -- the pool AND each
-// interior pointer row, whose count depends on the per-level span formula -- is
-// handed back exactly once.
+// values cannot show: that every heap block allocate<> made -- the pool AND the
+// one block of its pointer rows, whose length depends on the per-level span
+// formula -- is handed back exactly once.
 //
 // Counting is TU-WIDE: any new[]/delete[] anywhere in the program moves these,
 // including test scaffolding. So the assertions never read the counter as an
@@ -927,14 +927,11 @@ int main() {
     //
     // (4) BALANCE -- every block allocate<> made is freed exactly once.
     //
-    // This is the property the layout invariants make non-obvious. The interior
-    // pointer rows that exist are decided by the per-level span formula (each
-    // level's bound depends on the seed threaded from its parent), so a teardown
-    // that does not replay the SAME recurrence either misses rows (leak: counter
-    // ends high) or invents them (heap abort). And the leaf T* rows are pool
-    // slices, not blocks -- the classic error is to free them, so the round-trips
-    // below also write and read back the elements, then reallocate, which is
-    // where an interior/double free shows up.
+    // An array of rank >= 2 is two blocks whatever its extents: the pool, and
+    // every pointer row in one block (gap G1155). Neither a leaf row nor an
+    // interior one is a block of its own -- the classic error is to free them, so
+    // the round-trips below also write and read back the elements, then
+    // reallocate, which is where an interior/double free shows up.
     //
     // Each block: snapshot -> allocate -> write+verify -> deallocate -> the
     // counter is back where it started.
@@ -1040,8 +1037,7 @@ int main() {
     }
 
     // ----- Antisymmetric rank 3 n=5: C(5,3)=10, and the interior level ends in
-    // a ZERO-LENGTH row (i=4) -- `new DTYPE[0]` is a real block, so the teardown
-    // has to visit it too.
+    // a ZERO-LENGTH row (i=4), which takes no slot of the block of rows.
     {
         static const size_t ext[3] = {5, 5, 5};
         static constexpr const size_t aMask3[3] = {1, 1, 1};
@@ -1094,6 +1090,100 @@ int main() {
         // total_arrays() proves blocks were really allocated, so "leaked <= 1"
         // cannot pass vacuously.
         check("dealloc_degenerate_zero_total", card == 0 && total_arrays() > tsnap && leaked <= 1);
+    }
+
+    // ----- ONE block of pointer rows (gap G1155): from rank 2 an array is two
+    // heap blocks, and that block holds exactly the pointers of the rows, depth
+    // first: a row starts where the previous one ended, and the last ends at
+    // count_rows. `span(d, seed)` is a row's length, `next(d, i, seed)` its
+    // child's seed -- written out here per layout, not read from the header.
+    {
+        size_t blocks = 0;
+        const size_t snap = live_arrays();
+        auto two = [&](const char* name, bool rowsOk) { check(name, rowsOk && blocks == 2 && live_arrays() == snap); };
+        {
+            static const size_t ext[3] = {50, 4, 4};   // 6.4 KB: under what the pool cache keeps
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, nullptr>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 50);
+            bool ok = count_rows<T3, nullptr, nullptr, true>(ext) == 50 + 200;
+            for (size_t i=0;i<50;i++) { if (a[i] != at + 4*i) ok = false; for (size_t j=0;j<4;j++) if (a[i][j] != &a[0][0][0] + 16*i + 4*j) ok = false; }
+            deallocate<T3, nullptr>(a, ext);
+            two("rows_dense3_one_block", ok);
+        }
+        {
+            static const size_t ext[4] = {3, 2, 5, 2};
+            using T4 = promote<int64_t, 4>::type;
+            const size_t t0 = total_arrays();
+            T4 a = allocate<T4, nullptr>(ext);
+            blocks = total_arrays() - t0;
+            bool ok = count_rows<T4, nullptr, nullptr, true>(ext) == 3 + 6 + 30;
+            const char* at = reinterpret_cast<const char*>(a + 3);
+            for (size_t i=0;i<3;i++) {
+                if (reinterpret_cast<const char*>(a[i]) != at) ok = false;
+                at += 2 * sizeof(void*);
+                for (size_t j=0;j<2;j++) { if (reinterpret_cast<const char*>(a[i][j]) != at) ok = false; at += 5 * sizeof(void*); }
+            }
+            deallocate<T4, nullptr>(a, ext);
+            two("rows_dense4_one_block", ok && at == reinterpret_cast<const char*>(a) + 39 * sizeof(void*));
+        }
+        {
+            static const size_t ext[3] = {4, 4, 4};
+            static constexpr const size_t symm[3] = {1, 1, 1};
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, symm>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 4);
+            bool ok = count_rows<T3, symm, nullptr, true>(ext) == 4 + (4 + 3 + 2 + 1);
+            for (size_t i=0;i<4;i++) { if (a[i] != at) ok = false; at += 4 - i; }
+            deallocate<T3, symm>(a, ext);
+            two("rows_sym3_one_block", ok);
+        }
+        {
+            static const size_t ext[3] = {5, 5, 5};
+            static constexpr const size_t mask[3] = {1, 1, 1};
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, mask, false>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 5);
+            bool ok = count_rows<T3, mask, nullptr, false>(ext) == 5 + (4 + 3 + 2 + 1 + 0);
+            for (size_t i=0;i<5;i++) { if (a[i] != at) ok = false; at += 4 - i; }
+            deallocate<T3, mask, false>(a, ext);
+            two("rows_antisym3_one_block", ok);
+        }
+        {
+            // a strict pair, then a dense axis; and a dense axis, then a strict pair
+            static const size_t ext[3] = {4, 4, 3}, ext2[3] = {2, 4, 4};
+            static constexpr const size_t symm[3] = {1, 1, 2}, strict[3] = {1, 1, 0};
+            static constexpr const size_t symm2[3] = {1, 2, 2}, strict2[3] = {0, 1, 1};
+            using T3 = promote<double, 3>::type;
+            size_t t0 = total_arrays();
+            T3 a = allocate_strict<T3, symm, strict>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 4);
+            bool ok = count_rows<T3, symm, strict, true>(ext) == 4 + (3 + 2 + 1 + 0);
+            for (size_t i=0;i<4;i++) { if (a[i] != at) ok = false; at += 3 - i; }
+            deallocate_strict<T3, symm, strict>(a, ext);
+            two("rows_strict_pair_then_dense_one_block", ok);
+            t0 = total_arrays();
+            T3 b = allocate_strict<T3, symm2, strict2>(ext2);
+            blocks = total_arrays() - t0;
+            ok = count_rows<T3, symm2, strict2, true>(ext2) == 2 + 8
+                 && b[0] == reinterpret_cast<double* const*>(b + 2) && b[1] == b[0] + 4;
+            deallocate_strict<T3, symm2, strict2>(b, ext2);
+            two("rows_dense_then_strict_pair_one_block", ok);
+        }
+        {
+            // an axis of length 0 in the middle, or first, has no rows below it
+            static const size_t mid[3] = {3, 0, 4}, first[3] = {0, 3, 4}, last[3] = {3, 4, 0};
+            using T3 = promote<double, 3>::type;
+            check("rows_empty_axis_counts", count_rows<T3, nullptr, nullptr, true>(mid) == 3
+                  && count_rows<T3, nullptr, nullptr, true>(first) == 0 && count_rows<T3, nullptr, nullptr, true>(last) == 15);
+        }
     }
 
     // ----- Aliasing guard: allocate, free, allocate the SAME shape again. If the

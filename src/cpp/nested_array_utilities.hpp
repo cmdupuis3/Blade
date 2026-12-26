@@ -318,9 +318,9 @@ namespace blade_pool {
     }
 #endif
 
-    // The interior pointer rows of a skeleton (build_skeleton, alloc #2): a
+    // The pointer rows of a skeleton (alloc #2), all of them in one block: a
     // plain new[] / delete[] pair, through the small-block cache when it is on.
-    // `n` is the row's span, recomputed by destroy_skeleton from the same extents.
+    // `n` is count_rows of the array, recomputed by deallocate<> from the same extents.
     template<class P> inline P* alloc_rows(size_t n) {
         require_bytes_fit<P>(n);
 #if BLADE_POOL_SMALL_ON
@@ -622,7 +622,9 @@ namespace nested_array_utilities {
     //
     // LAYOUT: a single contiguous data pool (alloc #1) holds every scalar element in depth-first iteration order; a
     // pointer skeleton (alloc #2) is laid over it so the nested `arr[i][j][k]` interface is unchanged. The leaf data
-    // rows point into `pool + offset`; interior rows are small pointer arrays.
+    // rows point into `pool + offset`; interior rows are slices of the ONE block of alloc #2, which holds every pointer of
+    // the array in the same depth-first order, the root row first (gap G1155). An array of rank >= 2 is two heap blocks,
+    // whatever its extents.
     //
     // PER-LEVEL SPAN: the child count at each level is computed by FORMULA from the prefix indices -- `extents[DEPTH]`
     // (free) or `extents[DEPTH]-lastIndex` (in symmetry group). Valid for rectangular, symmetric, and (via the sibling
@@ -631,13 +633,9 @@ namespace nested_array_utilities {
     // through a separate placement path. The pool-and-skeleton substrate itself is universal; only this span
     // computation forks.
     //
-    // TEARDOWN CONTRACT (see deallocate / deallocate_strict below): the pool is ONE `delete[]`; the skeleton is the
-    // interior pointer rows, freed bottom-up. This differs from naive recursive per-leaf frees, which are a
-    // HEAP-CORRUPTION bug here: a leaf row is `pool + offset`, a slice of alloc #1 and not a heap block of its own, so
-    // `delete[]`-ing it is an interior free (and a double free once the pool itself is released). The teardown must
-    // therefore know the same per-level span formula the build used -- hence destroy_skeleton mirrors build_skeleton
-    // branch for branch. Wiring generated code to call deallocate at scope exit is the open CodeGen scope-tracker step,
-    // so generated programs still do not free.
+    // TEARDOWN CONTRACT (see deallocate / deallocate_strict below): the pool is ONE `delete[]` and the pointer rows are
+    // another. No row, leaf or interior, is a heap block of its own, so `delete[]`-ing one is a HEAP-CORRUPTION bug (an
+    // interior free, and a double free once its block is released).
 
     // A cell count that overflows size_t would allocate a small pool and let every write run off its end (gap G736:
     // `Idx<4>` beside `Idx<2^62>` is 2^64 cells, a count of 0). Such an array fits no machine: it ends as any
@@ -725,8 +723,39 @@ namespace nested_array_utilities {
         }
     }
 
-    // Phase C -- build_skeleton: build pointer rows (alloc #2); leaf data rows point into `pool`. `offset` is threaded
-    // by reference so leaf placement order equals the DFS traversal order (the canonical storage coordinate system
+    // Phase B -- count_rows: how many pointers the interior rows under this subtree hold, this row's own included: the
+    // length of alloc #2. Same recursion shape as count_leaves, one level short. It serves both allocation families: a
+    // group drops its diagonal when DIAGONALS is false, or where STRICT[] says so (allocate_strict, below).
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS, const size_t DEPTH = 0>
+    constexpr size_t count_rows(const size_t extents[], const size_t lastIndex = 0) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        if constexpr (!std::is_pointer<DTYPE>::value) {
+            (void)extents; (void)lastIndex;
+            return 0;   // a leaf row is a slice of the pool
+        } else {
+            constexpr bool hasSymm = (SYMM != nullptr);   // MSVC portability: see count_leaves
+            constexpr bool hasStrict = (STRICT != nullptr);
+            size_t strictOff = DIAGONALS ? 0 : 1;
+            if constexpr (hasStrict) strictOff = STRICT[DEPTH] ? 1 : 0;
+            size_t seed = 0;
+            if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) seed = lastIndex;
+            const size_t n = extents[DEPTH] - seed;
+            size_t below = 0;
+            if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
+                for (size_t i = 0; i < n; i++)
+                    below += count_rows<DTYPE, SYMM, STRICT, DIAGONALS, DEPTH + 1>(extents, i + seed + strictOff);
+            } else if (n != 0) {
+                // the next axis starts afresh: every row below holds the same count
+                below = mul_cells(n, count_rows<DTYPE, SYMM, STRICT, DIAGONALS, DEPTH + 1>(extents, 0));
+            }
+            if (below > (size_t)-1 - n) throw blade_pool::size_overflow();
+            return n + below;
+        }
+    }
+
+    // Phase C -- build_skeleton: build pointer rows (alloc #2); leaf data rows point into `pool`. `rows` is the next free
+    // slot of the block of count_rows pointers: a row takes its span there before its children take theirs. `offset` is
+    // threaded by reference so leaf placement order equals the DFS traversal order (the canonical storage coordinate system
     // that linearize/unlinearize will later have to agree with).
     //
     // DIAGONALS: see count_leaves. false = strict (antisym, diagonal dropped); the only change is the child seed (+1
@@ -735,6 +764,7 @@ namespace nested_array_utilities {
     TYPE build_skeleton(const size_t extents[],
                         typename strip_ptr<TYPE>::type* pool,
                         size_t& offset,
+                        void**& rows,
                         const size_t lastIndex = 0) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
 
@@ -754,20 +784,40 @@ namespace nested_array_utilities {
             offset += n;
             return row;
         } else {
-            // Interior pointer row (alloc #2).
-            TYPE row = blade_pool::alloc_rows<DTYPE>(n);
+            // Interior pointer row: the next n slots of alloc #2.
+            TYPE row = reinterpret_cast<TYPE>(rows);
+            rows += n;
             for (size_t i = 0; i < n; i++) {
                 if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
                     if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, i + lastIndex + strictOff);
+                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, i + lastIndex + strictOff);
                     else
-                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, i + strictOff);
+                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, i + strictOff);
                 } else {
-                    row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, 0);
+                    row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, 0);
                 }
             }
             return row;
         }
+    }
+
+    // Alloc #2 and its release: the block of every pointer row, typed as the root row's `new DTYPE[count_rows]`. The root
+    // row is its head, so the array's own pointer is what is released. Rank 1 has no rows and no block.
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void** alloc_skeleton(const size_t extents[]) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        if constexpr (!std::is_pointer<DTYPE>::value) { (void)extents; return nullptr; }
+        else return reinterpret_cast<void**>(blade_pool::alloc_rows<DTYPE>(count_rows<TYPE, SYMM, STRICT, DIAGONALS>(extents)));
+    }
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void release_skeleton(TYPE skeleton, const size_t extents[]) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        size_t n = 0;
+#if BLADE_POOL_SMALL_ON
+        n = count_rows<TYPE, SYMM, STRICT, DIAGONALS>(extents);   // only the small-block cache asks how long the block is
+#endif
+        (void)extents;
+        blade_pool::release_rows<DTYPE>(skeleton, n);
     }
 
     // Top-level entry. Signature compatible with the prior allocate<> (the optional trailing lastIndex is accepted and
@@ -788,7 +838,8 @@ namespace nested_array_utilities {
         // Through the retained-block cache (blade_pool, above); deallocate<> recomputes this same count.
         SCALAR* pool = blade_pool::alloc<SCALAR>(total > 0 ? total : 1);   // alloc #1
         size_t offset = 0;
-        return build_skeleton<TYPE, SYMM, DIAGONALS, 0>(extents, pool, offset, 0);   // alloc #2
+        void** rows = alloc_skeleton<TYPE, SYMM, nullptr, DIAGONALS>(extents);       // alloc #2
+        return build_skeleton<TYPE, SYMM, DIAGONALS, 0>(extents, pool, offset, rows, 0);
     }
 
     // PER-GROUP-STRICT allocation (mixed strictness across groups).
@@ -846,6 +897,7 @@ namespace nested_array_utilities {
     TYPE build_skeleton_strict(const size_t extents[],
                                typename strip_ptr<TYPE>::type* pool,
                                size_t& offset,
+                               void**& rows,
                                const size_t lastIndex = 0) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
         constexpr bool hasSymm = (SYMM != nullptr);
@@ -861,15 +913,16 @@ namespace nested_array_utilities {
             offset += n;
             return row;
         } else {
-            TYPE row = blade_pool::alloc_rows<DTYPE>(n);
+            TYPE row = reinterpret_cast<TYPE>(rows);
+            rows += n;
             for (size_t i = 0; i < n; i++) {
                 if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
                     if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, i + lastIndex + strictOff);
+                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, i + lastIndex + strictOff);
                     else
-                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, i + strictOff);
+                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, i + strictOff);
                 } else {
-                    row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, 0);
+                    row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, 0);
                 }
             }
             return row;
@@ -884,63 +937,17 @@ namespace nested_array_utilities {
         size_t total = count_leaves_strict<TYPE, SYMM, STRICT, 0>(extents, 0);
         SCALAR* pool = blade_pool::alloc<SCALAR>(total > 0 ? total : 1);
         size_t offset = 0;
-        return build_skeleton_strict<TYPE, SYMM, STRICT, 0>(extents, pool, offset, 0);
+        void** rows = alloc_skeleton<TYPE, SYMM, STRICT, true>(extents);
+        return build_skeleton_strict<TYPE, SYMM, STRICT, 0>(extents, pool, offset, rows, 0);
     }
 
     // deallocate<> / deallocate_strict<> -- the teardown of allocate<>.
     //
     // The exact inverse of the two allocation families, and ONLY those two: one `delete[]` for the contiguous scalar
-    // pool (alloc #1), plus a bottom-up `delete[]` of the interior pointer rows (alloc #2). The leaf `T*` rows are NOT
-    // freed -- they are `pool + offset` slices, so freeing them would be an interior free of the pool and then a
-    // double free when the pool goes.
-    //
-    // Because the surviving row set is defined by the per-level span formula (each level's `n` depends on the seed
-    // threaded down from its parent), the teardown cannot walk "the whole rectangle" -- it must replay the SAME
-    // recurrence the build ran. destroy_skeleton is therefore a branch-for-branch mirror of build_skeleton (and
-    // destroy_skeleton_strict of build_skeleton_strict); any divergence frees rows that do not exist or leaks rows
-    // that do. Keep them edited in lockstep.
-    //
-    // ORDER: children first, then the parent row -- the parent still has to be readable to reach its children.
-    // `pool_base` likewise must run BEFORE the skeleton is destroyed, since it recovers the pool by walking the [0] spine.
+    // pool (alloc #1) and one for the block of pointer rows (alloc #2). `pool_base` must run BEFORE the rows are released,
+    // since it recovers the pool by walking the [0] spine.
 
-    // destroy_skeleton: free the interior pointer rows of one subtree, bottom-up. Leaf level is a deliberate no-op
-    // (pool slice). `lastIndex` is the seed threaded by the caller, exactly as in build_skeleton -- it selects this
-    // level's span, hence which children exist.
-    template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true, const size_t DEPTH = 0>
-    void destroy_skeleton(TYPE skeleton, const size_t extents[], const size_t lastIndex = 0) {
-        typedef typename std::remove_pointer<TYPE>::type DTYPE;
-
-        size_t n;
-        // MSVC portability + strict offset: see count_leaves / build_skeleton.
-        constexpr bool hasSymm = (SYMM != nullptr);
-        constexpr size_t strictOff = DIAGONALS ? 0 : 1;
-        if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) {
-            n = extents[DEPTH] - lastIndex;
-        } else {
-            n = extents[DEPTH];
-        }
-
-        if constexpr (!std::is_pointer<DTYPE>::value) {
-            // Leaf data row: a slice of the pool, never a heap block. Nothing to free here; the pool is released once, by deallocate.
-            (void)n;
-            return;
-        } else {
-            // Interior pointer row (alloc #2): recurse into the children that the build created, then free this row.
-            for (size_t i = 0; i < n; i++) {
-                if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
-                    if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, i + lastIndex + strictOff);
-                    else
-                        destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, i + strictOff);
-                } else {
-                    destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, 0);
-                }
-            }
-            blade_pool::release_rows<DTYPE>(skeleton, n);
-        }
-    }
-
-    // Top-level teardown. Mirror of allocate<>: same TYPE / SYMM / DIAGONALS, and the same `extents` the allocation was given (passing different extents frees the wrong row set).
+    // Top-level teardown. Mirror of allocate<>: same TYPE / SYMM / DIAGONALS, and the same `extents` the allocation was given (the pool's cell count is recomputed from them).
     template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true>
     void deallocate(TYPE data, const size_t extents[]) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
@@ -958,47 +965,17 @@ namespace nested_array_utilities {
             }
         } else {
             size_t total = count_leaves<TYPE, SYMM, DIAGONALS, 0>(extents, 0);
-            // Recover the pool BEFORE the skeleton is torn down: pool_base walks the [0] spine, which requires the rows
-            // to still be live. The leftmost spine carries the smallest seed and therefore the largest span at every
-            // level, so total > 0 guarantees it is walkable and its leaf sits at pool + 0.
+            // Recover the pool BEFORE the rows are released: pool_base walks the [0] spine. The leftmost spine carries
+            // the smallest seed and therefore the largest span at every level, so total > 0 guarantees it is walkable
+            // and its leaf sits at pool + 0.
             SCALAR* pool = (total > 0) ? pool_base(data) : nullptr;
-            destroy_skeleton<TYPE, SYMM, DIAGONALS, 0>(data, extents, 0);
+            release_skeleton<TYPE, SYMM, nullptr, DIAGONALS>(data, extents);
             if (pool) blade_pool::release(pool, total);   // the count allocate<> passed (total > 0 here)
             // BOUNDED LEAK, total == 0 (e.g. strict storage with rank > extent): allocate still made a 1-element
             // sentinel pool so a stray deref is never on a zero-length buffer, but with no leaves there is no [0]
             // spine to walk (skeleton[0] would be out of bounds) and the sentinel's address is unrecoverable from the
-            // skeleton alone. We free every skeleton row and intentionally leak that one element rather than read out
+            // skeleton alone. We free the pointer rows and intentionally leak that one element rather than read out
             // of bounds to find it. Bound: one sizeof(SCALAR) block per empty array, once.
-        }
-    }
-
-    // Per-group-strict teardown: mirror of build_skeleton_strict (strictness read at the CURRENT depth from STRICT[], so each group is independent).
-    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], const size_t DEPTH = 0>
-    void destroy_skeleton_strict(TYPE skeleton, const size_t extents[], const size_t lastIndex = 0) {
-        typedef typename std::remove_pointer<TYPE>::type DTYPE;
-        constexpr bool hasSymm = (SYMM != nullptr);
-        constexpr size_t strictOff = (STRICT != nullptr && STRICT[DEPTH]) ? 1 : 0;
-        size_t n;
-        if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) {
-            n = extents[DEPTH] - lastIndex;
-        } else {
-            n = extents[DEPTH];
-        }
-        if constexpr (!std::is_pointer<DTYPE>::value) {
-            (void)n;   // leaf row is a pool slice -- nothing to free
-            return;
-        } else {
-            for (size_t i = 0; i < n; i++) {
-                if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
-                    if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, i + lastIndex + strictOff);
-                    else
-                        destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, i + strictOff);
-                } else {
-                    destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, 0);
-                }
-            }
-            blade_pool::release_rows<DTYPE>(skeleton, n);
         }
     }
 
@@ -1020,7 +997,7 @@ namespace nested_array_utilities {
         } else {
             size_t total = count_leaves_strict<TYPE, SYMM, STRICT, 0>(extents, 0);
             SCALAR* pool = (total > 0) ? pool_base(data) : nullptr;
-            destroy_skeleton_strict<TYPE, SYMM, STRICT, 0>(data, extents, 0);
+            release_skeleton<TYPE, SYMM, STRICT, true>(data, extents);
             if (pool) blade_pool::release(pool, total);
         }
     }
@@ -1075,7 +1052,7 @@ namespace nested_array_utilities {
     // would kill the input's shape metadata while the input is still live.
     //
     // The rows are pool SLICES (`pool + offsets[g]`), so a per-row `delete[]` would be an interior free and then a
-    // double free once the pool goes -- the same hazard destroy_skeleton avoids for dense leaf rows. For the opposite
+    // double free once the pool goes -- the same hazard deallocate<> avoids for dense rows. For the opposite
     // layout (each row its own block) use deallocate_ragged_rows_owned.
     //
     // `pool` is passed EXPLICITLY rather than recovered from `rows[0]`: a zero-row ragged leaves `rows[0]`
