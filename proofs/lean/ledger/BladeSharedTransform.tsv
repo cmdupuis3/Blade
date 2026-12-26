@@ -1,11 +1,11 @@
 rocq_name	status	lean_ref	note
-advance_all	todo		
-summarize_correct	todo		
-perm_test	todo		
-relative_correspondence	todo		
-dispatch_mirror	todo		
-dispatch_zero	todo		
-division_boundary	todo		
-replay_sound	todo		
-exchange_twice	todo		
-wreath_needs_sign	todo		
+advance_all	ported	Blade.SharedTransform.advance_all	
+summarize_correct	ported	Blade.SharedTransform.summarize_correct	
+perm_test	ported	Blade.SharedTransform.perm_test	
+relative_correspondence	ported	Blade.SharedTransform.relative_correspondence	
+dispatch_mirror	ported	Blade.SharedTransform.dispatch_mirror	
+dispatch_zero	ported	Blade.SharedTransform.dispatch_zero	
+division_boundary	ported	Blade.SharedTransform.division_boundary	
+replay_sound	ported	Blade.SharedTransform.replay_sound	
+exchange_twice	ported	Blade.SharedTransform.exchange_twice	
+wreath_needs_sign	ported	Blade.SharedTransform.wreath_needs_sign	

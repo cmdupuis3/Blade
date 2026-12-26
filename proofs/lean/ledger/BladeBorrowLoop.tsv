@@ -1,16 +1,16 @@
 rocq_name	status	lean_ref	note
-join_below	todo		
-projected	todo		
-monotone	todo		
-stays_live	todo		
-live_fixed	todo		
-stable_after_one	todo		
-agrees_usable	todo		
-replay	todo		
-shortcut	todo		
-two_walks	todo		
-check_choose	todo		
-iterate_fixed	todo		
-loop_simulation	todo		
-dirty_domain_alone_insufficient	todo		
-second_walk_needed	todo		
+join_below	ported	Blade.BorrowLoop.join_below	
+projected	ported	Blade.BorrowLoop.projected	
+monotone	ported	Blade.BorrowLoop.monotone	
+stays_live	ported	Blade.BorrowLoop.stays_live	
+live_fixed	ported	Blade.BorrowLoop.live_fixed	
+stable_after_one	ported	Blade.BorrowLoop.stable_after_one	
+agrees_usable	ported	Blade.BorrowLoop.agrees_usable	
+replay	ported	Blade.BorrowLoop.replay	
+shortcut	ported	Blade.BorrowLoop.shortcut	
+two_walks	ported	Blade.BorrowLoop.two_walks	
+check_choose	ported	Blade.BorrowLoop.check_choose	
+iterate_fixed	ported	Blade.BorrowLoop.iterate_fixed	
+loop_simulation	ported	Blade.BorrowLoop.loop_simulation	
+dirty_domain_alone_insufficient	ported	Blade.BorrowLoop.dirty_domain_alone_insufficient	
+second_walk_needed	ported	Blade.BorrowLoop.second_walk_needed	

@@ -1,5 +1,5 @@
 rocq_name	status	lean_ref	note
-binary64_absorption	todo		
-binary64_diagonal_overflows	todo		
-binary64_divisor_cancels	todo		
-binary64_tree_law_holds	todo		
+binary64_absorption	ported	Blade.Floats.FloatMirrorWitness.binary64_absorption	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; =? is == on Float
+binary64_diagonal_overflows	ported	Blade.Floats.FloatMirrorWitness.binary64_diagonal_overflows	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; =? is == on Float
+binary64_divisor_cancels	ported	Blade.Floats.FloatMirrorWitness.binary64_divisor_cancels	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; =? is == on Float
+binary64_tree_law_holds	ported	Blade.Floats.FloatMirrorWitness.binary64_tree_law_holds	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; =? is == on Float

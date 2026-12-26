@@ -1,8 +1,8 @@
 rocq_name	status	lean_ref	note
-times_correct	todo		
-normalize_correct	todo		
-orient_correct	todo		
-symmetric_correct	todo		
-skew_correct	todo		
-detect_sound	todo		
-decisions	todo		
+times_correct	ported	Blade.KernelMirror.times_correct	
+normalize_correct	ported	Blade.KernelMirror.normalize_correct	
+orient_correct	ported	Blade.KernelMirror.orient_correct	
+symmetric_correct	ported	Blade.KernelMirror.symmetric_correct	
+skew_correct	ported	Blade.KernelMirror.skew_correct	
+detect_sound	ported	Blade.KernelMirror.detect_sound	
+decisions	ported	Blade.KernelMirror.decisions	

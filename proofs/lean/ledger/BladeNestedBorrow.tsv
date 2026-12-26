@@ -1,7 +1,7 @@
 rocq_name	status	lean_ref	note
-join_weaker_l	todo		
-join_weaker_r	todo		
-valid_weaken	todo		
-weaken	todo		
-nested_simulation	todo		
-nested_elimination	todo		
+join_weaker_l	ported	Blade.NestedBorrow.join_weaker_l	
+join_weaker_r	ported	Blade.NestedBorrow.join_weaker_r	
+valid_weaken	ported	Blade.NestedBorrow.valid_weaken	
+weaken	ported	Blade.NestedBorrow.weaken	
+nested_simulation	ported	Blade.NestedBorrow.nested_simulation	
+nested_elimination	ported	Blade.NestedBorrow.nested_elimination	

@@ -1,8 +1,8 @@
 rocq_name	status	lean_ref	note
-exchange_action	todo		
-singleton_only	todo		
-erase	todo		
-boundary	todo		
-copy_guard	todo		
-erased_partition	todo		
-erased_canonical	todo		
+exchange_action	ported	Blade.ErasedViews.exchange_action	
+singleton_only	ported	Blade.ErasedViews.singleton_only	
+erase	ported	Blade.ErasedViews.erase	
+boundary	ported	Blade.ErasedViews.boundary	
+copy_guard	ported	Blade.ErasedViews.copy_guard	
+erased_partition	ported	Blade.ErasedViews.erased_partition	
+erased_canonical	ported	Blade.ErasedViews.erased_canonical	

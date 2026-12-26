@@ -1,11 +1,11 @@
 rocq_name	status	lean_ref	note
-binary64_original_inexact	todo		
-binary64_reduced_inexact	todo		
-binary64_update_not_bitwise	todo		
-binary64_no_ordering_recovers_the_reduced_value	todo		
-binary64_reduced_overflows	todo		
-binary64_reduced_nan	todo		
-binary64_raw_moments_lose_the_variance	todo		
-binary64_two_pass_seed_first_moment	todo		
-binary64_zero_spread_normalization_nan	todo		
-binary64_negative_radicand_nan	todo		
+binary64_original_inexact	ported	Blade.Floats.Binary64Witness.binary64_original_inexact	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_reduced_inexact	ported	Blade.Floats.Binary64Witness.binary64_reduced_inexact	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_update_not_bitwise	ported	Blade.Floats.Binary64Witness.binary64_update_not_bitwise	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_no_ordering_recovers_the_reduced_value	ported	Blade.Floats.Binary64Witness.binary64_no_ordering_recovers_the_reduced_value	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_reduced_overflows	ported	Blade.Floats.Binary64Witness.binary64_reduced_overflows	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_reduced_nan	ported	Blade.Floats.Binary64Witness.binary64_reduced_nan	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_raw_moments_lose_the_variance	ported	Blade.Floats.Binary64Witness.binary64_raw_moments_lose_the_variance	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_two_pass_seed_first_moment	ported	Blade.Floats.Binary64Witness.binary64_two_pass_seed_first_moment	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_zero_spread_normalization_nan	ported	Blade.Floats.Binary64Witness.binary64_zero_spread_normalization_nan	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns
+binary64_negative_radicand_nan	ported	Blade.Floats.Binary64Witness.binary64_negative_radicand_nan	native: Lean's Float is opaque to the kernel; native_decide trusts Lean's compiled code and the machine's binary64, as the Rocq proof trusts its kernel's; = on floats is equality of bit patterns

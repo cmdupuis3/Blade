@@ -1,10 +1,10 @@
 rocq_name	status	lean_ref	note
-plus_bits	todo		
-minus_bits	todo		
-mul_bits	todo		
-neg_bits	todo		
-machine_exact	todo		
-machine_triangle	todo		
-wrapping_int32	todo		
-wrapping_int64	todo		
-minimum_is_fixed	todo		
+plus_bits	mathlib	Int.add_fmod	read right to left; bits m z is z.fmod m (Rocq Z.modulo); needs no m ≠ 0
+minus_bits	mathlib	Int.sub_fmod	read right to left; bits m z is z.fmod m
+mul_bits	mathlib	Int.mul_fmod	read right to left; bits m z is z.fmod m; needs no m ≠ 0
+neg_bits	ported	Blade.WrapMirror.neg_bits	Z.modulo is Int.fmod; the hypothesis m ≠ 0 is kept and unused
+machine_exact	ported	Blade.WrapMirror.machine_exact	Z.modulo is Int.fmod; the hypothesis m ≠ 0 is kept and unused
+machine_triangle	ported	Blade.WrapMirror.machine_triangle	Z.modulo is Int.fmod; the hypothesis m ≠ 0 is kept and unused
+wrapping_int32	ported	Blade.WrapMirror.wrapping_int32	
+wrapping_int64	ported	Blade.WrapMirror.wrapping_int64	
+minimum_is_fixed	ported	Blade.WrapMirror.minimum_is_fixed	

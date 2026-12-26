@@ -1,7 +1,7 @@
 rocq_name	status	lean_ref	note
-resolve_guard	todo		
-extend_key	todo		
-resolve_flat	todo		
-resolve_key	todo		
-alias_partition	todo		
-alias_canonical	todo		
+resolve_guard	ported	Blade.ViewAlias.resolve_guard	
+extend_key	ported	Blade.ViewAlias.extend_key	
+resolve_flat	ported	Blade.ViewAlias.resolve_flat	
+resolve_key	ported	Blade.ViewAlias.resolve_key	
+alias_partition	ported	Blade.ViewAlias.alias_partition	
+alias_canonical	ported	Blade.ViewAlias.alias_canonical	

@@ -1,23 +1,23 @@
 rocq_name	status	lean_ref	note
-compose_read	todo		
-compile_word	todo		
-read_congr	todo		
-word_semantics	todo		
-relative_word	todo		
-factor_sound	todo		
-exchange_twice	todo		
-exchange_fixed	todo		
-twisted_read	todo		
-sign_product	todo		
-sign_sum	todo		
-signed_outer	todo		
-shifted_outer	todo		
-shift_roundtrip	todo		
-shared_lossy_prefix	todo		
-combine_sound	todo		
-invert_sound	todo		
-normalize_sound	todo		
-delta_sound	todo		
-translation_mirror	todo		
-swap01_twice	todo		
-operation_order	todo		
+compose_read	ported	Blade.IndexedAction.compose_read	
+compile_word	ported	Blade.IndexedAction.compile_word	
+read_congr	ported	Blade.IndexedAction.read_congr	
+word_semantics	ported	Blade.IndexedAction.word_semantics	
+relative_word	ported	Blade.IndexedAction.relative_word	
+factor_sound	ported	Blade.IndexedAction.factor_sound	
+exchange_twice	ported	Blade.IndexedAction.exchange_twice	
+exchange_fixed	ported	Blade.IndexedAction.exchange_fixed	
+twisted_read	ported	Blade.IndexedAction.twisted_read	
+sign_product	ported	Blade.IndexedAction.sign_product	
+sign_sum	ported	Blade.IndexedAction.sign_sum	
+signed_outer	ported	Blade.IndexedAction.signed_outer	
+shifted_outer	ported	Blade.IndexedAction.shifted_outer	
+shift_roundtrip	ported	Blade.IndexedAction.shift_roundtrip	
+shared_lossy_prefix	ported	Blade.IndexedAction.shared_lossy_prefix	
+combine_sound	ported	Blade.IndexedAction.combine_sound	
+invert_sound	ported	Blade.IndexedAction.invert_sound	
+normalize_sound	ported	Blade.IndexedAction.normalize_sound	
+delta_sound	ported	Blade.IndexedAction.delta_sound	
+translation_mirror	ported	Blade.IndexedAction.translation_mirror	
+swap01_twice	ported	Blade.IndexedAction.swap01_twice	
+operation_order	ported	Blade.IndexedAction.operation_order	

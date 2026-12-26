@@ -1,20 +1,20 @@
 rocq_name	status	lean_ref	note
-member_iff	todo		
-close_seed	todo		
-close_path	todo		
-worklist_exact	todo		
-prepend_edge	todo		
-reverse_mentions	todo		
-refs_in_domain	todo		
-mentions_correspond	todo		
-reads_cover	todo		
-print_correspond	todo		
-check_uses	todo		
-print_gate	todo		
-outside	todo		
-parent_complete	todo		
-certified_summary	todo		
-eval_depends	todo		
-recipe_depends	todo		
-footprint_adequate	todo		
-projected_elimination	todo		
+member_iff	ported	Blade.BorrowIR.member_iff	
+close_seed	ported	Blade.BorrowIR.close_seed	
+close_path	ported	Blade.BorrowIR.close_path	
+worklist_exact	ported	Blade.BorrowIR.worklist_exact	
+prepend_edge	ported	Blade.BorrowIR.prepend_edge	
+reverse_mentions	ported	Blade.BorrowIR.reverse_mentions	
+refs_in_domain	ported	Blade.BorrowIR.refs_in_domain	
+mentions_correspond	ported	Blade.BorrowIR.mentions_correspond	
+reads_cover	ported	Blade.BorrowIR.reads_cover	
+print_correspond	ported	Blade.BorrowIR.print_correspond	
+check_uses	ported	Blade.BorrowIR.check_uses	
+print_gate	ported	Blade.BorrowIR.print_gate	
+outside	ported	Blade.BorrowIR.outside	
+parent_complete	ported	Blade.BorrowIR.parent_complete	
+certified_summary	ported	Blade.BorrowIR.certified_summary	
+eval_depends	ported	Blade.BorrowIR.eval_depends	
+recipe_depends	ported	Blade.BorrowIR.recipe_depends	
+footprint_adequate	ported	Blade.BorrowIR.footprint_adequate	
+projected_elimination	ported	Blade.BorrowIR.projected_elimination	

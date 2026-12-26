@@ -6,6 +6,6 @@ two_maximal_curryings_general	ported	Blade.CurryingGeneral.two_maximal_curryings
 method_spec_general_ok	ported	Blade.CurryingGeneral.method_spec_general_ok	
 object_spec_general_ok	ported	Blade.CurryingGeneral.object_spec_general_ok	
 all_same_local	ported	Blade.CurryingGeneral.all_same_local	
-all_same_support	ported	Blade.CurryingGeneral.all_same_support	the section hypothesis 2 <= r is an explicit argument
+all_same_support	ported	Blade.CurryingGeneral.all_same_support	
 comm_nonconst	ported	Blade.CurryingGeneral.comm_nonconst	
-two_maximal_identity_comm	ported	Blade.CurryingGeneral.two_maximal_identity_comm	the section hypothesis 2 <= r is an explicit argument
+two_maximal_identity_comm	ported	Blade.CurryingGeneral.two_maximal_identity_comm	

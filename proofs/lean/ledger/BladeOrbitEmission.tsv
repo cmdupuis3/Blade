@@ -1,18 +1,18 @@
 rocq_name	status	lean_ref	note
-path_sound	todo		
-paths_agree	todo		
-stabilizer_fixed	todo		
-forward_contiguous	todo		
-emitted_read	todo		
-unique_slot	todo		
-strict_fold	todo		
-shifted_reversal	todo		
-triangle_covers	todo		
-triangle_once	todo		
-enumeration_agrees	todo		
-rank_agrees	todo		
-slot_readback	todo		
-stream_length	todo		
-generated_forward	todo		
-generated_exact	todo		
-shifted_exchange_stream	todo		
+path_sound	ported	Blade.OrbitEmission.path_sound	
+paths_agree	ported	Blade.OrbitEmission.paths_agree	
+stabilizer_fixed	ported	Blade.OrbitEmission.stabilizer_fixed	
+forward_contiguous	ported	Blade.OrbitEmission.forward_contiguous	
+emitted_read	ported	Blade.OrbitEmission.emitted_read	
+unique_slot	ported	Blade.OrbitEmission.unique_slot	
+strict_fold	ported	Blade.OrbitEmission.strict_fold	
+shifted_reversal	ported	Blade.OrbitEmission.shifted_reversal	
+triangle_covers	ported	Blade.OrbitEmission.triangle_covers	
+triangle_once	ported	Blade.OrbitEmission.triangle_once	
+enumeration_agrees	ported	Blade.OrbitEmission.enumeration_agrees	
+rank_agrees	ported	Blade.OrbitEmission.rank_agrees	
+slot_readback	ported	Blade.OrbitEmission.slot_readback	proved directly from triangle, not through enumeration_agrees and rank_agrees
+stream_length	ported	Blade.OrbitEmission.stream_length	
+generated_forward	ported	Blade.OrbitEmission.generated_forward	
+generated_exact	ported	Blade.OrbitEmission.generated_exact	
+shifted_exchange_stream	ported	Blade.OrbitEmission.shifted_exchange_stream	

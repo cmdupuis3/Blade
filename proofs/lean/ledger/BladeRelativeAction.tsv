@@ -1,26 +1,26 @@
 rocq_name	status	lean_ref	note
-admitted_guard	todo		
-chosen_guard	todo		
-alias_read_sound	todo		
-constant_action	todo		
-neutral_read	todo		
-exchange_iff	todo		
-triangle_read	todo		
-diagonal_fixed	todo		
-strict_triangle	todo		
-derive_exchange	todo		
-mirror_order_two	todo		
-negative_product	todo		
-negative_sum	todo		
-negative_sum_zero	todo		
-mixed_commutes	todo		
-fixed_negation_is_insufficient	todo		
-proposed_layout_delta	todo		
-action_order_two	todo		
-relative_payload	todo		
-relative_sound	todo		
-relative_triangle	todo		
-nontrivial_common_frame	todo		
-row_neg_exchange	todo		
-antisymmetric_gram	todo		
-fixed_point_can_be_nonzero	todo		
+admitted_guard	ported	Blade.RelativeAction.admitted_guard	
+chosen_guard	ported	Blade.RelativeAction.chosen_guard	
+alias_read_sound	ported	Blade.RelativeAction.alias_read_sound	
+constant_action	ported	Blade.RelativeAction.constant_action	
+neutral_read	ported	Blade.RelativeAction.neutral_read	
+exchange_iff	ported	Blade.RelativeAction.exchange_iff	
+triangle_read	ported	Blade.RelativeAction.triangle_read	
+diagonal_fixed	ported	Blade.RelativeAction.diagonal_fixed	
+strict_triangle	ported	Blade.RelativeAction.strict_triangle	
+derive_exchange	ported	Blade.RelativeAction.derive_exchange	
+mirror_order_two	ported	Blade.RelativeAction.mirror_order_two	
+negative_product	ported	Blade.RelativeAction.negative_product	
+negative_sum	ported	Blade.RelativeAction.negative_sum	
+negative_sum_zero	mathlib	add_neg_cancel	the instance at ℤ
+mixed_commutes	ported	Blade.RelativeAction.mixed_commutes	
+fixed_negation_is_insufficient	ported	Blade.RelativeAction.fixed_negation_is_insufficient	
+proposed_layout_delta	ported	Blade.RelativeAction.proposed_layout_delta	
+action_order_two	ported	Blade.RelativeAction.action_order_two	
+relative_payload	ported	Blade.RelativeAction.relative_payload	
+relative_sound	ported	Blade.RelativeAction.relative_sound	
+relative_triangle	ported	Blade.RelativeAction.relative_triangle	
+nontrivial_common_frame	ported	Blade.RelativeAction.nontrivial_common_frame	
+row_neg_exchange	ported	Blade.RelativeAction.row_neg_exchange	
+antisymmetric_gram	ported	Blade.RelativeAction.antisymmetric_gram	
+fixed_point_can_be_nonzero	ported	Blade.RelativeAction.fixed_point_can_be_nonzero	

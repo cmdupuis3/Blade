@@ -6,11 +6,11 @@ MS_pos	ported	Blade.Counting.MS_pos
 NoDup_list_prod	mathlib	List.Nodup.product	list_prod is List.product
 fold_mul_pos	ported	Blade.Counting.fold_mul_pos	fold_right Nat.mul 1 is List.prod; Forall is a bounded quantifier
 fold_mul_ge2	ported	Blade.Counting.fold_mul_ge2	
-zipe_canonical	ported	Blade.Counting.zipe_canonical	holds for all a and b: the section hypotheses 2 <= a and 2 <= b are not needed
-zipe_inj	ported	Blade.Counting.zipe_inj	holds for all a and b: the section hypotheses 2 <= a and 2 <= b are not needed
-witness_canonical	ported	Blade.Counting.witness_canonical	the section hypotheses 2 <= a and 2 <= b are explicit arguments
-witness_not_in_image	ported	Blade.Counting.witness_not_in_image	the section hypothesis 2 <= b is an explicit argument; 2 <= a is not needed
-two_factor	ported	Blade.Counting.two_factor	the pigeonhole step NoDup_incl_length is List.Nodup.length_le_of_subset; the section hypotheses 2 <= a and 2 <= b are explicit arguments
+zipe_canonical	ported	Blade.Counting.zipe_canonical	
+zipe_inj	ported	Blade.Counting.zipe_inj	
+witness_canonical	ported	Blade.Counting.witness_canonical	
+witness_not_in_image	ported	Blade.Counting.witness_not_in_image	
+two_factor	ported	Blade.Counting.two_factor	the pigeonhole step NoDup_incl_length is List.Nodup.length_le_of_subset
 counting_aux	ported	Blade.Counting.counting_aux	
 counting_general	ported	Blade.Counting.counting_general	fold_right Nat.mul 1 is List.prod; Forall is a bounded quantifier
 counting_general_C	ported	Blade.Counting.counting_general_C	

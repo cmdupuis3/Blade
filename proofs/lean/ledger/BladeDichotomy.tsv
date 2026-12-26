@@ -19,7 +19,7 @@ Tswap02	ported	Blade.Dichotomy.Tswap02
 Tswap12	ported	Blade.Dichotomy.Tswap12	
 Tid	ported	Blade.Dichotomy.Tid	
 six_component_access	ported	Blade.Dichotomy.six_component_access	
-stdmat_is_rep	ported	Blade.Dichotomy.stdmat_is_rep	the componentwise Boolean comparison is equality of 4-tuples; M2 is right-nested, left-nested in Rocq
+stdmat_is_rep	ported	Blade.Dichotomy.stdmat_is_rep	the componentwise Boolean comparison is equality of 4-tuples
 std_characters	ported	Blade.Dichotomy.std_characters	
 fourier_orthogonality_S3	ported	Blade.Dichotomy.fourier_orthogonality_S3	
 isotypic_access_r3	ported	Blade.Dichotomy.isotypic_access_r3	the section Let-definitions are inlined in read, as Rocq does when the section closes

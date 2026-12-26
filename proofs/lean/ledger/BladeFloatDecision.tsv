@@ -1,7 +1,7 @@
 rocq_name	status	lean_ref	note
-exchange_ok	todo		
-parity_ok	todo		
-diagonal_ok	todo		
-sum_ok	todo		
-fragment_ok	todo		
-strict_sound	todo		
+exchange_ok	ported	Blade.FloatDecision.exchange_ok	
+parity_ok	ported	Blade.FloatDecision.parity_ok	
+diagonal_ok	ported	Blade.FloatDecision.diagonal_ok	
+sum_ok	ported	Blade.FloatDecision.sum_ok	
+fragment_ok	ported	Blade.FloatDecision.fragment_ok	
+strict_sound	ported	Blade.FloatDecision.strict_sound	

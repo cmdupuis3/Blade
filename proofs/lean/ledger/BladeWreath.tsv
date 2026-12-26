@@ -40,9 +40,9 @@ repeated_stabilizer_count	ported	Blade.Wreath.repeated_stabilizer_count
 repeated_stabilizer_is_wreath	ported	Blade.Wreath.repeated_stabilizer_is_wreath	
 idm_stabilizer_is_wreath	ported	Blade.Wreath.idm_stabilizer_is_wreath	
 block_lt_wreath_lt_s4	ported	Blade.Wreath.block_lt_wreath_lt_s4	
-degeneracy_criterion	ported	Blade.Wreath.degeneracy_criterion	lst_eqb and grp_eqb are structural Boolean equalities, not built from list_eq_dec; the destructuring let is a match; the triples are right-nested, left-nested in Rocq
+degeneracy_criterion	ported	Blade.Wreath.degeneracy_criterion	lst_eqb and grp_eqb are structural Boolean equalities, not built from list_eq_dec; the destructuring let is a match
 degenerate_witness_is_full_s4	ported	Blade.Wreath.degenerate_witness_is_full_s4	
-block_group_always_licensed	ported	Blade.Wreath.block_group_always_licensed	the triples are right-nested, left-nested in Rocq
+block_group_always_licensed	ported	Blade.Wreath.block_group_always_licensed	
 first_block_swap	ported	Blade.Wreath.first_block_swap	
 second_block_swap	ported	Blade.Wreath.second_block_swap	
 both_blocks_swap	ported	Blade.Wreath.both_blocks_swap	

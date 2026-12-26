@@ -1,22 +1,22 @@
 rocq_name	status	lean_ref	note
-env_equiv_refl	todo		
-bind_congruent	todo		
-nth_tabulation	todo		
-buffer_readback	todo		
-buffer_cardinality	todo		
-packed_read_equals_virtual	todo		
-structural_zero_survives_elimination	todo		
-elimination_under_reindex	todo		
-scalar_congruent	todo		
-realization_policy_irrelevant	todo		
-realization_congruent	todo		
-graph_policy_equivalence	todo		
-graph_concatenation	todo		
-observations_congruent	todo		
-pure_graph_materialization_elimination	todo		
-program_policy_equivalence	todo		
-materialization_elimination	todo		
-elimination_preserves_effect_trace	todo		
-elimination_preserves_result_and_failure	todo		
-snapshot_read_preserved_by_later_write	todo		
-unconsumed_failure_cannot_be_erased	todo		
+env_equiv_refl	ported	Blade.Materialization.env_equiv_refl	
+bind_congruent	ported	Blade.Materialization.bind_congruent	
+nth_tabulation	ported	Blade.Materialization.nth_tabulation	
+buffer_readback	ported	Blade.Materialization.buffer_readback	
+buffer_cardinality	ported	Blade.Materialization.buffer_cardinality	
+packed_read_equals_virtual	ported	Blade.Materialization.packed_read_equals_virtual	
+structural_zero_survives_elimination	ported	Blade.Materialization.structural_zero_survives_elimination	
+elimination_under_reindex	ported	Blade.Materialization.elimination_under_reindex	
+scalar_congruent	ported	Blade.Materialization.scalar_congruent	
+realization_policy_irrelevant	ported	Blade.Materialization.realization_policy_irrelevant	
+realization_congruent	ported	Blade.Materialization.realization_congruent	
+graph_policy_equivalence	ported	Blade.Materialization.graph_policy_equivalence	
+graph_concatenation	ported	Blade.Materialization.graph_concatenation	
+observations_congruent	ported	Blade.Materialization.observations_congruent	
+pure_graph_materialization_elimination	ported	Blade.Materialization.pure_graph_materialization_elimination	
+program_policy_equivalence	ported	Blade.Materialization.program_policy_equivalence	
+materialization_elimination	ported	Blade.Materialization.materialization_elimination	
+elimination_preserves_effect_trace	ported	Blade.Materialization.elimination_preserves_effect_trace	
+elimination_preserves_result_and_failure	ported	Blade.Materialization.elimination_preserves_result_and_failure	
+snapshot_read_preserved_by_later_write	ported	Blade.Materialization.snapshot_read_preserved_by_later_write	
+unconsumed_failure_cannot_be_erased	ported	Blade.Materialization.unconsumed_failure_cannot_be_erased	

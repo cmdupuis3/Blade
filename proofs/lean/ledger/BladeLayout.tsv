@@ -118,10 +118,10 @@ assoc_alone_does_not_free_direction	todo
 mulinc_comm	todo		
 comm_alone_does_not_free_direction	todo		
 subtraction_pins_direction	todo		
-zsum_ext	todo		
-zsum_opp	todo		
-transpose_preserves_when_symmetric	todo		
-transpose_negates_when_antisymmetric	todo		
+zsum_ext	ported	Blade.Layout.zsum_ext	zsum is List.foldr (· + ·) 0
+zsum_opp	ported	Blade.Layout.zsum_opp	
+transpose_preserves_when_symmetric	ported	Blade.Layout.transpose_preserves_when_symmetric	
+transpose_negates_when_antisymmetric	ported	Blade.Layout.transpose_negates_when_antisymmetric	
 transpose_changes_value_without_declaration	todo		
 orbit_computations	todo		
 upairs_spec	todo		

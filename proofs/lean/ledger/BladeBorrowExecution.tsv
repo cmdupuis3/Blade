@@ -1,19 +1,19 @@
 rocq_name	status	lean_ref	note
-read_pack	todo		
-unaffected	todo		
-usable_read	todo		
-valid_join_l	todo		
-valid_join_r	todo		
-valid_bind	todo		
-valid_write	todo		
-sim_emit	todo		
-checked_execution	todo		
-borrow_elimination	todo		
-written_slots	todo		
-elision_saves_slots	todo		
-cache_survives	todo		
-private_compute_elimination	todo		
-detached_read_after_write	todo		
-dirty_use_witness	todo		
-snapshot_witness	todo		
-rebinding_loses_old_version	todo		
+read_pack	ported	Blade.BorrowExecution.read_pack	
+unaffected	ported	Blade.BorrowExecution.unaffected	
+usable_read	ported	Blade.BorrowExecution.usable_read	
+valid_join_l	ported	Blade.BorrowExecution.valid_join_l	
+valid_join_r	ported	Blade.BorrowExecution.valid_join_r	
+valid_bind	ported	Blade.BorrowExecution.valid_bind	
+valid_write	ported	Blade.BorrowExecution.valid_write	
+sim_emit	ported	Blade.BorrowExecution.sim_emit	
+checked_execution	ported	Blade.BorrowExecution.checked_execution	
+borrow_elimination	ported	Blade.BorrowExecution.borrow_elimination	
+written_slots	ported	Blade.BorrowExecution.written_slots	
+elision_saves_slots	ported	Blade.BorrowExecution.elision_saves_slots	
+cache_survives	ported	Blade.BorrowExecution.cache_survives	
+private_compute_elimination	ported	Blade.BorrowExecution.private_compute_elimination	
+detached_read_after_write	ported	Blade.BorrowExecution.detached_read_after_write	
+dirty_use_witness	ported	Blade.BorrowExecution.dirty_use_witness	
+snapshot_witness	ported	Blade.BorrowExecution.snapshot_witness	
+rebinding_loses_old_version	ported	Blade.BorrowExecution.rebinding_loses_old_version	
