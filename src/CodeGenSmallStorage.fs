@@ -330,7 +330,9 @@ type private Settled =
       Kept: Shape list
       Written: string list
       /// The small-storage candidates left on the heap, each with its reason.
-      Left: (Shape * string) list }
+      Left: (Shape * string) list
+      /// The callees that write a row of a map's output in place.
+      Rows: string list }
 
 /// Fixed row lengths declared in a text, by the table's name; a name declared
 /// with two contents is dropped.
@@ -357,10 +359,64 @@ let private allocatedShape (tables: Dictionary<string, int64 list>) (line: strin
         | true, cells when string cells.Length = m.Groups[3].Value -> Some (m.Groups[4].Value, m.Groups[7].Value, { Elem = m.Groups[2].Value; Cells = cells })
         | _ -> None
 
+let private rowCountRe = Regex(@"^\s*const size_t __rowc = \(size_t\)\((\w+)\[(\d+)\]\);$", RegexOptions.Compiled)
+let private rowBaseRe = Regex(@"^\s*(.+)\* __rowd = nested_array_utilities::pool_base\((\w+)\.data\) \+ \(.*\);$", RegexOptions.Compiled)
+
+/// THE ROW OF A MAP, WRITTEN IN PLACE (BLADE_ROW_DEST, the census of maps, G1242). A map whose
+/// kernel returns a computed row calls it, copies the row into the output pool and frees it
+/// (CodeGenLoopNest.nestRowWriteLines). When the kernel has a second body, that body writes the
+/// output's row: no array, no copy. Taken for a row of fixed length into a pool this body made with
+/// `allocate` and has handed to nobody, which the call's arguments do not name: so the kernel can
+/// read no cell of the row it writes. Any length: nothing is kept in the frame.
+/// Answers the text and the callees written through.
+let private rowsInPlace (intoOf: string -> Into option) (text: string[]) : string[] * string list =
+    let holds (i: int) = i + 5 < text.Length && text[i + 4].Contains "__rowd[__rk] = __rows[__rk];"
+    if not (Blade.OptimizeGates.gateOn Blade.Knobs.rowDest) || not (seq { 0 .. text.Length - 1 } |> Seq.exists holds) then (text, []) else
+    let tables = fixedTables text
+    let out = ResizeArray<string>()
+    let written = ResizeArray<string>()
+    let mutable i = 0
+    while i < text.Length do
+        let call = if holds i then callRe.Match (text[i]) else Match.Empty
+        let inPlace =
+            if not call.Success || not (closesItself (call.Groups[4].Value)) then None else
+            let row, f, args = call.Groups[2].Value, call.Groups[3].Value, call.Groups[4].Value
+            let count, target = rowCountRe.Match (text[i + 2]), rowBaseRe.Match (text[i + 3])
+            if not (count.Success && target.Success) then None else
+            let elem, output = target.Groups[1].Value, target.Groups[2].Value
+            let made = seq { i - 1 .. -1 .. 0 } |> Seq.tryFind (fun j -> (allocRe.Match (text[j])).Groups[4].Value = output)
+            match tables.TryGetValue (count.Groups[1].Value), made with
+            | (true, dims), Some j when count.Groups[1].Value = (allocRe.Match (text[j])).Groups[7].Value
+                                        && int (count.Groups[2].Value) = dims.Length - 1
+                                        && text[i + 1].Trim() = $"const {elem}* __rows = nested_array_utilities::pool_base({row}.data);"
+                                        && text[i + 4].Trim() = "for (size_t __rk = 0; __rk < __rowc; __rk++) __rowd[__rk] = __rows[__rk];"
+                                        && not ((spelledIn args).Contains output)
+                                        && seq { j + 1 .. i - 1 } |> Seq.forall (fun k -> (handsOn output (text[k])).IsNone) ->
+                let shape = { Elem = elem; Cells = [ List.last dims ] }
+                if text[i + 5].Trim() <> freeText shape row then None else
+                match intoOf f with
+                | Some into when into.Result = shape -> Some (f, args)
+                | _ -> None
+            | _ -> None
+        match inPlace with
+        | Some (f, args) ->
+            let ind = call.Groups[1].Value
+            out.Add (text[i + 2])
+            out.Add (text[i + 3])
+            let write = intoCall f args "__rowd"
+            out.Add $"{ind}{write}; /* row-dest: the output's row */"
+            written.Add f
+            i <- i + 6
+        | None ->
+            out.Add (text[i])
+            i <- i + 1
+    (out.ToArray (), List.ofSeq written)
+
 /// Rewrite the small arrays of one body. `intoOf` answers for a callee whose
 /// result can be written into storage of the caller.
 let private settleBody (intoOf: string -> Into option) (refused: string option) (text: string[]) : Settled =
-    let nothing = { Lines = List.ofArray text; Kept = []; Written = []; Left = [] }
+    let (text, rows) = rowsInPlace intoOf text
+    let nothing = { Lines = List.ofArray text; Kept = []; Written = []; Left = []; Rows = rows }
     if not (text |> Array.exists (fun l -> l.Contains "deallocate<")) then nothing else
     // read by statement: a block written on one line is taken apart, and joined again
     let pieces = text |> Array.map piecesOf
@@ -433,7 +489,7 @@ let private settleBody (intoOf: string -> Into option) (refused: string option) 
             let mine = [ for k in next .. next + ps.Length - 1 -> out[k] ] |> List.choose id
             next <- next + ps.Length
             if not mine.IsEmpty then yield String.concat "" mine ]
-    { Lines = joined; Kept = List.ofSeq kept; Written = List.ofSeq written; Left = List.ofSeq left }
+    { Lines = joined; Kept = List.ofSeq kept; Written = List.ofSeq written; Left = List.ofSeq left; Rows = rows }
 
 /// The parameter names of a declared parameter list, in order.
 let private parameterNames (ps: string) : string list =
@@ -612,6 +668,17 @@ let private recordStackCells (subject: string) (kept: Shape list) (written: stri
         | (_, why) :: _ -> record (Blade.Effects.Declined why) (if stays.Length = 1 then [ $"{left.Length} array(s) of fixed shape stay on the heap" ] else stays)
         | [] -> ()
 
+/// What a `row-dest` record of a map's rows says (the recursion's records say other things).
+let internal mapRowEvidence = "is written into the output's row"
+
+let private recordRows (subject: string) (rows: string list) : unit =
+    if not rows.IsEmpty && Blade.Effects.Decisions.active () then
+        let fs = rows |> List.distinct |> List.map (fun f -> $"`{f}`") |> String.concat ", "
+        Blade.Effects.Decisions.record
+            { Blade.Effects.Rule = "row-dest"; Version = 1; Span = Blade.IR.declSpanOf subject
+              Subject = subject; Outcome = Blade.Effects.Applied
+              Evidence = [ $"the row a map's kernel returns ({fs}) {mapRowEvidence}: no array and no copy for each row" ] }
+
 /// The source name in a body's shadow-frame marker, else the C++ name.
 let private subjectOf (item: CppItem) : string =
     match item.Lines |> List.tryFind (fun l -> l.TrimStart().StartsWith(frameMarkBegin + " ")) with
@@ -661,6 +728,7 @@ let settleCpp (tagged: ('tag * CppItem) list) : ('tag * CppItem) list =
         | _ -> None
     let settled = items |> List.map (fun it -> (it, settleBody intoOf (refusedFor it.Name) (Array.ofList it.Lines)))
     for (it, s) in settled do
+        recordRows (subjectOf it) s.Rows
         if it.Name.IsSome then recordStackCells (subjectOf it) s.Kept s.Written s.Left
     let ofMain = settled |> List.filter (fun (it, _) -> it.Name.IsNone) |> List.map snd
     recordStackCells "main" (ofMain |> List.collect _.Kept) (ofMain |> List.collect _.Written) (ofMain |> List.collect _.Left)

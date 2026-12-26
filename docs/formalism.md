@@ -305,7 +305,11 @@ fast paths are kept by construction: a nonzero literal divisor other than
 chain (`x ^ 2` is one multiply in both the integer and the real case), and
 the libm functions are declared `const` under a non-builtin name
 (`blade_libm::`, `src/cpp/blade_runtime.hpp`), so a loop-invariant call is
-still hoisted — only the fold is gone.
+still hoisted — only the fold is gone. A vectorized loop may compute `exp`,
+`log`, `log10`, `sin`, `cos`, `sinh`, `cosh`, `tanh`, `atan`, `atan2` and a real `^` several cells at a time, by bodies that give
+the scalar function's bits (`src/cpp/blade_vecmath.h`; the program checks this
+when it starts, and calls the scalar functions where the platform's libm has
+other bits).
 
 **Which failure a failing statement reports.** The interpreter's reading of a
 statement is the REFERENCE: operands left to right; an `if` / `match` arm, the

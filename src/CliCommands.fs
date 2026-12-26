@@ -21,7 +21,7 @@ let internal usageTestBlockKeys =
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
       "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
-      "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"
+      "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"; "vector-math"
       "surface"; "surfacing"; "sympower"; "timing"; "treerank"; "type-structure"; "unify"
       "validate-arrow"; "validation-codes"; "zarr" ]
 
@@ -1151,6 +1151,10 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
     // has no such routine (EmitLlvm.emitProdSum, emitReduce).
     | "short-fold" ->
         declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
+    | "row-dest" when d.Evidence |> List.exists (fun e -> e.Contains Blade.CodeGenSmallStorage.mapRowEvidence) ->
+        declined "C++-lane row-dest: this lane copies the row a map's kernel returns" []
+    | "vector-math" ->
+        declined "C++-lane vector-math: this lane's calls are the scalar libm's" []
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims

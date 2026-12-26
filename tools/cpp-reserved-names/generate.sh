@@ -27,7 +27,7 @@ std="cstdint cstdlib cstddef cstdio cstring cerrno cmath complex functional tupl
      type_traits memory limits filesystem omp.h"
 rt="nested_array_utilities.hpp nested_array_types.hpp orbit_wreath_utilities.hpp rand_runtime.hpp
     blade_runtime.hpp blade_run_record.hpp linearized_storage.hpp blade_fold_lanes.hpp blade_orbit_scatter.hpp
-    blade_packed_gemm.hpp blade_band_pipeline.hpp blade_member.h blade_tilecache.hpp
+    blade_packed_gemm.hpp blade_band_pipeline.hpp blade_member.h blade_vecmath.h blade_tilecache.hpp
     blade_memcheck.hpp blade_linalg.hpp blade_lapack.hpp cblas.h lapacke.h netcdf.h mpi.h"
 # BLADE_HAS_BLAS / BLADE_HAS_LAPACK: the BLAS-routed programs' defines (blade_linalg.hpp refuses without).
 # NOT covered: blade_private_spool.hpp and blade_external_sort.hpp (they include <windows.h>, whose ~27,000 macros only a granted

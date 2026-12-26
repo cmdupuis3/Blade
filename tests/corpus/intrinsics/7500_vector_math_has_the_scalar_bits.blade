@@ -1,0 +1,68 @@
+// TEST: Vector Math Has The Scalar Bits
+// ============================================================================
+// A loop over exp, log, `^`, sin, cos, tanh, sinh, cosh, log10, atan or atan2 runs several cells where the
+// target allows it (rule `vector-math`, src/cpp/blade_vecmath.h), and a
+// transcendental is still the platform libm's value (formalism 2.4). Each
+// function is computed twice here: by a map, which g++ vectorizes, and by a
+// recurrence, whose cells it must compute one by one. The two arrays are
+// compared by `!=`, so one last bit of difference counts. The ranges cross the
+// branches inside the functions (log near 1, sin past pi/4 and past 2.43, exp
+// beyond 512) and end in arguments that a vector body hands to the scalar one.
+// ============================================================================
+type X = Idx<1009>
+let k: Array<Float64 like X> = Float64(0..1009)
+let wide: Array<Float64 like X> = (k - 504.0) * 1.4375 + 0.013
+let near: Array<Float64 like X> = 0.9 + k * 0.00021
+let small: Array<Float64 like X> = (k - 504.0) * 0.0157
+let large: Array<Float64 like X> = (k + 0.37) * 209000.0
+
+function one_by_one(f: Float64 -> Float64, x: Array<Float64 like X>) -> Array<Float64 like X> = {
+    let rec r: Array<Float64 like X> =
+        match r with
+        | zero -> zero
+        | prefix :: n -> prefix :: (if prefix(n - 1) == 1234567.0 then 0.0 else f(x(n)))
+    r
+}
+function differing(a: Array<Float64 like X>, b: Array<Float64 like X>) -> Int64 =
+    reduce(method_for(zip(a, b)) <@> lambda(u, v) -> if u == v then Int64(0) else Int64(1), (+))
+
+let exp_diff = differing(exp(wide), one_by_one(lambda(u) -> exp(u), wide))
+let log_diff = differing(log(near), one_by_one(lambda(u) -> log(u), near)) + differing(log(wide + 800.0), one_by_one(lambda(u) -> log(u), wide + 800.0))
+let sin_diff = differing(sin(small), one_by_one(lambda(u) -> sin(u), small)) + differing(sin(large), one_by_one(lambda(u) -> sin(u), large))
+let cos_diff = differing(cos(small), one_by_one(lambda(u) -> cos(u), small)) + differing(cos(large), one_by_one(lambda(u) -> cos(u), large))
+let pow_diff = differing((near + small ^ 2) ^ 1.7, one_by_one(lambda(u) -> u ^ 1.7, near + small ^ 2))
+let tanh_diff = differing(tanh(small * 2.0), one_by_one(lambda(u) -> tanh(u), small * 2.0))
+let sinh_diff = differing(sinh(small * 3.0), one_by_one(lambda(u) -> sinh(u), small * 3.0))
+let cosh_diff = differing(cosh(small * 3.0), one_by_one(lambda(u) -> cosh(u), small * 3.0))
+let log10_diff = differing(log10(near), one_by_one(lambda(u) -> log10(u), near)) + differing(log10(wide + 800.0), one_by_one(lambda(u) -> log10(u), wide + 800.0))
+// EXPECT: tanh_diff = 0
+// EXPECT: sinh_diff = 0
+// EXPECT: cosh_diff = 0
+let atan_diff = differing(atan(small), one_by_one(lambda(u) -> atan(u), small)) + differing(atan(wide), one_by_one(lambda(u) -> atan(u), wide))
+let atan2_diff = differing(method_for(small) <@> lambda(u) -> atan2(u, 0.75) |> compute, one_by_one(lambda(u) -> atan2(u, 0.75), small))
+                 + differing(method_for(small) <@> lambda(u) -> atan2(u, -3.0) |> compute, one_by_one(lambda(u) -> atan2(u, -3.0), small))
+// EXPECT: log10_diff = 0
+// EXPECT: atan_diff = 0
+// EXPECT: atan2_diff = 0
+// EXPECT: exp_diff = 0
+// EXPECT: log_diff = 0
+// EXPECT: sin_diff = 0
+// EXPECT: cos_diff = 0
+// EXPECT: pow_diff = 0
+
+// Arguments outside every body's range, and a call in one arm of an `if` (the
+// masked forms; g++ 14.2 passes the wrong mask for an `else` arm, which the
+// bodies therefore do not read).
+let edge: Array<Float64 like Idx<9>> = [0.0, -0.0, 710.0, -746.0, 1.0, 1e300, 1e-310, -1.0, 512.0]
+let exp_edge = exp(edge)
+let sin_edge = method_for(edge) <@> lambda(u) -> abs(sin(u)) <= 1.0 |> compute
+let arms = method_for(edge) <@> lambda(u) -> if u == 1.0 then 5.0 else if u > 0.0 then log(u) else 7.0 |> compute
+let two = (edge ^ 2.0)(8)
+let e: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> if Int64(i) % 3 == 0 then Float64(2.0) else Float64(1.5) |> compute
+let base: Array<Float64 like X> = near * 4.0
+let mixed = differing(base ^ e, method_for(zip(base, e)) <@> lambda(b, p) -> if p == 2.0 then b * b else b ^ 1.5 |> compute)
+// EXPECT: mixed = 0
+// EXPECT: exp_edge = [1.0, 1.0, inf, 0.0, 2.718281828459045, inf, 1.0, 0.36787944117144233, 2.284413586539757e+222]
+// EXPECT: sin_edge = [true, true, true, true, true, true, true, true, true]
+// EXPECT: arms = [7.0, 7.0, 6.565264970035361, 7.0, 5.0, 690.7755278982137, -713.801378828154, 7.0, 6.238324625039508]
+// EXPECT: two = 262144.0

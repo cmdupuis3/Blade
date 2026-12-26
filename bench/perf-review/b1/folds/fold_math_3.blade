@@ -1,0 +1,15 @@
+type I = Idx<1003>
+type R = Idx<20000>
+function k1(x: Array<Float64 like I>, c: Float64) -> Float64 = reduce(method_for(x) <@> lambda(u) -> exp(u * c), (+))
+function k2(x: Array<Float64 like I>, c: Float64) -> Float64 = reduce(log(x + c), (+))
+function k3(x: Array<Float64 like I>, y: Array<Float64 like I>, c: Float64) -> Float64 = reduce(method_for(zip(x, y)) <@> lambda(u, v) -> { let d = (u - v) / (1.0 + c)
+  exp(-0.5 * d * d) }, (+)) 
+function k4(x: Array<Float64 like I>, c: Float64) -> Float64 = { let p = 1.0 / (1.0 + exp(-(x + c)))
+                                                                 reduce(log(p), (+)) }
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (Float64(i) + 0.5) / 1003.0 |> compute
+let y: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64((i * 37) % 1003) / 1003.0 |> compute
+let rec s: Array<Float64 like R> =
+    match s with
+    | zero -> zero
+    | prefix :: t -> prefix :: k3(x, y, prefix(t - 1) * 1e-9)
+let checksum = reduce(s, (+))

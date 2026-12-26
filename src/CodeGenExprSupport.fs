@@ -223,6 +223,12 @@ let libmRuntimeNames : Set<string> =
     Set.ofList [ "exp"; "log"; "log10"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"
                  "asin"; "acos"; "atan" ]
 
+/// The functions with a VECTOR FORM in src/cpp/blade_vecmath.h, by libm's names: `pow` is `^` with a floating
+/// exponent (IRElemPow over reals), `atan2` is `IRMath2 "atan2"`, the others are `IRMath name`. A loop that calls one of them can still be
+/// vectorized; any other name of `libmRuntimeNames` keeps it scalar.
+let vectorMathFunctions : string list =
+    [ "exp"; "log"; "pow"; "sin"; "cos"; "tanh"; "sinh"; "cosh"; "log10"; "atan"; "atan2" ]
+
 /// The COMPLEX intrinsics, likewise the run-time library's (blade_runtime.hpp
 /// binds each to its C99 function -- cexp, clog, csqrt, ..., catan -- behind
 /// the same no-fold barrier). sqrt is in this set although real sqrt is not:

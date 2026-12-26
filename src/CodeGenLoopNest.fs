@@ -6084,6 +6084,12 @@ let runtimeHeaderNames : string list =
       // planned hoist (memberUsedCell); deployed unconditionally like the
       // rest. The LLVM shim includes the same file.
       "blade_member.h"
+      // Vector bodies of eleven math functions with the scalar libm's bits (the
+      // second file holds them, included by the first once per width).
+      // INCLUDED only by a program that calls one of them
+      // (CodeGen.vectorMathIncludes); deployed unconditionally like the rest.
+      "blade_vecmath.h"
+      "blade_vecmath_body.h"
       // Dense linear-algebra dispatch: blade_gemm / blade_syrk plus the
       // gram/matmul adapters, resolving to cblas under -DBLADE_HAS_BLAS and to
       // native fallbacks otherwise. INCLUDED only by programs that actually

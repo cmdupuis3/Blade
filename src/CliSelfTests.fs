@@ -7477,6 +7477,8 @@ let internal testKeyTable : TestKeyRow list =
       // the scalar model of the lane tree in both contraction modes, the
       // Path B partition threaded vs serial-within-chunk, vfmadd census.
       { Keys = [ "fold-lanes"; "foldlanes" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runFoldLanesTests ] }
+      // The vector bodies of exp, log, pow, sin and cos: raw bits vs the scalar libm, and the includes.
+      { Keys = [ "vector-math" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runVectorMathTests ] }
       // Structural pins for the doctor's rows and JSON shape; the probes
       // run for real but machine-dependent statuses are not asserted.
       { Keys = [ "doctor" ]; Run = Blocks [ Blade.Tests.DoctorTests.runDoctorTests ] }

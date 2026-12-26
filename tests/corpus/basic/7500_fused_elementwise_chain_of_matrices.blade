@@ -1,0 +1,44 @@
+// TEST: Fused Elementwise Chain Of Matrices
+// ============================================================================
+// An operator chain over arrays of rank 2 and 3 is one co-iteration, as a chain
+// over vectors is (048): no stored temporary per operator. The pass compared
+// per-level lists with the number of arrays, which agree at rank 1 alone, so a
+// matrix chain made one pass and one pool per operator. These pins hold with
+// BLADE_FUSION on or off: the rewrite reorders no cell's arithmetic. `sq` reads
+// a fused cell twice, `cut` has a one-array host, `cube` a third axis, `mixed`
+// a comparison and a selection in the chain.
+// ============================================================================
+type I = Idx<2>
+type J = Idx<3>
+type K = Idx<2>
+let a: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) * 3.0 + Float64(j) |> compute
+let b: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) * 0.5 |> compute
+let c: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) - Float64(j) |> compute
+
+let r = a * b + c
+// EXPECT: r = [[0.0, -0.5, 0.0], [2.5, 4.0, 6.5]]
+let long = a + b * c - a / 2.0 + 1.0
+// EXPECT: long = [[1.0, 1.0, 0.0], [3.0, 3.0, 2.0]]
+let cut = sqrt(a * a + c * c)
+// EXPECT: cut = [[0.0, 1.4142135623730951, 2.8284271247461903], [3.1622776601683795, 4.0, 5.0990195135927845]]
+let sq = method_for(a * 2.0 + b) <@> lambda(u) -> u * u |> compute
+// EXPECT: sq = [[0.0, 6.25, 25.0], [42.25, 81.0, 132.25]]
+let mixed = method_for(zip(a - b, c * 2.0)) <@> lambda(u, v) -> if u > v then u else v |> compute
+// EXPECT: mixed = [[0.0, 0.5, 1.0], [2.5, 3.0, 3.5]]
+
+let p: Array<Float64 like I, J, K> = method_for(range<I>, range<J>, range<K>) <@> lambda(i, j, k) -> Float64(i * 6 + j * 2 + k) |> compute
+let cube = p * p - p * 2.0 + 1.0
+// EXPECT: cube = [[[1.0, 0.0], [1.0, 4.0], [9.0, 16.0]], [[25.0, 36.0], [49.0, 64.0], [81.0, 100.0]]]
+
+// a named intermediate with one reader is spliced into it as the operator chain is
+function named(x: Array<Float64 like I, J>, y: Array<Float64 like I, J>) -> Array<Float64 like I, J> = {
+    let t = x * y
+    let u = t + x
+    u - y * 0.5
+}
+let h = named(a, c)
+// EXPECT: h = [[0.0, 0.5, -1.0], [5.5, 4.0, 0.5]]
+
+function lifted(x: T^2, y: T^2) -> T^2 = x * y - x
+let g = lifted(a, c)
+// EXPECT: g = [[0.0, -2.0, -6.0], [0.0, -4.0, -10.0]]

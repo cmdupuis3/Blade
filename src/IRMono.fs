@@ -3737,8 +3737,8 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
 // the rewrite is bitwise and carries no licence; `BLADE_FUSION=0|off` is the
 // A/B escape hatch (read per call, like every other environment gate).
 //
-// It fires only on the plainest shapes and declines everything else
-// unchanged: dense IxKPlain/SymNone records only, kernels with no
+// It fires only on the plainest shapes, at any rank, and declines everything
+// else unchanged: dense IxKPlain/SymNone records only, kernels with no
 // comm/anticomm groups and no omp/cuda/mpi strategy, no Reynolds, rank-0
 // scalar kernels, pure bodies, co-iterations only (an outer product would
 // change meaning if its operand list grew -- refused by construction via
@@ -3864,6 +3864,24 @@ let internal tilePlainInfo (info: ApplyInfo) =
     && info.TriangularLevels.Length = info.Arrays.Length
     && info.KernelInputRanks.Length = info.Arrays.Length
 
+/// The same question for the FUSION pass and the map-to-map arm of compute
+/// elision, which fusion realizes, at any rank. `SymcomStates` and
+/// `TriangularLevels` hold one entry per iteration LEVEL, not per array, so
+/// `tilePlainInfo`'s length tests admit rank 1 alone (where the two counts are
+/// one): `a * b + c` over matrices made a stored temporary per operator (the
+/// census of maps, G1241). Every operand walks the same axes here, and every
+/// entry is the trivial one, so the pass can rebuild both lists by count.
+let internal tilePlainInfoAnyRank (info: ApplyInfo) =
+    let levels = List.sum info.SDimsPerArray
+    let perArrayOrLevel n = n = info.Arrays.Length || n = levels
+    perArrayOrLevel info.SymcomStates.Length
+    && perArrayOrLevel info.TriangularLevels.Length
+    && (info.SDimsPerArray |> List.distinct |> List.length) = 1
+    && tilePlainInfo
+        { info with
+            SymcomStates = (if info.SymcomStates |> List.forall ((=) SCNeither) then List.replicate info.Arrays.Length SCNeither else info.SymcomStates)
+            TriangularLevels = (if info.TriangularLevels |> List.forall not then List.replicate info.Arrays.Length false else info.TriangularLevels) }
+
 let internal tilePlainKernel (k: IRCallable) (arity: int) =
     not k.IsCommutative && k.CommGroups.IsEmpty && k.AntisymGroups.IsEmpty
     && k.Parallelism.IsEmpty && not k.IsOmpParallel && not k.IsCudaKernel
@@ -3924,7 +3942,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // A combinator this pass may touch (as host or inner): a plain dense
     // elementwise map/co-iteration with a scalar kernel and none of the
     // structure-exploiting metadata populated.
-    let plainInfo (info: ApplyInfo) = tilePlainInfo info
+    let plainInfo (info: ApplyInfo) = tilePlainInfoAnyRank info
 
     let plainKernel (k: IRCallable) (arity: int) = tilePlainKernel k arity
 
@@ -3986,6 +4004,9 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
             if not (plainInfo inner) then
                 declineWhy <- "an inner map is not a plain dense map or co-iteration"
                 None
+            elif inner.SDimsPerArray.Head <> host.SDimsPerArray.Head then
+                declineWhy <- "an inner map walks another number of axes than the host"
+                None
             else
             match kernelOf inner with
             | Some ik when plainKernel ik inner.Arrays.Length
@@ -4007,8 +4028,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
             List.mapi (fun i (a: IRExpr) ->
                 let keep () =
                     ([a], [host.Identities[i]], [host.ArrayTypes[i]],
-                     [host.SDimsPerArray[i]], [host.SymcomStates[i]],
-                     [host.TriangularLevels[i]], [host.KernelInputRanks[i]],
+                     [host.SDimsPerArray[i]], [host.KernelInputRanks[i]],
                      [hk.Params[i]])
                 match a with
                 | IRCompute (IRApplyCombinator inner) when
@@ -4061,20 +4081,21 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                              sharedFromInner <- inner.SharedIndexTypes
                          capts.AddRange ik.Captures
                          (inner.Arrays, inner.Identities, inner.ArrayTypes,
-                          inner.SDimsPerArray, inner.SymcomStates,
-                          inner.TriangularLevels, inner.KernelInputRanks, ps')
+                          inner.SDimsPerArray, inner.KernelInputRanks, ps')
                      | None -> keep ())
                 | _ -> keep ()) host.Arrays
         if not fusedAny then Error declineWhy else
-        let newArrays     = spliced |> List.collect (fun (x, _, _, _, _, _, _, _) -> x)
-        let newIdentities = spliced |> List.collect (fun (_, x, _, _, _, _, _, _) -> x)
-        let newArrayTypes = spliced |> List.collect (fun (_, _, x, _, _, _, _, _) -> x)
-        let newSDims      = spliced |> List.collect (fun (_, _, _, x, _, _, _, _) -> x)
-        let newSymcom     = spliced |> List.collect (fun (_, _, _, _, x, _, _, _) -> x)
-        let newTri        = spliced |> List.collect (fun (_, _, _, _, _, x, _, _) -> x)
-        let newKIR        = spliced |> List.collect (fun (_, _, _, _, _, _, x, _) -> x)
+        let newArrays     = spliced |> List.collect (fun (x, _, _, _, _, _) -> x)
+        let newIdentities = spliced |> List.collect (fun (_, x, _, _, _, _) -> x)
+        let newArrayTypes = spliced |> List.collect (fun (_, _, x, _, _, _) -> x)
+        let newSDims      = spliced |> List.collect (fun (_, _, _, x, _, _) -> x)
+        // One trivial entry per level (per array, at rank 1, the same count).
+        let entries (hostCount: int) = if hostCount = host.Arrays.Length then newArrays.Length else List.sum newSDims
+        let newSymcom     = List.replicate (entries host.SymcomStates.Length) SCNeither
+        let newTri        = List.replicate (entries host.TriangularLevels.Length) false
+        let newKIR        = spliced |> List.collect (fun (_, _, _, _, x, _) -> x)
         let newParams =
-            spliced |> List.collect (fun (_, _, _, _, _, _, _, x) -> x)
+            spliced |> List.collect (fun (_, _, _, _, _, x) -> x)
             |> List.mapi (fun idx p -> { p with Index = idx })
         // Shared iteration records for the fused node: the host's when it was
         // already a co-iteration; otherwise inherited from the first fused

@@ -1089,6 +1089,10 @@
       <Link>cpp/private_spool_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/vecmath_tests.c">
+      <Link>cpp/vecmath_tests.c</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/fold_lanes_tests.cpp">
       <Link>cpp/fold_lanes_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1167,6 +1171,16 @@
          blade_runtime.hpp and by blade_llvm_shim.c. -->
     <None Include="src/cpp/blade_shortest.h">
       <Link>cpp/blade_shortest.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- Vector bodies of eleven math functions with the platform libm's bits:
+         C, so that the shim of the LLVM lane can include it too. -->
+    <None Include="src/cpp/blade_vecmath.h">
+      <Link>cpp/blade_vecmath.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_vecmath_body.h">
+      <Link>cpp/blade_vecmath_body.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <!-- Membership hoisting's C core (round 3, B-T1): the representation

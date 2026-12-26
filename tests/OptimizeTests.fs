@@ -165,6 +165,27 @@ let private transitivePureGuardRecognized =
 
 /// An elementwise chain the fusion pass fuses into one nest (plan-fortran-
 /// killer.md arc 1): the decision record must say so.
+let private planMapRowSrc =
+    "type I = Idx<3>\ntype L = Idx<100>\n"
+    + "let a: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, l) -> Float64(Int64(i) + Int64(l)) |> compute\n"
+    + "function f(x: Array<Float64 like I, L>) -> Array<Float64 like I, L> =\n"
+    + "    method_for(x) <@> lambda(row: Array<Float64 like L>) -> row * 2.0 + row(0) |> compute\n"
+    + "let r = f(a)\n"
+
+let private elisionRank2Src =
+    "type I = Idx<5>\ntype J = Idx<7>\n"
+    + "function k(a: Array<Float64 like I, J>, b: Array<Float64 like I, J>) -> Array<Float64 like I, J> = {\n"
+    + "    let t = a * b\n    t + a\n}\n"
+    + "let a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + Float64(j) * 0.5 |> compute\n"
+    + "let r = k(a, a)\n"
+
+let private fusionRank2Src =
+    "type I = Idx<5>\ntype J = Idx<7>\n"
+    + "let a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + Float64(j) * 0.5 |> compute\n"
+    + "let b = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
+    + "let c = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i - j) |> compute\n"
+    + "let r = a * b + c\n"
+
 let private fusionChain =
     "type I = Idx<5>\n"
     + "let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]\n"
@@ -8105,6 +8126,11 @@ let private planCases () =
           planCase "plan_fold_lanes_threads_off_dot" planFoldLanesThreadedSrc "fold-form"
               (fun d -> applied d && d.Subject = "dot_ab" && evidenceMentioning "fold form: simd K-lanes(8) dot" d)
               "BLADE_OMP_THREADS=1: the serial vector tree over the whole sweep")))
+      // The row of a map, written into the output by the kernel's second body (G1242).
+      withGate "BLADE_ROW_DEST" null (fun () ->
+          planCase "plan_row_dest_of_a_map" planMapRowSrc "row-dest"
+              (fun d -> applied d && evidenceMentioning "is written into the output's row" d)
+              "a map kernel returning a computed row: no array and no copy a row")
       // The short form of the same folds (G678): the inline ascending chain.
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
@@ -14510,6 +14536,12 @@ let runOptimizeTests () =
               (declinedMentioning "step ordinal") "declined for the step ordinal"
           decisionCase "decision_fusion_applied" fusionChain "elementwise-fusion" applied
               "elementwise-fusion applied"
+          // one entry per iteration LEVEL, not per array: rank 2 and 3 chains fuse as rank 1 does
+          decisionCase "decision_fusion_applied_rank2" fusionRank2Src "elementwise-fusion"
+              (fun d -> applied d && d.Evidence |> List.exists (fun e -> e.Contains "-> 3 operand(s), one nest"))
+              "a * b + c over matrices: one nest, no stored temporary"
+          decisionCase "decision_compute_elision_applied_rank2" elisionRank2Src "compute-elision" applied
+              "a named rank-2 intermediate with one pointwise reader has no pool"
           decisionCase "decision_fusion_declined_conditional_abort" fusionMayAbortConditional "elementwise-fusion"
               (declinedMentioning "may abort") "declined: the inner kernel may abort under a branch"
           decisionCase "decision_fusion_applied_unconditional_abort" fusionMayAbortUnconditional "elementwise-fusion" applied

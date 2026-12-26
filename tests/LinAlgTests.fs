@@ -2068,6 +2068,147 @@ let runFoldLanesTests () : BlockResult =
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
 
 
+/// RAW-BIT tests of the vector bodies of eleven math functions (cpp/vecmath_tests.c over the SHIPPED
+/// blade_vecmath.h; rule `vector-math`): every entry against the scalar libm, in both contraction modes, as the machine
+/// is and with libm's FMA variants taken away (GLIBC_TUNABLES), where the check at start has to refuse the bodies; then
+/// what the generator includes, and for which program. The bit tests need g++; without it they are Skipped.
+let runVectorMathTests () : BlockResult =
+    let blockName = "Vector Math"
+    printHeader "Vector Math Functions (raw bits vs the scalar libm)"
+    let mutable passed = 0
+    let mutable failed = 0
+    let mutable skipped = 0
+    let mutable names = []
+    let pass (n: string) (detail: string) =
+        passed <- passed + 1
+        resultLine Pass n detail
+    let fail (n: string) (detail: string) =
+        failed <- failed + 1
+        names <- names @ [ n ]
+        resultLine Fail n detail
+    // ---- the generator: which programs include the header
+    (let mapOf (body: string) =
+        "type X = Idx<509>\nlet x: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> Float64(i) * 0.01 + 0.5 |> compute\n"
+        + $"let y = method_for(x) <@> lambda(u) -> {body} |> compute\n"
+     let inc = "#include \"blade_vecmath.h\""
+     let cases : (string * string option * string * string list * string list) list =
+         [ ("vecmath_exp_only", None, mapOf "exp(u)", [ "#define BLADE_VEC_EXP"; inc ], [ "#define BLADE_VEC_LOG"; "#define BLADE_VEC_POW" ])
+           ("vecmath_pow_and_sin", None, mapOf "u ^ 1.5 + sin(u)", [ "#define BLADE_VEC_POW"; "#define BLADE_VEC_SIN"; inc ], [ "#define BLADE_VEC_EXP" ])
+           ("vecmath_no_call", None, mapOf "sqrt(u) + tan(u)", [], [ inc; "#define BLADE_VEC" ])
+           ("vecmath_knob_off", Some "0", mapOf "exp(u)", [ "blade_libm::exp(" ], [ inc; "#define BLADE_VEC" ]) ]
+     for (name, knob, src, must, mustNot) in cases do
+         let pin = pinEnv "BLADE_VECTOR_MATH" (match knob with Some v -> v | None -> null)
+         let r = cppOf false name src
+         pin.Dispose()
+         match r with
+         | Error e -> fail name e
+         | Ok cpp ->
+             let missing = must |> List.filter (fun s -> not (cpp.Contains s))
+             let present = mustNot |> List.filter (fun s -> cpp.Contains s)
+             if not missing.IsEmpty then fail name ($"""generated C++ lacks: {(String.concat " | " missing)}""")
+             elif not present.IsEmpty then fail name ($"""generated C++ unexpectedly contains: {(String.concat " | " present)}""")
+             else pass name "includes as expected")
+    // ---- the bits
+    let cppDir = Path.Combine(AppContext.BaseDirectory, "cpp")
+    let testSrc = Path.Combine(cppDir, "vecmath_tests.c")
+    if not capabilities.Value.HasGpp then
+        printfn "Skipped: g++ not found (cannot compile the vector math bit tests)."
+        skipped <- 1
+    else
+        let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
+        let work = Path.Combine(Path.GetTempPath(), "blade-vecmath-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(work) |> ignore
+        let runProc (exe: string) (args: string) (tunables: string option) =
+            let psi = ProcessStartInfo(exe, args)
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            psi.WorkingDirectory <- cppDir
+            (match tunables with Some t -> psi.Environment["GLIBC_TUNABLES"] <- t | None -> ())
+            use p = Blade.Nullness.startProcess psi
+            let o = Blade.Runtime.readToEndOffPool p.StandardOutput
+            let e = Blade.Runtime.readToEndOffPool p.StandardError
+            if p.WaitForExit 180000 then (Some p.ExitCode, o.Result, e.Result)
+            else
+                (try p.Kill(true) with _ -> ())
+                (None, o.Result, e.Result)
+        for mode in [ "off"; "fast" ] do
+            let exe = Path.Combine(work, $"vecmath_{mode}{exeExt}")
+            match runProc "g++" $"-x c -std=gnu11 -O3 -march=native -ffp-contract={mode} -fno-math-errno -fno-trapping-math -o \"{exe}\" \"{testSrc}\" -lm" None with
+            | Some 0, _, _ ->
+                for (what, tunables) in [ ("the machine's libm", None); ("libm without FMA", Some "glibc.cpu.hwcaps=-FMA,-AVX2") ] do
+                    let name = $"raw-bit contract={mode}, {what}"
+                    match runProc exe "200000" tunables with
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: no vector bodies" -> pass name "no vector bodies on this target: every call is scalar"
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: 0 differing cells" ->
+                        let accepted = out.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "accepted:") |> Option.defaultValue ""
+                        if tunables.IsSome && accepted.Contains " 1" then
+                            fail name $"the check accepted a libm whose bits are others ({accepted.Trim()})"
+                        else pass name $"every cell has the scalar bits; {accepted.Trim()}"
+                    | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+            | _, o, e -> fail $"raw-bit contract={mode}" $"compile failed: {(o + e).Trim()}"
+        // ---- the names: g++ picks a variant by the vector mode of a loop, a remainder a narrower one than its
+        // loop. A name the header does not define would come from libmvec, whose values differ, without a word from the
+        // linker. So: every vector name the program calls is defined in its own unit, at every width.
+        let abiName = System.Text.RegularExpressions.Regex @"_ZGV[bcde][NM]\d+v+_(\w+)"
+        let abiLabel = System.Text.RegularExpressions.Regex @"^(_ZGV[bcde][NM]\d+v+_\w+):"
+        let anyLabel = System.Text.RegularExpressions.Regex @"^([A-Za-z_][\w.$]*):"
+        let program =
+            let whole = "exp(u) + log(u) + sin(u) + cos(u) + tanh(u) + sinh(u) + cosh(u) + log10(u) + atan(u) + atan2(u, 0.7) + u ^ 1.7"
+            let arms =
+                [ "exp(u)", "log(u)"; "sin(u)", "cos(u)"; "tanh(u)", "sinh(u)"; "cosh(u)", "log10(u)"; "atan(u)", "atan2(u, 0.7)"; "u ^ 1.7", "u" ]
+                |> List.map (fun (t, f) -> $"(if u > 0.6 then {t} else {f})") |> String.concat " + "
+            // remainders 3, 2 and 1 at four lanes, and a loop that is all remainder
+            [ for n in [ 1003; 1002; 1001; 7 ] do
+                yield $"type X{n} = Idx<{n}>"
+                yield $"let x{n}: Array<Float64 like X{n}> = method_for(range<X{n}>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute"
+                yield $"let w{n} = method_for(x{n}) <@> lambda(u) -> {whole} |> compute"
+                yield $"let a{n} = method_for(x{n}) <@> lambda(u) -> {arms} |> compute" ]
+            @ [ "let f = method_for(Float32(x1002)) <@> lambda(u) -> exp(u) + sin(u) |> compute"
+                "let s = reduce(method_for(x1001) <@> lambda(u) -> log(u) + exp(u), (+))" ]
+            |> String.concat "\n"
+        let pin = pinEnv "BLADE_VECTOR_MATH" null
+        let emitted = cppOf false "vecmath_names" (program + "\n")
+        pin.Dispose()
+        match emitted with
+        | Error e -> fail "vector names" e
+        | Ok cpp ->
+            let src = Path.Combine(work, "names.cpp")
+            let asm = Path.Combine(work, "names.s")
+            File.WriteAllText(src, cpp)
+            for flags in [ "-march=native"; "-march=native -mprefer-vector-width=512"; "-march=native -mprefer-vector-width=128"
+                           "-march=x86-64-v3"; "-march=x86-64-v4 -mprefer-vector-width=512"; "-march=x86-64-v2" ] do
+                let name = $"vector names {flags}"
+                match runProc "g++" $"-std=c++17 -O3 {flags} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -I\"{cppDir}\" -S -o \"{asm}\" \"{src}\"" None with
+                | Some 0, _, _ ->
+                    let lines = File.ReadAllLines asm
+                    let mutable defined = Set.empty
+                    let mutable named = Set.empty
+                    let mutable called = Set.empty
+                    let mutable current = ""
+                    for l in lines do
+                        let label = anyLabel.Match l
+                        if label.Success then
+                            current <- label.Groups[1].Value
+                            if (abiLabel.Match l).Success then defined <- Set.add current defined
+                        elif not (l.TrimStart().StartsWith '.') then
+                            for m in abiName.Matches l |> Seq.cast<System.Text.RegularExpressions.Match> do
+                                named <- Set.add m.Value named
+                                if not ((abiName.Match current).Success) then called <- Set.add (m.Groups[1].Value) called
+                    let missing = Set.difference named defined
+                    let expected = if defined.IsEmpty then Set.empty else Set.ofList Blade.CodeGenExprSupport.vectorMathFunctions
+                    let list (names: Set<string>) = String.concat ", " names
+                    if not missing.IsEmpty then fail name $"called, and left for libmvec to define: {list missing}"
+                    elif called <> expected then fail name $"the loops call the vector forms of [{list called}], expected [{list expected}]"
+                    elif defined.IsEmpty then pass name "no vector bodies on this target: every call is scalar"
+                    else pass name $"{named.Count} vector names called, each defined in the unit ({defined.Count} definitions); all {called.Count} functions reached from the program's loops"
+                | _, o, e -> fail name $"-S failed: {(o + e).Trim()}"
+        (try Directory.Delete(work, true) with _ -> ())
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
+    { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
+
+
 /// The antisym-pair tile (review item M7) and the rank-3 simplex tile (M8):
 /// ROUTING pins on the emitted text (pure codegen: the tile call, its schedule
 /// knob, the crossovers, the spellings that must decline), then the RAW-BIT

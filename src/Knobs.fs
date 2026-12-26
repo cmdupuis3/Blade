@@ -414,6 +414,9 @@ let shortFolds =
 let directRows =
     gateOn "BLADE_DIRECT_ROWS" []
         "Direct rows: a nest's innermost loop reads a plain dense operand's rows as runs of its pool, not through the row table, so it can vectorize."
+let vectorMath =
+    gateOn "BLADE_VECTOR_MATH" []
+        "Vector math: eleven libm functions run four or eight cells at a time in a vectorized loop, with the bits of the platform's scalar functions."
 let stackCells =
     gateOn "BLADE_STACK_CELLS" []
         "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
@@ -753,7 +756,7 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters

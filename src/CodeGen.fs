@@ -6316,6 +6316,30 @@ let providerIncludes (modul: IRModule) : string list =
     (fromProviders @ (if anyPacked then ["#include \"linearized_storage.hpp\""] else []))
     |> List.distinct
 
+/// THE VECTOR FORMS OF THE MATH FUNCTIONS (rule `vector-math v1`, BLADE_VECTOR_MATH; src/cpp/blade_vecmath.h). A
+/// transcendental is the platform libm's value (formalism 2.4), so g++ may not call a vector library of its own choice.
+/// blade_vecmath.h holds vector bodies with the scalar functions' bits and declares them as the vector forms of
+/// `blade_libm_<fn>`; a loop that g++ vectorizes then calls them, and the text of the loop does not change. The header
+/// costs compile time, so it is included for the functions the text calls, one BLADE_VEC_<FN> define each.
+let private vectorMathIncludes (lines: string list) : string list =
+    let forms =
+        vectorMathFunctions |> List.map (fun fn ->
+            fn, (if fn = "pow" then [ "blade_arith::fpow("; "blade_arith::fpowf(" ] else [ $"blade_libm::{fn}(" ]))
+    let called =
+        forms |> List.filter (fun (_, calls) ->
+            lines |> List.exists (fun line -> calls |> List.exists (fun (c: string) -> line.Contains c)))
+        |> List.map fst
+    let names = String.concat ", " called
+    if called.IsEmpty then []
+    elif not (Blade.OptimizeGates.vectorMathEnabled ()) then
+        recordCodegenDecision "vector-math" names (Blade.Effects.Declined "disabled by BLADE_VECTOR_MATH")
+            [ "every call is the scalar libm's" ]
+        []
+    else
+        recordCodegenDecision "vector-math" names Blade.Effects.Applied
+            [ "a loop that g++ vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (x86-64 glibc, AVX2 and FMA; elsewhere the calls stay scalar)" ]
+        (called |> List.map (fun fn -> $"#define BLADE_VEC_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_vecmath.h\"" ]
+
 /// Assemble ONE (possibly merged) module into a translation unit. Every
 /// per-program emission cell was reset by the caller,
 /// genSelfContainedProgramFromIR (`beginProgramAssembly`): the collectors
@@ -6461,6 +6485,10 @@ let private genSelfContainedProgram (planSpool: IRModule -> Blade.OptimizePrivat
     let symmDecls = (symmDeclsCell ()).Value
     // S0: module-level bindings promoted to namespace scope (declaration only).
     let moduleGlobalDecls = (moduleGlobalDeclsCell ()).Value
+
+    // blade_vecmath.h: vector forms of the libm calls the program's text holds.
+    let includes =
+        includes @ vectorMathIncludes (funcDefs @ mainBody @ moduleGlobalDecls)
 
     // (the record reads the text as emitted, a function left out included)
     let rrLines = runRecordLines modul testName mpiOn (fileScopeLines emitted @ itemLines emitted.Setup @ itemLines emitted.Compute @ printCode)

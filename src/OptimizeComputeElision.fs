@@ -574,7 +574,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     let streamedIds = streamedProviderIds modul
     let innerProducerOk (q: ApplyInfo) =
         q.Arrays |> List.forall (function IRVar (id, _) -> not (deferredIds.Contains id) && not (streamedIds.Contains id) | IRRange _ -> true | _ -> false)
-        && tilePlainInfo q
+        && tilePlainInfoAnyRank q
         && (match resolve q.Kernel with
             | Some qk -> tilePlainKernel qk q.Arrays.Length
             | None -> false)
@@ -682,7 +682,10 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     | None -> Some "the producer kernel does not resolve to a callable"
                     | Some pkc ->
                         admission {
-                            do! require (tilePlainInfo p) "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
+                            // a map consumer is realized by elementwise fusion, at any rank; the
+                            // fold routes read one axis
+                            let plain = match kind with Choice2Of3 _ -> tilePlainInfoAnyRank p | _ -> tilePlainInfo p
+                            do! require plain "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
                             do! require (tilePlainKernel pkc p.Arrays.Length) "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
                             do! require (not (p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false))) streamedOperandWhy
                             do! require (p.Arrays |> List.forall operandOk) "an operand of the producer is not a stored array, a range, or an elided map that itself passes the producer admission (a deferred operand, or a deeper chain, declines)"
@@ -771,7 +774,8 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         | None -> Some "the consumer's kernel is not a resolvable callable"
                         | Some hk ->
                             admission {
-                                do! require (tilePlainInfo h) "the consumer is not a plain dense map or co-iteration"
+                                do! require (tilePlainInfoAnyRank h) "the consumer is not a plain dense map or co-iteration"
+                                do! require (h.SDimsPerArray.Head = p.SDimsPerArray.Head) "the producer and the consumer walk different numbers of axes"
                                 do! require (tilePlainKernel hk h.Arrays.Length) "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
                                 do! require (tilePureBody resolver Set.empty hk.Body) "the consumer kernel is not repeatable"
                                 do! require (not (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true)) "the producer kernel is not repeatable"
