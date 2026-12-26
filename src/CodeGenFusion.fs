@@ -237,6 +237,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 
     let compoundArrays = compoundArrayNamesOf primary.Bindings
     let mutable atOuterLevel = true
+    let mutable blockScopes = 0
 
     // G7 prologue: ONE team around the whole shared traversal. Rank-1 real
     // operands of the swept level are read through per-worker restrict pool
@@ -389,6 +390,19 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                 match Map.tryFind j boundNames with
                 | Some bound -> genForLoopHeaderTo bound pBinding
                 | None -> genForLoopHeader compoundArrays pBinding
+        // A blocked sweep: the maps' blocks ahead of this loop's (one level, blockedRides)
+        let riders = if j = 0 && primary.Bindings.Length = 1 then blockedRiders () else None
+        let header =
+            match riders with
+            | Some _ -> $"for (size_t {pBinding.IndexName} = __bk; {pBinding.IndexName} < __be; {pBinding.IndexName}++) {{"
+            | None -> header
+        (match riders with
+         | Some st ->
+            let (lo, hi) = if joined.IsSome then ("__rlo", "__rhi") else ("0", $"{st.Plan.Cells}UL")
+            lines <- lines @ blockedOpen st depth lo hi
+            depth <- depth + 1
+            blockScopes <- blockScopes + 1
+         | None -> ())
         let simdLine =
             match joined, simdFold with
             | Some plan, _ when j = 0 ->
@@ -501,7 +515,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                 lines <- lines @ [ind depth + assign]
 
     // Close all loops
-    for _ in primary.Bindings do
+    for _ in 1 .. primary.Bindings.Length + blockScopes do
         depth <- depth - 1
         lines <- lines @ [ind depth + "}"]
 
@@ -541,6 +555,8 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 /// G503: a joined traversal pays for every leaf, each at its own depth.
 /// Do not multiply a shallow leaf by the deepest leaf's trip count.
 let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
+    blockedRides leafCgs (match joinThread with Some (Ok _) -> true | _ -> false)
+        (streamed.IsEmpty && mpiSlabVar.IsNone && not hostParallel && not (ompTestModeEnabled ()) && not (workspaceCensusEnabled ()))
     let test =
         if not streamed.IsEmpty || mpiSlabVar.IsSome || ompTestModeEnabled () || workspaceCensusEnabled ()
            || not (hostParallel || (match joinThread with Some (Ok _) -> true | _ -> false))

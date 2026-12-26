@@ -1651,6 +1651,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 hoistCode @ emitBodyLet (id, value')
     let emitStatement (id: IRId, value: IRExpr) : string list =
         siblingArmBegin id (localVarName id) siblingPreflight
+        blockedMapBegin id (localVarName id)
         let mark = allocRegistrationMark ()
         let lines = emitBodyLet (id, value)
         lines @ siblingArmEnd id (localVarName id) @ holdPinned indent mark

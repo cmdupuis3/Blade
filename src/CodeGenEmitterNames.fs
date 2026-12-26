@@ -40,7 +40,7 @@ let emitterReservedPrefix (s: string) = s.StartsWith "__blade_" || s.StartsWith 
 /// OPEN fixed spellings (outside the reserved prefixes).
 let fixedNames : string list = [
     "__BLADE_FRAME_END__"; "__BLADE_FRAME__"; "__a"; "__acc"; "__args"; "__b"; "__b1"; "__bm"; "__bo"
-    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__carrier"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
+    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__carrier"; "__bk"; "__be"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
     "__cep_ls"; "__choice_l"; "__ci"; "__compound_dst"; "__compound_rhs"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
@@ -88,7 +88,7 @@ let familyPatterns : string list = [
     "__rT_*"; "__racc_*"; "__range#"; "__range#_r#"; "__range#_@"; "__retv#"; "__ret#"; "__rev#"; "__rhad_*"
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
     "__rcap#"; "__rcap#_*"; "__rsn_#"; "__rsnt_#"; "__rspart_#"; "__rsrc#"; "__rsrc#_*"; "__rsslot_#"; "__rsum#"; "__r#"
-    "__sf_*"; "__sga#_first"; "__sga#_k"; "__sga#_state"; "__sibpf#"; "__sibpf#_#"; "__sk#_*"; "__sk@_#"
+    "__sf_*"; "__sga#_first"; "__sga#_k"; "__sga#_state"; "__bsrc#"; "__sib_a#"; "__sib_f#"; "__sib_s#"; "__sib_v#"; "__sibpf#"; "__sibpf#_#"; "__sk#_*"; "__sk@_#"
     "__spool_*"; "__sq@_#"; "__srun_*"; "__tab_trail#"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
     "__wrap_#"; "__wrap_#_*"; "__wsrc#"; "__z#"; "__@_bound"; "__@_k"; "__@_x" ]
 

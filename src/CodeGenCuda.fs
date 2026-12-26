@@ -2214,6 +2214,13 @@ let buildFlatEpilogue (plan: Blade.Optimize.HotRowPlan) (producer: LoopNestCodeG
                            Square = (term = Blade.Optimize.CellTerm.Square); Block = block
                            PartName = $"__cep_part_{tag}"; HadName = $"__cep_had_{tag}"; TeamName = $"__cep_T_{tag}"
                            ChainPrelude = []; ChainStep = (fun _ -> ""); Legs = []
+                           OnDeclined = (fun why -> (decline why : FlatEpilogue option) |> ignore)
+                           OnCarried = (fun threaded ->
+                               Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
+                                   [ (if threaded then "halo producer: folded in the sibling maps' shared walk, one accumulator per chunk of its team (omp simd reduction), combined in thread order"
+                                      else "halo producer: folded in the sibling maps' shared walk under omp simd reduction")
+                                     "the fold's own reorder licence, spent on the walk's vectors (not the K-lane tree of the two-pass fold); the re-read of the stored output and its loop are gone" ]
+                               plan.EmittedCpp.Value <- Some ((if threaded then "walkchunks:" else "walk:") + tag))
                            OnEmitted = (fun () ->
                                let label = foldVecLabel kind k
                                let formText =
@@ -2240,6 +2247,12 @@ let buildFlatEpilogue (plan: Blade.Optimize.HotRowPlan) (producer: LoopNestCodeG
                            ChainStep = (fun c ->
                                let cellTerm = if term = Blade.Optimize.CellTerm.Square then $"({c} * {c})" else c
                                $"{acc} = {wname}({acc}, {cellTerm});")
+                           OnDeclined = (fun why -> (decline why : FlatEpilogue option) |> ignore)
+                           OnCarried = (fun _ ->
+                               Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
+                                   [ "halo producer: the fold's ordered chain advances on each cell in the sibling maps' shared walk, same seed, same order, same operations"
+                                     "strict-legal: no reorder licence used; the stored output is unchanged" ]
+                               plan.EmittedCpp.Value <- Some ("chain:" + tag))
                            OnEmitted = (fun () ->
                                let blocks = if block > 0L then $"mini-blocks of {block}" else "one fused loop"
                                Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
@@ -4507,7 +4520,10 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         let routeFree =
             rank2Rendered.IsNone && segmentRun.IsNone && tilePlan.IsNone && rank1WindowPlan.IsNone
             && not mpiDense && not mpiRequested
-        siblingLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent
+        match blockedLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent with
+        | Some (lines, false) -> SibReplace lines
+        | Some (lines, true) -> SibPrefix lines
+        | None -> siblingLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent
     let loopCode =
         match siblingDecision with
         | SibReplace lines -> lines
@@ -4537,7 +4553,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             match rank1WindowPlan with
             | Some (plan, _) -> genLoopNestWindowed plan streamedMap codeGen tempCtx.VarNames tempCtx.Indent
             | None -> genLoopNestStreamed streamedMap codeGen tempCtx.VarNames tempCtx.Indent
-    flatEpiDeclined ()
+    // (a sibling member's fold is decided where its loop is: at the shared
+    // sweep, `siblingFusedLoop`, or at the flush)
+    (match siblingDecision with
+     | SibReplace _ -> ()
+     | SibNormal | SibPrefix _ -> flatEpiDeclined ())
 
     // Per-rank slab bounds. Balanced split: q = n/P with the first
     // n%P ranks taking one extra row; P > n degenerates to empty

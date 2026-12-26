@@ -301,6 +301,12 @@ type FlatEpilogue = {
     ChainStep: string -> string
     /// Called when the flat emitter placed the form (publishes to the plan).
     OnEmitted: unit -> unit
+    /// The same for the sibling maps' shared walk, which folds in a form of its
+    /// own (the argument: the walk opens a team).
+    OnCarried: bool -> unit
+    /// Called with the reason when an emitter that took the producer's loop
+    /// over (the sibling maps' shared sweep) did not place the form.
+    OnDeclined: string -> unit
     /// A7c: the producer-input legs riding the same sweep (empty = none).
     /// Only the serial forms (FlatChain, FlatLanesSerial) carry them; when
     /// the form is placed the legs are placed with it (OnEmitted publishes

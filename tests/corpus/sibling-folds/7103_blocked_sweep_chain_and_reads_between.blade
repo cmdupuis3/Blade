@@ -1,0 +1,40 @@
+// TEST: A Chain Of Stored Maps In One Blocked Sweep, And Maps That Must Stay
+// ============================================================================
+// `chain`: b reads a cell by cell, c reads both; all three run in the loop of the
+// folds. `between`: a is read (at another cell) before the folds, so its loop may
+// not move down to them. `other_cell`: b reads a at a DIFFERENT cell, which a
+// block of a would not have computed yet. Every value is the plain order's.
+type I = Idx<1100>
+function chain(k: Float64) -> (Float64, Float64, Float64) = {
+    let a = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 13) |> compute
+    let b = method_for(a) <@> lambda(u) -> u * 2.0 - k |> compute
+    let c = method_for(zip(a, b)) <@> lambda(u, v) -> u + v |> compute
+    let s = reduce(method_for(zip(a, b)) <@> lambda(u, v) -> u * v, (+), 0.0)
+    let t = reduce(method_for(zip(a, c)) <@> lambda(u, v) -> u * v, (+), 0.0)
+    (s, t, a(1099) + b(600) + c(5))
+}
+function between() -> (Float64, Float64) = {
+    let a = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 13) |> compute
+    let far = a(1099)
+    let b = method_for(a) <@> lambda(u) -> u * far |> compute
+    let s = reduce(method_for(zip(a, b)) <@> lambda(u, v) -> u * v, (+), 0.0)
+    let t = reduce(b, (+))
+    (s, t)
+}
+function other_cell() -> (Float64, Float64) = {
+    let a = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 13) |> compute
+    let b = method_for(range<I>) <@> lambda(i) -> a((1099 - Int64(i)) : I) |> compute
+    let s = reduce(method_for(zip(a, b)) <@> lambda(u, v) -> u * v, (+), 0.0)
+    let t = reduce(b, (+))
+    (s, t)
+}
+let (c1, c2, c3) = chain(1.0)
+let (b1, b2) = between()
+let (o1, o2) = other_cell()
+// EXPECT: c1 = 102900.0
+// EXPECT: c2 = 157640.0
+// EXPECT: c3 = 24.0
+// EXPECT: b1 = 383180.0
+// EXPECT: b2 = 46060.0
+// EXPECT: o1 = 45920.0
+// EXPECT: o2 = 6580.0

@@ -12559,6 +12559,11 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // early pool-release schedule below reads its protected ids. Gate:
         // BLADE_SIBLING_MAPS.
         Optimize.planSiblingMaps programFuncs foreignRefs (irModules.Length < 2) irModule
+        // Blocked sweeps (Blade.OptimizeBlockedSweep): the stored maps a
+        // reduction join folds are computed inside its loop, a block at a
+        // time. After the sibling maps, whose members it leaves alone. Side
+        // table, the C++ emitter. Gate: BLADE_BLOCKED_SWEEP.
+        OptimizeBlockedSweep.planBlockedSweeps programFuncs foreignRefs (irModules.Length < 2) irModule
         irModule))
     // A05 consumes every module's final executable/type/side payload and ALL
     // established owners. No planner runs after these typed resource barriers.

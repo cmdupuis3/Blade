@@ -644,6 +644,18 @@ type SiblingMapGroup = {
     Applies: ApplyInfo list
 }
 
+/// OptimizeBlockedSweep.fs: the stored maps whose loops run inside a reduction
+/// join's, a block at a time.
+type BlockedSweepPlan =
+    { /// The join's let / binding id.
+      Consumer: IRId
+      /// The maps' ids, in spine order.
+      Producers: IRId list
+      Names: string list
+      Subject: string
+      Cells: int64
+      Evidence: string list }
+
 // ---- moved from OptimizeSort.fs ------------------------------------------------
 
 type SortFormPlan = {
@@ -883,6 +895,9 @@ type SinkStreamTableState = { Producers: Map<IRId, SinkStreamPlan>; Writes: Map<
 type AssemblyDestTableState = { Producers: Map<IRId, AssemblyDestPlan>; Inputs: Set<IRId> }
 /// SiblingMapTable's keys and its group counter.
 type SiblingMapTableState = { ByMember: Map<IRId, SiblingMapGroup * int>; Protected: Set<IRId>; Next: int }
+/// BlockedSweepTable's keys: the plans by join, each map's join, and the ids the
+/// moved loops still need.
+type BlockedSweepTableState = { ByConsumer: Map<IRId, BlockedSweepPlan>; ByProducer: Map<IRId, IRId>; Protected: Set<IRId> }
 /// SortTerminalTable's two keys.
 type SortTerminalTableState = { BySort: Map<IRId, SortTerminalPlan>; ByFold: Map<IRId, SortTerminalPlan> }
 /// PoolReuseTable's plan (the body being emitted is EmitterMarks.CurrentReturnDonor).
@@ -1000,6 +1015,8 @@ type OptimizerPlans =
       RowDest: Map<IRId, RowDestPlan>
       /// OptimizeSiblingMaps.fs, SiblingMapTable.
       SiblingMaps: SiblingMapTableState
+      /// OptimizeBlockedSweep.fs, BlockedSweepTable.
+      BlockedSweeps: BlockedSweepTableState
       Sort: SortFamily
       /// OptimizeJoinAgg.fs, JoinAggTable: by join id.
       JoinAgg: Map<IRId, JoinAggPlan>
@@ -1052,6 +1069,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       AssemblyDest = { Producers = Map.empty; Inputs = Set.empty }
       RowDest = Map.empty
       SiblingMaps = { ByMember = Map.empty; Protected = Set.empty; Next = 0 }
+      BlockedSweeps = { ByConsumer = Map.empty; ByProducer = Map.empty; Protected = Set.empty }
       Sort =
           { SortForm = Map.empty
             SortTerminal = { BySort = Map.empty; ByFold = Map.empty } }

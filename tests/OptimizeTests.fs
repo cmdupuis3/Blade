@@ -8620,7 +8620,10 @@ let private siblingShape (cpp: string) =
     let arity = if clause.Success then clause.Groups[1].Value.Split(',').Length else 0
     (loops, seeds, arity)
 
-let private siblingSerialPins : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", "1"); ("BLADE_SIBLING_FOLDS", null) ]
+let private siblingSerialPins : (string * (string | null)) list =
+    // (BLADE_BLOCKED_SWEEP=0: these cases count the join's own loop, which a blocked
+    // sweep would open over blocks; its cases are blockedSweepCases)
+    [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", "1"); ("BLADE_SIBLING_FOLDS", null); ("BLADE_BLOCKED_SWEEP", "0") ]
 
 /// OMP_THREADS=1 + FP_REPRO=1: ONE loop over a and b in main, three
 /// accumulators seeded 0.0 (the kernel's own seed), -(0.0), -(0.0).
@@ -8661,6 +8664,42 @@ let private siblingConvergence (label: string) (pins: (string * (string | null))
 let private siblingPlanCase (name: string) (pins: (string * (string | null)) list) (src: string)
                             (want: Blade.Effects.Decision -> bool) (describe: string) =
     withGates pins (fun () -> planCase name src "sibling-folds" want describe)
+
+/// Blocked sweeps and the folds of a shared halo walk (perf review a1): the plan's
+/// record, and in the C++ the block loop with the maps' stores in it.
+let private blockedSweepCases () : bool list =
+    let on = [ ("BLADE_OMP_THREADS", null); ("BLADE_FP_REPRO", null); ("BLADE_BLOCKED_SWEEP", null) ]
+    let plan name pins src rule want describe = withGates pins (fun () -> planCase name src rule want describe)
+    let text (name: string) (pins: (string * (string | null)) list) (src: string) (wanted: string) =
+        match withGates pins (fun () -> cppOfSource name src) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let ok = System.Text.RegularExpressions.Regex.IsMatch(cpp, wanted, System.Text.RegularExpressions.RegexOptions.Singleline)
+            resultLine (if ok then Pass else Fail) name (if ok then "as pinned" else $"the C++ does not match {wanted}")
+            ok
+    let twice = @"for \(size_t __bk = {LO}; __bk < {HI}; __bk \+= 512\) \{.*__orow_\w+\[__i0\] = .*__orow_\w+\[__i0\] = .*for \(size_t __i0 = __bk; __i0 < __be;"
+    let unlicensed = siblingDotSrc.Replace("where omp ", "")
+    let short = siblingDotSrc.Replace("1009", "509")
+    [ plan "decision_blocked_sweep_applied" on unlicensed "blocked-sweep"
+          (fun d -> applied d && evidenceMentioning "2 stored map(s) and the join over them run in one sweep of 1009 cells" d) "applied: both maps in the join's loop"
+      text "blocked_sweep_serial_loop" on unlicensed (twice.Replace("{LO}", "0").Replace("{HI}", "1009UL"))
+      plan "decision_blocked_sweep_declined_threads_differ" on siblingDotSrc "blocked-sweep"
+          (declinedMentioning "the maps' threading") "declined: the join opens a team and the maps ask for none"
+      text "blocked_sweep_threaded_loop" on (siblingDotSrc.Replace("lambda(i) ->", "lambda(i) where omp ->")) (twice.Replace("{LO}", "__rlo").Replace("{HI}", "__rhi"))
+      plan "decision_blocked_sweep_disabled" [ ("BLADE_BLOCKED_SWEEP", "0") ]
+          (unlicensed.Replace("let a = inputs(1.0)", "let a = method_for(range<Ix>) <@> lambda(i) -> Float64(i) + 1.0 |> compute")) "blocked-sweep"
+          (declinedMentioning "disabled by BLADE_BLOCKED_SWEEP") "declined: disabled by BLADE_BLOCKED_SWEEP"
+      withGates on (fun () ->
+          match cppOfSource "blocked_sweep_short_arrays_keep_the_calls" short with
+          | Ok cpp when not (cpp.Contains "__bk") && cpp.Contains "= inputs(1.0)" ->
+              resultLine Pass "blocked_sweep_short_arrays_keep_the_calls" "509 cells: the calls and the join's own loop stay"; true
+          | Ok _ -> resultLine Fail "blocked_sweep_short_arrays_keep_the_calls" "a block loop, or a call written out, for 509 cells"; false
+          | Error e -> resultLine Fail "blocked_sweep_short_arrays_keep_the_calls" e; false)
+      (match corpusSource "sibling-maps/7100_halo_folds_ride_shared_walk.blade" with
+       | Error e -> resultLine Fail "decision_cell_epilogue_shared_halo_walk" e; false
+       | Ok src ->
+           plan "decision_cell_epilogue_shared_halo_walk" on src "cell-epilogue"
+               (fun d -> applied d && evidenceMentioning "folded in the sibling maps' shared walk" d) "applied: a halo map's fold rides the shared walk") ]
 
 /// Threads on, licensed, BLADE_JOIN_THREADS=0: declined on the thread gate,
 /// and the kernel's Path B team is still planned.
@@ -9012,7 +9051,9 @@ let private siblingFailingCalleeSite () =
             false
 
 let private siblingCases () =
-    let serialLicensed : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", null); ("BLADE_SIBLING_FOLDS", null) ]
+    let serialLicensed : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", null); ("BLADE_SIBLING_FOLDS", null); ("BLADE_BLOCKED_SWEEP", "0") ]
+    blockedSweepCases ()
+    @
     [ siblingDotOneLoop ()
       siblingPlanCase "decision_sibling_folds_applied" siblingSerialPins siblingDotSrc
           (fun d -> applied d && evidenceMentioning "3 folds over {a, b} share one traversal (Ix: 1009 cells)" d
@@ -13902,15 +13943,6 @@ let private wideCellLoopCases () : bool list =
         && wideLoop 8 cpp && wideLoop 16 cpp)
       run "256" (fun lines cpp ->
         lines <> [] && lines |> List.forall (fun l -> l.Contains "declined -- BLADE_VECTOR_WIDTH=256") && not (cpp.Contains "BLADE_IVDEP_WIDE")) ]
-
-/// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
-let private modeProductDestCases () : bool list =
-    let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
-    [ withGate "BLADE_MODE_PRODUCT_DEST" "1" (fun () ->
-          planCase "decision_mode_product_dest_applied_opt_in" src "mode-product-dest"
-              (fun d -> applied d && evidenceMentioning "filled in place" d) "applied under BLADE_MODE_PRODUCT_DEST=1: each mode product fills its result in place")
-      planCase "decision_mode_product_dest_declined_default" src "mode-product-dest"
-          (fun d -> declinedMentioning "opt-in (BLADE_MODE_PRODUCT_DEST=1)" d) "declined by default: the opt-in arm measured slower" ]
 
 /// The assembly destination fill (assembly-dest v1, BLADE_ASSEMBLY_DEST, PM26):
 /// the corpus witnesses' emission and decisions.

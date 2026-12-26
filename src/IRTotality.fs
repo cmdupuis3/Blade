@@ -25,6 +25,19 @@ open Blade.IR
 // cast, lgamma/digamma, an unproven subscript, a write, an unresolved call,
 // any array-level form -- declines with its name.
 
+/// `x / n` and `x % n` by an integer literal n other than 0 and -1 cannot fail (BL8013
+/// is the zero divisor, and only -1 overflows). The whitelist refuses every integer
+/// division all the same, and its tests pin that. A pass that asks "can this
+/// cell fail?" only to MOVE the cell may audit this copy instead, in which such
+/// a division stands as a product of the same operands and type.
+let literalDivisorsAsProducts (e: IRExpr) : IRExpr =
+    e |> mapIRExpr (function
+        | IRBinOp (mode, (IRDiv | IRMod), a, (IRLit (IRLitInt n) as d), loc) when n <> 0L && n <> -1L -> IRBinOp (mode, IRMul, a, d, loc)
+        | other -> other)
+/// `resolve` for such an audit: every callable it finds, with those divisions replaced.
+let resolveLiteralDivisors (resolve: IRExpr -> IRCallable option) (k: IRExpr) : IRCallable option =
+    resolve k |> Option.map (fun c -> { c with Body = literalDivisorsAsProducts c.Body })
+
 /// Literal integer arithmetic (the narrow evaluator IRPrint.tryEvalIntIR
 /// implements; repeated here because this module compiles before IRPrint).
 // WALKER: whitelist -- literal integer arithmetic; default None = "not static", safe because sameIndex then answers false (subscript unproven -> Error) and rangeIx None (inner fold declined)

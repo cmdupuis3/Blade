@@ -4819,6 +4819,132 @@ let internal siblingSingleLoop (s: SibStash) : string list =
     | Some lines -> lines
     | None -> genLoopNestStreamed Map.empty s.SCodeGen s.SNames s.SIndent
 
+/// THE FOLDS THAT RIDE A SHARED HALO WALK (rule `cell-epilogue`; bench twofir).
+/// A halo member whose one-level fold was planned behind its stores
+/// (`FlatEpilogue`) has no flat sweep to carry it, so the group's walk does (a
+/// flat producer with a planned fold is no member: its own sweep has it): each cell is bound once,
+/// stored, and handed to its fold, and the pass over the stored output is gone.
+///   licensed, serial    one accumulator per fold under `omp simd reduction`: the
+///                       fold's own reorder licence, spent on the walk's vectors
+///                       (not the K-lane tree of the two-pass form)
+///   licensed, threaded  the same per chunk of one team; the partials are
+///                       combined by the consumer in thread order, as Path B's are
+///   strict              the fold's ordered chain, one step a cell (serial sweeps)
+type internal SiblingFolds =
+    { /// By member: the form its fold takes in the sweep.
+      Placed: Map<int, FlatEpilogue>
+      Names: string list
+      Threaded: bool }
+    /// The accumulator a member's cells outside a team feed ("" without a fold).
+    member f.OuterAcc (j: int) : string =
+        match Map.tryFind j f.Placed with
+        | Some _ when f.Threaded -> $"__sib_f{j}"
+        | Some ep -> ep.PartName
+        | None -> ""
+    /// The accumulator of one thread's chunk.
+    member f.ChunkAcc (j: int) : string = if f.Placed.ContainsKey j then $"__sib_a{j}" else ""
+
+/// Which members' folds the sweep carries. `threaded`: the sweep opens a team.
+let internal siblingFolds (members: SibStash list) (threaded: bool) : SiblingFolds =
+    let offered = members |> List.indexed |> List.choose (fun (j, s) -> s.SCodeGen.FlatEpilogue |> Option.map (fun ep -> (j, ep)))
+    let anyLanes = offered |> List.exists (fun (_, ep) -> ep.Form = FlatLanesSerial)
+    let refusal (ep: FlatEpilogue) =
+        if not ep.Legs.IsEmpty then Some "the shared sweep of the sibling maps carries no producer-input leg"
+        else
+            match ep.Form with
+            | FlatLanesChunks when not threaded -> Some "the fold is threaded but the shared sweep of the sibling maps is serial"
+            | FlatLanesSerial | FlatChain when threaded -> Some "the shared sweep of the sibling maps is threaded but the fold is serial"
+            // (an ordered chain would keep the licensed folds beside it out of the vectors)
+            | FlatChain when anyLanes -> Some "a licensed fold rides the shared sweep of the sibling maps, and an ordered chain beside it would keep it scalar"
+            | _ -> None
+    let placed =
+        offered |> List.filter (fun (_, ep) ->
+            match refusal ep with
+            | Some why -> ep.OnDeclined why; false
+            | None -> ep.OnCarried threaded; true)
+    { Placed = Map.ofList placed; Names = members |> List.map _.SName; Threaded = threaded && not placed.IsEmpty }
+
+/// The declarations ahead of the sweep, in the scope the consumers read.
+let internal siblingFoldsOpen (f: SiblingFolds) (indent: int) (sharedCells: string) : string list =
+    let pad = String.replicate indent "    "
+    f.Placed |> Map.toList |> List.collect (fun (j, ep) ->
+        match ep.Form with
+        | FlatChain -> ep.ChainPrelude
+        | FlatLanesSerial -> [ $"{ep.ElemCpp} {ep.PartName} = 0;   // cell epilogue: the fold's partial, fed by the shared sweep below" ]
+        | FlatLanesChunks ->
+            (ompApiUsedCell ()).Value <- true
+            (foldLanesUsedCell ()).Value <- true
+            [ $"int {ep.TeamName} = blade_omp_get_max_threads();   // cell epilogue: the fold's Path B team runs the shared sweep"
+              $"if ((size_t){ep.TeamName} > (size_t){sharedCells}) {ep.TeamName} = (int){sharedCells};"
+              $"if ({ep.TeamName} < 1) {ep.TeamName} = 1;"
+              $"{ep.ElemCpp}* {ep.PartName} = new {ep.ElemCpp}[{ep.TeamName}]();"
+              $"bool* {ep.HadName} = new bool[{ep.TeamName}]();"
+              $"{ep.ElemCpp} __sib_f{j} = 0;" ])
+    |> List.map (fun l -> pad + l)
+
+/// After the sweep: what a member's cells outside the shared segment summed to
+/// joins the first chunk's partial (`fringe j`: it has such cells).
+let internal siblingFoldsClose (f: SiblingFolds) (indent: int) (fringe: int -> bool) : string list =
+    let pad = String.replicate indent "    "
+    if not f.Threaded then []
+    else
+        f.Placed |> Map.toList |> List.collect (fun (j, ep) ->
+            if fringe j then [ pad + $"{ep.PartName}[0] = {ep.PartName}[0] + __sib_f{j}; {ep.HadName}[0] = true;" ] else [])
+
+/// One cell: the store, and the fold's step on the stored value.
+let internal siblingCellStore (f: SiblingFolds) (j: int) (acc: string) (dest: string) (value: string) : string list =
+    match Map.tryFind j f.Placed with
+    | None -> [ $"{dest} = {value};" ]
+    | Some ep ->
+        let v = $"__sib_v{j}"
+        let step =
+            match ep.Form with
+            | FlatChain -> ep.ChainStep v
+            | FlatLanesSerial | FlatLanesChunks -> if ep.Square then $"{acc} = {acc} + {v} * {v};" else $"{acc} = {acc} + {v};"
+        [ $"const {ep.ElemCpp} {v} = {value};"; $"{dest} = {v};"; step ]
+
+/// The serial walk's pragma: the licensed folds' reduction, else none. (`simd`
+/// rests on the group's admission: every member's kernel is total and writes
+/// nothing, and each output is its own fresh pool, written once a cell.)
+let internal siblingFoldPragma (f: SiblingFolds) : string =
+    let lanes = f.Placed |> Map.toList |> List.choose (fun (_, ep) -> if ep.Form = FlatLanesSerial then Some ep.PartName else None)
+    if lanes.IsEmpty then ""
+    else
+        let names = String.concat ", " lanes
+        $"BLADE_OMP_SIMD_REDUCTION(+:{names})"
+
+/// The shared segment [lo, hi) run by the folds' team: thread t walks its
+/// chunk_lo chunk into accumulators of its own and publishes them. `arrays`: the
+/// C++ names of the arrays the cells read and write. A thread takes its own copy
+/// of each wrapper, under the same name: read through the region's shared
+/// reference, the pool pointers are reloaded every step and g++ keeps the loop
+/// scalar (twofir at one thread, 1.3 times the serial build).
+let internal siblingFoldTeam (f: SiblingFolds) (arrays: string list) (indent: int) (lo: string) (hi: string) (cells: int -> string list) : string list =
+    let ind n = String.replicate n "    "
+    let i1 = ind (indent + 1)
+    let folds = Map.toList f.Placed
+    let (_, first) = List.head folds
+    for name in f.Names do
+        recordOmpConstruct name "omp parallel num_threads(T) + fixed-order combine"
+            "cell epilogue: the fold's Path B team runs the sibling maps' shared sweep, a chunk_lo chunk a thread"
+    let accs = folds |> List.map (fun (j, _) -> f.ChunkAcc j) |> String.concat ", "
+    [ ind indent + $"BLADE_OMP_PARALLEL_NUM_THREADS({first.TeamName})"
+      ind indent + "{"
+      i1 + "const int __rnt = blade_omp_get_num_threads();"
+      i1 + "const int __rt = blade_omp_get_thread_num();"
+      i1 + $"const size_t __rlo = {lo} + blade_fold::chunk_lo({hi} - {lo}, (size_t)__rt, (size_t)__rnt);"
+      i1 + $"const size_t __rhi = {lo} + blade_fold::chunk_lo({hi} - {lo}, (size_t)__rt + 1, (size_t)__rnt);" ]
+    @ (arrays |> List.mapi (fun k n -> i1 + $"const auto __sib_s{k} = {n};"))
+    @ (folds |> List.map (fun (j, ep) -> i1 + $"{ep.ElemCpp} {f.ChunkAcc j} = 0;"))
+    @ [ i1 + "{" ]
+    @ (arrays |> List.mapi (fun k n -> i1 + $"const auto {n} = __sib_s{k};"))
+    @ [ i1 + $"BLADE_OMP_SIMD_REDUCTION(+:{accs})"
+        i1 + $"for (size_t __sib_c = __rlo; __sib_c < __rhi; __sib_c++) {{" ]
+    @ cells (indent + 2)
+    @ [ i1 + "}"; i1 + "}" ]
+    @ (folds |> List.map (fun (j, ep) -> i1 + $"{ep.PartName}[__rt] = {f.ChunkAcc j}; {ep.HadName}[__rt] = (__rhi > __rlo);"))
+    @ [ ind indent + "}" ]
+
 /// THE FUSED SWEEP over every member (stash, in member order).
 let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibStash list) : string list =
     let ind n = String.replicate n "    "
@@ -4844,6 +4970,20 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
         @ [ ind (indent + 1) + "}"
             ind indent + "}" ]
     | Blade.Optimize.SiblingMapKind.SibHalo (inner, baseN) ->
+        // the pragma rides the segment where EVERY member is active (the
+        // intersection); the fringes are a few cells each and stay serial
+        let cg0 = (List.head members).SCodeGen
+        let pragmaPrefix = genNestPragma cg0.Bindings (ind indent)
+        let folds = siblingFolds members (pragmaPrefix <> "")
+        let arrays =
+            members |> List.collect (fun s ->
+                s.SCodeGen.OutputName
+                :: (s.SCodeGen.Captures |> List.choose (fun c ->
+                        match stripUnits c.Type with
+                        | ArrayElem at when at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1) ->
+                            Some (Map.tryFind c.Id s.SNames |> Option.defaultValue c.Name)
+                        | _ -> None)))
+            |> List.distinct |> List.filter (fun n -> System.Text.RegularExpressions.Regex.IsMatch(n, @"^\w+$"))
         // per member: its level, its first centre and extent, its block body
         let blocks =
             members |> List.mapi (fun j s ->
@@ -4855,40 +4995,201 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
                 let nameMap = paramFinalNames |> Map.fold (fun acc key v -> Map.add key v acc) s.SNames
                 let nameMap = withCaptureNames EnclosingNamesWin s.SCodeGen.Captures nameMap
                 let body = genKernelExprWithReynolds s.SCodeGen.KernelExpr s.SCodeGen.KernelParams false false nameMap paramFinalNames
-                (start, start + ext, b, fun (d: int) ->
+                (start, start + ext, b, fun (d: int) (accOf: int -> string) ->
                     [ ind d + "{"
                       ind (d + 1) + $"const size_t {b.IndexName} = __sib_c - {start}UL;"
-                      ind (d + 1) + code
-                      ind (d + 1) + $"{s.SCodeGen.OutputName}[{b.IndexName}] = {body.CppExpr};"
-                      ind d + "}" ]))
+                      ind (d + 1) + code ]
+                    @ (siblingCellStore folds j (accOf j) $"{s.SCodeGen.OutputName}[{b.IndexName}]" body.CppExpr |> List.map (fun l -> ind (d + 1) + l))
+                    @ [ ind d + "}" ]))
         let points = blocks |> List.collect (fun (a, z, _, _) -> [ a; z ]) |> List.distinct |> List.sort
         let segments = List.pairwise points |> List.filter (fun (a, z) -> z > a)
         let (_, _, b0, _) = List.head blocks
-        let cg0 = (List.head members).SCodeGen
         let lo = blocks |> List.map (fun (a, _, _, _) -> a) |> List.max
         let hi = blocks |> List.map (fun (_, z, _, _) -> z) |> List.min
-        // the pragma rides the segment where EVERY member is active (the
-        // intersection); the fringes are a few cells each and stay serial
-        let pragmaPrefix = genNestPragma cg0.Bindings (ind indent)
         for s in members do
-            recordOmpConstruct s.SName pragmaPrefix $"sibling halo walk shared by {k} outputs, centres [{lo}, {hi}) (one team)"
+            if not folds.Threaded then
+                recordOmpConstruct s.SName pragmaPrefix $"sibling halo walk shared by {k} outputs, centres [{lo}, {hi}) (one team)"
         let marker =
             let reason = if not (ompThreadEmissionEnabled ()) then ompThreadsSuppressedReason () else "the omp(...) depth licenses no level of this nest"
             ompSuppressedMarker cg0.OmpRequested (pragmaPrefix <> "") reason (ind indent)
         let axis = if inner = "" then "anonymous" else inner
         [ ind indent + $"// sibling maps: {k} halo outputs in one walk over the {axis} axis ({baseN} cells), centres peeled into {segments.Length} segment(s) by member domain (each cell its own kernel)" ]
+        @ siblingFoldsOpen folds indent $"{hi - lo}UL"
         @ (segments |> List.collect (fun (a, z) ->
             let active = blocks |> List.filter (fun (s0, z0, _, _) -> s0 <= a && z <= z0)
             if active.IsEmpty then []
             else
                 let shared = active.Length = blocks.Length
-                (if shared then marker else [])
-                @ [ ind indent + (if shared then pragmaPrefix else "") + $"for (size_t __sib_c = {a}UL; __sib_c < {z}UL; __sib_c++) {{" ]
-                @ (active |> List.collect (fun (_, _, _, render) -> render (indent + 1)))
-                @ [ ind indent + "}" ]))
+                let cellsOf (d: int) (accOf: int -> string) = active |> List.collect (fun (_, _, _, render) -> render d accOf)
+                if shared && folds.Threaded then
+                    siblingFoldTeam folds arrays indent $"{a}UL" $"{z}UL" (fun d -> cellsOf d folds.ChunkAcc)
+                else
+                    let pragma =
+                        if not shared then ""
+                        elif pragmaPrefix <> "" then pragmaPrefix
+                        else
+                            match siblingFoldPragma folds with
+                            | "" -> ""
+                            | p -> $"{p}\n{ind indent}"
+                    (if shared then marker else [])
+                    @ [ ind indent + pragma + $"for (size_t __sib_c = {a}UL; __sib_c < {z}UL; __sib_c++) {{" ]
+                    @ cellsOf (indent + 1) folds.OuterAcc
+                    @ [ ind indent + "}" ]))
+        @ siblingFoldsClose folds indent (fun j ->
+            // (a member with centres outside the shared segment folded them serially)
+            let (z0, z1, _, _) = List.item j blocks
+            z0 < lo || z1 > hi)
         |> fun ls -> ignore b0; ls
     | Blade.Optimize.SiblingMapKind.SibHaloStream _ ->
         Blade.Failure.internalError "C++ generator (sibling maps)" "a streamed halo group is realized at the segment run loop, not the nest slot"
+
+// --- Blocked sweeps (Blade.OptimizeBlockedSweep) ----------------------------
+// A planned map's statement emits its extents, allocation and registrations as
+// usual and stashes its loop; the reduction join at the end of the group opens
+// its one loop over blocks and computes every map's block ahead of its own
+// (genFusedLoopNestStreamedJoinedCore). A map whose route is not the planned one,
+// or a join whose nest cannot carry the maps, runs the stashed loops first.
+
+let internal blockedCell () = (emission ()).Handoffs.Blocked
+
+/// Entering a statement: a planned map is known to the loop slot by its C++ name.
+let internal blockedMapBegin (id: IRId) (name: string) : unit =
+    match Blade.OptimizeBlockedSweep.BlockedSweepTable.tryProducer id with
+    | Some join -> (emission ()).Handoffs.BlockedPending[name] <- join
+    | None -> ()
+
+/// The nest record a block loop can run: one level of the plan's cells, no fold,
+/// slab, epilogue or shared-value mode.
+let private blockedMapGate (cells: int64) (cg: LoopNestCodeGen) : Result<unit, string> =
+    match cg.Bindings with
+    | [ b ] when b.Extent = IRLit (IRLitInt cells) && b.FusedRank.IsNone && b.BoundDependencies.IsEmpty && b.StrictOffset = 0
+                 && (domainPlanOfLevel b).IsNone
+                 && cg.FoldWrapper.IsNone && cg.FoldChunk.IsNone && not cg.MpiSlab && not cg.HasReynolds && cg.ShareDecl.IsNone
+                 && cg.RowEpilogue.IsNone && cg.FlatEpilogue.IsNone && cg.CompactRowEpilogue.IsNone
+                 && (b.Elements |> List.forall (fun e -> e.Virtual.IsVirtualRange || (e.Virtual.IsRealArray && e.ArrayRank = 1))) -> Ok ()
+    | _ -> Error "a map's nest is not the planned single loop"
+
+/// The stashed loops, each on its own (the fallback).
+let private blockedFlush (st: BlockedEmission) (why: string) : string list =
+    st.Done <- true
+    if st.Maps.IsEmpty then []
+    else
+        Blade.OptimizeBlockedSweep.recordBlockedSweep st.Plan.Subject (Blade.Effects.Declined $"C++ lane: {why}; the maps' loops run on their own") []
+        st.Maps |> List.collect siblingSingleLoop
+
+/// The loop slot of a map: None = its ordinary loop; Some (lines, stays) = these
+/// lines, and then its own loop after all when `stays`.
+let internal blockedLoopHook (name: string) (routeFree: bool) (streamed: Map<string, ProviderReadSpec>) (operandTypes: IRArrayType list)
+                             (cg: LoopNestCodeGen) (names: Map<int, string>) (indent: int) : (string list * bool) option =
+    match (emission ()).Handoffs.BlockedPending.TryGetValue name with
+    | false, _ -> None
+    | true, join ->
+        (emission ()).Handoffs.BlockedPending.Remove name |> ignore
+        match Blade.OptimizeBlockedSweep.BlockedSweepTable.tryConsumer join with
+        | None -> None
+        | Some plan ->
+            let st =
+                match (blockedCell ()).TryGetValue join with
+                | true, st -> st
+                | _ ->
+                    let st = { Plan = plan; Maps = []; Wide = System.Collections.Generic.Dictionary<string, int option>(); Active = false; Rides = None; Done = false }
+                    (blockedCell ())[join] <- st
+                    st
+            if st.Done then None
+            else
+                let gate =
+                    if not routeFree then Error "a map took a dispatched, sliced, tiled or segmented route"
+                    elif not (Map.isEmpty streamed) then Error "a streamed provider operand"
+                    elif ompTestModeEnabled () || workspaceCensusEnabled () then Error "a test mode instruments the single nests"
+                    else blockedMapGate plan.Cells cg
+                match gate with
+                | Error why -> Some (blockedFlush st why, true)
+                | Ok () ->
+                    st.Maps <- st.Maps @ [ { SName = name; SCodeGen = cg; SNames = names; SOperandTypes = operandTypes; SIndent = indent } ]
+                    Some ([ String.replicate indent "    " + $"// blocked sweep: {name}'s cells are computed in the loop of the reduction below, a block at a time" ], false)
+
+/// Around the join's statement: `emit` renders it; the maps' own loops go ahead
+/// of it when its nest did not take them.
+let internal blockedJoin (id: IRId) (emit: unit -> string list * 'Ctx) : string list * 'Ctx =
+    match (blockedCell ()).TryGetValue id with
+    | true, st when not st.Done && not st.Active ->
+        st.Active <- true
+        let (lines, ctx) = try emit () finally st.Active <- false
+        if st.Rides = Some true then
+            st.Done <- true
+            Blade.OptimizeBlockedSweep.recordBlockedSweep st.Plan.Subject Blade.Effects.Applied st.Plan.Evidence
+            (lines, ctx)
+        else (blockedFlush st "the join's nest is not one plain loop with the maps' threading" @ lines, ctx)
+    | _ -> emit ()
+
+/// The join's nest decides, once for all its arms, whether it carries the maps:
+/// one level of the plan's cells in every leaf, and one team or none for all.
+let internal blockedRides (leafCgs: LoopNestCodeGen list) (joinThreaded: bool) (plainRoute: bool) : unit =
+    for st in (blockedCell ()).Values do
+        if st.Active then
+            let threaded (s: SibStash) = (pragmaLevelOf s.SCodeGen.Bindings).IsSome && ompThreadEmissionEnabled ()
+            let oneLevel (cg: LoopNestCodeGen) =
+                match cg.Bindings with
+                | [ b ] -> b.Extent = IRLit (IRLitInt st.Plan.Cells) && b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && (domainPlanOfLevel b).IsNone && b.FusedRank.IsNone
+                | _ -> false
+            st.Rides <-
+                Some (plainRoute && st.Maps.Length = st.Plan.Producers.Length
+                      && leafCgs |> List.forall oneLevel
+                      && st.Maps |> List.forall (fun s -> threaded s = joinThreaded))
+
+/// The maps that ride the nest being emitted.
+let internal blockedRiders () : BlockedEmission option =
+    (blockedCell ()).Values |> Seq.tryFind (fun st -> st.Active && st.Rides = Some true)
+
+/// One map's cells [__bk, __be), stored.
+let private blockedMapLoop (st: BlockedEmission) (indent: int) (s: SibStash) : string list =
+    let ind n = String.replicate n "    "
+    let cg = s.SCodeGen
+    let b = List.head cg.Bindings
+    let elem = match cg.OutputType with ArrayElem at -> elemTypeToCpp at.ElemType | t -> irTypeToCpp t
+    let out = $"__orow_{sanitizeCppName cg.OutputName}"
+    let sources =
+        b.Elements |> List.filter _.Virtual.IsRealArray |> List.map (fun e -> (e.ArrayName, elemTypeToCpp e.ArrayElemType))
+        |> List.distinctBy fst |> List.mapi (fun k (n, ty) -> (n, ty, $"__bsrc{k}"))
+    let peels =
+        b.Elements |> List.map (fun e ->
+            let cur = sources |> List.tryPick (fun (n, _, p) -> if e.Virtual.IsRealArray && n = e.ArrayName then Some p else None) |> Option.defaultValue e.ArrayName
+            let (code, name) = genElementBindingPeel false b e cur
+            (code, e.ParamVarId, name))
+    let finals = peels |> List.map (fun (_, v, n) -> (v, n)) |> Map.ofList
+    let nameMap = withCaptureNames EnclosingNamesWin cg.Captures (finals |> Map.fold (fun acc k v -> Map.add k v acc) s.SNames)
+    let body = genKernelExprWithReynolds cg.KernelExpr cg.KernelParams false false nameMap finals
+    let fillsASlot = (memoHotBody body.CppExpr).IsSome
+    let plain = fillsASlot || kernelBodyContainsInnerLoop cg.KernelExpr
+    let wide =
+        match st.Wide.TryGetValue s.SName with
+        | true, w -> w
+        | _ ->
+            let w = if plain then None else wideLanesFor cg.OutputName elem (Some st.Plan.Cells) (Some b) cg.KernelExpr
+            st.Wide[s.SName] <- w
+            w
+    [ ind indent + "{" ]
+    @ [ ind (indent + 1) + (if fillsASlot then $"{elem}* {out} = {cg.OutputName}.data;" else $"{elem}* BLADE_RESTRICT {out} = {cg.OutputName}.data;") ]
+    @ (sources |> List.map (fun (n, ty, p) -> ind (indent + 1) + $"const {ty}* {p} = {n}.data;"))
+    @ (if plain then [] else [ ind (indent + 1) + widenPragma wide "BLADE_IVDEP" ])
+    @ [ ind (indent + 1) + $"for (size_t {b.IndexName} = __bk; {b.IndexName} < __be; {b.IndexName}++) {{" ]
+    @ (peels |> List.map (fun (code, _, _) -> code) |> List.distinct |> List.map (fun c -> ind (indent + 2) + c))
+    @ [ ind (indent + 2) + $"{out}[{b.IndexName}] = {body.CppExpr};"
+        ind (indent + 1) + "}"
+        ind indent + "}" ]
+
+/// The block loop over [lo, hi) and, inside it, the maps' loops. The join's own
+/// loop follows, over [__bk, __be), and one more closing brace after it.
+let internal blockedOpen (st: BlockedEmission) (indent: int) (lo: string) (hi: string) : string list =
+    let ind n = String.replicate n "    "
+    let step = Blade.OptimizeBlockedSweep.blockCells
+    for s in st.Maps do
+        if (pragmaLevelOf s.SCodeGen.Bindings).IsSome then
+            recordOmpConstruct s.SName "omp parallel num_threads(T) + fixed-order combine" "blocked sweep: computed in the reduction's team, each chunk by the thread that folds it"
+    [ ind indent + $"// blocked sweep: {st.Maps.Length} stored map(s) and the folds over them, {step} cells at a time"
+      ind indent + $"for (size_t __bk = {lo}; __bk < {hi}; __bk += {step}) {{"
+      ind (indent + 1) + $"const size_t __be = {hi} - __bk > {step} ? __bk + {step} : {hi};" ]
+    @ (st.Maps |> List.collect (blockedMapLoop st (indent + 1)))
 
 /// The hook at genApplyCombinator's loop slot.
 type internal SiblingLoopDecision =

@@ -336,6 +336,9 @@ let siblingMaps =
     gateOn "BLADE_SIBLING_MAPS"
         [ mirror "nostream" "resident groups only (the streamed halo kind declined)"; v "streamed" "reads as on" ]
         "Sibling maps: two to eight stored maps over one input index space share one traversal."
+let blockedSweep =
+    gateOn "BLADE_BLOCKED_SWEEP" []
+        "Blocked sweeps: stored maps a reduction join folds are computed inside its loop, a block of cells at a time."
 let joinProducer =
     gateOn "BLADE_JOIN_PRODUCER" []
         "The join producer: a producer read only by one reduction join is evaluated once per coordinate, not stored."
@@ -751,7 +754,7 @@ let all : Knob list =
       collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
-      decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
+      decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps; blockedSweep
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; haloCache

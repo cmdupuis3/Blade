@@ -435,6 +435,20 @@ type internal SibStash =
 type internal SegStash =
     { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
 
+/// A blocked sweep being emitted (OptimizeBlockedSweep): the maps' nest records,
+/// stashed at their own statements, until the join's loop takes them.
+type internal BlockedEmission =
+    { Plan: Blade.OptimizePlans.BlockedSweepPlan
+      mutable Maps: SibStash list
+      /// By map: the lanes of its loop's 512-bit form, asked once for all arms.
+      Wide: System.Collections.Generic.Dictionary<string, int option>
+      /// The join's emission is running.
+      mutable Active: bool
+      /// Decided at the join's nest, once for all its arms: Some true = the maps ride it.
+      mutable Rides: bool option
+      /// The maps' cells are written (in the join's loop, or by their own loops).
+      mutable Done: bool }
+
 type internal SibEmission =
     { Group: Blade.Optimize.SiblingMapGroup
       mutable Committed: bool
@@ -948,6 +962,10 @@ type internal EmissionHandoffs =
       /// The member being emitted, keyed by its C++ output name (the apply emitter
       /// knows the name, not the let id): (group id, member position).
       SiblingPending: System.Collections.Generic.Dictionary<string, int * int>
+      /// Blocked sweeps: by the join's id; a map's C++ name to its join while its
+      /// statement is emitted.
+      Blocked: System.Collections.Generic.Dictionary<IRId, BlockedEmission>
+      BlockedPending: System.Collections.Generic.Dictionary<string, IRId>
       /// The C++ holders a fold over a deferred computation declared for its
       /// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
       /// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
@@ -1135,6 +1153,8 @@ let internal newCppEmission () : CppEmission =
             PreReadNests = ref 0
             SiblingEmission = System.Collections.Generic.Dictionary<int, SibEmission>()
             SiblingPending = System.Collections.Generic.Dictionary<string, int * int>()
+            Blocked = System.Collections.Generic.Dictionary<IRId, BlockedEmission>()
+            BlockedPending = System.Collections.Generic.Dictionary<string, IRId>()
             ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)
             ReduceRangeHolderDecls = System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>() }
       Scope =

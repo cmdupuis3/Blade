@@ -966,7 +966,9 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
             (named, { binding with Value = value })
     let (startCode, ctx, binding) = forceStatementStart ctx binding builder
     let (code, ctx') =
-        withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
+        withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () ->
+            blockedMapBegin binding.Id (bindingCppName binding)
+            blockedJoin binding.Id (fun () -> genBindingDispatch ctx binding builder))
     let code = if startCode.IsEmpty then code else startCode @ code
     // Gap G42: a binding whose own C++ name gained TupleChildren holds a FLAT
     // tuple (every emitter that registers children for its own name builds
@@ -1706,8 +1708,8 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
                     let seedStr = exprToCppCtx ctx seedExpr
                     let decl = (wrapperCode |> List.map (fun s -> ind + s)) @ [ $"{ind}{elemStr} {name} = {seedStr};" ]
                     let kind = match plan.CellChain with Some Blade.Optimize.CellTerm.Square -> VecSq | _ -> VecSum
-                    let label = foldVecLabel kind (foldVecLanes kind)
-                    if formKey = "chunks" then
+                    let label = if formKey.StartsWith "walk" then "simd-reduction in the shared halo walk" else foldVecLabel kind (foldVecLanes kind)
+                    if formKey = "chunks" || formKey = "walkchunks" then
                         recordFoldForm name $"threaded(Path B chunks, {label} per chunk, fed behind the producer's stores)" "reduce over a deferred computation (rank-1 producer epilogue)"
                         decl
                         @ [ $"{ind}// cell epilogue: each Path B chunk's lane-tree partial was fed behind `{plan.ProducerName}`'s stores by the thread that produced it; combined here in thread order, seed first, empty chunks skipped"

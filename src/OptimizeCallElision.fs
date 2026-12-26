@@ -358,8 +358,9 @@ let private ecTryElideCore (ctx: EcContext) (regionKernel: bool ref) (regionPara
                 commit (IRCompute (IRApplyCombinator h'))
 
 /// THE CALLEE JUDGE of call elision (lifted from elideCallsModule, cleanup item 2): the setup through the
-/// context.
-let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: IRExpr list)
+/// context. `stored`: the inlined map stays a stored `|> compute` at the call's own
+/// place, so a thread licence of its kernel is kept, not lost.
+let private ecJudge (ctx: EcContext) (stored: bool) (callerRepro: bool) (c: IRCallable) (args: IRExpr list)
     : Result<(IRId * IRExpr) list * ApplyInfo * IRCallable * IRCallable option * string list, string> =
     let { funcs = funcs; streamedIds = streamedIds; nameOfId = nameOfId; deferredIds = deferredIds; own = own;
           referencedAsValue = referencedAsValue; mayWrite = mayWrite; unroll = unroll; binderIds = binderIds;
@@ -402,14 +403,18 @@ let private ecJudge (ctx: EcContext) (callerRepro: bool) (c: IRCallable) (args: 
         // callee's names into the caller unremapped (Codex review)
         do! require (not (collectVarRefsIR c.Body
                           |> Set.exists (fun id -> id <> mapKernelId && Map.containsKey id funcs && not (funcs[id].Captures.IsEmpty)))) "the callee body names a capturing callable outside its map kernel"
-        do! noProblem (ecLetProblem resolve deferredW c pset lets0)
+        // (the stored inline moves nothing: only a call frame's name in a failure
+        // could change, and a division by a literal has no failure)
+        let auditResolve = if stored then Blade.IRTotality.resolveLiteralDivisors resolve else resolve
+        do! noProblem (ecLetProblem auditResolve deferredW c pset lets0)
         let! pkc = ecMapKernel resolve p
         do! require (tilePlainInfo p) "the callee's map is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
-        do! require (tilePlainKernel pkc p.Arrays.Length) "the callee's map kernel declares symmetry, a parallel strategy or arity polymorphism"
+        let plainKernel = if stored then { pkc with IsOmpParallel = false; Parallelism = [] } else pkc
+        do! require (tilePlainKernel plainKernel p.Arrays.Length) "the callee's map kernel declares symmetry, a parallel strategy or arity polymorphism"
         do! require (p.Arrays |> List.forall (function IRVar (id, _) -> pset.Contains id | IRRange _ -> true | _ -> false)) "an operand of the callee's map is not one of its parameters or a range"
         do! require (embeddedExtentExprs (IRApplyCombinator p)
                      |> List.forall (fun x -> plainExtent x && Set.isEmpty (Set.intersect (collectVarRefsIR x) localIds))) "an extent of the callee's map is not a literal or a plain extent free of its parameters (a shape the specializer did not bake, or one that could fail where the consumer runs)"
-        do! ecMapTotal resolve deferredW p
+        do! ecMapTotal auditResolve deferredW p
         do! require (not (p.Arrays.Length > 1
                           && (let exts = p.ArrayTypes |> List.map staticExtents
                               exts |> List.exists (List.exists Option.isNone) || (exts |> List.distinct |> List.length) > 1))) "a co-iteration map over run-time or unequal extents (its agreement check would move to the consumer)"
@@ -650,7 +655,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
           referencedAsValue = referencedAsValue; nameOfId = nameOfId; showArg = showArg; refsOf = refsOf;
           plainExtent = plainExtent; staticExtents = staticExtents; sameLayout = sameLayout; userCall = userCall;
           countCalls = countCalls; binderIds = binderIds; unroll = unroll }
-    let judge = ecJudge ctx
+    let judge = ecJudge ctx false
 
     // ---- one statement -------------------------------------------------------
     let regionRepro = ref false
@@ -692,6 +697,51 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                 let id = builder.FreshId()
                 Some ([ (id, call) ], IRReduce (IRVar (id, rt), k, init))
             | _ -> None
+
+    // THE STORED INLINE (`let x = f(..)`, x folded later in the same spine): the
+    // call becomes the callee's scalar lets and its map, still `|> compute` into
+    // x, at the call's own place. Nothing moves and nothing is saved here; what it
+    // buys is that the passes over a spine (the fold of x, blocked-sweep, the sibling
+    // maps) see the map instead of a call. Copies of the map cost code, so a callee
+    // with more than `storedInlineSites` calls stays one function, and so does one
+    // whose array is no longer than a block of blocked-sweep, the pass it is for.
+    let storedInlineSites = 4
+    // WALKER: rule -- any reduction that names x as an operand, at any depth; default = the children's answer
+    let rec foldsOf (x: IRId) (e: IRExpr) : bool =
+        let names (es: IRExpr list) = es |> List.exists (function IRVar (id, _) -> id = x | _ -> false)
+        let (ExprShape (children, _)) = e
+        (match e with
+         | IRReduce (IRVar (id, _), _, _) -> id = x
+         | IRReduceCompute (comp, _, _) -> comp |> existsIRExpr (function IRApplyCombinator info -> names info.Arrays | _ -> false)
+         | _ -> false)
+        || (children |> List.exists (foldsOf x))
+    let inlineStored (caller: string) (x: IRId) (v: IRExpr) (later: IRExpr list) : ((IRId * IRExpr) list * IRExpr) option =
+        match userCall v with
+        | Some (c, args) when blockedSweepEnabled () && not regionKernel.Value && not regionParallel.Value
+                              && (match (try stripUnits (typeOf v) with _ -> IRTUnit) with
+                                  | ArrayElem at ->
+                                      (match staticExtents at with
+                                       | [ Some n ] -> n > blockedSweepCells
+                                       | _ -> false)
+                                  | _ -> false)
+                              && later |> List.exists (foldsOf x) ->
+            let subject = $"""{caller}: let {nameOfId x} = {c.SourceName}({args |> List.map showArg |> String.concat ", "}) -> its map, stored here"""
+            let sites = countOf callHeads c.Id
+            match (if sites > storedInlineSites then Error $"`{c.SourceName}` has {sites} calls (at most {storedInlineSites} are written out)"
+                   else ecJudge ctx true regionRepro.Value c args) with
+            | Error why ->
+                recordCallElision subject (Blade.Effects.Declined why) []
+                None
+            | Ok (lets', p', pkc, clone, ev) ->
+                let ev = ev @ [ "the map stays stored under its name, at the call's own place; a fold of it follows in the same scope" ]
+                if not enabled then
+                    recordCallElision subject (Blade.Effects.Declined "disabled by BLADE_CALL_ELIDE") ev
+                    None
+                else
+                    recordCallElision subject Blade.Effects.Applied ev
+                    clone |> Option.iter (fun k -> minted.Add((k, pkc.Id)))
+                    Some (lets', IRCompute (IRApplyCombinator p'))
+        | _ -> None
 
     let captured =
         funcs |> Map.fold (fun acc _ f -> f.Captures |> List.fold (fun a cap -> Set.add cap.Id a) acc) Set.empty
@@ -797,7 +847,13 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
                 | Some (pre, v') ->
                     out.AddRange pre
                     out.Add((id, v'))
-                | None -> out.Add((id, v))
+                | None ->
+                    let later = [ for j in i + 1 .. lets.Length - 1 do if not (dropped.Contains j) then snd (lets[j]) ] @ [ tail ]
+                    match inlineStored caller id v later with
+                    | Some (pre, v') ->
+                        out.AddRange pre
+                        out.Add((id, v'))
+                    | None -> out.Add((id, v))
         out.AddRange preTail
         let tail =
             match tryElide caller tailId tail with

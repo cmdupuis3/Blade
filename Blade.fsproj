@@ -308,6 +308,7 @@
     <Compile Include="src/OptimizeRowDest.fs" />
     <Compile Include="src/OptimizeRecompute.fs" />
     <Compile Include="src/OptimizeSiblingMaps.fs" />
+    <Compile Include="src/OptimizeBlockedSweep.fs" />
     <Compile Include="src/OptimizeLateRewrites.fs" />
     <Compile Include="src/Optimize.fs" />
     <!-- One final-IR private statistic-spool certificate; no provider dependency. -->
