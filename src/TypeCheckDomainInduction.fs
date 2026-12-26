@@ -60,7 +60,10 @@ let private shape env (at: IRArrayType) head =
 
 /// A stationarity proof is only needed for the alternative traversal. Each
 /// unproved read retains its full membership and strict prefix tests.
-let private schedule (p: DomainPlan) (lags: int64 list option list) =
+/// `rowFront`: may the first coordinate alone be the front, weights (1, 0, .., 0)? Every read is then of an earlier row,
+/// a front is a row in the written order, and the ring holds rows: fewer slots than a slanted front needs, and every
+/// operand the row walks is read forwards.
+let private schedule (rowFront: bool) (p: DomainPlan) (lags: int64 list option list) =
     let box = Blade.StructIdxFence.domainBox p
     let small (n: int64) = n >= -2147483647L && n <= 2147483647L
     let safe (f: DomainAffine) =
@@ -81,7 +84,7 @@ let private schedule (p: DomainPlan) (lags: int64 list option list) =
         do! require (deps |> List.forall (List.forall small)) "large shift"
         let widths = box |> List.map (fun b -> b.Hi - b.Lo)
         let best =
-            candidates box.Length
+            Seq.append (candidates box.Length) (if rowFront then Seq.singleton (1L :: List.replicate (box.Length - 1) 0L) else Seq.empty)
             |> Seq.filter (fun t -> deps |> List.forall (fun d -> dot t d > 0L))
             |> Seq.map (fun t -> 1L + dot t widths, t)
             |> Seq.sort |> Seq.tryHead
@@ -98,6 +101,9 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
     let box = Blade.StructIdxFence.domainBox walk
     let limit = bigint System.Int64.MaxValue / 4I
     let forms = ResizeArray<int64 * DomainAffine>()
+    // The walk's coordinates are the front and every axis but `solved`.
+    let solved = Blade.StructIdxFence.frontSolvedAxis tau
+    let walked = [| 0 .. rank - 1 |] |> Array.removeAt solved
     let mutable safe = true
     for d in List.distinct deps do
         if (d |> List.tryFind ((<>) 0L) |> Option.exists (fun n -> n > 0L)) |> not then
@@ -113,7 +119,7 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
                 for j, a in b.Coefs do c[j] <- c[j] - bigint a
                 let k = sign * (bigint b.Const + (List.indexed d |> List.sumBy (fun (j,v) -> c[j] * bigint v)))
                 let cs = Array.init rank (fun j ->
-                    sign * (if j = 0 then c[rank-1] else c[j-1] - c[rank-1] * bigint (tau[j-1])))
+                    sign * (if j = 0 then c[solved] else c[walked[j-1]] - c[solved] * bigint (tau[walked[j-1]])))
                 let magnitude =
                     abs k + (List.indexed box |> List.sumBy (fun (j,bx) ->
                         abs (cs[j]) * max (abs (bigint bx.Lo)) (abs (bigint bx.Hi))))
@@ -371,7 +377,17 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         match problem with
         | Some why -> error why
         | None ->
-        let outcome = schedule domain (List.ofSeq lags)
+        // A row front is taken for a consumer of ONE cell. The capture of a kept column divides by the row's weight in
+        // the front and takes the row as a walked axis, and the bands of a licensed step cut the first factor.
+        let rowFront =
+            not def.FrontOmp
+            && (match window with
+                | Some (request, _) ->
+                    (match fixedResult env def keyed arity domain tailShape request with
+                     | Some (None, _, _) -> true
+                     | _ -> false)
+                | None -> false)
+        let outcome = schedule rowFront domain (List.ofSeq lags)
         // Componentwise backward dependencies stay backward when each
         // coordinate is divided by its tile edge. Different tiles on the
         // same tile diagonal are therefore disjoint and independent.
@@ -409,7 +425,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             match window, outcome with
             | Some (request, snapshot), Ok (tau, _) when recWindowEnabled () && (tiles.IsNone || bandCandidate) ->
                 let box = Blade.StructIdxFence.domainBox domain
-                let kept = List.take (arity-1) box
+                let kept = List.removeAt (Blade.StructIdxFence.frontSolvedAxis tau) box
                 let depth = 1L + (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> Seq.max)
                 let widths = kept |> List.map (fun b -> b.Hi - b.Lo + 1L)
                 let size = widths |> List.fold (fun (n: bigint) w -> n * bigint w) (bigint depth)
@@ -475,10 +491,11 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             | Error _, _ | _, None -> indices
             | Ok (tau, _), Some _ ->
                 let kept = indices.Tail
+                let solved = Blade.StructIdxFence.frontSolvedAxis tau
                 let last =
-                    (indices.Head, List.zip (List.take kept.Length tau) kept)
-                    ||> List.fold (fun a (w,x) -> bin OpSub a (coeff w x))
-                kept @ [last]
+                    (indices.Head, List.zip (List.removeAt solved tau) kept)
+                    ||> List.fold (fun a (w,x) -> if w = 0L then a else bin OpSub a (coeff w x))
+                List.insertAt solved last kept
         let coordBindings =
             List.map3 (fun name (l: DomainLevel) coord ->
                 let tagged =
@@ -642,7 +659,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                         | None -> bin OpMod s (scalar depth)
                                     else bin OpMod s (scalar depth)
                                 let cols = List.map2 (fun x (b: Blade.StructIdxFence.FieldBox) -> bin OpSub (integer x) (scalar b.Lo))
-                                                     (List.take (arity-1) xs) kept
+                                                     (List.removeAt (Blade.StructIdxFence.frontSolvedAxis tau) xs) kept
                                 // A band's rows stand at its own offset in the ring, after a halo
                                 // of the H rows above it (the reads that leave the band land there).
                                 let cols =

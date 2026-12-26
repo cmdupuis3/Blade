@@ -606,7 +606,7 @@ let runNetcdfTests () =
     let mkCompElem (arrRank: int) : ElementBinding =
         { ArrayPosition = 0; ArrayName = "data"; ParamName = "x"; ParamVarId = -1
           DimIndex = 0; RankComponent = 0; ArrayElemType = IRTScalar ETFloat64
-          ArrayRank = arrRank; Virtual = RealArray; SlotTag = None }
+          ArrayRank = arrRank; Virtual = RealArray; SlotTag = None; RowsAreRuns = false }
     let (leafCode, _) = CodeGen.genElementBindingNew compBinding (mkCompElem 1) "data"
     check "compound iteration: all-dims access peels the compact leaf data[r]"
         (leafCode.Contains "= data.data[__i0];") ($"got: {leafCode}")

@@ -1065,7 +1065,12 @@ let private recFrontCorpusTable : (string * (string * Result<string, string>) li
       "211_front_licence_unused.blade",
       [ ("rec-front", Error "stored whole"); ("omp", Error "a history read moves forward on one factor")
         ("rec-front", Error "stored whole"); ("omp", Error "tile teams are formed over two factors, this key has 3")
-        ("rec-front", Error "short fronts"); ("omp", Error "short fronts") ] ]
+        ("rec-front", Error "short fronts"); ("omp", Error "short fronts") ]
+      "7300_row_fronts_of_one_kept_cell.blade",
+      [ ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 2 fronts with a point snapshot")
+        ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 2 fronts with a point snapshot")
+        ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 3 fronts with a point snapshot")
+        ("rec-front", Error "no uniform dependence proof") ] ]
 
 let private recFrontCorpusCases () : bool list =
     let dir = System.IO.Path.Combine("tests", "corpus", "recursive-arrays")
@@ -13845,6 +13850,26 @@ let private stackCellsCases () : bool list =
         [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
       cpp ]
 
+/// Direct rows (direct-rows v1, BLADE_DIRECT_ROWS): the row views of loops/7300 are addressed as runs of their pools, and
+/// come from the row table again with the switch off.
+let private directRowsCases () : bool list =
+    let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "loops", "7300_kernel_rows_read_as_runs_of_the_pool.blade"))
+    let run (value: string) (test: Blade.Effects.Decision list -> string -> bool) =
+        let name = $"direct_rows: loops/7300 with BLADE_DIRECT_ROWS={value}"
+        match withGate "BLADE_DIRECT_ROWS" value (fun () -> codegenDecisionsOf src), withGate "BLADE_DIRECT_ROWS" value (fun () -> cppOfSource name src) with
+        | Ok ds, Ok cpp ->
+            let mine = ds |> List.filter (fun d -> d.Rule = "direct-rows")
+            let ok = test mine cpp
+            resultLine (if ok then Pass else Fail) name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    let hasSubjects (ds: Blade.Effects.Decision list) = [ "dist"; "mixed"; "firsts" ] |> List.forall (fun s -> ds |> List.exists (fun d -> d.Subject = s))
+    [ run "1" (fun ds cpp ->
+        hasSubjects ds && ds |> List.forall (fun d -> d.Outcome = Blade.Effects.Applied)
+        && cpp.Contains "pts.data[0] + (__i1 + __i0) * pts.extents[1]")
+      run "0" (fun ds cpp ->
+        hasSubjects ds && ds |> List.forall (fun d -> d.Outcome = Blade.Effects.Declined "disabled by BLADE_DIRECT_ROWS")
+        && cpp.Contains "pts.data[__i1 + __i0]") ]
+
 /// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
 let private modeProductDestCases () : bool list =
     let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
@@ -14518,6 +14543,7 @@ let runOptimizeTests () =
           yield! recFrontCorpusCases ()
           yield! rowDestCases ()
           yield! stackCellsCases ()
+          yield! directRowsCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()

@@ -659,6 +659,28 @@ let isFreeableDenseArrayType (at: IRArrayType) : bool =
     not (isCompoundArrayType at) && not (isSparseArrayType at)
     && not (isRaggedArrayType at) && not (isDepIdxArrayType at)
 
+/// The C++ address of the block that `leading` subscripts select from a dense array of `rank` axes: the pool's base and
+/// one stride a subscript, in place of a walk through the row tables. The one spelling of a flat address in the C++ lane.
+///
+/// The caller owes two proofs. The axes are plain (`isPlainDenseAxis`). And the array has its first row: the row table of
+/// a streamed source's window does not (CodeGenCuda, `__rows`), nor does an array whose first axis has no cell, so the
+/// address belongs inside a loop over that axis.
+///
+/// The strides are read from `extents`, not taken from the type: a declared length does not prove how many cells an
+/// array has (compiler-guide, "Optimizer passes"). Where the extents table is in sight, g++ folds them.
+let denseBlockAddress (cppName: string) (rank: int) (leading: string list) : string =
+    if leading.IsEmpty || leading.Length >= rank then
+        Blade.Failure.internalError "C++ generator (flat address)" "a block needs at least one leading subscript and one axis left"
+    let stride k = [ for d in k + 1 .. rank - 1 -> $"{cppName}.extents[{d}]" ] |> String.concat " * "
+    let baseCell = cppName + ".data" + String.replicate (rank - 1) "[0]"
+    leading |> List.mapi (fun k i -> $"({i}) * {stride k}") |> List.fold (fun acc term -> $"{acc} + {term}") baseCell
+
+/// `denseBlockAddress` from the array's type: None unless every axis is plain.
+let denseBlockAddressOf (arr: IRArrayType) (cppName: string) (leading: string list) : string option =
+    let rank = arr.IndexTypes.Length
+    if arr.IsVirtual || leading.IsEmpty || leading.Length >= rank || not (List.forall isPlainDenseAxis arr.IndexTypes) then None
+    else Some (denseBlockAddress cppName rank leading)
+
 /// Sparse wrappers whose flat data and key table can be freed together.
 /// This is a layout check only: callers must also prove FreshPool and no escape.
 let isFreeableSparseArrayType (at: IRArrayType) : bool =

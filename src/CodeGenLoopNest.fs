@@ -683,6 +683,45 @@ let genElementBindingPeel (rawRowPeel: bool) (level: LoopIndexBinding) (elem: El
                 $"Array<{elemTypeStr}, {resultRank}> {newName} = {{ {currentName}.data[{arrayIndex}], {currentName}.extents + 1 }};"
         (code, newName)
 
+/// `BLADE_DIRECT_ROWS` (rule `direct-rows`): does the peel of `elem` at the nest's INNERMOST level read its row as a run
+/// of the pool, `A.data[0] + i * A.extents[1]`, instead of loading the row's pointer from the row table?
+///
+/// Why: a kernel that takes a short row (the coordinates of a point) has no loop of its own, so the nest's innermost
+/// loop is the one to vectorize. A pointer loaded per iteration makes every read of the row a gather through a
+/// gathered pointer, which g++ does not do; with the run it is a strided load.
+///
+/// Why it is the same address: every plain dense array is one pool in row-major order (nested_array_utilities.hpp,
+/// `pool_base`), and so is every block that an outer peel leaves. `ElementBinding.RowsAreRuns` is the proof that this
+/// axis and the row's are plain. The table that has holes is the window of a streamed source, whose nests run as a slab
+/// (`MpiSlab`): the caller asks for none there. `extents` and not the declared length: the array knows its own.
+let directRowCandidate (level: LoopIndexBinding) (elem: ElementBinding) : bool =
+    elem.RowsAreRuns && level.FusedRank.IsNone
+
+/// A candidate, with the switch on.
+let directRowPeel (level: LoopIndexBinding) (elem: ElementBinding) : bool =
+    directRowCandidate level elem && Blade.OptimizeGates.directRowsEnabled ()
+
+/// The text of that peel, from the text of the ordinary one's parts.
+let genDirectRowPeel (level: LoopIndexBinding) (elem: ElementBinding) (currentName: string) : string * string =
+    let shifts =
+        if currentName <> elem.ArrayName then []   // a peeled block: its index is the loop variable alone (genElementBindingPeel)
+        else (level.BoundDependencies |> List.map (sprintf "__i%d")) @ (if level.StrictOffset > 0 then [string level.StrictOffset] else [])
+    let index = String.concat " + " (level.IndexName :: shifts)
+    let newName = $"{currentName}__{level.IndexName}"
+    ($"Array<{(elemTypeToCpp elem.ArrayElemType)}, 1> {newName} = {{ {(denseBlockAddress currentName 2 [index])}, {currentName}.extents + 1 }};",
+     newName)
+
+/// `blade plan`'s line for the operands `directRowCandidate` found in one nest.
+let recordDirectRows (subject: string) (arrays: string list) : unit =
+    let names = arrays |> List.map (sprintf "`%s`") |> String.concat ", "
+    if arrays.IsEmpty then ()
+    elif Blade.OptimizeGates.directRowsEnabled () then
+        recordCodegenDecision "direct-rows" subject Blade.Effects.Applied
+            [ $"the innermost loop reads the rows of {names} as runs of the pool, not through the row table: strided loads, which can vectorize" ]
+    else
+        recordCodegenDecision "direct-rows" subject (Blade.Effects.Declined "disabled by BLADE_DIRECT_ROWS")
+            [ $"the innermost loop loads each row's pointer of {names} from the row table" ]
+
 /// Wrapper-preserving entry point. Kept as the public name so out-of-module
 /// callers (unit tests) are unaffected; the in-module nest emitters call
 /// `genElementBindingPeel` with the analysed flag.
@@ -2594,7 +2633,7 @@ let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan
 /// The element bindings of one nest level (genLoopNestStreamedCore): the peel lines appended, the operand
 /// positions' current names, the kernel parameters' final names and the streamed sites advanced.
 let private genNestLevelPeels (streamed: Map<string, ProviderReadSpec>) (windowReads: Rank1WindowReads option) (bandPeels: Rank2BandPeels option)
-        (restrictSites: Set<int * int>) (ind: int -> string) (depth: int) (levelIdx: int) (binding: LoopIndexBinding)
+        (restrictSites: Set<int * int>) (directRows: bool) (ind: int -> string) (depth: int) (levelIdx: int) (binding: LoopIndexBinding)
         (lines: string list) (currentNames: Map<int, string>) (paramFinalNames: Map<int, string>) (streamSites: Map<int, string list>) =
     let mutable lines = lines
     let mutable currentNames = currentNames
@@ -2639,6 +2678,7 @@ let private genNestLevelPeels (streamed: Map<string, ProviderReadSpec>) (windowR
                         let newName = $"{currentName}__{binding.IndexName}"
                         let columns = bandPeels.Value.Columns
                         ($"double* BLADE_RESTRICT {newName} = {win} + static_cast<size_t>(static_cast<int64_t>({binding.IndexName}) - static_cast<int64_t>(__w_lo)) * {columns}UL;", newName)
+                    | None when directRows && directRowPeel binding elem -> genDirectRowPeel binding elem currentName
                     | None -> genElementBindingPeel rawRow binding elem currentName
             if Map.tryFind newName declaredNames <> Some code then
                 lines <- lines @ [ind depth + code]
@@ -3199,6 +3239,15 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // obligation). Streamed positions are handled by genElementBindingStreamed
     // and never consult this set -- their fiber bind IS an Array<T,1> value.
     let restrictSites = rawRowPeelSites codeGen.Bindings
+    // The operands whose rows the innermost loop reads as runs of the pool (directRowPeel).
+    let directRowNames =
+        match List.tryLast codeGen.Bindings with
+        | Some level when not codeGen.MpiSlab ->
+            level.Elements
+            |> List.filter (fun e -> directRowCandidate level e && not (Map.containsKey e.ArrayName streamed))
+            |> List.map _.ArrayName |> List.distinct
+        | _ -> []
+    recordDirectRows codeGen.OutputName directRowNames
     // Hoist the innermost OUTPUT row as a raw `BLADE_RESTRICT` pointer
     // so the write target is provably distinct from every read row. Gated to
     // the shape the nest builder guarantees to be a scalar cell write:
@@ -3438,7 +3487,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         bidx <- bidx + 1
 
         let (lines3, currentNames3, paramFinalNames3, streamSites3) =
-            genNestLevelPeels streamed windowReads bandPeels restrictSites ind depth levelIdx binding lines currentNames paramFinalNames streamSites
+            genNestLevelPeels streamed windowReads bandPeels restrictSites (levelIdx = lastBindingIdx && directRowNames <> []) ind depth levelIdx binding lines currentNames paramFinalNames streamSites
         lines <- lines3
         currentNames <- currentNames3
         paramFinalNames <- paramFinalNames3

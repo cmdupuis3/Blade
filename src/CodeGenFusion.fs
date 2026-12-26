@@ -320,6 +320,17 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
     let (boundDecls, boundNames) = hoistNestBounds primary leafCgs compoundArrays (mpiSlabVar.IsSome || joined.IsSome)
     for d in boundDecls do lines <- lines @ [ind depth + d]
 
+    // The level whose operands' rows are read as runs of their pools (CodeGenLoopNest.directRowPeel).
+    let directRowLevel =
+        if mpiSlabVar.IsSome || not (Map.isEmpty streamed) then None else Some (primary.Bindings.Length - 1)
+    let directRowNames =
+        leafCgs
+        |> List.collect (fun cg ->
+            cg.Bindings |> List.indexed
+            |> List.collect (fun (j, b) -> if directRowLevel = Some j then b.Elements |> List.filter (directRowCandidate b) |> List.map _.ArrayName else []))
+        |> List.distinct
+    recordDirectRows primary.OutputName directRowNames
+
     for j in 0 .. primary.Bindings.Length - 1 do
         let pBinding = primary.Bindings[j]
         // Nest-level OpenMP pragma at the outermost level only, gated by the
@@ -435,7 +446,11 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                         let rawRow =
                             Set.contains (j, elem.ArrayPosition) (leafRestrictSites[li])
                             && not (Set.contains (j, elem.ArrayName, elem.RankComponent) blockedRawKeys)
-                        let (code0, name0) = genElementBindingPeel rawRow binding elem cur
+                        // One text for every leaf that peels this array here: the choice asks the level and the
+                        // operand only, never the leaf.
+                        let direct = directRowLevel = Some j && directRowPeel binding elem
+                        let (code0, name0) =
+                            if direct then genDirectRowPeel binding elem cur else genElementBindingPeel rawRow binding elem cur
                         let (code, newName) =
                             match Map.tryFind name0 declaredNames with
                             | Some prior when prior <> code0 ->

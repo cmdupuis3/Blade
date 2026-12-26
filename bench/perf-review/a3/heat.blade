@@ -1,0 +1,16 @@
+// The heat equation as one recurrence over <time, cell>, one cell of the last step kept: every read is of
+// the step before, one of them forward along the row, so the front is the row (rule rec-front, tau = (1, 0)).
+let static steps = 4001
+let static cells = 20011
+type Time = Idx<steps>
+type Cell = Idx<cells>
+type Field = <Time, Cell>
+
+function solve() -> Float64 = {
+    let rec f: Array<Float64 like Field> =
+        match f with
+        | zero -> zero
+        | h :: (t, x) -> h :: (if t == 0 then Float64(x % 7) else 0.25 * h(t - 1, x - 1) + 0.5 * h(t - 1, x) + 0.25 * h(t - 1, x + 1))
+    f((steps - 1 : Time), (10005 : Cell))
+}
+let u = solve()

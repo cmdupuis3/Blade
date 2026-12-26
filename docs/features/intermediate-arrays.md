@@ -20,6 +20,7 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Skips an array that is only read once | `compute-elision` | `BLADE_COMPUTE_ELIDE` |
 | Folds a map without storing it | `fold-form` | |
 | Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
+| Reads the rows a kernel takes straight from the array's cells, without the row table | `direct-rows` | `BLADE_DIRECT_ROWS` |
 | Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |
 
 Set a switch to `0` to compare. None of these changes which values a program computes, apart from

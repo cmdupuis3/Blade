@@ -1,0 +1,26 @@
+// Softened inverse distances of all pairs of n points in 3-D, packed by `comm`: a pair kernel that calls no
+// libm function but sqrt, so it shows what the row reads alone cost (rule direct-rows).
+let static n: Int64 = 2503
+type Pts = Idx<n>
+type Dim = Idx<3>
+
+function lcg(k: Int64, seed: Int64) -> Float64 = {
+    let h1 = ((k + seed) * 1103515245 + 12345) % 2147483648
+    let h2 = (h1 * (h1 / 4096 + 1)) % 2147483648
+    let h3 = (h2 * 1103515245 + 12345) % 2147483648
+    let h4 = (h3 * h3 / 65536) % 2147483648
+    let h5 = (h4 * 1103515245 + 12345) % 2147483648
+    Float64(h5) / 2147483648.0
+}
+
+let (checksum, input_checksum) = {
+    let pts = method_for(range<Pts>, range<Dim>) <@> lambda(i, d) -> lcg(i, 10000019 * (d + 1)) |> compute
+    let v = method_for(pts, pts) <@> lambda(a: Array<Float64 like Dim>, b: Array<Float64 like Dim>) where comm(a, b) -> {
+        let dx = a((0 : Dim)) - b((0 : Dim))
+        let dy = a((1 : Dim)) - b((1 : Dim))
+        let dz = a((2 : Dim)) - b((2 : Dim))
+        1.0 / sqrt(dx * dx + dy * dy + dz * dz + 0.01)
+    } |> compute
+    let ss = reduce(method_for(range<Pts>) <@> lambda(i) -> reduce(method_for(range<Pts>) <@> lambda(j) -> v(i, j) * v(i, j), (+)), (+), 0.0)
+    (ss, reduce(reduce(pts, (+)), (+), 0.0))
+}
