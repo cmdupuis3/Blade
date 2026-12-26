@@ -1095,6 +1095,7 @@ let foldNestsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
         minted.Add lam
         IRVar (lam.Id, mkFuncArrow (List.replicate count elem) elem)
     // the loops from the outside in, and the innermost statement
+    // WALKER: spine -- follows one nest of counted loops down to its single assignment; default None = "not such a nest", safe because the nest then stays as written
     let rec loops (acc: (IRId * int64) list) (e: IRExpr) =
         match e with
         | IRForRange (i, IRLit (IRLitInt 0L), IRLit (IRLitInt n), IRLet (_, inner, IRLit IRLitUnit)) -> loops ((i, n) :: acc) inner

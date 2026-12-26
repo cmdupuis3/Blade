@@ -241,9 +241,11 @@ let simplexTileSymbol = "blade_dsym3_tri_f64"
 /// The maximum / minimum folds of blade_select_fold.h, which the same object holds.
 let pickHeaderFileName = "blade_select_fold.h"
 let pickSymbolPrefix = "blade_pick_"
-/// Every entry point of the core: a `.ll` calling any of them links the
-/// object (Build.compileLlvmProgram).
-let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol; pickSymbolPrefix ]
+/// Every entry point of the core, the arithmetic of the tiles.
+let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
+/// What a `.ll` calls out of that object, names or the start of them: a `.ll`
+/// calling any links the object (Build.compileLlvmProgram).
+let tilesObjectSymbols = tilesSymbols @ [ pickSymbolPrefix ]
 
 /// The runtime calls made once per cell, as C clang inlines into the program
 /// (src/cpp/blade_llvm_inline.c); its symbols: a `.ll` calling one links it.
@@ -13219,6 +13221,7 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
 /// in vectors (blade_pick_at_*, the serial chain's cell), then the map's tuple at that place alone. The C++ lane's twin
 /// is CodeGenBinding.pickBySearchOf, with the same conditions: a tuple written in place, a map that writes nothing, other components
 /// that cannot fail, a component of the lane's vectors. One axis, whose length may be known only when the program runs.
+// WALKER: whitelist -- the one shape a search can take, a map kernel that writes its tuple in place; default None = "not a search", safe because the caller then emits the fold as it always did
 and private tryPickBySearch (c: Ctx) (fold: IRCallable) (mapK: IRCallable) (arrs: ArrVal list) (seeds: IRExpr list) : Val list option =
     match Blade.CodeGenExprSupport.pickByFoldOf fold, mapK.Body with
     | Some (by, _), IRTuple parts

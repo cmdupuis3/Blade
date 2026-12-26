@@ -52,6 +52,8 @@ reorderable and leaves the splitting to LLVM; it has no threads.
 A fold of a few cells whose length is known when compiling (fewer than 8 `Float64`, 16 `Float32`) is written
 out in place, first to last: at that length it is the same sum, bit for bit. `blade plan` says `[short-fold]`.
 
+A maximum or a minimum of fewer than 32 cells of known length stays first to last, cell by cell.
+
 Separately, `a * b + c` may be rounded once instead of twice.
 
 ## Asking for reproducible results

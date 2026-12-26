@@ -1370,7 +1370,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 // (a map repeats its operand in its Loop record: a map over t is one reader, any other name is another)
                 let mutable elsewhere = false
                 let mutable maps = 0
-                // WALKER: spine -- counts the readers of one name; every node not a map over it walks all its children
+                // counts the readers of one name
                 let rec scan (e: IRExpr) =
                     match e with
                     | IRVar (x, _) when x = id -> elsewhere <- true

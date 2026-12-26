@@ -3215,6 +3215,11 @@ let runLlvmTilesRawBitTests () : BlockResult =
                                 |> Array.takeWhile (fun l -> not (l.Contains "-- End function"))
                             sym, body |> Array.filter (fun l -> l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd") |> Array.length)
                 let txt = census |> List.map (fun (s, k) -> $"{s} {k}") |> String.concat ", "
+                // the maxima and minima of the same object: no arithmetic to fuse, but every entry point there
+                let picks = [ for place in [ ""; "at_" ] do for t in [ "f64"; "f32"; "i64"; "i32" ] -> $"{EmitLlvm.pickSymbolPrefix}{place}{t}" ]
+                let lost = picks |> List.filter (fun p -> not (lines |> Array.exists (fun l -> l.StartsWith (p + ":"))))
+                if lost.IsEmpty then pass $"pick entry points contract={mode}" (String.concat ", " picks)
+                else fail $"pick entry points contract={mode}" $"""missing from the assembly: {(String.concat ", " lost)}"""
                 if census |> List.exists (fun (_, k) -> k < 0) then
                     fail $"vfmadd census contract={mode}" $"an entry point is missing from the assembly: {txt}"
                 elif mode = "off" then

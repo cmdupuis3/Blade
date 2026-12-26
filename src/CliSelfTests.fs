@@ -806,7 +806,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
             [ ExitIs 0
               OutHas "[fold-form v1] t @ 2:1: declined -- serial (associativity not proved: f(f(a, b), c) and f(a, f(b, c)) are not equal as polynomials or by cases"
               OutHas "[fold-form v1] s @ 3:1: applied [fold form: K-lanes(8)"
-              OutHas "[fold-form v1] m @ 4:1: applied [fold form: maximum in vectors"
+              OutHas "[fold-form v1] m @ 4:1: applied [fold form: K-lanes(8)"
               OutHas "comm(a, b) on <fold kernel> @ 2:19: PROVED" ]
           Detail = OnFail (OutHead 3000) }
       { cliCase with

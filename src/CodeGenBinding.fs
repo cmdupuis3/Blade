@@ -8161,11 +8161,10 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
             let kind = (pickFoldOf callable elemStr boundExpr).Value
             (foldLanesUsedCell ()).Value <- true
             recordFoldForm name (pickFoldLabel kind) "reduce over a materialized array"
-            let ptr = $"{cellsPtr} + {loopStart}"
             elemErrCode @ guardLines @ pathBSuppressedNote () @ [
                 $"{ind}// reduce: {(pickFoldLabel kind)}"
                 $"{ind}{elemStr} {name} = {seedStr};"
-                $"""{ind}{name} = {(pickFoldCells elemStr kind name ptr $"{boundExpr} - {loopStart}")};"""
+                $"""{ind}{name} = {(pickFoldCells elemStr kind name cellsPtr boundExpr)};"""
             ]
         // A licensed (+) or (*): interleaved chains from the array's first cell
         // (blade_fold::terms), one operand, no pragma, a value that depends on

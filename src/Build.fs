@@ -2320,7 +2320,7 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         // per-run directory, so the KEY is what identifies it).
         let tiles =
             let usesTiles =
-                try (let t = File.ReadAllText llFull in EmitLlvm.tilesSymbols |> List.exists (fun s -> t.Contains ("@" + s))) with _ -> false
+                try (let t = File.ReadAllText llFull in EmitLlvm.tilesObjectSymbols |> List.exists (fun s -> t.Contains ("@" + s))) with _ -> false
             if usesTiles then buildLlvmTilesObject clang dir |> Result.map Some else Ok None
         let inlined =
             let callsOne =

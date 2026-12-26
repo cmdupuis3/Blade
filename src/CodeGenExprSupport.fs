@@ -4020,12 +4020,13 @@ let private literalLength (nExpr: string) : int64 option =
 
 /// The kind of a fold that takes the picking form (`foldKernelPick`): the
 /// kernel's, over an element the runtime has vectors for, unless the length is
-/// known to be under one vector.
+/// known to be under 32, where the plain chain is as fast (31 cells: 11 ns
+/// against 9, and 13 against 13 over cells written just before).
 let pickFoldOf (callable: IRCallable) (elemStr: string) (nExpr: string) : int option =
     if not (Blade.OptimizeGates.pickFoldsEnabled ()) || not (simdReducibleElem elemStr) then None
     else
         match literalLength nExpr with
-        | Some n when n < 8L -> None
+        | Some n when n < 32L -> None
         | _ -> foldKernelPick callable
 
 /// THE ROWS A LOOP READS BY ITS OWN INDEX. In a body that says `m1[i][j] * v[j]`, j the loop's index, `m1[i]` is one
@@ -4094,15 +4095,43 @@ let pickFoldLabel (kind: int) : string =
     let word = if kind < 4 then "maximum" else "minimum"
     $"{word} in vectors, the serial chain's bits"
 
-/// `acc` after the stored cells p[0 .. n).
+/// A length known to be short of 128 cells: 32-byte vectors (blade_fold::pick_short).
+let private shortPick (nExpr: string) : bool =
+    match literalLength nExpr with
+    | Some n -> n < 128L
+    | None -> false
+
+/// `acc` after the stored cells p[0 .. n). The cell `acc` came from may be among them: picking it twice changes nothing,
+/// and the vectors then start where the array does.
 let pickFoldCells (elemStr: string) (kind: int) (acc: string) (ptr: string) (nExpr: string) : string =
-    $"blade_fold::pick<{kind}>::cells(({elemStr})({acc}), {ptr}, (size_t)({nExpr}))"
+    if shortPick nExpr then $"blade_fold::pick_short<{kind}, {elemStr}>(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t __rk) -> {elemStr} {{ return ({ptr})[__rk]; }})"
+    else $"blade_fold::pick<{kind}>::cells(({elemStr})({acc}), {ptr}, (size_t)({nExpr}))"
 
 /// `acc` after the terms `prelude; return body;` of the index `idx` = 0 .. n - 1,
 /// each evaluated once, in order.
 let pickFoldTerms (elemStr: string) (kind: int) (acc: string) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
     let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
-    $"blade_fold::pick<{kind}>::fold(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+    let form = if shortPick nExpr then $"pick_short<{kind}, {elemStr}>" else $"pick<{kind}>::fold"
+    $"blade_fold::{form}(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+
+/// An array that a plain copy of a few cells fills: a subset, a join, a copy, a map that answers its argument. g++ writes
+/// such a copy in pieces that overlap at the end, and a vector load across two of them waits for both to reach the cache
+/// (45 cells: 20 ns; a scalar load does not wait). A fold right behind it keeps its scalar lanes.
+let filledByShortCopy (arr: IRExpr) (nExpr: string) : bool =
+    let copies (v: IRExpr) =
+        match v with
+        | IRSubset _ | IRJoin _ | IRCompute (IRSubset _ | IRJoin _) -> true
+        | IRVar (_, ty) -> (match stripUnits ty with ArrayElem _ -> true | _ -> false)
+        | IRApplyCombinator info | IRCompute (IRApplyCombinator info) ->
+            (match resolveCallable info.Kernel with
+             | Some { Params = [ p ]; Body = IRVar (id, _) } -> id = p.VarId
+             | _ -> false)
+        | _ -> false
+    shortPick nExpr
+    && (match arr with
+        | IRVar (id, _) -> (match Map.tryFind id (programLetValuesCell ()).Value with Some v -> copies v | None -> false)
+        | IRSubset _ | IRJoin _ -> true
+        | _ -> false)
 
 /// Arithmetic on literals and scalar names, or a name itself: nothing here can fail, write or run a map, so it may be
 /// evaluated fewer times, or later, than written.

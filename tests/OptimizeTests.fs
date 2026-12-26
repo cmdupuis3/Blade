@@ -8110,6 +8110,14 @@ let private planCases () =
           planCase "plan_pick_fold_repro" extremeSrc "fold-form"
               (fun d -> applied d && d.Subject = "top" && evidenceMentioning "maximum in vectors" d)
               "a maximum runs in vectors in the reproducible build too")
+      // a fold right behind a plain copy of a few cells keeps scalar lanes (a vector load would wait for the copy)
+      let copiedSrc = "let x: Array<Float64 like Idx<101>> = method_for(range<Idx<101>>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet r = 1.0 + reduce(subset(x, 0, 3..48), (+))\nlet q = 1.0 + reduce(x, (+))\n"
+      planCase "plan_fold_behind_short_copy" copiedSrc "fold-form"
+          (fun d -> applied d && d.Subject = "r" && evidenceMentioning "fold form: K-lanes(8)" d)
+          "a subset of 45 cells is folded in scalar lanes"
+      planCase "plan_fold_of_short_array" copiedSrc "fold-form"
+          (fun d -> applied d && d.Subject = "q" && evidenceMentioning "fold form: chains(16) over terms" d)
+          "101 stored cells are folded in chains"
       withGate "BLADE_PICK_FOLDS" "0" (fun () ->
           planCase "plan_pick_fold_knob_off" extremeSrc "fold-form"
               (fun d -> d.Subject = "top" && declinedMentioning "serial" d)

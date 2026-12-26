@@ -671,11 +671,13 @@ struct chain {
 //
 // Structs with static members, for the reason given at `chain`.
 // ---------------------------------------------------------------------------
-// a loop over terms of T, one 64-byte vector at a time where there are such
+// a loop over terms of T, one 64-byte vector at a time where there are such; SHORT: 32 bytes (`terms::W`)
 #if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
 #define BLADE_FOLD_JOIN_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd simdlen(64 / sizeof(T)))
+#define BLADE_FOLD_SHORT_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd simdlen(32 / sizeof(T)))
 #else
 #define BLADE_FOLD_JOIN_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd)
+#define BLADE_FOLD_SHORT_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd)
 #endif
 #define BLADE_FOLD_JOIN_PRAGMA(x) _Pragma(#x)
 
@@ -686,9 +688,12 @@ struct terms {
     __attribute__((always_inline)) static inline T step(T a, T b) {
         if constexpr (OP == '+') return a + b; else return a * b;
     }
-    // One vector register's worth of the narrowest cells read, N, whatever the compiler would prefer.
+    // Bytes of a vector. A long fold takes 64 whatever the compiler would prefer. A short one (16 chains and fewer) takes
+    // 32: it often reads cells written just before it by a short map, which stores 32 bytes at a time, and a load that
+    // spans two stores still under way waits for both to reach the cache (45 cells: 24 ns, 6 with 32 bytes).
+    static constexpr int W = B > 16 ? 64 : 32;
 #if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
-#define BLADE_FOLD_TERMS_SIMD _Pragma("omp simd simdlen(64 / sizeof(N))")
+#define BLADE_FOLD_TERMS_SIMD _Pragma("omp simd simdlen(W / sizeof(N))")
 #else
 #define BLADE_FOLD_TERMS_SIMD _Pragma("omp simd")
 #endif
@@ -709,6 +714,11 @@ struct terms {
             for (; n - i >= 8; i += 8) {
                 _Pragma("omp simd")
                 for (int c = 0; c < 8; c++) acc[c] = step<T>(acc[c], e(i + c));
+            }
+        if constexpr (W == 32)
+            for (; n - i >= 4; i += 4) {
+                _Pragma("omp simd")
+                for (int c = 0; c < 4; c++) acc[c] = step<T>(acc[c], e(i + c));
             }
         _Pragma("GCC unroll 8")
         for (int h = B / 2; h > 0; h /= 2)
@@ -959,6 +969,25 @@ struct pick_leg {
         }
     }
 };
+
+/// The same fold alone, of a length known to be short: 16 chains in 32-byte vectors, which read cells written just before
+/// without a wait (`terms::W`); bsf_fold's 64-byte vectors begin to gain at about 128 cells.
+template <int KIND, typename T, typename E>
+__attribute__((always_inline)) static inline T pick_short(T seed, size_t n, const E& e) {
+    pick_leg<KIND, 16, T> leg(seed);
+    size_t i = 0;
+    for (; n - i >= 16; i += 16) {
+        BLADE_FOLD_SHORT_SIMD(T)
+        for (int k = 0; k < 16; k++) leg.put(k, e(i + k));
+    }
+    for (; n - i >= 4; i += 4) {
+        BLADE_FOLD_SHORT_SIMD(T)
+        for (int k = 0; k < 4; k++) leg.put(k, e(i + k));
+    }
+    T r = leg.total();
+    for (; i < n; i++) r = leg.step(r, e(i));
+    return leg.finish(r, n, e);
+}
 
 } // namespace blade_fold
 

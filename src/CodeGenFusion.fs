@@ -777,6 +777,7 @@ let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCode
                 blockedRides allCgs false (not (workspaceCensusEnabled ())) label
                 let riders = blockedRiders ()
                 let upTo, inner = match riders with Some _ -> "__be", "    " | None -> "__jn", ""
+                let simd = if chains > 16 then "BLADE_FOLD_JOIN_SIMD" else "BLADE_FOLD_SHORT_SIMD"
                 Some (label,
                       [ $"{i0}/* reduction join: {label} */"
                         $"{i0}{{"
@@ -785,7 +786,7 @@ let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCode
                       @ [ $"{i1}size_t __jb = 0;" ]
                       @ (match riders with Some st -> blockedOpen st (indent + 1) "0" "__jn" | None -> [])
                       @ ([ $"{i1}for (; {upTo} - __jb >= {chains}; __jb += {chains}) {{"
-                           $"{i2}BLADE_FOLD_JOIN_SIMD({narrowest})"
+                           $"{i2}{simd}({narrowest})"
                            $"{i2}for (int __jk = 0; __jk < {chains}; __jk++) {{"
                            $"{i3}const size_t {lvl.IndexName} = __jb + (size_t)__jk;" ]
                          @ (body |> List.map (fun l -> i3 + l))

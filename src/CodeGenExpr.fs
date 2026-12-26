@@ -3427,7 +3427,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         // pool is read aligned.
         let pick = pickFoldOf callable elemStr reduceBound
         let chains =
-            if not mayLane then None
+            if not mayLane || filledByShortCopy arrExpr reduceBound then None
             else fpReassocSimdOp callable elemStr |> Option.bind (fun op -> termsFoldChains reduceBound |> Option.map (fun b -> (op, b)))
         let cells = if isCompound then $"{arrStr}.data" else $"&{arrStr}[0]"
         let truth = if mayLane then truthFoldOf callable elemStr else None
@@ -3465,7 +3465,7 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         match pick, chains with
         | _ when truth.IsSome -> $"[&]() {{ {ompNote}{guard}return {truthFoldCells truth.Value None cells reduceBound}; }}()"
         | Some kind, _ ->
-            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind "__rp[0]" "__rp + 1" $"{reduceBound} - 1"}; }}()"""
+            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind "__rp[0]" "__rp" reduceBound}; }}()"""
         | None, Some (op, b) ->
             $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {termsFoldCall elemStr elemStr op b reduceBound "__ri" [] "__rp[__ri]"}; }}()"""
         | None, None ->
