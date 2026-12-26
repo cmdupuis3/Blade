@@ -1824,9 +1824,11 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 Blade.OptimizePlans.updatePlans (fun plans ->
                     { plans with FrontBands = Map.add varId work plans.FrontBands })
             | None -> ()
-            if Blade.TypeCheckDomainInduction.isFrontInterior varName then
+            match Blade.TypeCheckDomainInduction.frontInteriorCells varName with
+            | Some cells ->
                 Blade.OptimizePlans.updatePlans (fun plans ->
-                    { plans with FrontInteriors = Set.add varId plans.FrontInteriors })
+                    { plans with FrontInteriors = Map.add varId cells plans.FrontInteriors })
+            | None -> ()
             let loIR = lowerTypedExpr env lo
             let hiIR = lowerTypedExpr env hi
             let innerEnv = bindTypedVar varName varId env

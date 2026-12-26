@@ -12423,8 +12423,17 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     recordOmpConstruct "" "omp parallel for schedule(static)" $"independent tiles of one tile front (a team from {count} tiles up)"
                     [ $"{ind}#pragma omp parallel for schedule(static) if (({hiStr}) - ({loStr}) >= {count}LL)" ]
                 | None -> []
+            // Independent cells: a front's interior always says so; a row written in place says so only with the width,
+            // which is what it gains from (measured: the plain pragma changes nothing there).
             let simd =
-                if frontInteriorLoop vid then [ ind + "BLADE_IVDEP" ] else []
+                let plans = Blade.OptimizePlans.plans ()
+                match Map.tryFind vid plans.FrontInteriors, Map.tryFind vid plans.SliceCells with
+                | Some cells, _ -> [ ind + widenPragma (wideCellLoop "" vid cells bodyLets) "BLADE_IVDEP" ]
+                | None, Some cells ->
+                    (match wideCellLoop "" vid cells bodyLets with
+                     | Some _ as lanes -> [ ind + widenPragma lanes "BLADE_IVDEP" ]
+                     | None -> [])
+                | None, None -> []
             ([], omp @ simd @ [ forLoopFrom ind varName loStr hiStr ], [])
     let code =
         forceCode

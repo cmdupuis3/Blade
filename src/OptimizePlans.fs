@@ -964,8 +964,12 @@ type OptimizerPlans =
       FrontTiles: Map<IRId, int64>
       /// Banded front rings: block iterator -> cells in a full band/block tile.
       FrontBands: Map<IRId, int64>
-      /// Scalar point-ring interiors, independent writes to distinct cells.
-      FrontInteriors: Set<IRId>
+      /// Scalar point-ring interiors, independent writes to distinct cells: the loop variable and the mean number of
+      /// cells of a front, for the vector width.
+      FrontInteriors: Map<IRId, int64>
+      /// The cell loops slice-write fusion made, and their cells. Cell k reads cell k of its arrays only and stores
+      /// cell k of the row, so the iterations are independent.
+      SliceCells: Map<IRId, int64>
       HotRow: HotRowFamily
       EpilogueLegs: EpilogueLegsFamily
       /// OptimizeMemberHoist.fs, MemberHoistTable: host id -> its plans, in plan order.
@@ -1017,7 +1021,8 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
     { HoistDecls = []
       FrontTiles = Map.empty
       FrontBands = Map.empty
-      FrontInteriors = Set.empty
+      FrontInteriors = Map.empty
+      SliceCells = Map.empty
       HotRow =
           { HotRow = { ByProducer = Map.empty; ByConsumer = Map.empty }
             CellFold = { ByLoop = Map.empty; ByFoldLet = Map.empty }

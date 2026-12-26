@@ -324,8 +324,10 @@
 // later). Only Emerald Rapids is measured. Everywhere else, and with
 // BLADE_VECTOR_WIDTH=256 (which emits the plain forms), nothing changes.
 // `omp simd` claims what `ivdep` claims here: one write an iteration, to a
-// pool the loop does not read. The values do not depend on the width: a map
-// has no accumulator.
+// pool the loop does not read. The cell loops of recurrences claim it by the
+// planner's proof (OptimizePlans: SliceCells, FrontInteriors): they read the
+// buffer they write, but never a cell another iteration of the loop writes.
+// The values do not depend on the width: a map has no accumulator.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__AVX512BF16__) && defined(_OPENMP) && (_OPENMP >= 201307)
   #define BLADE_IVDEP_WIDE(n) BLADE_OMP_PRAGMA_(omp simd simdlen(n))
   #define BLADE_OMP_SIMD_WIDE(n) BLADE_OMP_PRAGMA_(omp simd simdlen(n))

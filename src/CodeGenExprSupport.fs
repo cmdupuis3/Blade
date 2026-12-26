@@ -312,7 +312,7 @@ let withI64SplitScope (on: bool) (f: unit -> 'a) : 'a =
 
 /// Is `vid` the cell loop of a product recurrence's front interior (TypeCheckDomainInduction, rule `rec-front-interior`)? Its
 /// body has no branch and no dependence between cells, so it takes the split: the plain conversion would keep it scalar.
-let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontInteriors.Contains vid
+let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontInteriors.ContainsKey vid
 
 /// Render a function-call unary op, choosing the spelling by operand type and
 /// active dialect. Host rendering is unaryOpToCpp verbatim. In the CUDA device

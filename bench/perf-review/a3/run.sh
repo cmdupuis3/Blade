@@ -6,6 +6,8 @@
 #   PERF_BASE   a second compiler, timed beside it (default: none)
 #   PERF_WORK   where the programs are built (default: a temporary folder)
 #   PERF_N      rounds (default 9)
+# The arms named gf16w, gccw and clangw are built with -mprefer-vector-width=512: Blade picks the width loop by loop, so its
+# rivals are also given the wide form. cpp256 is Blade C++ under BLADE_VECTOR_WIDTH=256.
 # One thread. The pair kernels and recur are timed by their own timer, printing excluded; the recurrences by the wall time
 # of the process, each arm printing one value.
 set -euo pipefail
@@ -19,18 +21,22 @@ low() { taskset -c 0-2 "$@"; }
 blade() { # tag source [--print name --print-form test]
   local tag=$1 src=$2; shift 2
   low "$NEW" compile "$src" -o "$W/$tag.cpp.x" "$@" > "$W/$tag.log" 2>&1
+  BLADE_VECTOR_WIDTH=256 low "$NEW" compile "$src" -o "$W/$tag.cpp256.x" "$@" >> "$W/$tag.log" 2>&1
   BLADE_LLVM=1 low "$NEW" compile "$src" -o "$W/$tag.llvm.x" "$@" >> "$W/$tag.log" 2>&1
   if [[ -n $BASE ]]; then low "$BASE" compile "$src" -o "$W/$tag.base.x" "$@" >> "$W/$tag.log" 2>&1; fi; }
 fort() ( # tag source; in a subshell in $W, since both compilers write their .mod files where they stand
   cd "$W"
   PATH=$T/fbin:$PATH low bash "$root/bench/fortran/build_gfortran.sh" "$W/$1.gf16.x" $LIC "-Wl,-rpath,$T/gnu/lib" -- "$2" 2>> "$W/$1.log"
+  PATH=$T/fbin:$PATH low bash "$root/bench/fortran/build_gfortran.sh" "$W/$1.gf16w.x" $LIC -mprefer-vector-width=512 "-Wl,-rpath,$T/gnu/lib" -- "$2" 2>> "$W/$1.log"
   PATH=$T/fbin:$PATH BENCH_INTEL_BIN=$T/fbin low bash "$root/bench/fortran/build_ifx.sh" "$W/$1.ifx.x" $IFX "-Wl,-rpath,$T/intel/lib" -- "$2" 2>> "$W/$1.log" )
 c() { # tag source defines
   local tag=$1 src=$2; shift 2
   low "$T/gnu/bin/gcc" "-Wl,-rpath,$T/gnu/lib" -O3 -march=native -o "$W/$tag.gcc.x" "$@" "$src" -lm
-  low clang -O3 -march=native -o "$W/$tag.clang.x" "$@" "$src" -lm; }
+  low clang -O3 -march=native -o "$W/$tag.clang.x" "$@" "$src" -lm
+  low "$T/gnu/bin/gcc" "-Wl,-rpath,$T/gnu/lib" -O3 -march=native -mprefer-vector-width=512 -o "$W/$tag.gccw.x" "$@" "$src" -lm
+  low clang -O3 -march=native -mprefer-vector-width=512 -o "$W/$tag.clangw.x" "$@" "$src" -lm; }
 arms() { # tag
-  local a; for a in base cpp llvm gf16 ifx gcc clang; do [[ -x $W/$1.$a.x ]] && echo "$W/$1.$a.x"; done; return 0; }
+  local a; for a in base cpp256 cpp llvm gf16 gf16w ifx gcc gccw clang clangw; do [[ -x $W/$1.$a.x ]] && echo "$W/$1.$a.x"; done; return 0; }
 timed() { # tag [--field RE]
   local tag=$1; shift; echo "== $tag"
   local x; for x in $(arms "$tag"); do printf '%s: ' "$(basename "$x")"; "$x" | grep -E '^(checksum|total|d|v|u) = ' | tr '\n' ' '; echo; done

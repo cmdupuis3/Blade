@@ -1371,6 +1371,8 @@ let rec private readsAtUnitStride (fuel: int) (inner: Set<IRId>) (body: IRExpr) 
                 readsAtUnitStride (fuel - 1) (Set.union inner (Set.ofList moving)) c.Body
             | _ -> not (args |> List.exists moves))
     | IRMatch _ | IRTupleDecons _ | IRPolyIndex _ -> false
+    // (a check the compiler proved away is a literal `true`, and g++ drops it)
+    | IRConstraintCheck (IRLit (IRLitBool true), _, _, _) -> true
     // A check that may fail keeps the loop scalar at any width; asking for one all the
     // same changed how g++ compiled the loops around it (bench tensorop, 12% slower).
     | IRConstraintCheck _ -> false
@@ -1416,6 +1418,44 @@ let wideLanesFor (output: string) (elemCpp: string) (cells: int64 option) (level
     match verdict with
     | Ok lanes -> Some lanes
     | Error _ -> None
+
+/// The same choice for a recurrence's cell loop, whose body is a chain of lets that ends in the store: a row written in
+/// place (`SliceCells`) or the interior of a front (`FrontInteriors`). The planner proved its iterations independent; this
+/// asks only whether wide vectors pay. `cells` is the loop's length, for a front the mean one.
+let wideCellLoop (subject: string) (vid: IRId) (cells: int64) (chain: (IRId * IRExpr) list) : int option =
+    let moves (inner: Set<IRId>) e = not (Set.isEmpty (Set.intersect inner (collectVarRefsIR e)))
+    let stored =
+        match List.tryLast chain with
+        | Some (_, IRAssign (IRIndex _ as target, _)) -> Some (irTypeToCpp (inferExprType target))
+        | _ -> None
+    let verdict =
+        match Knobs.vectorWidthMode (), stored with
+        | Knobs.Width256, _ -> Error "BLADE_VECTOR_WIDTH=256"
+        | Knobs.Width512, _ -> Error "BLADE_VECTOR_WIDTH=512 asks for the whole program"
+        | Knobs.WidthAuto, None -> Error "the loop does not end in the store of one cell"
+        | Knobs.WidthAuto, Some elemCpp ->
+            match wideLanesOf elemCpp with
+            | None -> Error $"cells of type {elemCpp}"
+            | Some _ when cells < wideLoopMinCells -> Error $"{cells} cells, under {wideLoopMinCells}"
+            | Some lanes ->
+                let mutable inner = Set.singleton vid
+                let mutable ok = true
+                for (id, value) in chain do
+                    match value with
+                    | IRAssign (target, v) -> ok <- ok && readsAtUnitStride 6 inner target && readsAtUnitStride 6 inner v
+                    | v ->
+                        ok <- ok && readsAtUnitStride 6 inner v
+                        if moves inner v then inner <- Set.add id inner
+                if ok then Ok (lanes, elemCpp)
+                else Error "a read that is not at unit stride, a check that may fail, a library function, or a call that cannot be followed"
+    match verdict with
+    | Ok (lanes, elemCpp) ->
+        recordCodegenDecision "vector-width" subject Blade.Effects.Applied
+            [ $"512-bit vectors asked for ({lanes} cells of {elemCpp}), on a target with AVX512-BF16; the cells of a recurrence's step, {cells} a loop" ]
+        Some lanes
+    | Error why ->
+        recordCodegenDecision "vector-width" subject (Blade.Effects.Declined why) [ $"the cells of a recurrence's step, {cells} a loop" ]
+        None
 
 // --- Check replay (BLADE_CHECK_REPLAY, plan rule `check-replay v1`) ---------
 //

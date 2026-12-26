@@ -13855,6 +13855,37 @@ let private contractionCases () : bool list =
           planCase "decision_contraction_knob_off" maps "contraction"
               (fun d -> declinedMentioning "BLADE_GEMM_TILE" d) "declined: the tile's A/B knob") ]
 
+/// The vector width of a recurrence's cell loops (vector-width v1, BLADE_VECTOR_WIDTH): recursive-arrays/7301.
+let private wideCellLoopCases () : bool list =
+    let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "7301_wide_cell_loops.blade"))
+    let run (width: string) (test: string list -> string -> bool) =
+        let name = $"wide_cell_loops: recursive-arrays/7301 with BLADE_VECTOR_WIDTH={width}"
+        match withGate "BLADE_VECTOR_WIDTH" width (fun () -> codegenDecisionsOf src), withGate "BLADE_VECTOR_WIDTH" width (fun () -> cppOfSource name src) with
+        | Ok ds, Ok cpp ->
+            let mine =
+                ds |> List.filter (fun d -> d.Rule = "vector-width" && d.Evidence |> List.exists _.Contains("the cells of a recurrence's step"))
+                |> List.map Blade.Effects.Decisions.render
+            let ok = test mine cpp
+            resultLine (if ok then Pass else Fail) name (mine |> String.concat " | "); ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    let says (parts: string list) (lines: string list) = lines |> List.exists (fun l -> parts |> List.forall l.Contains)
+    // the loop header under the wide annotation, not the annotation alone: the program's maps ask for it too
+    let wideLoop (lanes: int) (cpp: string) = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"BLADE_IVDEP_WIDE\({lanes}\)\s*for \(int64_t __kv")
+    [ run "auto" (fun lines cpp ->
+        says [ "rows"; "applied"; "203 a loop" ] lines && says [ "fronts"; "applied"; "100 a loop" ] lines
+        && wideLoop 8 cpp && wideLoop 16 cpp)
+      run "256" (fun lines cpp ->
+        lines <> [] && lines |> List.forall (fun l -> l.Contains "declined -- BLADE_VECTOR_WIDTH=256") && not (cpp.Contains "BLADE_IVDEP_WIDE")) ]
+
+/// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
+let private modeProductDestCases () : bool list =
+    let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
+    [ withGate "BLADE_MODE_PRODUCT_DEST" "1" (fun () ->
+          planCase "decision_mode_product_dest_applied_opt_in" src "mode-product-dest"
+              (fun d -> applied d && evidenceMentioning "filled in place" d) "applied under BLADE_MODE_PRODUCT_DEST=1: each mode product fills its result in place")
+      planCase "decision_mode_product_dest_declined_default" src "mode-product-dest"
+          (fun d -> declinedMentioning "opt-in (BLADE_MODE_PRODUCT_DEST=1)" d) "declined by default: the opt-in arm measured slower" ]
+
 /// The assembly destination fill (assembly-dest v1, BLADE_ASSEMBLY_DEST, PM26):
 /// the corpus witnesses' emission and decisions.
 let private assemblyDestCases () : bool list =
@@ -14520,6 +14551,7 @@ let runOptimizeTests () =
           yield! rowDestCases ()
           yield! stackCellsCases ()
           yield! directRowsCases ()
+          yield! wideCellLoopCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()

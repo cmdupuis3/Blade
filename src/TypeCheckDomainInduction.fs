@@ -133,7 +133,13 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
 
 /// Only the compiler can spell '$' in this binder. Lowering attaches the proof
 /// to its fresh IR id; a cloned loop without that id simply loses the hint.
-let isFrontInterior (name: string) = name.StartsWith frontInteriorPrefix
+/// The name carries the mean number of cells a front has, so that a short loop is not given wide vectors: `<prefix><n>$..`.
+let private frontInteriorName (cells: int64) (unique: string) = $"{frontInteriorPrefix}{cells}${unique}"
+let frontInteriorCells (name: string) : int64 option =
+    if not (name.StartsWith frontInteriorPrefix) then None else
+    match name.Substring(frontInteriorPrefix.Length).Split('$')[0] |> System.Int64.TryParse with
+    | true, n -> Some n
+    | _ -> None
 
 /// Retain a point or a complete column. Linear constraints make the
 /// intersection with a fixed column an interval, so checking both endpoints
@@ -692,6 +698,12 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         let captured = if rest.IsEmpty then var step else address here rest
                         let save = StmtExpr (syn (ExprAssign (target, choose hit captured target)))
                         let mapped = List.map (Blade.Unfold.mapStmtPre redirect)
+                        // cells of one interior loop on average (a banded front is cut into bands of p rows)
+                        let meanFront =
+                            let front = (Blade.StructIdxFence.domainBox plan).Head
+                            let outer = widths |> List.rev |> List.tail |> List.fold (*) 1L
+                            let mean = domain.Card / max 1L (front.Hi - front.Lo + 1L) / max 1L outer
+                            match bandSpec with Some (p,_,_,_,_,_) -> min p mean | None -> mean
                         Blade.Effects.Decisions.record
                             { Blade.Effects.Rule = "rec-front-interior"; Version = 1; Span = span
                               Subject = def.Name
@@ -735,7 +747,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 let feasible = tests |> List.fold (bin OpAnd) (syn (ExprLit (LitBool true)))
                                 let a = named "interior_lo" (choose feasible (clamp lower) lo)
                                 let b = named "interior_hi" (choose feasible (maximum a (clamp upper)) lo)
-                                let simd = frontInteriorPrefix + fresh "iv"
+                                let simd = frontInteriorName meanFront (fresh "iv")
                                 let interior = mapped (provedCell (rewrite true body))
                                 let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
                                     match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
@@ -855,7 +867,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 binds.Add (bind aName None a)
                                 let b = maximum (var aName) (clamp upper)
                                 let q = List.last ivs
-                                let simd = frontInteriorPrefix + fresh "iv"
+                                let simd = frontInteriorName meanFront (fresh "iv")
                                 let interior = mapped (provedCell (rewrite true body))
                                 let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
                                     match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
