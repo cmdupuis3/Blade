@@ -13205,7 +13205,7 @@ let private transposeNormalFormWave3Cases () =
       // rule 3: absorption into a licensed fold; declined under the fold-order rule
       tnfEmission "transpose_fold_absorbed_nest" tnfFoldSrc (fun cpp ->
           let h = hardCopies cpp
-          if h = 0 && cpp.Contains "+ M[" then Ok "the accumulator nest folds M in source order: no transpose copy"
+          if h = 0 && cpp.Contains "M____i0 = M.data[__i0];" then Ok "the fold reads M's own rows in source order: no transpose copy"
           else Error ($"hard={h}"))
       decisionCase "decision_transpose_fold_absorbed_nest" tnfFoldSrc "transpose-normal-form"
           (fun d -> d.Subject = "s2" && applied d && d.Evidence |> List.exists (fun e -> e.Contains "absorbed into the full fold"))
