@@ -4536,7 +4536,17 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         // a segment run loop owns the outer bounds: neither the BLAS
         // rewrite nor the flat collapse honours them
         match (if segmentRun.IsSome || tilePlan.IsSome then None
-               else tryGenLinAlgNest streamedMap info.ArrayTypes codeGen (match resolveKernel info.Kernel with Some rk -> rk.Callable.Body | None -> codeGen.KernelExpr) tempCtx.VarNames tempCtx.Indent) with
+               else
+                   let kernel = resolveKernel info.Kernel |> Option.map _.Callable
+                   let route () =
+                       tryGenLinAlgNest streamedMap info.ArrayTypes codeGen (kernel |> Option.map _.Body |> Option.defaultValue codeGen.KernelExpr)
+                                        tempCtx.VarNames tempCtx.Indent
+                   // a `where repro` kernel brings its demand to a nest outside a repro body
+                   if kernel |> Option.exists _.IsRepro then
+                       let depth = Blade.LinAlgPatterns.reproScopeDepth ()
+                       depth.Value <- depth.Value + 1
+                       try route () finally depth.Value <- depth.Value - 1
+                   else route ()) with
         | Some la -> la
         | None ->
         // A fold per column of a row-major array: the loops change places.

@@ -6030,6 +6030,9 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                 (Blade.Effects.Declined "BLADE_SYRK_TILE=0/off: the triangular gram jam (A/B knob)")
                                 [ "packed syrk tile" ]
                             None
+                        elif tileMustRound () then
+                            recordCodegenDecision "microkernel" varName (Blade.Effects.Declined tileMustRoundText) [ "packed syrk tile" ]
+                            None
                         else
                         match lit mExtent, lit nExtent with
                         | Some p, Some k when packedTriWorth outElemStr RivalChain p k ->
@@ -6166,6 +6169,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                         None
                     let shapeText m k p = $"M={m} K={k} P={p}"
                     let entry = $"{(packedTileLetter outElemStr)}gemm_nt"
+                    let sepArg = if tileMustRound () then ", true" else ""
                     let tileLines =
                         match lit mExtent, lit nExtent, lit pExtent with
                         | _ when isComplexElem outElem -> None
@@ -6187,7 +6191,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                     ompThreadsSuppressedBlockMarker () + " "
                             recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                                 [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; shapeText m k p ]
-                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}>({lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
+                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}{sepArg}>({lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
                         | Some m, Some k, Some p ->
                             declineTile "below the packed-gram crossover (packedGramWorth): the dense gram jam" (shapeText m k p)
                         | _ -> declineTile "non-literal extents: the dense gram jam" "non-literal extents"
@@ -6630,8 +6634,9 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
                 let tileOk = packedTileElem outElemStr && irTypeToCpp ra.ElemType = outElemStr
                 let entry = $"{(packedTileLetter outElemStr)}gemm_nn"
+                let sepArg = if tileMustRound () then ", true" else ""
                 let pgemmCall =
-                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}>(({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
+                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}{sepArg}>(({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
                 match lit mExtent, lit kExtent, lit nExtent with
                 | Some m, Some k, Some n when not tileOk ->

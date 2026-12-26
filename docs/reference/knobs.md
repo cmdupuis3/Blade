@@ -3,7 +3,7 @@
 GENERATED from the registry in `src/Knobs.fs` by `blade test knobs --write`; do not edit by hand.
 `blade test knobs` fails when this page and the registry disagree.
 
-Every environment variable the compiler, the programs it compiles and the test harness read, 137 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
+Every environment variable the compiler, the programs it compiles and the test harness read, 145 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
 
 ## Policies
 

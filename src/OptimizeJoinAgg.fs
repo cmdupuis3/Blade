@@ -305,6 +305,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                     match b.Value with
                     | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections[id])
                     | _ -> None) |> Map.ofList
+            // WALKER: whitelist -- a literal, through negation and casts; default false = "not a literal", safe because the fold then walks the probe at its own site, where its seed is evaluated
             let rec literalSeed (e: IRExpr) =
                 match e with
                 | IRLit _ -> true

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed
 #   PERF_BLADE  the compiler under test (default: this worktree's build)
+#   KERNELS     the bench kernels of part `kernels` (default: all eight)
 #   OUT         where the programs go (default: a fresh folder beside this script's worktree lane)
 # Run under perf-time (serial) or on an idle machine. Every program checks or prints its result.
 set -u
@@ -19,7 +20,7 @@ fortran() { # <kernel>
 }
 for part in "${parts[@]}"; do case $part in
 kernels)   # the eight bench kernels, whole timed region, against gfortran, ifx and the C in c/
-  for k in gram antisym comoment3 tensorop groupagg groupagg_dyn hashjoin maskagg; do
+  for k in ${KERNELS:-gram antisym comoment3 tensorop groupagg groupagg_dyn hashjoin maskagg}; do
     blade "$root/bench/kernels/$k/$k.blade" "$OUT/$k.blade.out" checksum,input_checksum; fortran $k
     src=$k; def=; [ $k = groupagg_dyn ] && { src=groupagg; def=-DDYN; }
     $CC -O3 -march=native -fopenmp-simd $def -idirafter /usr/include/x86_64-linux-gnu -I"$here/c" -o "$OUT/$k.c" "$here/c/$src.c" $BLAS -lm $RP

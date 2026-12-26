@@ -64,6 +64,12 @@ Separately, `a * b + c` may be rounded once instead of twice.
 | `BLADE_FP_CONTRACT=off` | every multiply and add is rounded separately |
 | both knobs, BLAS off | the same bits as the interpreter |
 
+A sum of products over a matrix's axis (`matmul`, `gram`, or the same sum
+[written as a map](linear-algebra.md#a-product-written-as-a-map)) runs on a register tile. Its additions are
+always first to last. Inside a `where repro` function its products are rounded separately too. Under
+`BLADE_FP_REPRO=1` alone they may be fused, so the last digit can differ from the plain loop's; set both
+knobs for the same bits.
+
 `BLADE_FP_REASSOC=0` is an older name for `BLADE_FP_REPRO=1`.
 
 The byte-for-byte test runs (`test interp`, `test opt-diff`) set both knobs. The ordinary suite runs the

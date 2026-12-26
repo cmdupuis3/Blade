@@ -1982,11 +1982,13 @@ let classifyContraction (streamedCount: int) (operandTypes: IRArrayType list) (c
         | IRIndex (inner, idxs, _) -> push (inner, idxs)
         | IRCurry (inner, ix, _) -> push (inner, [ ix ])
         | _ -> None
+    // WALKER: evaluator -- is a fold's seed a zero literal, through casts; default false = "not zero", safe because the contraction then declines
     let rec zeroSeed (e: IRExpr) =
         match e with
         | IRUnaryOp (IRCast _, x) -> zeroSeed x
         | IRLit (IRLitFloat 0.0) | IRLit (IRLitFloat32 0.0f) -> true
         | _ -> false
+    // WALKER: evaluator -- the sign of a zero literal, through casts, asked only of a seed zeroSeed admitted; default false = "+0.0"
     let rec negative (e: IRExpr) =
         match e with
         | IRUnaryOp (IRCast _, x) -> negative x
@@ -2039,6 +2041,7 @@ let classifyContraction (streamedCount: int) (operandTypes: IRArrayType list) (c
         | IRReduceCompute (m, k, init) when isPlus k -> products lets m (seedOf (Some init))
         | _ -> None
     // A named row, or the named sum itself.
+    // WALKER: evaluator -- takes the leading `let`s of a kernel that name a row or the sum; default = the body as it stands, safe because any other body matches no sum and the contraction declines
     let rec peelLets (lets: Map<IRId, IRExpr>) (e: IRExpr) =
         match e with
         | IRLet (id, v, body) when (read lets None v).IsSome || (term lets v).IsSome -> peelLets (Map.add id v lets) body

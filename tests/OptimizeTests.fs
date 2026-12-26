@@ -7961,9 +7961,9 @@ let private planCases () =
               "anti_g=0: the microkernel record carries G=4"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
-          planCase "plan_antisym_tile_default_micro_records_g1" (planAntiSrc 61 401) "microkernel"
-              (fun d -> applied d && evidenceMentioning "P=61 N=401 components=(0,1) KC=0 G=1" d)
-              "unset: the microkernel record carries G=1"))
+          planCase "plan_antisym_tile_default_micro_records_blocked" (planAntiSrc 61 401) "microkernel"
+              (fun d -> applied d && evidenceMentioning "dantisym_tri, blocked" d && evidenceMentioning "P=61 N=401 components=(0,1)" d)
+              "unset: the microkernel record names the blocked schedule"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" "syrk_g=2, anti_kc=0" (fun () ->
@@ -13627,7 +13627,9 @@ let private sortFormCases () : bool list =
 // ---------------------------------------------------------------------------
 // Join to aggregate (round 4 wave 4 D2, rule `join-aggregate v1`,
 // BLADE_JOIN_AGG): an unprinted equijoin read only by strict folds and
-// extents is never stored; each fold walks the probe at its own site.
+// extents is never stored. The counting pass feeds every fold whose seed is a
+// literal or absent (one walk of the probe where each fold used to have its own);
+// a fold with another seed still walks the probe at its own site.
 let private joinAggSrc = """
 type LeftRow = Idx<3>
 type RightRow = Idx<4>
@@ -13653,6 +13655,7 @@ let total = reduce(matched, (+), 0.0)
 """
 
 let private joinAggCases () : bool list =
+    let walks (cpp: string) = countOf "blade_join_lookup_i64(" cpp
     let rule = "join-aggregate"
     let check (name: string) (f: unit -> string list) =
         try
@@ -13668,13 +13671,24 @@ let private joinAggCases () : bool list =
             | Ok ds, Ok cpp ->
                 [ if not (mine ds |> List.exists (fun d -> applied d && evidenceHas "folds fed straight from the probe" d)) then yield "no applied plan for matched"
                   if cpp.Contains "matched_compact" then yield "the relation buffer is still built"
-                  if not (cpp.Contains "// join-aggregate v1: `total` folds the unstored equijoin") then yield "total does not walk the probe"
-                  if not (cpp.Contains "// join-aggregate v1: `fp` folds the unstored equijoin") then yield "fp does not walk the probe"
-                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: the last fold") then yield "the CSR is not freed after the last fold"
+                  if not (cpp.Contains "// join-aggregate v1: `total` was folded over the unstored equijoin `matched` by its counting pass") then yield "total is not fed by the counting pass"
+                  if not (cpp.Contains "// join-aggregate v1: `fp` was folded over the unstored equijoin `matched` by its counting pass") then yield "fp is not fed by the counting pass"
+                  if walks cpp <> 1 then yield $"the probe is walked {walks cpp} times, not once"
+                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: this pass fed every fold") then yield "the CSR is not freed after the one pass"
                   if not (cpp.Contains "if (matched__card == 0) { blade_rt::panic(\"BL8003\"") then yield "the unseeded fold has no empty guard" ]))
+      check "join_aggregate_seed_from_a_name_walks_again" (fun () ->
+        // its seed is evaluated at its own site, so the fold runs there, and the CSR lives to it
+        let src = joinAggSrc + "let start: Int64 = match_count + 5\nlet late = reduce(matched, lambda(a, b) -> a * 7 + b, start)\n"
+        withGates [ ("BLADE_PRINT", "match_count,total,fp,late"); ("BLADE_JOIN_AGG", "1") ] (fun () ->
+            match cppOfSource "join_agg_named_seed" src with
+            | Error e -> [ e ]
+            | Ok cpp ->
+                [ if walks cpp <> 2 then yield $"the probe is walked {walks cpp} times, not twice"
+                  if not (cpp.Contains "// join-aggregate v1: `late` folds the unstored equijoin") then yield "late does not walk the probe"
+                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: the last fold") then yield "the CSR is not freed after late" ]))
       check "join_aggregate_with_a_residual_predicate" (fun () ->
         // D3 (ST15): join -> predicate -> strict aggregate, the predicate a total
-        // residual conjunct of the key kernel, tested in the count AND each fold's probe
+        // residual conjunct of the key kernel, tested once a pair: the count and the folds share the pass
         let src = joinAggSrc.Replace("lambda(l, r) -> l == r,", "lambda(l, r) -> l == r && l > 1,")
         withGates [ ("BLADE_PRINT", "match_count,total,fp"); ("BLADE_JOIN_AGG", "1") ] (fun () ->
             match decisionsOf src, cppOfSource "join_agg_residual" src with
@@ -13683,7 +13697,7 @@ let private joinAggCases () : bool list =
                 let tests = System.Text.RegularExpressions.Regex.Matches(cpp, @"if \(!__wrap_\d+_matched__key\(").Count
                 [ if not (mine ds |> List.exists applied) then yield "no applied plan with the residual"
                   if cpp.Contains "matched_compact" then yield "the relation buffer is still built"
-                  if tests <> 3 then yield $"the residual is tested {tests} times (the count and two folds: 3)" ]))
+                  if tests <> 1 then yield $"the residual is tested {tests} times (one pass counts and folds: 1)" ]))
       check "join_aggregate_declines_a_type_extent_reader_and_an_interval_write" (fun () ->
         // Codex round 1: J inside a range bound; a callee writing a source through `mut`
         let ext = joinAggSrc + "let xs = 0..(reduce(matched, (+), 0))\n"
@@ -13786,8 +13800,8 @@ let private joinAggCases () : bool list =
                 [ if not (mine ds |> List.exists (fun d -> applied d && evidenceHas "payload predicate (H1, ST15)" d)) then yield "no applied ST15 plan"
                   if cpp.Contains "big_compact" || cpp.Contains "matched_compact" then yield "a relation or selection buffer is still built"
                   if cpp.Contains "Compound<bool, 2> keep" then yield "the mask over J is still built"
-                  if not (cpp.Contains "// join-aggregate v1: `sfp` folds the unstored equijoin") then yield "sfp does not walk the probe"
-                  if not (cpp.Contains "if (!__wrap_") then yield "no payload predicate on the probe" ]))
+                  if not (cpp.Contains "// join-aggregate v1: `sfp` was folded over the unstored equijoin `matched` by its counting pass") then yield "sfp is not fed by the counting pass"
+                  if not (System.Text.RegularExpressions.Regex.IsMatch(cpp, @"if \(__wrap_\d+_matched__f\d+__sel\(matched__v\)\)")) then yield "no payload predicate in the pass" ]))
       check "join_aggregate_st15_declines" (fun () ->
         let baseSel = joinAggSrc + "let keep = mask(matched, lambda(v) -> v > 25)\nlet big = compound(matched, keep)\nlet stotal = reduce(big, (+), 0)\n"
         let printedKeep = baseSel

@@ -297,45 +297,49 @@ inline void action2(const E* S, size_t n, T s, T* R, const F& f, const K& k) {
     tri_action<G, B, VADD>(S, n, R, f, k);
 }
 
-// y = S x for a packed symmetric S (upper rows, n cells down to 1) and a dense x,
-// every y(i) from `seed`, then the scale once (sk: 0 none, 1 divide, 2 multiply).
-// Each stored cell S(i, j), i < j, is read once and used twice: for y(j), whose
-// column terms arrive in row order, and for y(i), whose own row follows them -- the
-// order j = 0 .. n-1 of the written sum. LANES sums the row part in lanes (a
-// licensed sum); without it every y(i) is the written chain (tri_action).
+// THE ROW ACTION IN LANES, for a licensed builtin `+`: action2 with every row's own
+// part summed in lanes instead of one chain. Each stored cell S(i, j), i < j, is read
+// once and gives two terms: f(x, j, i) for R[j], whose column terms arrive in row
+// order as in action2, and f(x, i, j) for R[i], whose own row follows them. Four rows
+// at a time: one load and one store of R[j] for four terms of its chain.
+template <class T, class E, class F>
+inline void action2_lanes(const E* S, size_t n, T seed, T* BLADE_RESTRICT R, const F& f) {
+    for (size_t i = 0; i < n; i++) R[i] = seed;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const E* r[4];                                // r[a][j] = S(i + a, j)
+        for (size_t a = 0; a < 4; a++) r[a] = S + tri_row(n, i + a) - (i + a);
+        for (size_t a = 0; a < 4; a++)
+            for (size_t b = a; b < 4; b++) {
+                R[i + a] += f(r[a][i + b], i + a, i + b);
+                if (a != b) R[i + b] += f(r[a][i + b], i + b, i + a);
+            }
+        const E *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3];
+        T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        BLADE_OMP_SIMD_REDUCTION(+ : s0, s1, s2, s3)
+        for (size_t j = i + 4; j < n; j++) {
+            const E x0 = r0[j], x1 = r1[j], x2 = r2[j], x3 = r3[j];
+            R[j] = R[j] + f(x0, j, i) + f(x1, j, i + 1) + f(x2, j, i + 2) + f(x3, j, i + 3);
+            s0 += f(x0, i, j); s1 += f(x1, i + 1, j); s2 += f(x2, i + 2, j); s3 += f(x3, i + 3, j);
+        }
+        R[i] += s0; R[i + 1] += s1; R[i + 2] += s2; R[i + 3] += s3;
+    }
+    for (; i < n; i++) {
+        const E* row = S + tri_row(n, i) - i;
+        R[i] += f(row[i], i, i);
+        for (size_t j = i + 1; j < n; j++) { R[i] += f(row[j], i, j); R[j] += f(row[j], j, i); }
+    }
+}
+
+// y = S x for a packed symmetric S and a dense x, every y(i) from `seed`, then the
+// scale once (sk: 0 none, 1 divide, 2 multiply). LANES is the licensed form above;
+// without it every y(i) is the written chain over j = 0 .. n-1 (action2).
 // y is the map's own fresh result, so it aliases neither operand.
 template <bool LANES, class T>
 inline void spmv(const T* S, size_t n, const T* x, T* BLADE_RESTRICT y, T seed, int sk, T sc) {
-    if constexpr (!LANES) {
-        action2<4, 64, true>(S, n, seed, y, [&](T s, size_t, size_t j) -> T { return s * x[j]; }, [](T a, T b) -> T { return a + b; });
-    } else {
-        for (size_t i = 0; i < n; i++) y[i] = seed;
-        size_t i = 0;
-        for (; i + 4 <= n; i += 4) {
-            const T* r[4];                            // r[a][j] = S(i + a, j)
-            for (size_t a = 0; a < 4; a++) r[a] = S + tri_row(n, i + a) - (i + a);
-            for (size_t a = 0; a < 4; a++)
-                for (size_t b = a; b < 4; b++) {
-                    y[i + a] += r[a][i + b] * x[i + b];
-                    if (a != b) y[i + b] += r[a][i + b] * x[i + a];
-                }
-            const T *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3];
-            const T x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-            T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            BLADE_OMP_SIMD_REDUCTION(+ : s0, s1, s2, s3)
-            for (size_t j = i + 4; j < n; j++) {
-                const T xj = x[j];
-                y[j] = y[j] + r0[j] * x0 + r1[j] * x1 + r2[j] * x2 + r3[j] * x3;
-                s0 += r0[j] * xj; s1 += r1[j] * xj; s2 += r2[j] * xj; s3 += r3[j] * xj;
-            }
-            y[i] += s0; y[i + 1] += s1; y[i + 2] += s2; y[i + 3] += s3;
-        }
-        for (; i < n; i++) {
-            const T* row = S + tri_row(n, i) - i;
-            y[i] += row[i] * x[i];
-            for (size_t j = i + 1; j < n; j++) { y[i] += row[j] * x[j]; y[j] += row[j] * x[i]; }
-        }
-    }
+    const auto term = [x](T s, size_t, size_t j) -> T { return s * x[j]; };
+    if constexpr (LANES) action2_lanes(S, n, seed, y, term);
+    else action2<4, 64, true>(S, n, seed, y, term, [](T a, T b) -> T { return a + b; });
     if (sk == 1) for (size_t i = 0; i < n; i++) y[i] = y[i] / sc;
     if (sk == 2) for (size_t i = 0; i < n; i++) y[i] = y[i] * sc;
 }

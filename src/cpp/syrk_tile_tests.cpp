@@ -450,7 +450,7 @@ static bool run_gemm_case(size_t m, size_t k, size_t n, bool transB, Data d, boo
 // ---- the same products with the extents in the type (blade_pgemm::contract) ---
 // u[batch, m, k] (or [batch, k, m]: its summed axis not the last) times
 // v[k, batch, n] (or v[n, k], shared by the batches), then / 3.
-template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG>
+template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG, bool SEP = false>
 static void contraction(size_t batches, bool stridedU, Data d, bool threaded, unsigned long long seed) {
     Rng r(seed * 7919ULL + M * 257 + K * 31 + N);
     const size_t pad = 32, vb = TRANS_V ? 1 : batches;
@@ -460,16 +460,19 @@ static void contraction(size_t batches, bool stridedU, Data d, bool threaded, un
     for (T& e : c) put_guard(e);
     const blade_pgemm::ContractAxis rows[1] = { { M, stridedU ? 1 : K, 0, N } };
     const blade_pgemm::ContractAxis batch[1] = { { batches, M * K, TRANS_V ? 0 : N, M * N } };
-    blade_pgemm::contract<M, K, N, TRANS_V, NEG, T>(u.data(), v.data(), c.data() + pad, stridedU ? M : 1, TRANS_V ? K : batches * N,
+    blade_pgemm::contract<M, K, N, TRANS_V, NEG, SEP, T>(u.data(), v.data(), c.data() + pad, stridedU ? M : 1, TRANS_V ? K : batches * N,
                                                     rows, batch, 1, T(3), threaded);
     bool ok = true;
     for (size_t b = 0; b < batches && ok; b++)
         for (size_t i = 0; i < M && ok; i++)
             for (size_t j = 0; j < N && ok; j++) {
                 T acc = NEG ? -T(0) : T(0);
-                for (size_t t = 0; t < K; t++)
-                    acc = chain_step(acc, stridedU ? u[(b * K + t) * M + i] : u[(b * M + i) * K + t],
-                                     TRANS_V ? v[j * K + t] : v[(t * batches + b) * N + j]);
+                for (size_t t = 0; t < K; t++) {
+                    const T uu = stridedU ? u[(b * K + t) * M + i] : u[(b * M + i) * K + t];
+                    const T vv = TRANS_V ? v[j * K + t] : v[(t * batches + b) * N + j];
+                    if (SEP) { volatile T q = uu * vv; acc = acc + q; }   // rounded, then added
+                    else acc = chain_step(acc, uu, vv);
+                }
                 const T want = acc / T(3), got = c[pad + (b * M + i) * N + j];
                 if (std::memcmp(&want, &got, sizeof(T)) != 0) {
                     std::printf("  cell (%zu, %zu, %zu): want %a got %a\n", b, i, j, (double)want, (double)got);
@@ -479,24 +482,10 @@ static void contraction(size_t batches, bool stridedU, Data d, bool threaded, un
     for (size_t g = 0; g < pad; g++) ok = ok && is_guard(c[g]) && is_guard(c[pad + batches * M * N + g]);
     char buf[160];
     std::snprintf(buf, sizeof buf, "%s contraction m=%zu k=%zu n=%zu batches=%zu%s%s%s %s %s", F32 ? "f32" : "f64", M, K, N, batches,
-                  TRANS_V ? " by rows" : "", stridedU ? " strided" : "", NEG ? " from the first term" : "", dataName(d),
+                  TRANS_V ? " by rows" : SEP ? " rounded products" : "", stridedU ? " strided" : "", NEG ? " from the first term" : "", dataName(d),
                   threaded ? "threaded" : "serial");
     check(ok, buf);
 }
-template <size_t M, size_t K, size_t N> static void contractions(Data d, unsigned long long seed) {
-    contraction<M, K, N, false, false>(1, false, d, false, seed);
-    // From the first term: a compiler that knows the length and -0.0 + a * b = a * b may
-    // fuse either product of the first sum, so contract=fast has no one reference there.
-#ifdef BLADE_TEST_FMA_REF
-    constexpr bool FIRST = false;
-#else
-    constexpr bool FIRST = true;
-#endif
-    contraction<M, K, N, true, FIRST>(3, true, d, false, seed + 1);
-    contraction<M, K, N, false, FIRST>(2, true, d, true, seed + 2);
-    contraction<M, K, N, true, false>(1, false, d, true, seed + 3);
-}
-
 static std::string caseName(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, size_t G, int sk, T sc) {
     char buf[200];
     std::snprintf(buf, sizeof buf, "%s p=%zu k=%zu S=%zu %s %s kc<=%zu G=%zu scale=%d/%g", F32 ? "f32" : "f64", p, k, S, dataName(d),
@@ -638,11 +627,24 @@ static void run() {
         go(9, 3, NG + 5, Random, false);
         for (size_t m : {7u, 101u, 211u}) go(m, 300, 97, Cancel, true);
     }
-    // 9. The extents in the type: every row remainder with a ragged last vector, one
-    //    and two K blocks, a second column block, tables too long for the stack.
-    contractions<3, 1, 1>(Random, 900);       contractions<3, 2, 9>(Cancel, 901);      contractions<8, 8, 8>(NonFinite, 902);
-    contractions<13, 300, 31>(Cancel, 903);   contractions<15, 9, 47>(Subnormal, 904); contractions<33, 17, 250>(Random, 905);
-    contractions<1100, 3, 5>(Random, 906);
+    // 9. The extents in the type: a row remainder and a ragged last vector, two K blocks,
+    //    a second column block, a table too long for the stack. Each shape is one form of
+    //    the product: every instance costs g++ a third of a second.
+    //    From the first term: a compiler that knows the length and -0.0 + a * b = a * b may
+    //    fuse either product of the first sum, so contract=fast has no one reference there.
+#ifdef BLADE_TEST_FMA_REF
+    constexpr bool FIRST = false;
+#else
+    constexpr bool FIRST = true;
+#endif
+    contraction<13, 300, 31, false, false>(2, true, Cancel, true, 903);
+    contraction<15, 9, 47, true, FIRST>(3, true, Subnormal, false, 904);
+    contraction<33, 17, 250, true, false>(1, false, Random, true, 905);
+    contraction<8, 8, 8, false, FIRST>(1, false, NonFinite, false, 902);
+    contraction<1100, 3, 5, false, false>(2, false, Random, false, 906);
+    //    The tile of a `where repro` body: separate rounding in either contraction mode.
+    contraction<3, 2, 9, false, true, true>(1, false, Cancel, false, 901);
+    contraction<15, 9, 47, true, false, true>(1, false, Random, false, 907);
 }
 
 };  // struct Suite

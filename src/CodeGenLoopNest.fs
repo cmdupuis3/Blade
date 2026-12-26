@@ -6207,6 +6207,7 @@ let internal tryGenSyrkDispatch
                     None
                 if not (syrkTileEnabled ()) then
                     declineTile "BLADE_SYRK_TILE=0/off: the plain per-cell nest (A/B knob)" ""
+                elif tileMustRound () then declineTile tileMustRoundText ""
                 else
                 match lit mExtent, lit nExtent with
                 | Some p, Some k when packedTriWorth elemStr (rival k) p k ->
@@ -6333,6 +6334,7 @@ let internal tryGenRowContractionTile
             match antisymTileSchedule () with
             | AntiOff ->
                 declineTile "BLADE_ANTISYM_TILE=0/off: the plain per-cell nest (A/B knob)" ""
+            | _ when tileMustRound () -> declineTile tileMustRoundText ""
             | sched ->
             // The component subscripts must be PROVEN in range on the literal
             // component extent: the driver reads Z[i][cx] / Z[i][cy] with no
@@ -6378,6 +6380,7 @@ let internal tryGenRowContractionTile
         | Blade.LinAlgPatterns.Sym3 ->
             if not (simplexTileEnabled ()) then
                 declineTile "BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest (A/B knob)" ""
+            elif tileMustRound () then declineTile tileMustRoundText ""
             else
             match lit mExtent, lit nExtent with
             | Some p, Some n when packedSym3Worth p n ->
@@ -6446,6 +6449,7 @@ let internal tryGenContraction
         let elem = if c.Precision = Blade.LinAlgPatterns.PrecS then "float" else "double"
         let shape = $"N={n}"
         if not (gemmTileEnabled ()) then decline "BLADE_GEMM_TILE=0/off: the loop nest (A/B knob)" [ shape ]
+        elif Blade.LinAlgPatterns.reproScopeActive () then decline "inside a `where repro` body every row is the written chain with separate rounding: the loop nest" [ shape ]
         elif n < 8L then decline "a packed matrix of fewer than 8 rows: the loop nest" [ shape ]
         elif codeGen.OmpRequested && ompThreadEmissionEnabled () then decline "the packed matrix-vector product is serial and this map asks for threads: the loop nest" [ shape ]
         else
@@ -6525,7 +6529,7 @@ let internal tryGenContraction
         let pool n = $"nested_array_utilities::pool_base({n}.data)"
         recordFoldForm c.OutputName "contraction tile" "one ascending chain per cell; no reorder licence used"
         Some [ String.replicate indent "    " + census
-               + $"/* contraction ({shape}): per cell the ascending sum */ blade_pgemm::contract<{m}, {c.Terms}, {n}, {b transV}, {b (not c.SeedZero)}, {elem}>("
+               + $"/* contraction ({shape}): per cell the ascending sum */ blade_pgemm::contract<{m}, {c.Terms}, {n}, {b transV}, {b (not c.SeedZero)}, {b (tileMustRound ())}, {elem}>("
                + $"{(pool uName)}, {(pool vName)}, {(pool c.OutputName)}, {strideOf u Blade.LinAlgPatterns.Summed}, {kv}, {axes rows}, {axes batch}, {sk}, ({elem})({scTxt}), {b threaded});" ]
     | _ -> decline "an operand or the factor behind the sum has no name at this site: the loop nest" [ shape ]
 

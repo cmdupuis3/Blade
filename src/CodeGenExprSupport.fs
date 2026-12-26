@@ -3519,6 +3519,14 @@ let registerTileText (elemStr: string) : string =
     if elemStr = "float" then "6x16 register tile, 8x48 with AVX-512"
     else "6x8 register tile, 8x24 with AVX-512"
 
+/// Inside a `where repro` body of a build that contracts, products are rounded
+/// before they are added (the emitted function carries fp-contract=off), and a tile
+/// lives outside that function. The rectangular tile has a form that rounds them
+/// itself (`SEP`, blade_packed_gemm.hpp); the triangular tiles do not and decline.
+let tileMustRound () : bool =
+    Blade.LinAlgPatterns.reproScopeActive () && not (Blade.Knobs.fpContractOff ())
+let tileMustRoundText = "inside a `where repro` body every product is rounded before it is added, and this tile would fuse the two"
+
 /// What the packed-triangle tile replaces. The three run at very different
 /// speeds, so each has its own crossover.
 type TriangleRival =

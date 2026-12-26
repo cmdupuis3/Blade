@@ -207,9 +207,37 @@ void tile(size_t kc, const R* ap, const R* bp, R* const* C,
 // Every cell is the one ascending chain of the loop, as in the tile above.
 // ---------------------------------------------------------------------------
 
+/// Keep a product from being fused into the sum that follows it: the vector passes
+/// through an empty asm, so the compiler cannot see that it is a product. For the
+/// bodies of `where repro` functions, whose promise is separate rounding, whatever
+/// -ffp-contract says for the rest of the program.
+template <class V> BLADE_TILE_INLINE void tile_round(V& v) {
+#if defined(__AVX512F__)
+    __asm__("" : "+v"(v));
+#elif defined(__x86_64__) || defined(__i386__)
+#if defined(__AVX__)
+    __asm__("" : "+x"(v));
+#else
+    typedef double H __attribute__((vector_size(16)));
+    H h[sizeof(V) / 16];
+    std::memcpy(h, &v, sizeof v);
+    for (H& x : h) __asm__("" : "+x"(x));
+    std::memcpy(&v, h, sizeof v);
+#endif
+#elif defined(__aarch64__)
+    typedef double H __attribute__((vector_size(16)));
+    H h[sizeof(V) / 16];
+    std::memcpy(h, &v, sizeof v);
+    for (H& x : h) __asm__("" : "+w"(x));
+    std::memcpy(&v, h, sizeof v);
+#else
+    __asm__("" : "+m"(v));
+#endif
+}
+
 /// RN rows x H vectors, the last one with LAST real lanes, over kc samples (KCT
 /// of them when that is not 0: a product of one sample block has a literal count).
-template <size_t RN, size_t H, size_t LAST, bool PACKED, bool NEG, size_t KCT, class R>
+template <size_t RN, size_t H, size_t LAST, bool PACKED, bool NEG, bool SEP, size_t KCT, class R>
 static inline BLADE_TILE_WIDE void fixed_tile(size_t kcRun, const R* const* a, R* const* B, const R* bp,
                                               size_t pc, size_t j0, R* const* C, bool first) {
     typedef Tile<R> T;
@@ -234,7 +262,13 @@ static inline BLADE_TILE_WIDE void fixed_tile(size_t kcRun, const R* const* a, R
         b[E] = T::template load_n<PACKED ? VL : LAST>(src + E * VL);
         for (size_t r = 0; r < RN; r++) {
             const typename T::Vec av = blade_tile_splat(ar[r][p]);
-            for (size_t h = 0; h < H; h++) c[r][h] += av * b[h];
+            for (size_t h = 0; h < H; h++) {
+                if constexpr (SEP) {
+                    typename T::Vec q = av * b[h];
+                    tile_round(q);
+                    c[r][h] += q;
+                } else c[r][h] += av * b[h];
+            }
         }
     }
     for (size_t r = 0; r < RN; r++) {
@@ -243,8 +277,9 @@ static inline BLADE_TILE_WIDE void fixed_tile(size_t kcRun, const R* const* a, R
     }
 }
 
-/// NEG: the chains start from -0.0, i.e. from their first term.
-template <size_t M, size_t K, size_t N, bool TRANS_B, class R, bool NEG = false>
+/// NEG: the chains start from -0.0, i.e. from their first term. SEP: every product is
+/// rounded before it is added (tile_round).
+template <size_t M, size_t K, size_t N, bool TRANS_B, class R, bool NEG = false, bool SEP = false>
 struct FixedGemm {
     static constexpr size_t VL = Tile<R>::VL, NR = Tile<R>::NR, KC = Tile<R>::KC, KCT = K <= Tile<R>::KC ? K : 0;
     static constexpr size_t NCB = (size_t(240) * 8 / sizeof(R)) / NR * NR;    // columns whose packed K block stays in L2
@@ -262,9 +297,9 @@ struct FixedGemm {
     static inline void rows(size_t i0, size_t pc, size_t kc, size_t jb, size_t j0, size_t j1, R* const* A, R* const* B, const R* bp, R* const* C) {
         size_t j = j0;
         for (; j + NR <= j1; j += NR)
-            fixed_tile<RN, BLADE_TILE_NV, VL, PACKED, NEG, KCT, R>(kc, A + i0, B, bp + (j - jb) * kc, pc, j, C + i0, pc == 0);
+            fixed_tile<RN, BLADE_TILE_NV, VL, PACKED, NEG, SEP, KCT, R>(kc, A + i0, B, bp + (j - jb) * kc, pc, j, C + i0, pc == 0);
         if constexpr (REM != 0)
-            if (j < j1) fixed_tile<RN, HR, LAST, PACKED, NEG, KCT, R>(kc, A + i0, B, bp + (j - jb) * kc, pc, j, C + i0, pc == 0);
+            if (j < j1) fixed_tile<RN, HR, LAST, PACKED, NEG, SEP, KCT, R>(kc, A + i0, B, bp + (j - jb) * kc, pc, j, C + i0, pc == 0);
     }
     static inline void rowTile(size_t q, size_t pc, size_t kc, size_t jb, size_t j0, size_t j1, R* const* A, R* const* B, const R* bp, R* const* C) {
         if (q < FULL) { if constexpr (FULL != 0) rows<MR>(q * MR, pc, kc, jb, j0, j1, A, B, bp, C); }
@@ -420,7 +455,7 @@ inline void gemm_driver(size_t m, size_t k, size_t n,
 
 /// The product with the extents in the type, on the calling thread or, above
 /// the grain, on a team.
-template <size_t M, size_t K, size_t N, bool TRANS_B, bool NEG, class R>
+template <size_t M, size_t K, size_t N, bool TRANS_B, bool NEG, bool SEP, class R>
 inline void gemm_fixed(R* const* A, R* const* B, R* const* C, bool threaded) {
     size_t T = 1;
 #ifdef _OPENMP
@@ -429,7 +464,7 @@ inline void gemm_fixed(R* const* A, R* const* B, R* const* C, bool threaded) {
 #else
     (void)threaded;
 #endif
-    FixedGemm<M, K, N, TRANS_B, R, NEG>::run(A, B, C, T);
+    FixedGemm<M, K, N, TRANS_B, R, NEG, SEP>::run(A, B, C, T);
 }
 
 /// A table of COUNT entries: on the stack when small.
@@ -460,7 +495,7 @@ struct ContractAxis { size_t n, u, v, c; };
 /// whose t axis is not its last is copied, M x K cells at a time.
 /// Per cell: the seed (+0.0; NEG: -0.0), then += u * v for t ascending, then
 /// the scale once. Threads take batches, or rows inside the single batch.
-template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG, class R, size_t NR_, size_t NB>
+template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG, bool SEP, class R, size_t NR_, size_t NB>
 inline void contract(const R* u, const R* v, R* c, size_t ku, size_t kv,
                      const ContractAxis (&rows)[NR_], const ContractAxis (&batch)[NB],
                      int sk, R sc, bool threaded) {
@@ -502,7 +537,7 @@ inline void contract(const R* u, const R* v, R* c, size_t ku, size_t kv,
                 ur[r] = p + r * K;
             }
         }
-        gemm_fixed<M, K, N, TRANS_V, NEG>(ur, vr, cr, team);
+        gemm_fixed<M, K, N, TRANS_V, NEG, SEP>(ur, vr, cr, team);
         if (sk != BLADE_TILE_SCALE_NONE)
             for (size_t r = 0; r < M; r++)
                 for (size_t j = 0; j < N; j++) cr[r][j] = blade_tile_scale1(cr[r][j], sk, sc);
@@ -1118,7 +1153,7 @@ inline void dsym3_tri(size_t p, size_t n, double* const* X, double* pool, int sk
             }
 }
 
-template <size_t M, size_t K, size_t N, bool TRANS_B, bool NEG, class R>
+template <size_t M, size_t K, size_t N, bool TRANS_B, bool NEG, bool SEP, class R>
 inline void gemm_fixed(R* const* A, R* const* B, R* const* C, bool) {
     for (size_t i = 0; i < M; i++)
         for (size_t j = 0; j < N; j++) {
@@ -1128,7 +1163,7 @@ inline void gemm_fixed(R* const* A, R* const* B, R* const* C, bool) {
         }
 }
 struct ContractAxis { size_t n, u, v, c; };
-template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG, class R, size_t NR_, size_t NB>
+template <size_t M, size_t K, size_t N, bool TRANS_V, bool NEG, bool SEP, class R, size_t NR_, size_t NB>
 inline void contract(const R* u, const R* v, R* c, size_t ku, size_t kv,
                      const ContractAxis (&rows)[NR_], const ContractAxis (&batch)[NB],
                      int sk, R sc, bool) {
@@ -1162,13 +1197,13 @@ inline void P##gemm_nt(size_t m, size_t k, size_t n, R* const* A, R* const* B,  
     gemm_driver<true>(m, k, n, A, B, C, threaded);                                         \
 }                                                                                          \
 /* The two products with literal extents (the emitted calls). */                           \
-template <size_t M, size_t K, size_t N>                                                    \
+template <size_t M, size_t K, size_t N, bool SEP = false>                                  \
 inline void P##gemm_nn(R* const* A, R* const* B, R* const* C, bool threaded) {             \
-    gemm_fixed<M, K, N, false, false>(A, B, C, threaded);                                  \
+    gemm_fixed<M, K, N, false, false, SEP>(A, B, C, threaded);                                  \
 }                                                                                          \
-template <size_t M, size_t K, size_t N>                                                    \
+template <size_t M, size_t K, size_t N, bool SEP = false>                                  \
 inline void P##gemm_nt(R* const* A, R* const* B, R* const* C, bool threaded) {             \
-    gemm_fixed<M, K, N, true, false>(A, B, C, threaded);                                   \
+    gemm_fixed<M, K, N, true, false, SEP>(A, B, C, threaded);                                   \
 }                                                                                          \
 /* C = X * X^T over the packed triangle; the arguments are syrk_tri's. */                  \
 inline void P##syrk_tri(size_t p, size_t k, R* const* X, R* const* C, size_t S,            \
