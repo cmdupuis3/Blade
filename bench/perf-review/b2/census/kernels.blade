@@ -1,0 +1,99 @@
+// Lane b2's fold census: one idiom per function. N, R, C are replaced by run.py.
+from arrays import argmax, argmin, any, all, cumsum
+from stats import mean, variance, stddev
+type I = Idx<@N@>
+type R = Idx<@R@>
+type C = Idx<@C@>
+type V = Array<Float64 like I>
+type VF = Array<Float32 like I>
+type VI = Array<Int32 like I>
+type VL = Array<Int64 like I>
+type VZ = Array<Complex128 like I>
+type M = Array<Float64 like R, C>
+type VR = Array<Float64 like R>
+type VC = Array<Float64 like C>
+//K one array
+function k_sum(x: V) -> Float64 = reduce(x, (+))
+function k_prod(x: V) -> Float64 = reduce(x, (*))
+function k_max(x: V) -> Float64 = reduce(x, lambda(a, b) -> if a > b then a else b)
+function k_maxcomm(x: V) -> Float64 = reduce(x, lambda(a, b) where comm(a, b) -> if a > b then a else b)
+function k_maxabs(x: V) -> Float64 = reduce(abs(x), lambda(a, b) -> if a > b then a else b)
+function k_argmax(x: V) -> Int64 = argmax(x)
+function k_argmin(x: V) -> Int64 = argmin(x)
+function k_mean(x: V) -> Float64 = mean(x)
+function k_variance(x: V) -> Float64 = variance(x)
+function k_norm2(x: V) -> Float64 = sqrt(reduce(x * x, (+)))
+function k_norm1(x: V) -> Float64 = reduce(abs(x), (+))
+function k_poly(x: V) -> Float64 = reduce(method_for(x) <@> lambda(v) -> v * v * v + 2.0 * v, (+))
+function k_count(x: V) -> Int64 = reduce(Int64(x > 0.5), (+))
+function k_masksum(x: V) -> Float64 = reduce(method_for(x) <@> lambda(v) -> if v > 0.5 then v else 0.0, (+))
+function k_any(x: V) -> Bool = any(x > 2.0)
+function k_all(x: V) -> Bool = all(x < 2.0)
+function k_two(x: V) = reduce((method_for(x) <@> lambda(v) -> v) <&!> (method_for(x) <@> lambda(v) -> v * v), (+))
+function k_four(x: V) = reduce((method_for(x) <@> lambda(v) -> v) <&!> (method_for(x) <@> lambda(v) -> v * v) <&!> (method_for(x) <@> lambda(v) -> v * v * v) <&!> (method_for(x) <@> lambda(v) -> v * v * v * v), (+))
+function k_sibling(x: V) = {
+    let s = reduce(x, (+))
+    let q = reduce(x * x, (+))
+    (s, q)
+}
+function k_summary(x: V) = {
+    let s = reduce(x, (+))
+    let lo = reduce(x, lambda(a, b) -> if a < b then a else b)
+    let hi = reduce(x, lambda(a, b) -> if a > b then a else b)
+    (s, lo, hi)
+}
+function k_cumsum(x: V) -> V = cumsum(x)
+function k_cumrec(x: V) -> V = {
+    let rec p: V =
+        match p with
+        | zero -> zero
+        | zero :: s -> zero :: x(0)
+        | prefix :: n -> prefix :: prefix(n - 1) + x(n)
+    p
+}
+function k_emalast(x: V) -> Float64 = reduce(x, lambda(a, b) -> 0.9 * a + 0.1 * b, 0.0)
+//K two arrays
+function k_dot(x: V, y: V) -> Float64 = prodsum(x, y)
+function k_sqdist(x: V, y: V) -> Float64 = reduce(method_for(zip(x, y)) <@> lambda(a, b) -> (a - b) * (a - b), (+))
+function k_maxdiff(x: V, y: V) -> Float64 = reduce(method_for(zip(x, y)) <@> lambda(a, b) -> abs(a - b), lambda(p, q) -> if p > q then p else q, 0.0)
+function k_covar(x: V, y: V) -> Float64 = mean((x - mean(x)) * (y - mean(y)))
+function k_wmean(x: V, w: V) -> Float64 = prodsum(x, w) / reduce(w, (+))
+//K other elements
+function k_sumf32(xf: VF) -> Float32 = reduce(xf, (+))
+function k_dotf32(xf: VF) -> Float32 = prodsum(xf, xf)
+function k_maxf32(xf: VF) -> Float32 = reduce(xf, lambda(a, b) -> if a > b then a else b)
+function k_sumf32w(xf: VF) -> Float64 = reduce(Float64(xf), (+))
+function k_sumi32(xi: VI) -> Int32 = reduce(xi, (+))
+function k_sumi32w(xi: VI) -> Int64 = reduce(Int64(xi), (+))
+function k_sumi64(xl: VL) -> Int64 = reduce(xl, (+))
+function k_maxi32(xi: VI) -> Int32 = reduce(xi, lambda(a, b) -> if a > b then a else b)
+function k_argmaxi32(xi: VI) -> Int64 = argmax(xi)
+function k_sumc128(xz: VZ) = reduce(xz, (+))
+function k_norm2c128(xz: VZ) = reduce(xz * conj(xz), (+))
+//K reproducible
+function k_rsum(x: V) where repro -> Float64 = reduce(x, (+))
+function k_rdot(x: V, y: V) where repro -> Float64 = prodsum(x, y)
+function k_rvariance(x: V) where repro -> Float64 = {
+    let m = reduce(x, (+)) / @N@.0
+    reduce(method_for(x) <@> lambda(v) -> (v - m) * (v - m), (+)) / @N@.0 }
+function k_rrowsum(a: M) where repro -> VR = method_for(a) <@> lambda(r) -> reduce(r, (+)) |> compute
+//K matrices
+function k_rowsum(a: M) -> VR = reduce(a, (+))
+function k_rowmean(a: M) -> VR = method_for(a) <@> mean |> compute
+function k_rowvar(a: M) -> VR = method_for(a) <@> variance |> compute
+function k_rowmax(a: M) -> VR = reduce(a, lambda(p, q) -> if p > q then p else q)
+function k_rownorm(a: M) -> VR = method_for(a) <@> lambda(r) -> sqrt(prodsum(r, r)) |> compute
+function k_rowargmax(a: M) -> Array<Int64 like R> = method_for(a) <@> argmax |> compute
+function k_matvec(a: M, u: VC) -> VR = method_for(a) <@> lambda(r) -> prodsum(r, u) |> compute
+function k_colsum(a: M) -> VC = reduce(transpose(a, [0, 1]), (+))
+function k_colsum2(a: M) -> VC = method_for(range<C>) <@> lambda(j) -> reduce(method_for(range<R>) <@> lambda(i) -> a(i, j), (+)) |> compute
+function k_allsum(a: M) -> Float64 = reduce(a, (+), axes = 2)
+function k_allsum2(a: M) -> Float64 = reduce(reduce(a, (+)), (+))
+function k_allmax(a: M) -> Float64 = reduce(a, lambda(p, q) -> if p > q then p else q, -1.0e300, axes = 2)
+function k_frob(a: M) -> Float64 = reduce(method_for(a) <@> lambda(v: Float64) -> v * v, (+), axes = 2)
+function k_frobop(a: M) -> Float64 = reduce(a * a, (+), axes = 2)
+function k_frobdiff(a: M, b: M) -> Float64 = reduce(method_for(zip(a, b)) <@> lambda(p, q) -> (p - q) * (p - q), (+), axes = 2)
+function k_quad(a: M, r: VR, u: VC) -> Float64 = reduce(method_for(range<R>, range<C>) <@> lambda(i, j) -> r(i) * a(i, j) * u(j), (+), axes = 2)
+function k_outerall(r: VR, u: VC) -> Float64 = reduce(method_for(r, u) <@> lambda(p, q) -> (p - q) * (p - q), (+), axes = 2)
+function k_outerrow(r: VR, u: VC) -> VR = reduce(method_for(r, u) <@> lambda(p, q) -> (p - q) * (p - q), (+))
+//K end

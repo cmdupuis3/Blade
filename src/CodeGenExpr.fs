@@ -1937,8 +1937,10 @@ and private renderProdSumFold (args: IRExpr list) (opStrs: string list) : string
     let serialBound = prodSumBound headTy (List.head argStrs)
     let serialForm =
         $"[&]() {{ {elemStr} __ps = 0; for (size_t __pt = 0; __pt < {serialBound}; __pt++) {{ __ps += {product}; }} return __ps; }}()"
-    if not (fpReassocEnabled ()) then
-        recordFoldForm "" "serial (repro)" "prodsum"
+    if not (fpReassocEnabled ()) || Blade.LinAlgPatterns.reproScopeActive () then
+        // the build's demand, or the enclosing `where repro` body's: `prodsum` has no kernel to carry the
+        // function's veto, so the scope is asked (gap G1250)
+        recordFoldForm "" (if fpReassocEnabled () then "serial (no reorder licence: the enclosing `where repro` function keeps the ordered chain)" else "serial (repro)") "prodsum"
         serialForm
     else
         // The default build (BLADE_FP_REPRO unset): the same summation,

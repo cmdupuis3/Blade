@@ -1764,6 +1764,15 @@ let private paramAttr () : string =
 // Fast-math flags
 // ---------------------------------------------------------------------------
 
+/// Is a `where repro` callable among the ones being emitted -- the function itself, a kernel inlined in place, a
+/// lambda lifted from one (it carries the demand)? Such a body runs its folds first to last and rounds every operation
+/// on its own (formalism 2.4), whatever the build's regime (gap G1250).
+let private inReproBody (c: Ctx) : bool =
+    c.Scope.CallableStack |> List.exists (fun id ->
+        match Map.tryFind id c.Mod.Callables with
+        | Some cl -> cl.IsRepro
+        | None -> false)
+
 /// The flag text one arithmetic instruction is born with, in LLVM's canonical
 /// order, with the leading space `BinInstr.Flags` expects.
 ///
@@ -1776,13 +1785,14 @@ let private paramAttr () : string =
 ///     both before it will split the chain into lanes.
 ///   * `contract` -- unless `BLADE_FP_CONTRACT` turns it off (the g++ lane's
 ///     default; see `contractLicensed`).
+/// Neither reaches a `where repro` body (`inReproBody`).
 /// Integer instructions get nothing: `nsw`/`nuw` would be a WRAPAROUND claim
 /// this lane has not proved (Blade's Int64 arithmetic wraps -- in the C++
 /// lane because Build.optFlags passes `-fwrapv`, in the interpreter because
 /// .NET integer arithmetic is unchecked -- and no overflow analysis exists to
 /// say otherwise).
 let private fmfFor (c: Ctx) (ty: Sc) : string =
-    if not (isFloatSc ty) || not (factEnabled factFmf) then ""
+    if not (isFloatSc ty) || not (factEnabled factFmf) || inReproBody c then ""
     else
         let parts =
             [ if c.Scope.FoldFmf then
@@ -4884,6 +4894,7 @@ and private emitProdSum (c: Ctx) (args: IRExpr list) : Val =
     // The per-element PRODUCT chain gets no such flag -- reordering the
     // factors of one element is a different reassociation nobody licensed.
     let accFlags =
+        // (none in a `where repro` body: fmfFor)
         withFoldFmf c (Blade.CodeGenState.fpReassocEnabled ()) (fun () -> fmfFor c ty)
     ln c ($"""store {(llTy ty)} {(zeroOf ty)}, ptr {acc}""")
     emitCountedLoopTo c (soleExtentOp head) (fun t ->
@@ -5344,7 +5355,7 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
 /// scope, the C++ lane's rule): elsewhere the plain `sitofp` -- the same
 /// double, one instruction where the split is nine in scalar code.
 and private emitI64ToF64 (c: Ctx) (v: Val) : Val =
-    let fl = if factEnabled factFmf && contractLicensed () then " contract" else ""
+    let fl = if factEnabled factFmf && contractLicensed () && not (inReproBody c) then " contract" else ""
     let step (rhs: string) =
         let d = freshReg c
         ln c ($"{d} = {rhs}")
@@ -8517,7 +8528,7 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
 /// policy -- instead of the 64 x 64 brick nest with a per-cell dot. None
 /// keeps the nest: no candidate, BLADE_SYRK_TILE=0, below the crossover
 /// (`packedTriWorth`, the C++ lane's one statement of it), or a module with a
-/// `where repro` function (this lane does not yet honour per-function repro,
+/// `where repro` function (the flags of a repro body are this module's own,
 /// and the tile object is compiled for the BUILD's contraction mode).
 ///
 /// NO LICENCE NEEDED, as in the C++ lane: every cell is ONE chain, +0.0 then
