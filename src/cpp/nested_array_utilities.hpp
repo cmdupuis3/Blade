@@ -86,7 +86,9 @@
 // modulo 64, so every second 32-byte access of a loop over the block crosses a
 // cache line: 1.4x the time in L1, 1.2x in L2. A block of BLADE_POOL_ALIGN_MIN
 // bytes and more therefore starts on a line. (aligned_alloc costs about 17 ns
-// more a call; at 4 KB one pass over the cells has earned it.) A block of
+// more a call; at 4 KB one pass over the cells has earned it, and from 1 KB on a
+// kept block earns it over its uses, so that is where it starts with the middle
+// band.) A block of
 // BLADE_POOL_HUGE_MIN bytes and more also asks for huge pages: writing a fresh
 // 5 to 12 MB block takes 0.8x the time, below 2 MB it takes longer. The
 // kernel honours that where /sys/kernel/mm/transparent_hugepage/enabled reads
@@ -123,8 +125,26 @@
 #else
 #  define BLADE_POOL_SMALL_ON 0
 #endif
+// THE MIDDLE BAND (gap G1316): freed blocks of 1 KB up to the 16 KB where the band above begins are kept too, in slots of
+// their own, so that small temporaries never push out a large one: at most 16 blocks, 256 KB, a thread. glibc's malloc and
+// free cost 18 to 35 ns a pair there, as much as the loop that fills such a block. The same contract, and off wherever the
+// cache is off, and under the capacity diagnostics. BLADE_POOL_MID=0 writes the define that turns it off.
+#ifndef BLADE_POOL_MID_MIN
+#  define BLADE_POOL_MID_MIN 1024
+#endif
+#if BLADE_POOL_MID_MIN && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF) \
+    && !(defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS)
+#  define BLADE_POOL_MID_ON 1
+#else
+#  define BLADE_POOL_MID_ON 0
+#endif
+// (a kept block earns its alignment over its uses, so the middle band is aligned from its start)
 #ifndef BLADE_POOL_ALIGN_MIN
-#  define BLADE_POOL_ALIGN_MIN 4096
+#  if BLADE_POOL_MID_ON
+#    define BLADE_POOL_ALIGN_MIN 1024
+#  else
+#    define BLADE_POOL_ALIGN_MIN 4096
+#  endif
 #endif
 #ifndef BLADE_POOL_HUGE_MIN
 #  define BLADE_POOL_HUGE_MIN 4194304
@@ -260,6 +280,10 @@ namespace blade_pool {
     //   evicted  -- cached blocks delete[]d to make room or at thread exit
     struct Stats {
         std::atomic<long long> fresh{0}, reused{0}, retained{0}, evicted{0};
+#if BLADE_POOL_MID_ON
+        // the same four events for the middle band
+        std::atomic<long long> mid_fresh{0}, mid_reused{0}, mid_retained{0}, mid_evicted{0};
+#endif
 #if BLADE_POOL_SMALL_ON
         // the same four events for the small-block cache, row tables included
         std::atomic<long long> small_fresh{0}, small_reused{0}, small_retained{0}, small_evicted{0};
@@ -272,6 +296,10 @@ namespace blade_pool {
                          "on",
 #endif
                          fresh.load(), reused.load(), retained.load(), evicted.load());
+#if BLADE_POOL_MID_ON
+            std::fprintf(stderr, "[blade-pool] mid fresh=%lld reused=%lld retained=%lld evicted=%lld\n",
+                         mid_fresh.load(), mid_reused.load(), mid_retained.load(), mid_evicted.load());
+#endif
 #if BLADE_POOL_SMALL_ON
             std::fprintf(stderr, "[blade-pool] small fresh=%lld reused=%lld retained=%lld evicted=%lld\n",
                          small_fresh.load(), small_reused.load(), small_retained.load(), small_evicted.load());
@@ -334,11 +362,19 @@ namespace blade_pool {
         return cells >= kMinBytes / sizeof(T) && cells <= kMaxBlock / sizeof(T);
     }
 
+    // The middle band: its first byte count (0 = off), and is a pool of `cells` T's in it?
+    constexpr size_t kMidBytes = BLADE_POOL_MID_ON ? size_t(BLADE_POOL_MID_MIN) : 0;
+    static_assert(kMidBytes < kMinBytes, "blade_pool: the middle band lies below the other");
+    template<class T>
+    constexpr bool mid_eligible(size_t cells) {
+        return kMidBytes != 0 && cells >= (kMidBytes + sizeof(T) - 1) / sizeof(T) && cells < kMinBytes / sizeof(T);
+    }
+
     // The largest block the small-block cache keeps, 0 when it is off (the run
     // record reports it).
     constexpr size_t kSmallBytes = BLADE_POOL_SMALL_ON ? 512 : 0;
 #if BLADE_POOL_SMALL_ON
-    static_assert(kSmallBytes < kMinBytes, "blade_pool: the two retained size bands are disjoint");
+    static_assert(kSmallBytes < kMinBytes && (kMidBytes == 0 || kSmallBytes < kMidBytes), "blade_pool: the two retained size bands are disjoint");
     constexpr size_t kSmallDepth = 8;    // blocks kept per type and length
     // Elements of the longest block kept: 64, or 32 of a 16-byte type.
     template<class T> constexpr size_t small_cells() {
@@ -460,6 +496,9 @@ namespace blade_pool {
     // (`dead` then routes every release to delete[]).
     struct Cache { Slot s[kSlots]; size_t n; size_t bytes; bool dead; };
     inline thread_local Cache tl_cache{};
+#if BLADE_POOL_MID_ON
+    inline thread_local Cache tl_mid{};
+#endif
 
     inline void evict_oldest(Cache& c) {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
@@ -477,7 +516,7 @@ namespace blade_pool {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::evict_locked(bytes);
 #endif
-        BLADE_POOL_COUNT(evicted);
+        if (&c == &tl_cache) BLADE_POOL_COUNT(evicted);
     }
     // Free every block this thread retains (out-of-memory retry; thread exit).
     inline void flush() {
@@ -486,10 +525,50 @@ namespace blade_pool {
 #endif
         Cache& c = tl_cache;
         while (c.n > 0) evict_oldest(c);
+#if BLADE_POOL_MID_ON
+        while (tl_mid.n > 0) { evict_oldest(tl_mid); BLADE_POOL_COUNT(mid_evicted); }
+#endif
     }
     // Registered on the first retain of each thread: frees the thread's cache
     // when the thread ends (the main thread's runs at exit, before statics).
-    struct Reaper { ~Reaper() { flush(); tl_cache.dead = true; } };
+    struct Reaper {
+        ~Reaper() {
+            flush();
+            tl_cache.dead = true;
+#if BLADE_POOL_MID_ON
+            tl_mid.dead = true;
+#endif
+        }
+    };
+#if BLADE_POOL_MID_ON
+    // A kept block of the middle band, or null; and keep a freed one (false = the caller deletes it).
+    template<class T> inline T* mid_take(size_t cells) {
+        Cache& c = tl_mid;
+        const char* type = &TypeTag<T>::id;
+        for (size_t k = c.n; k-- > 0; )
+            if (c.s[k].cells == cells && c.s[k].type == type) {
+                T* r = static_cast<T*>(c.s[k].p);
+                c.bytes -= c.s[k].bytes;
+                for (size_t m = k + 1; m < c.n; m++) c.s[m - 1] = c.s[m];
+                c.n--;
+                BLADE_POOL_COUNT(mid_reused);
+                return r;
+            }
+        BLADE_POOL_COUNT(mid_fresh);
+        return nullptr;
+    }
+    template<class T> inline bool mid_keep(T* p, size_t cells) {
+        Cache& c = tl_mid;
+        if (!p || c.dead) return false;
+        static thread_local Reaper reaper;       // (a second one a thread is harmless: its flush finds nothing)
+        (void)reaper;
+        if (c.n == kSlots) { evict_oldest(c); BLADE_POOL_COUNT(mid_evicted); }
+        c.s[c.n++] = Slot{ p, cells, cells * sizeof(T), &TypeTag<T>::id, &delete_block<T> };
+        c.bytes += cells * sizeof(T);
+        BLADE_POOL_COUNT(mid_retained);
+        return true;
+    }
+#endif
 
     template<class T> inline T* alloc_any(size_t cells) {
         require_bytes_fit<T>(cells);
@@ -500,6 +579,16 @@ namespace blade_pool {
         if constexpr (cacheable<T>::value) {
 #if BLADE_POOL_SMALL_ON
             if (T* kept = small_take<T>(cells)) return handed_out(kept, cells);
+#endif
+#if BLADE_POOL_MID_ON
+            if (mid_eligible<T>(cells)) {
+                if (T* kept = mid_take<T>(cells)) return handed_out(kept, cells);
+                if (tl_cache.n + tl_mid.n > 0) {
+                    try { return fresh_block<T>(cells); }
+                    catch (const std::bad_alloc&) { flush(); }
+                }
+                return fresh_block<T>(cells);
+            }
 #endif
             if (eligible<T>(cells)) {
                 Cache& c = tl_cache;
@@ -566,7 +655,7 @@ namespace blade_pool {
     inline void* alloc_band_bytes(void* (*make)(size_t), size_t cells) { return make(cells); }
     template<class T> inline T* alloc(size_t cells) {
         if constexpr (cacheable<T>::value)
-            if (eligible<T>(cells))
+            if (eligible<T>(cells) || mid_eligible<T>(cells))
                 return static_cast<T*>(alloc_band_bytes([](size_t n) -> void* { return alloc_any<T>(n); }, cells));
         return alloc_any<T>(cells);
     }
@@ -579,6 +668,9 @@ namespace blade_pool {
         if constexpr (cacheable<T>::value) {
 #if BLADE_POOL_SMALL_ON
             if (small_keep<T>(p, cells)) return;
+#endif
+#if BLADE_POOL_MID_ON
+            if (mid_eligible<T>(cells) && mid_keep<T>(p, cells)) return;
 #endif
             if (p && eligible<T>(cells)) {
                 Cache& c = tl_cache;

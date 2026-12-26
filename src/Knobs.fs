@@ -587,8 +587,15 @@ let poolHuge =
           v "<other>" "the default" ]
         Cleared EnvOnly true
         "Linux: the smallest fresh storage block the runtime asks huge pages for (madvise)."
+let poolMid =
+    knob "BLADE_POOL_MID" Policy [ Compiler ] "on: 1 KB to 16 KB"
+        [ v "1 / on" "keep them (the default)"
+          v "0 / off" "blocks below 16 KB go back to the heap"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "The pool's middle band: freed blocks of 1 KB to 16 KB are kept for the next request, 16 at most (C++ lane: a thread)."
 let poolAlign =
-    knob "BLADE_POOL_ALIGN" Policy [ Compiler ] "4096: blocks of 4 KB and more"
+    knob "BLADE_POOL_ALIGN" Policy [ Compiler ] "1024: blocks of 1 KB and more; 4096 with BLADE_POOL_MID=0"
         [ v "<bytes>" "align from this size, 64 to 1073741824"
           v "0 / off" "leave the address to new[] (16 bytes)"
           v "<other>" "the default" ]
@@ -798,7 +805,7 @@ let all : Knob list =
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
-      tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
+      tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolMid; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease

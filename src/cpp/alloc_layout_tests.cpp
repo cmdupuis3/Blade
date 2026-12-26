@@ -35,6 +35,7 @@
 #if !defined(BLADE_POOL_TEST_PLACED)
 #  define BLADE_POOL_ALIGN_MIN 0
 #  define BLADE_POOL_HUGE_MIN 0
+#  define BLADE_POOL_MID_MIN 0
 #endif
 #include "nested_array_utilities.hpp"
 #include "nested_array_types.hpp"
@@ -712,7 +713,7 @@ static void run_placement_tests() {
     for (size_t n = 4194304 - 3; n < 4194304 + 4; n++) all = all && placed<unsigned char>(n);
     check("placed_at_every_length", all);
     // ... and pools freed by a plain delete[], as emitted code does.
-    for (int k = 0; k < 100; k++) delete[] blade_pool::alloc<double>(1003);
+    for (int k = 0; k < 100; k++) delete[] blade_pool::alloc<double>(3003);
     // ... as are the raw buffers of emitted code
     double* raw = new double[5000];
     check("placed_raw_buffers_too", ((uintptr_t)raw & 63) == 0);
@@ -720,6 +721,35 @@ static void run_placement_tests() {
 #else
     check("placement_is_new_off_glibc", true);
 #endif
+    // The middle band (gap G1316): 1 KB up to 16 KB, slots of its own.
+    using P1 = promote<double, 1>::type;
+    using I1 = promote<int64_t, 1>::type;
+    auto reused = [] { return blade_pool::g_stats.mid_reused.load(); };
+    auto kept = [] { return blade_pool::g_stats.mid_retained.load(); };
+    std::thread([&] {
+        static const size_t lo[1] = { 128 }, below[1] = { 127 }, hi[1] = { 2047 }, above[1] = { 2048 };
+        const long long k0 = kept(), r0 = reused();
+        double* a = allocate<P1>(lo); deallocate<P1>(a, lo);
+        double* b = allocate<P1>(hi); deallocate<P1>(b, hi);
+        const bool in = kept() == k0 + 2;
+        double* c = allocate<P1>(below); deallocate<P1>(c, below);
+        double* d = allocate<P1>(above); deallocate<P1>(d, above);
+        check("mid_band_is_1_to_16_KB", in && kept() == k0 + 2 && blade_pool::tl_cache.n == 1 && blade_pool::tl_mid.n == 2);
+        double* a2 = allocate<P1>(lo);
+        int64_t* i = allocate<I1>(hi);
+        check("mid_reuses_type_and_length_only", a2 == a && (void*)i != (void*)b && reused() == r0 + 1);
+        deallocate<P1>(a2, lo); deallocate<I1>(i, hi);
+        // forty lengths: sixteen stay, and the large block is not pushed out
+        double* m[40];
+        size_t e[40][1];
+        for (int k = 0; k < 40; k++) { e[k][0] = 200 + size_t(k); m[k] = allocate<P1>(e[k]); m[k][0] = k; m[k][199] = -k; }
+        bool own = true;
+        for (int k = 0; k < 40; k++) { own = own && m[k][0] == k && m[k][199] == -k; deallocate<P1>(m[k], e[k]); }
+        check("mid_keeps_sixteen_and_leaves_the_large_ones", own && blade_pool::tl_mid.n == blade_pool::kSlots && blade_pool::tl_cache.n == 1
+                                                             && blade_pool::tl_mid.bytes <= (size_t(256) << 10));
+        blade_pool::flush();
+        check("mid_flush_empties_both", blade_pool::tl_mid.n == 0 && blade_pool::tl_mid.bytes == 0 && blade_pool::tl_cache.n == 0);
+    }).join();
 }
 #endif
 

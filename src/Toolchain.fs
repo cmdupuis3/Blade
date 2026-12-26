@@ -295,10 +295,14 @@ let poolRetentionDefines (p: PoolRetention) : (string * int64) list =
 
 /// WHERE A FRESH BLOCK LIES (gap G1311): the smallest block both runtimes ask huge pages
 /// for (BLADE_POOL_HUGE, bytes here), and the smallest the C++ lane lays on a 64-byte
-/// boundary (BLADE_POOL_ALIGN); 0 = off. The defaults are the runtimes' own constants
-/// (nested_array_utilities.hpp, blade_llvm_shim.c), restated. Per call, never cached.
-type PoolPlacement = { HugeMin: int64; AlignMin: int64 }
-let poolPlacementDefault = { HugeMin = 4L <<< 20; AlignMin = 4096L }
+/// boundary (BLADE_POOL_ALIGN); 0 = off. And the pool's middle band (BLADE_POOL_MID, gap
+/// G1316): the smallest freed block kept below the 16 KB of the retention policy, 0 = off.
+/// The defaults are the runtimes' own constants (nested_array_utilities.hpp,
+/// blade_llvm_shim.c), restated. Per call, never cached.
+type PoolPlacement = { HugeMin: int64; AlignMin: int64; MidMin: int64 }
+let poolPlacementDefault = { HugeMin = 4L <<< 20; AlignMin = 1024L; MidMin = 1024L }
+/// The alignment's default without the middle band (a block used once must earn the call).
+let poolAlignWithoutMid = 4096L
 let poolPlacement () : PoolPlacement =
     let read (knob: Knobs.Knob) (lo: int64) (hi: int64) (scale: int64) (dflt: int64) =
         match Knobs.raw knob with
@@ -310,24 +314,30 @@ let poolPlacement () : PoolPlacement =
                 match Int64.TryParse t with
                 | true, n when n >= lo && n <= hi -> n * scale
                 | _ -> dflt
+    let mid = if Knobs.flag Knobs.poolMid true then poolPlacementDefault.MidMin else 0L
     { HugeMin = read Knobs.poolHuge 1L 1048576L (1L <<< 20) poolPlacementDefault.HugeMin
-      AlignMin = read Knobs.poolAlign 64L (1L <<< 30) 1L poolPlacementDefault.AlignMin }
+      AlignMin = read Knobs.poolAlign 64L (1L <<< 30) 1L (if mid = 0L then poolAlignWithoutMid else poolPlacementDefault.AlignMin)
+      MidMin = mid }
 
 /// The defines of a placement that is not the default; none for the default.
 let poolPlacementDefines (p: PoolPlacement) : (string * int64) list =
     [ if p.HugeMin <> poolPlacementDefault.HugeMin then "BLADE_POOL_HUGE_MIN", p.HugeMin
+      if p.MidMin <> poolPlacementDefault.MidMin then "BLADE_POOL_MID_MIN", p.MidMin
       if p.AlignMin <> poolPlacementDefault.AlignMin then "BLADE_POOL_ALIGN_MIN", p.AlignMin
       // (a test instrument: storage filled with NaN bytes before the program gets it)
       if Knobs.flag Knobs.poolPoison false then "BLADE_POOL_POISON", 1L ]
 
-/// `blade plan`'s build line for it. Off Linux the runtimes leave both to the heap.
+/// `blade plan`'s build line for it. Off Linux the runtimes leave the first two to the heap.
 let describePoolPlacement (llvmLane: bool) (p: PoolPlacement) : string =
     let align =
         if llvmLane then "every block on a 64-byte boundary"
         elif p.AlignMin = 0L then "no alignment beyond new[]'s"
         else $"blocks of {p.AlignMin} B and more on a 64-byte boundary"
     let huge = if p.HugeMin = 0L then "huge pages not asked for" else $"huge pages asked for from {p.HugeMin >>> 20} MB"
-    $"pool placement: {align}, {huge} (on Linux)"
+    let mid =
+        if p.MidMin = 0L then "freed blocks below 16 KB not kept"
+        else (let scope = (if llvmLane then "the process" else "a thread") in $"freed blocks of {p.MidMin} B to 16 KB kept, 16 at most, {scope}")
+    $"pool placement: {align}, {huge} (on Linux); {mid}"
 
 /// `blade plan`'s build line for the policy.
 /// Which runtime holds the retained pools -- the lane that BUILDS the program

@@ -452,6 +452,18 @@ unsigned blade_f2n32(double x, const char *file, long long line) {
 #define BLADE_SMALL_DEPTH   8
 #define BLADE_SMALL_MAX     ((size_t)BLADE_SMALL_CLASSES * (size_t)BLADE_POOL_ALIGN)
 
+/* THE MIDDLE BAND (gap G1316), the twin of the C++ lane's: freed payloads of 1 KB up to
+ * the 16 KB where the band above begins, in slots of their own: at most 16 blocks and
+ * 256 KB, for the process. BLADE_POOL_MID=0 passes the define that turns it off. */
+#ifndef BLADE_POOL_MID_MIN
+#  define BLADE_POOL_MID_MIN 1024
+#endif
+#if BLADE_POOL_MID_MIN && BLADE_POOL_CACHE_ON
+#  define BLADE_MID_ON 1
+#else
+#  define BLADE_MID_ON 0
+#endif
+
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 /* Test builds only: fresh (eligible miss) / reused / retained / evicted. */
 static long long g_pool_stats[4];
@@ -567,6 +579,22 @@ static void blade_cache_flush(void) {
 }
 #endif
 
+#if BLADE_MID_ON
+static char  *g_mid_raw[BLADE_CACHE_SLOTS];
+static size_t g_mid_b[BLADE_CACHE_SLOTS];
+static int    g_mid_n;
+static int    g_mid_hooked;
+
+static void blade_mid_drop(int k) {                    /* close the gap at slot k */
+    memmove(&g_mid_raw[k], &g_mid_raw[k + 1], (size_t)(g_mid_n - 1 - k) * sizeof(char *));
+    memmove(&g_mid_b[k], &g_mid_b[k + 1], (size_t)(g_mid_n - 1 - k) * sizeof(size_t));
+    g_mid_n--;
+}
+static void blade_mid_flush(void) {
+    while (g_mid_n > 0) blade_raw_free(g_mid_raw[--g_mid_n]);
+}
+#endif
+
 #if BLADE_SMALL_ON
 static char *g_small_raw[BLADE_SMALL_CLASSES][BLADE_SMALL_DEPTH];   /* true bases, by payload size / 64 - 1 */
 static int   g_small_n[BLADE_SMALL_CLASSES];
@@ -603,6 +631,17 @@ static void *blade_alloc_aligned(size_t bytes) {
         }
     }
 #endif
+#if BLADE_MID_ON
+    if (rounded >= (size_t)BLADE_POOL_MID_MIN && rounded < BLADE_CACHE_MIN) {
+        int k;
+        for (k = g_mid_n - 1; k >= 0; k--)
+            if (g_mid_b[k] == rounded) {
+                raw = g_mid_raw[k];
+                blade_mid_drop(k);
+                return raw + BLADE_POOL_HDR;
+            }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     if (rounded >= BLADE_CACHE_MIN && rounded <= BLADE_CACHE_MAXBLOCK) {
         int k;
@@ -627,6 +666,12 @@ static void *blade_alloc_aligned(size_t bytes) {
     if (!raw && g_cache_n > 0) {
         /* Out of memory with pools still retained: give them back, retry once. */
         blade_cache_flush();
+        raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
+    }
+#endif
+#if BLADE_MID_ON
+    if (!raw && g_mid_n > 0) {
+        blade_mid_flush();
         raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
     }
 #endif
@@ -708,6 +753,18 @@ void blade_free(void *p) {
                 BLADE_SMALL_COUNT(1);
                 return;
             }
+        }
+    }
+#endif
+#if BLADE_MID_ON
+    {
+        size_t b = *(size_t *)raw;
+        if (b >= (size_t)BLADE_POOL_MID_MIN && b < BLADE_CACHE_MIN) {
+            if (!g_mid_hooked) { g_mid_hooked = 1; atexit(blade_mid_flush); }
+            if (g_mid_n == BLADE_CACHE_SLOTS) { blade_raw_free(g_mid_raw[0]); blade_mid_drop(0); }
+            g_mid_raw[g_mid_n] = raw;
+            g_mid_b[g_mid_n++] = b;
+            return;
         }
     }
 #endif

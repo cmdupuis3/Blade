@@ -4857,6 +4857,14 @@ int main(void) {
     void *huge = blade_alloc_cells(pol[0] / 8 + 1, 8);   /* one cell past the block cap */
     blade_free(small); blade_free(huge);
     check("small_and_huge_not_retained", st(2) == t0);
+    /* the middle band (gap G1316): twenty lengths of 1 KB to 16 KB beside the 24 KB pool, which stays */
+    void *mid[20];
+    int n, held = 1;
+    for (n = 0; n < 20; n++) { mid[n] = blade_alloc_cells(200 + 8 * n, 8); *(double *)mid[n] = n; held = held && ((unsigned long long)mid[n] & 63u) == 0; }
+    for (n = 0; n < 20; n++) { held = held && *(double *)mid[n] == n; blade_free(mid[n]); }
+    void *last = blade_alloc_cells(200 + 8 * 19, 8);
+    check("mid_band_keeps_its_own", held && (!on || (last == mid[19] && st(3) == 0)));
+    blade_free(last);
     long long third = pol[1] * 3 / 8 / 8;                    /* 3/8 of the budget, in doubles */
     void *x = blade_alloc_cells(third, 8), *y = blade_alloc_cells(third, 8), *w = blade_alloc_cells(third, 8);
     long long e0 = st(3);
