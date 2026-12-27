@@ -413,7 +413,12 @@ let private checkLean () : CheckResult =
     let row status detail = { Key = "lean"; Title = "lean"; Status = status; Detail = detail; Origin = "" }
     match LeanLayer.find () with
     | Ok layer -> row StatusOk $"{layer.Version}; Mathlib's objects present; {layer.Modules} modules of proofs/lean built"
-    | Error why -> row StatusMissing $"optional -- needed only for `blade test proof-bridge` and to check proofs/lean; {why}"
+    | Error why ->
+        let replay =
+            match Blade.LeanLayer.replayRunner () with
+            | Ok _ -> "Lake and the transpose replay project found"
+            | Error _ -> "transpose replay unavailable"
+        row StatusMissing $"optional full proof library ({replay}): {why}"
 
 /// WHICH stdlib the compiler will actually read, and whether any other root on
 /// its search path disagrees with that one.

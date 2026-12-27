@@ -76,31 +76,46 @@ let private modules (project: string) : int * int =
     let built = files |> Array.filter (fun f -> File.Exists(Path.ChangeExtension(Path.Combine(objects, Path.GetRelativePath(sources, f)), ".olean")))
     built.Length, files.Length
 
-/// The layer, or the first thing it lacks. Files are looked at before `lake` is
-/// started: elan downloads a toolchain it does not have, and a health report
-/// must not start that.
-let find () : Result<Layer, string> =
+/// Finding the tool must not start elan (it may download a toolchain).
+let private locate () =
     match Blade.Build.resolveTool "lake" |> Option.orElse (Blade.Build.resolveTool (Path.Combine(elanBin (), "lake"))) with
     | None -> Error "`lake` is neither on PATH nor in ~/.elan/bin"
     | Some lake ->
         match projectDir () with
         | None -> Error "no proofs/lean above the working directory or the program"
-        | Some project ->
-            let mathlib = Path.Combine(project, ".lake", "packages", "mathlib", ".lake", "build", "lib", "lean", "Mathlib.olean")
-            let built, sources = modules project
-            if not (File.Exists mathlib) then
-                Error "Mathlib's prebuilt objects are absent (`lake exe cache get` in proofs/lean fetches them)"
-            elif built < sources || sources = 0 then
-                Error $"the library is not built: {built} of {sources} modules (`lake build` in proofs/lean)"
-            else
-                match runIn lake project [ "env"; "lean"; "--version" ] 60000 with
-                | Ok (0, out, _) ->
-                    Ok { Lake = lake; Project = project; Version = (out.Split('\n')[0]).Trim(); Modules = built }
-                | Ok (code, out, err) ->
-                    Error $"`lake env lean --version` ended with exit code {code} in proofs/lean: {(out + err).Trim()}"
-                | Error why -> Error $"`lake env lean --version` did not run in proofs/lean: {why}"
+        | Some project -> Ok (lake, project)
 
-/// Both explicit replay and the test bridge require objects for these sources.
+/// The small replay project builds the same two source modules as the full
+/// library. Run from the directory with the version pin. `lake lean` checks
+/// import freshness and builds missing objects without fetching Mathlib.
+let replayRunner () =
+    locate ()
+    |> Result.bind (fun (lake, project) ->
+        if File.Exists(Path.Combine(project, "replay", "lakefile.toml")) then
+            Ok (fun file -> runIn lake project [ "-d"; "replay"; "lean"; file ] 600000)
+        else Error "no proofs/lean/replay/lakefile.toml for transpose replay")
+
+/// The full library, or the first thing it lacks. Check the files before
+/// starting Lake so a health report cannot install a toolchain.
+let find () : Result<Layer, string> =
+    match locate () with
+    | Error why -> Error why
+    | Ok (lake, project) ->
+        let mathlib = Path.Combine(project, ".lake", "packages", "mathlib", ".lake", "build", "lib", "lean", "Mathlib.olean")
+        let built, sources = modules project
+        if not (File.Exists mathlib) then
+            Error "Mathlib's prebuilt objects are absent (`lake exe cache get` in proofs/lean fetches them)"
+        elif built < sources || sources = 0 then
+            Error $"the library is not built: {built} of {sources} modules (`lake build` in proofs/lean)"
+        else
+            match runIn lake project [ "env"; "lean"; "--version" ] 60000 with
+            | Ok (0, out, _) ->
+                Ok { Lake = lake; Project = project; Version = (out.Split('\n')[0]).Trim(); Modules = built }
+            | Ok (code, out, err) ->
+                Error $"`lake env lean --version` ended with exit code {code} in proofs/lean: {(out + err).Trim()}"
+            | Error why -> Error $"`lake env lean --version` did not run in proofs/lean: {why}"
+
+/// The full bridge also needs up-to-date objects for the Mathlib proofs.
 let current () : Result<Layer, string> =
     find ()
     |> Result.bind (fun layer ->
@@ -145,13 +160,13 @@ let internal replayResult count (code: int, stdout: string, stderr: string) =
 let verifyTransposes (ws: TransposeReplay.Witness list) : Result<unit, string> =
     if ws.IsEmpty then Error "no eligible nonempty dense transpose rewrites to check"
     else
-        current ()
-        |> Result.bind (fun layer ->
+        replayRunner ()
+        |> Result.bind (fun checkFile ->
             let dir = Directory.CreateTempSubdirectory("blade_transpose_")
             let file = Path.Combine(dir.FullName, "TransposeChecks.lean")
             try
                 File.WriteAllText(file, replayFile ws)
-                run layer [ "env"; "lean"; file ] 600000 |> Result.bind (replayResult ws.Length)
+                checkFile file |> Result.bind (replayResult ws.Length)
             finally
                 if File.Exists file then File.Delete file
                 dir.Delete())

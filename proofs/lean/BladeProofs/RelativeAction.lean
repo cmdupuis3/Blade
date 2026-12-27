@@ -274,23 +274,6 @@ theorem proposed_layout_delta :
       call_layout false (some r) (identity_extension 2 r ops) = DensePair := by
   decide
 
-/-- Two operands can both be transformed. Equal axis maps permit a relative payload action even
-when neither axis map is the identity. This is a recognizer over typed chains at one stable
-root. -/
-structure action where
-  Action ::
-  sign : Bool
-  star : Bool
-deriving DecidableEq, Repr
-
-export action (Action)
-
-def difference (l r : List op) : action :=
-  Action (odd_count is_neg l ^^ odd_count is_neg r) (odd_count is_conj l ^^ odd_count is_conj r)
-
-def relative (rank : ℕ) (l r : List op) : Option action :=
-  if same_perm rank l r then some (difference l r) else none
-
 section Relative
 
 variable {V : Type} (neg conj : V → V)

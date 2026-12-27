@@ -2,6 +2,7 @@ module
 
 public import Mathlib
 public import BladeProofs.StructuralIdentity
+public import BladeProofs.TransformCore
 
 /-!
 # BladeStructuralCalls.v
@@ -11,8 +12,9 @@ here infers alias eligibility, rank, units, or a kernel law. Concrete identifier
 natural numbers.
 
 Encoding: Rocq's `root_dec` and the section parameter `eqd : forall a b, {a = b} + {a <> b}` are
-`DecidableEq` instances; `nth_error` is `l[i]?`; `seq 0 n` is `List.range n`; `Nat.odd` is
-`Nat.bodd`; section hypotheses are explicit arguments of the theorems that use them.
+`DecidableEq` instances. `nth_error` is `l[i]?` and `seq 0 n` is `List.range n`.
+For `Nat.odd`, TransformCore toggles a Boolean on each matching operation.
+Section hypotheses are explicit arguments of the theorems that use them.
 -/
 
 @[expose] public section
@@ -256,140 +258,6 @@ theorem opaque_unique (xs rs : List (Option root)) (i j : ℕ) (L : i < j)
         simp only [List.getElem?_cons_succ] at A B
         simp only [classify, List.getElem?_cons_succ]
         exact ih (extend rs x) i j (by omega) A B
-
-/-- `OptimizeTranspose.composeSwaps` updates `p[k]` from the innermost operation out. -/
-inductive op where
-  | Swap (i j : ℕ)
-  | Neg
-  | Conj
-deriving DecidableEq, Repr
-
-export op (Swap Neg Conj)
-
-def move (o : op) (k : ℕ) : ℕ :=
-  match o with
-  | Swap a b => if k = a then b else if k = b then a else k
-  | _ => k
-
-def perm : List op → ℕ → ℕ
-  | [], k => k
-  | o :: tail, k => perm tail (move o k)
-
-def is_neg (o : op) : Bool := match o with | Neg => true | _ => false
-def is_conj (o : op) : Bool := match o with | Conj => true | _ => false
-def odd_count (test : op → Bool) (ops : List op) : Bool := Nat.bodd (ops.filter test).length
-def axes (rank : ℕ) : List ℕ := List.range rank
-def same_perm (rank : ℕ) (u v : List op) : Bool :=
-  (axes rank).all (fun k => perm u k == perm v k)
-def is_swap (o : op) : Bool := match o with | Swap _ _ => true | _ => false
-
-def normal (ops candidate : List op) : List op :=
-  candidate ++ ((if odd_count is_neg ops then [Neg] else []) ++
-    (if odd_count is_conj ops then [Conj] else []))
-
-section Payload
-
-variable {V : Type} (neg conj : V → V)
-
-def act (o : op) (v : V) : V :=
-  match o with
-  | Neg => neg v
-  | Conj => conj v
-  | Swap _ _ => v
-
-def payload : List op → V → V
-  | [], v => v
-  | o :: tail, v => payload tail (act neg conj o v)
-
-/-- BladeStructuralCalls.v `odd_cons`. -/
-theorem odd_cons (test : op → Bool) (o : op) (ops : List op) :
-    odd_count test (o :: ops) =
-      if test o then !(odd_count test ops) else odd_count test ops := by
-  unfold odd_count
-  cases h : test o <;> simp [h, Nat.bodd_succ]
-
-/-- BladeStructuralCalls.v `payload_parity`. -/
-theorem payload_parity (neg_twice : ∀ v, neg (neg v) = v) (conj_twice : ∀ v, conj (conj v) = v)
-    (commute : ∀ v, neg (conj v) = conj (neg v)) (ops : List op) (v : V) :
-    payload neg conj ops v =
-      (let w := if odd_count is_neg ops then neg v else v
-       if odd_count is_conj ops then conj w else w) := by
-  induction ops generalizing v with
-  | nil => simp [payload, odd_count]
-  | cons o ops ih =>
-    simp only [payload, odd_cons]
-    rw [ih]
-    generalize odd_count is_neg ops = p
-    generalize odd_count is_conj ops = q
-    cases o <;> cases p <;> cases q <;>
-      simp [act, is_neg, is_conj, neg_twice, conj_twice, commute]
-
-/-- BladeStructuralCalls.v `normal_payload`. -/
-theorem normal_payload (neg_twice : ∀ v, neg (neg v) = v) (conj_twice : ∀ v, conj (conj v) = v)
-    (commute : ∀ v, neg (conj v) = conj (neg v)) (candidate ops : List op) (v : V)
-    (H : candidate.all is_swap = true) :
-    payload neg conj (normal ops candidate) v = payload neg conj ops v := by
-  induction candidate generalizing v with
-  | nil =>
-    rw [payload_parity neg conj neg_twice conj_twice commute ops v]
-    unfold normal
-    generalize odd_count is_neg ops = p
-    generalize odd_count is_conj ops = q
-    cases p <;> cases q <;> simp [payload, act]
-  | cons c cs ih =>
-    cases c with
-    | Swap i j =>
-      simp only [List.all_cons, is_swap, Bool.true_and] at H
-      have h := ih v H
-      unfold normal at h ⊢
-      simpa [payload, act] using h
-    | Neg => simp [is_swap] at H
-    | Conj => simp [is_swap] at H
-
-/-- A stored read is given the source index tuple, in axis order. `none` is structural zero.
-Actions touch only `some` payloads. -/
-def structural_read (rank : ℕ) (base : List ℕ → Option V) (ops : List op) (out : ℕ → ℕ) :
-    Option V :=
-  Option.map (payload neg conj ops) (base ((axes rank).map (fun k => out (perm ops k))))
-
-omit neg conj in
-/-- BladeStructuralCalls.v `normal_perm`. -/
-theorem normal_perm (candidate ops : List op) (k : ℕ) :
-    perm (normal ops candidate) k = perm candidate k := by
-  induction candidate generalizing k with
-  | nil =>
-    unfold normal
-    generalize odd_count is_neg ops = p
-    generalize odd_count is_conj ops = q
-    cases p <;> cases q <;> simp [perm, move]
-  | cons o cs ih =>
-    have h := ih (move o k)
-    unfold normal at h ⊢
-    simpa [perm] using h
-
-/-- BladeStructuralCalls.v `checked_normalization`. The third component of `tnfNormal` is a
-runtime check. No correctness or minimality assumption about the search producing `candidate`. -/
-theorem checked_normalization (neg_twice : ∀ v, neg (neg v) = v)
-    (conj_twice : ∀ v, conj (conj v) = v) (commute : ∀ v, neg (conj v) = conj (neg v))
-    (rank : ℕ) (ops candidate : List op) (base : List ℕ → Option V) (out : ℕ → ℕ)
-    (Hs : candidate.all is_swap = true) (Hp : same_perm rank ops candidate = true) :
-    structural_read neg conj rank base (normal ops candidate) out =
-      structural_read neg conj rank base ops out := by
-  unfold structural_read
-  have E : (axes rank).map (fun k => out (perm (normal ops candidate) k)) =
-      (axes rank).map (fun k => out (perm ops k)) := by
-    apply List.map_congr_left
-    intro k hk
-    rw [normal_perm]
-    unfold same_perm at Hp
-    have h := (List.all_eq_true.mp Hp) k hk
-    rw [beq_iff_eq] at h
-    rw [h]
-  have F : payload neg conj (normal ops candidate) = payload neg conj ops :=
-    funext fun v => normal_payload neg conj neg_twice conj_twice commute candidate ops v Hs
-  rw [E, F]
-
-end Payload
 
 /-- At one fixed input type a structural expression is a base identifier and an innermost-first
 chain. Only a bare variable is visible to sharing. -/

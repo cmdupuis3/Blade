@@ -219,7 +219,7 @@ let private identities () : Group =
 // ---- StructuralTransform.normal against `normal`, `perm`, `same_perm` ------
 
 let private normalForms () : Group =
-    { Name = "normalForms"; Link = "transpose-normal-form"; Observed = Compiler; LeanType = "List ℕ × List op × Bool"
+    { Name = "normalForms"; Link = "transpose-normal-form"; Observed = Compiler; LeanType = "List Nat × List op × Bool"
       Rows =
         [ for rank in [ 2; 3; 4 ] do
             let alphabet =
@@ -1367,6 +1367,23 @@ let private groupBuilders : (string * (unit -> Group list)) list =
 // Proof Bridge: the Lean file and its check
 // ============================================================================
 
+type private Checker =
+    { Header: string
+      RunFile: string -> Result<int * string * string, string> }
+
+// Only these groups use declarations in the replay project. Keep the
+// remaining groups and the library audit visible in the skipped count.
+let private replayGroups =
+    set [ "normalForms"; "relativeActions"; "signRoutes"; "compilerCharacters"
+          "transposeReplays"; "transposeRefusals" ]
+
+let private replayHeader =
+    String.concat "\n"
+        [ "import BladeProofs.TransposeReplay"
+          "open Blade"
+          "open Blade.StructuralCalls (op axes perm normal same_perm)"
+          "" ]
+
 let private leanHeader : string =
     String.concat "\n"
         [ "-- Written by `blade test proof-bridge`. Each example compares decisions the compiler made"
@@ -1441,8 +1458,8 @@ let private groupMark (g: Group) = $"checked {g.Name} {g.Rows.Length}"
 
 /// The Lean text, and for each example its first line (1-based), its group
 /// and the index of its first row.
-let private renderLean (groups: Group list) : string * (int * string * int) list =
-    let lines = ResizeArray<string>(leanHeader.Split('\n'))
+let private renderLean (header: string) (groups: Group list) : string * (int * string * int) list =
+    let lines = ResizeArray<string>(header.Split('\n'))
     let marks = ResizeArray<int * string * int>()
     for g in groups do
         for (i, batch) in g.Rows |> List.chunkBySize rowsPerExample |> List.indexed do
@@ -1459,8 +1476,8 @@ let private errorsOf (output: string) : (int * string) list =
         yield int m.Groups[1].Value, m.Groups[2].Value.Trim() ]
 
 /// The rows of `suspects` that Lean refuses on their own, with the model's answer.
-let private failingRows (layer: LeanLayer.Layer) (dir: string) (suspects: (Group * int) list) : Result<(string * string) list, string> =
-    let lines = ResizeArray<string>(leanHeader.Split('\n'))
+let private failingRows (checker: Checker) (dir: string) (suspects: (Group * int) list) : Result<(string * string) list, string> =
+    let lines = ResizeArray<string>(checker.Header.Split('\n'))
     let first = lines.Count + 1
     for (n, (g, i)) in List.indexed suspects do
         let term, value = g.Rows[i]
@@ -1468,7 +1485,7 @@ let private failingRows (layer: LeanLayer.Layer) (dir: string) (suspects: (Group
         lines.Add $"#eval IO.println (\"model {n}: \" ++ (repr (({term}) : {g.LeanType})).pretty 1000000)"
     let file = Path.Combine(dir, "FailingRows.lean")
     File.WriteAllText(file, String.concat "\n" lines + "\n")
-    LeanLayer.run layer [ "env"; "lean"; file ] 1800000
+    checker.RunFile file
     |> Result.map (fun (_, out, _) ->
         let refused = errorsOf out |> List.map fst |> Set.ofList
         let answers =
@@ -1480,18 +1497,18 @@ let private failingRows (layer: LeanLayer.Layer) (dir: string) (suspects: (Group
                 let term, value = g.Rows[i]
                 yield g.Name, $"row {i}: observed `{value}`, the model says `{model}`, for `{term}`" ])
 
-/// Check the rows and the audit with Lean. `check` records one result.
-let private checkWithLean (layer: LeanLayer.Layer) (groups: Group list) (check: string -> bool -> string -> unit) : unit =
+/// Check the rows with Lean. `check` records one result.
+let private checkWithLean (checker: Checker) (groups: Group list) (check: string -> bool -> string -> unit) : unit =
     let dir = Directory.CreateTempSubdirectory("blade_proof_bridge_").FullName
     let file = Path.Combine(dir, "CompilerObservations.lean")
-    let text, marks = renderLean groups
+    let text, marks = renderLean checker.Header groups
     File.WriteAllText(file, text)
     let nameOf (g: Group) =
         let what = match g.Observed with Compiler -> "compiler answers" | Pinned -> "pinned decisions" | Arithmetic -> "arithmetic values"
         let link = if g.Link = "" then "no link" else g.Link
         $"{g.Name}: the model gives the {g.Rows.Length} {what} ({link})"
     let mutable clean = true
-    match LeanLayer.run layer [ "env"; "lean"; file ] 1800000 with
+    match checker.RunFile file with
     | Error why ->
         clean <- false
         check "Lean checks the rows" false why
@@ -1509,7 +1526,7 @@ let private checkWithLean (layer: LeanLayer.Layer) (groups: Group list) (check: 
         let found =
             if tried.IsEmpty then []
             else
-                match failingRows layer dir tried with
+                match failingRows checker dir tried with
                 | Ok rows -> rows
                 | Error _ -> []
         for g in groups do
@@ -1536,7 +1553,8 @@ let private checkWithLean (layer: LeanLayer.Layer) (groups: Group list) (check: 
                  $"exit {code}, {errors.Length} errors; {first} {err.Trim()} (the file is {file})")
     // (kept when something failed, so that it can be read)
     if clean then (try Directory.Delete(dir, true) with :? IOException -> ())
-    // The audit of the proof layer: ledgers, names, axioms, links.
+
+let private audit (layer: LeanLayer.Layer) (check: string -> bool -> string -> unit) =
     match LeanLayer.run layer [ "env"; "lean"; "--run"; Path.Combine("scripts", "Audit.lean") ] 1800000 with
     | Error why -> check "the audit of proofs/lean has no finding" false why
     | Ok (code, out, err) ->
@@ -1582,13 +1600,23 @@ let private runBridge () : BlockResult =
     check "every group stands behind a link of src/ProofLinks.fs, or says there is none"
         (groups |> List.forall (fun g -> g.Link = "" || (ProofLinks.find g.Link).IsSome))
         ""
-    let layer = LeanLayer.current ()
-    match layer with
-    | Ok layer -> checkWithLean layer groups check
+    let skipFull (remaining: Group list) why =
+        skipped <- remaining.Length + 1
+        let rowCount = remaining |> List.sumBy (fun g -> g.Rows.Length)
+        resultLine Skip $"{rowCount} rows in {remaining.Length} groups not checked, and the audit not run" why
+    match LeanLayer.current () with
+    | Ok layer ->
+        let runFile file = LeanLayer.run layer [ "env"; "lean"; file ] 1800000
+        checkWithLean { Header = leanHeader; RunFile = runFile } groups check
+        audit layer check
     | Error why ->
-        skipped <- groups.Length + 1
-        let rowCount = groups |> List.sumBy (fun g -> g.Rows.Length)
-        resultLine Skip $"{rowCount} rows in {groups.Length} groups not checked, and the audit not run" why
+        match LeanLayer.replayRunner () with
+        | Error _ -> skipFull groups why
+        | Ok runFile ->
+            let core, rest = groups |> List.partition (fun g -> replayGroups.Contains g.Name)
+            check "all replay groups are present" (core |> List.map _.Name |> Set.ofList = replayGroups) ""
+            checkWithLean { Header = replayHeader; RunFile = runFile } core check
+            skipFull rest why
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 

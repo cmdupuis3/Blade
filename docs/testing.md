@@ -101,9 +101,10 @@ comments that cite it, and the ledgers of `proofs/lean`. It takes a second, need
 `blade test`. After a change of the table, or when a theorem was ported, `blade test proof-links --write`
 rewrites `proofs/lean/compiler-links.tsv`.
 
-`blade test proof-bridge` does the same and then compares about 3,200 answers of the compiler's own
-functions with the Lean models, and runs the audit of the proof layer. It takes a minute or two and needs
-Lean and the built library. Without them the Lean checks are skipped, so read the skipped count.
+`blade test proof-bridge` also compares about 3,200 observations with the Lean models and
+runs the proof audit. Lean and Lake alone can check six groups covering structural transforms,
+arithmetic routes and transpose replay. The remaining groups and the audit require the full
+Mathlib build. Read the skipped count to see which checks ran.
 It is not part of `blade test`. What it compares, and what it does not, is in
 [proofs.md](proofs.md#the-lean-layer).
 

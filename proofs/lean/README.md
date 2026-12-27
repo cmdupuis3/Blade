@@ -4,11 +4,25 @@ The Lean 4 port of the Rocq tower in `proofs/`, on Mathlib. One Lean module per 
 `BladeProofs/Core.lean` is `proofs/BladeCore.v`, in namespace `Blade.Core`. `reals/BladeX.v` is
 `BladeProofs/Reals/X.lean`; `floats/BladeX.v` is `BladeProofs/Floats/X.lean`.
 
+`BladeProofs/TransformCore.lean` holds the shared structural operations and proofs
+from StructuralCalls, RelativeAction and SharedTransform, in their original namespaces.
 `BladeProofs/TransposeReplay.lean` is a Lean-only addition. It specializes
 `SharedTransform.replay_sound` for the compiler's [transpose replay](../../docs/proofs.md#transpose-replay).
-The audit checks the theorem and its axioms directly, outside the Rocq migration ledger.
+Both the replay module and the full audit check the theorem's dependencies against
+the permitted axioms, outside the Rocq migration ledger.
 
 ## Build
+
+For [compiler replay](../../docs/proofs.md#transpose-replay), put the pinned Lean distribution's
+`bin` on PATH or use elan. Run the following from `proofs/lean` to check the two modules alone.
+
+    lake -d replay build
+
+The replay project uses Lean's built-in library and has no package dependencies.
+It builds the same sources as the full project into `replay/.lake`. Blade runs
+`lake -d replay lean` on the generated file, so no manual build is needed.
+
+For the full tower and audit, run these commands in `proofs/lean`.
 
     lake exe cache get     # once: Mathlib's prebuilt objects, from cache.mathlib.org
     lake build             # every module under BladeProofs/

@@ -214,6 +214,40 @@ jobs:
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the compiler
+        run: dotnet build Blade.fsproj -c Release
+
+      - name: Replay the actual transpose rewrites in the Lean kernel
+        shell: bash
+        run: |
+          set -o pipefail
+          blade=./bin/Release/net10.0/Blade
+          program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          "$blade" plan --verify-transposes --json "$program" |
+            jq -e '.transpose_replays |
+                   (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
+                   all(.schema == 1 and .status == "kernel-checked")'
+          if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
+            echo "Verification succeeded with no eligible rewrites"
+            exit 1
+          fi
+          jq -e '(.transpose_replays // []) == [] and
+                 any(.decisions[]; .rule == "transpose-normal-form" and .reason == "disabled by BLADE_TRANSPOSE_ELIDE")' "$RUNNER_TEMP/disabled.json"
+
+      # Run the compiler-facing checks before downloading any Mathlib objects.
+      - name: Check structural transforms with Lean alone
+        shell: bash
+        run: |
+          set -o pipefail
+          ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/structural.log"
+          grep -F 'all replay groups are present' "$RUNNER_TEMP/structural.log"
+          grep -F 'Lean accepts the file' "$RUNNER_TEMP/structural.log"
+          grep -E '^Proof Bridge: [0-9]+ passed, 0 failed,' "$RUNNER_TEMP/structural.log"
+
       # Our own modules only. Lake compares content hashes, so an older copy is
       # a start and never a wrong answer. Mathlib's objects come from its own
       # cache in the next step.
@@ -232,13 +266,6 @@ jobs:
         working-directory: proofs/lean
         run: lake build
 
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Build the compiler
-        run: dotnet build Blade.fsproj -c Release
-
       # A skip would mean that the test did not find the library built above, and
       # skips do not fail a run, so the summary line is read.
       - name: Compiler decisions against the models and proof audit
@@ -248,20 +275,3 @@ jobs:
           ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/bridge.log"
           grep -E '^Proof Bridge: [0-9]+ passed, 0 failed, 0 skipped' "$RUNNER_TEMP/bridge.log"
           grep -F 'the audit of proofs/lean has no finding' "$RUNNER_TEMP/bridge.log"
-
-      - name: Replay the actual transpose rewrites in the Lean kernel
-        shell: bash
-        run: |
-          set -o pipefail
-          blade=./bin/Release/net10.0/Blade
-          program=tests/corpus/index-types/546_transpose_chain_composes.blade
-          "$blade" plan --verify-transposes --json "$program" |
-            jq -e '.transpose_replays |
-                   (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
-                   all(.schema == 1 and .status == "kernel-checked")'
-          if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
-            echo "Verification succeeded with no eligible rewrites"
-            exit 1
-          fi
-          jq -e '(.transpose_replays // []) == [] and
-                 any(.decisions[]; .rule == "transpose-normal-form" and .reason == "disabled by BLADE_TRANSPOSE_ELIDE")' "$RUNNER_TEMP/disabled.json"

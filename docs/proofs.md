@@ -86,8 +86,9 @@ self-contained); build order per `_CoqProject`.
 
 `proofs/lean/` contains a port of the tower to Lean 4 on Mathlib, one module per `.v` file.
 [proofs/lean/README.md](../proofs/lean/README.md) has the rules and the ledger, which says
-for every counted Rocq result whether Lean has checked it. One additional module,
-`TransposeReplay`, connects the compiler to a theorem from that port.
+for every counted Rocq result whether Lean has checked it. The structural operations
+shared with the compiler live in `TransformCore`. The Lean-only `TransposeReplay`
+module applies the structural-read theorem to concrete rewrites.
 
 **What is checked.** Each theorem is checked by Lean's kernel. Ported theorems may use the
 three standard axioms of Mathlib (`propext`, `Classical.choice`, `Quot.sound`), which the
@@ -152,10 +153,12 @@ strong rank condition (`le_of_fin_injective`), so it uses choice. Over the zero 
 sound, so 1 ≠ 0 is needed. Other Lean theorems drop hypotheses their proofs do not use; the
 ledger note of each such row says which.
 
-**Running it.** `blade doctor` has a `lean` row that says whether the layer is there and what
-is missing. To install it: elan, then `lake exe cache get` and `lake build` in `proofs/lean`
-(Mathlib's objects take several GB). Without it `blade test proof-bridge` skips its Lean part
-and says why.
+**Running it.** Use elan or add the pinned Lean distribution's `bin` directory to PATH.
+`blade doctor` reports whether it found Lake and the full library. The full bridge and
+audit require `lake exe cache get` and `lake build` in `proofs/lean` (several GB).
+With only Lean and Lake installed, `blade test proof-bridge` still checks normal forms,
+relative actions, arithmetic routes, inferred layouts, and accepted and refused transpose
+examples. It reports the remaining groups and the full audit as skipped.
 
 ### Transpose replay
 
@@ -175,8 +178,10 @@ is `ir-checked`. With `--verify-transposes`, Blade batches all sites into one Le
 For each pair the kernel checks acceptance and applies
 [`Blade.TransposeReplay.accepted_reads`](../proofs/lean/BladeProofs/TransposeReplay.lean)
 to establish equal structural reads for every base store and output coordinate.
+The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib. Lake rebuilds
+missing or outdated modules from the same sources used in the full proof library.
 Only a successful batch with a result for every site earns `kernel-checked`.
-No eligible sites, missing or stale proof objects, or any failed replay give a nonzero exit.
+No eligible sites, missing tools, build errors or any failed replay give a nonzero exit.
 Ordinary compilation needs no Lean installation.
 
 The theorem relies on Blade to project the IR faithfully and identify the same binding

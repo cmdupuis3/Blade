@@ -1,6 +1,8 @@
 module
 
-public import BladeProofs.SharedTransform
+public import BladeProofs.TransformCore
+meta import Lean.Elab.Command
+meta import Lean.Util.CollectAxioms
 
 /-!
 # Transpose replay
@@ -57,3 +59,10 @@ theorem accepted_reads (u v : Side) (h : accepts u v = true) : ReadsAgree u v :=
     u.axes.length u.steps v.steps (store u.root) out same
 
 end Blade.TransposeReplay
+
+-- A local replay may be built without the full library audit. Check the
+-- transitive dependencies of the theorem before producing a usable module.
+run_cmd do
+  let allowed := [``propext, ``Classical.choice, ``Quot.sound]
+  for a in ← Lean.collectAxioms ``Blade.TransposeReplay.accepted_reads do
+    unless allowed.contains a do throwError "unexpected dependency of accepted_reads: {a}"
