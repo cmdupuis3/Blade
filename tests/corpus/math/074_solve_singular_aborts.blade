@@ -1,6 +1,7 @@
 // TEST: Math solve: singular matrix aborts (aborts)
 // ABORT: error[BL8007]
 // ABORT: the matrix is SINGULAR
+// ABORT: .blade:27
 // Row 1 is exactly twice row 0, so A has rank 2 and no LU factorization with a
 // nonzero diagonal exists. The detection is an EXACT `== 0.0` test on the
 // chosen pivot, never an epsilon -- an epsilon would be a tunable that the

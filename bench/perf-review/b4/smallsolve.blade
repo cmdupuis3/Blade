@@ -1,0 +1,12 @@
+// KERNEL: s
+// PRINT: chk
+import math as m
+type K = Idx<200003>
+type N = Idx<6>
+let s = method_for(range<K>) <@> lambda(k) -> {
+    let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> Float64((Int64(k) * 13 + Int64(i) * 7 + Int64(j) * Int64(j) * 5) % 17) + (if Int64(i) == Int64(j) then Float64(40.0) else Float64(0.0)) |> compute
+    let b: Array<Float64 like N> = method_for(range<N>) <@> lambda(i) -> Float64(Int64(i) + 1) |> compute
+    let x = m.solve(A, b)
+    reduce(x, (+))
+} |> compute
+let chk = reduce(s, (+))

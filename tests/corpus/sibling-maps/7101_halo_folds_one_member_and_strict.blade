@@ -1,0 +1,26 @@
+// TEST: One Folded Halo Sibling, And Folds That Keep Their Order
+// ============================================================================
+// `one`: only y1 is folded, y2 is read afterwards: the shared walk carries one
+// fold and still stores both maps. `ordered`: a `where repro` function, whose two
+// folds run in cell order (an ordered chain in the walk, or their own passes).
+type I = Idx<803>
+function one(x: Array<Float64 like I>) -> (Float64, Float64) = {
+    let y1 = method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) -> x(w(1)) + x(w(-1)) - x(w(0)) |> compute
+    let y2 = method_for(halo<I, [-2, 0, 2]>) <@> lambda(w) -> x(w(2)) - 0.5 * x(w(-2)) |> compute
+    let s = reduce(method_for(y1) <@> lambda(v) -> v * v, (+), 0.0)
+    (s, y2(0) + y2(400) + y2(798))
+}
+function ordered(x: Array<Float64 like I>) where repro -> (Float64, Float64) = {
+    let y1 = method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) -> x(w(1)) + x(w(-1)) - x(w(0)) |> compute
+    let y2 = method_for(halo<I, [-2, 0, 2]>) <@> lambda(w) -> x(w(2)) - 0.5 * x(w(-2)) |> compute
+    let s = reduce(method_for(y1) <@> lambda(v) -> v * v, (+), 0.0)
+    let t = reduce(method_for(y2) <@> lambda(v) -> v * v, (+), 0.0)
+    (s, t)
+}
+function input() -> Array<Float64 like I> = { method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 5) |> compute }
+let (one_sum, one_cells) = one(input())
+let (ord1, ord2) = ordered(input())
+// EXPECT: one_sum = 6401.0
+// EXPECT: one_cells = 8.5
+// EXPECT: ord1 = 6401.0
+// EXPECT: ord2 = 2799.0

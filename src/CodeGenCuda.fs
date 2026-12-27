@@ -2214,6 +2214,13 @@ let buildFlatEpilogue (plan: Blade.Optimize.HotRowPlan) (producer: LoopNestCodeG
                            Square = (term = Blade.Optimize.CellTerm.Square); Block = block
                            PartName = $"__cep_part_{tag}"; HadName = $"__cep_had_{tag}"; TeamName = $"__cep_T_{tag}"
                            ChainPrelude = []; ChainStep = (fun _ -> ""); Legs = []
+                           OnDeclined = (fun why -> (decline why : FlatEpilogue option) |> ignore)
+                           OnCarried = (fun threaded ->
+                               Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
+                                   [ (if threaded then "halo producer: folded in the sibling maps' shared walk, one accumulator per chunk of its team (omp simd reduction), combined in thread order"
+                                      else "halo producer: folded in the sibling maps' shared walk under omp simd reduction")
+                                     "the fold's own reorder licence, spent on the walk's vectors (not the K-lane tree of the two-pass fold); the re-read of the stored output and its loop are gone" ]
+                               plan.EmittedCpp.Value <- Some ((if threaded then "walkchunks:" else "walk:") + tag))
                            OnEmitted = (fun () ->
                                let label = foldVecLabel kind k
                                let formText =
@@ -2240,6 +2247,12 @@ let buildFlatEpilogue (plan: Blade.Optimize.HotRowPlan) (producer: LoopNestCodeG
                            ChainStep = (fun c ->
                                let cellTerm = if term = Blade.Optimize.CellTerm.Square then $"({c} * {c})" else c
                                $"{acc} = {wname}({acc}, {cellTerm});")
+                           OnDeclined = (fun why -> (decline why : FlatEpilogue option) |> ignore)
+                           OnCarried = (fun _ ->
+                               Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
+                                   [ "halo producer: the fold's ordered chain advances on each cell in the sibling maps' shared walk, same seed, same order, same operations"
+                                     "strict-legal: no reorder licence used; the stored output is unchanged" ]
+                               plan.EmittedCpp.Value <- Some ("chain:" + tag))
                            OnEmitted = (fun () ->
                                let blocks = if block > 0L then $"mini-blocks of {block}" else "one fused loop"
                                Blade.Optimize.recordCellEpilogue plan.ConsumerName Blade.Effects.Applied
@@ -2600,7 +2613,7 @@ let coIterationGuardLines (ctx: CodeGenContext) (ind: string) (info: ApplyInfo)
 /// Price a peeled traversal from already-built metadata. For a row kernel,
 /// sum its linear row work over offsets[n]; for a scalar kernel, that total
 /// is the trip count. Grouped co-iteration counts each operand's row work.
-let private peelLengthPragma (ctx: CodeGenContext) (info: ApplyInfo)
+let private peelLengthPragma (ctx: CodeGenContext) (info: ApplyInfo) (rowCount: string)
         (requested: bool) (licensed: bool) (blocker: string option) (ind: string) : string list =
     let test =
         if not licensed || blocker.IsSome || not (ompThreadEmissionEnabled ()) then None
@@ -2629,10 +2642,10 @@ let private peelLengthPragma (ctx: CodeGenContext) (info: ApplyInfo)
         | _ -> None
     match test with
     | Some condition ->
-        let pragma = $"BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF({condition})"
+        let pragma = $"BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF({rowCount}, {condition})"
         recordOmpConstruct "" pragma "peeled rows: runtime cell count (BLADE_OMP_MIN_LENGTH)"
         [ ind + pragma ]
-    | None -> peelRowPragma requested licensed blocker ind
+    | None -> peelRowPragma rowCount requested licensed blocker ind
 
 let private genRowValuedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: string) (ind: string) (peelOmpRequested: bool) (peelRowLicensed: bool) (peelStreamBlocker: unit -> string option)
         (headerLine: string) (headerRuntimeSuffix: string)
@@ -2688,7 +2701,7 @@ let private genRowValuedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
         // into `pool_base(name.data) + __g * __rowc`, a slice disjoint from
         // every other iteration's, and `__rowv` / `__rows` / `__rowd` are
         // declared inside the body. Same licence as the scalar arms.
-        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+        @ peelLengthPragma ctx info ngroupsExpr peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
         @ rowDeclLines
         @ [ $$"""{{ind}}    {"""
@@ -2723,7 +2736,7 @@ let private genRowValuedPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
         //
         // So it declines, and says so: a licensed kernel that lands here
         // would otherwise be the same silent drop this whole path removes.
-        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed
+        @ peelLengthPragma ctx info ngroupsExpr peelOmpRequested peelRowLicensed
               (Some (defaultArg (peelStreamBlocker ())
                         "the row pool is sized and allocated from the first iteration (length-agnostic callee), so the row loop must run serially"))
               ind
@@ -2867,7 +2880,7 @@ let private genGroupRowMapPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: st
     // v1 runs the groups serially: a thread request is RECORDED
     // as emitted serial (the census line), never dropped silently.
     let serialNote =
-        peelLengthPragma ctx info peelOmpRequested peelRowLicensed
+        peelLengthPragma ctx info "0" peelOmpRequested peelRowLicensed
             (Some "a per-group map over a group_by result (G90, group-rowmap v1) runs its groups serially") ind
     Some (header @ serialNote @ loop)
 
@@ -2922,7 +2935,7 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
         //
         // Row-disjoint: each `__g` writes its own `__rows` slot
         // and the pool slice [offsets[__g], offsets[__g+1]).
-        @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+        @ peelLengthPragma ctx info ($"{arrName}.extents[0]") peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{arrName}}.extents[0]; __g++) {"""
             $"{ind}    {name}__rows[__g] = {name}__pool + {arrName}.offsets[__g];"
             yield! rowLenDecls |> List.map (fun l -> $"{ind}    {l}")
@@ -3096,7 +3109,7 @@ let private genRaggedRowPeel (ctx: CodeGenContext) (info: ApplyInfo) (name: stri
                let wElem = elemTypeToCpp spec.VarType.ElemType
                [ $"{ind}// stream-group-fold v1: each run of '{spec.VarName}' read into ONE window of {plan.MaxRun} cell(s), then folded by this peel (serial: one read session)"
                  $"{ind}{wElem}* {winName} = new {wElem}[{max 1L plan.MaxRun}UL];" ]
-           | None -> peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind)
+           | None -> peelLengthPragma ctx info ngroupsExpr peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind)
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
         @ subDeclLines
         @ [ $"{ind}    {name}[__g] = {bodyStr};" ]
@@ -3370,7 +3383,7 @@ let private tryApplyGroupedZipPeel (ctx: CodeGenContext) (info: ApplyInfo) (name
                     // Row-disjoint exactly as the single-operand peel is -- the
                     // `rowDecls` are emitted inside the body, and each
                     // iteration writes only `name[__g]`.
-                    @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
+                    @ peelLengthPragma ctx info ngroupsExpr peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
                     @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{ngroupsExpr}}; __g++) {""" ]
                     @ (rowDecls |> List.collect (fun (_, _, lines) -> lines))
                     @ [ $"{ind}    {name}[__g] = {bodyStr};"
@@ -3499,7 +3512,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                                        ([ $"{ind}size_t {v}_ext[1] = {{ {maskName}.size() }};"
                                           $"{ind}Array<bool, 1> {v} = {{ {maskName}.data, {v}_ext }};" ], v)
                                    | _ -> ([], maskName)
-                               let (idxLines, _) = genCompoundIndexFromMask maskName ix.Rank ($"{rname}_cidx")
+                               let (idxLines, _) = genCompoundIndexFromMask true maskName ix.Rank ($"{rname}_cidx")
                                preCode <- preCode @ viewLines @ (idxLines |> List.map (fun s -> ind + s))
                                // Owns the standalone driver index. Registered
                                // BEFORE any compound map output that shares it:
@@ -3661,7 +3674,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
 // on exactly that shape inside the kernel body. Targets whose emitted
 // name is unknown here (not in ctx.VarNames) are skipped rather than
 // guessed -- fail-open, never an undeclared identifier in the guard.
-let private applyHaloExtentGuard (ctx: CodeGenContext) (tempCtx: CodeGenContext) (ind: string) (info: ApplyInfo) (preCode: string list) : string list =
+let internal applyHaloExtentGuard (ctx: CodeGenContext) (tempCtx: CodeGenContext) (ind: string) (info: ApplyInfo) (preCode: string list) : string list =
     let mutable preCode = preCode
     (let haloDecl =
         info.Arrays
@@ -4507,7 +4520,10 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         let routeFree =
             rank2Rendered.IsNone && segmentRun.IsNone && tilePlan.IsNone && rank1WindowPlan.IsNone
             && not mpiDense && not mpiRequested
-        siblingLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent
+        match blockedLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent with
+        | Some (lines, false) -> SibReplace lines
+        | Some (lines, true) -> SibPrefix lines
+        | None -> siblingLoopHook name routeFree streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent
     let loopCode =
         match siblingDecision with
         | SibReplace lines -> lines
@@ -4520,8 +4536,23 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         // a segment run loop owns the outer bounds: neither the BLAS
         // rewrite nor the flat collapse honours them
         match (if segmentRun.IsSome || tilePlan.IsSome then None
-               else tryGenLinAlgNest streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent) with
+               else
+                   let kernel = resolveKernel info.Kernel |> Option.map _.Callable
+                   let route () =
+                       tryGenLinAlgNest streamedMap info.ArrayTypes codeGen (kernel |> Option.map _.Body |> Option.defaultValue codeGen.KernelExpr)
+                                        tempCtx.VarNames tempCtx.Indent
+                   // a `where repro` kernel brings its demand to a nest outside a repro body
+                   if kernel |> Option.exists _.IsRepro then
+                       let depth = Blade.LinAlgPatterns.reproScopeDepth ()
+                       depth.Value <- depth.Value + 1
+                       try route () finally depth.Value <- depth.Value - 1
+                   else route ()) with
         | Some la -> la
+        | None ->
+        // A fold per column of a row-major array: the loops change places.
+        match (if segmentRun.IsSome || tilePlan.IsSome then None
+               else tryGenColumnFoldNest streamedMap info codeGen tempCtx.VarNames tempCtx.Indent) with
+        | Some columns -> columns
         | None ->
         // Row folds / row-map contractions: after the BLAS matcher (a
         // routed gemv is the stronger rewrite), and disjoint from the
@@ -4537,7 +4568,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             match rank1WindowPlan with
             | Some (plan, _) -> genLoopNestWindowed plan streamedMap codeGen tempCtx.VarNames tempCtx.Indent
             | None -> genLoopNestStreamed streamedMap codeGen tempCtx.VarNames tempCtx.Indent
-    flatEpiDeclined ()
+    // (a sibling member's fold is decided where its loop is: at the shared
+    // sweep, `siblingFusedLoop`, or at the flush)
+    (match siblingDecision with
+     | SibReplace _ -> ()
+     | SibNormal | SibPrefix _ -> flatEpiDeclined ())
 
     // Per-rank slab bounds. Balanced split: q = n/P with the first
     // n%P ranks taking one extra row; P > n degenerates to empty

@@ -21,7 +21,7 @@ let internal usageTestBlockKeys =
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
       "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
-      "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"
+      "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"; "vector-math"
       "surface"; "surfacing"; "sympower"; "timing"; "treerank"; "type-structure"; "unify"
       "validate-arrow"; "validation-codes"; "zarr" ]
 
@@ -1151,6 +1151,15 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
     // has no such routine (EmitLlvm.emitProdSum, emitReduce).
     | "short-fold" ->
         declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
+    | "row-dest" when d.Evidence |> List.exists (fun e -> e.Contains Blade.CodeGenSmallStorage.mapRowEvidence) ->
+        declined "C++-lane row-dest: this lane copies the row a map's kernel returns" []
+    | "vector-math" ->
+        // The same functions in both lanes (blade_vecmath.h); this one finds them by the call's attribute.
+        (match d.Outcome with
+         | Blade.Effects.Applied when (match Build.resolveClang () with Some clang -> Build.clangVecmathLanes clang <> [] | None -> false) ->
+            { d with Evidence = [ "a loop that clang vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (LLVM lane)" ] }
+         | Blade.Effects.Applied -> declined "clang's target has no vector forms (they need x86-64 Linux with glibc, AVX2 and FMA)" []
+         | Blade.Effects.Declined _ -> d)
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims
@@ -1334,8 +1343,17 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                     let llvmOwn = drained |> List.filter isLlvmTileRecord
                     // ...and its own ordered-scatter decisions (taken or refused).
                     let llvmScatter = drained |> List.filter (fun d -> d.Evidence |> List.contains Blade.OrbitFold.llvmScatterRecordTag)
+                    // ...and its loops that can stop the program (LlvmLoops.replayFaults).
+                    let llvmFaults = drained |> List.filter (fun d -> d.Rule = "check-replay")
+                    // One vector width for the program, where the C++ lane chooses per map.
+                    let width : Blade.Effects.Decision =
+                        let flag = match Build.resolveClang () with Some clang -> Build.clangWidthFlag clang | None -> ""
+                        let setting = match Blade.Knobs.vectorWidthMode () with Blade.Knobs.Width256 -> "256" | Blade.Knobs.Width512 -> "512" | Blade.Knobs.WidthAuto -> "auto"
+                        { Rule = "vector-width"; Version = 1; Span = Blade.Ast.noSpan; Subject = "program"
+                          Outcome = (if flag <> "" then Blade.Effects.Applied else Blade.Effects.Declined $"BLADE_VECTOR_WIDTH={setting} on this target: the compiler's own preference")
+                          Evidence = [ "512-bit vectors for every loop of the program (LLVM lane)" ] }
                     match verdict with
-                    | Ok _ -> Some ("llvm", "LLVM (BLADE_LLVM=1): C++-only routes below are reported for this lane"), mergeLlvmTileRecords (mergeLlvmScatterRecords ds llvmScatter) llvmOwn
+                    | Ok _ -> Some ("llvm", "LLVM (BLADE_LLVM=1): C++-only routes below are reported for this lane"), mergeLlvmTileRecords (mergeLlvmScatterRecords (ds |> List.filter (fun d -> d.Rule <> "vector-width" && d.Rule <> "check-replay")) llvmScatter) llvmOwn @ (width :: llvmFaults)
                     | Error reason -> Some ("cpp", $"C++ (BLADE_LLVM=1, but the LLVM lane refused: {reason})"), ds
             // The build line: the runtime allocator's pool-retention policy
             // (BLADE_POOL_RETAIN, round-3 A4 / gap G52) -- a runtime arm, not
@@ -1378,6 +1396,7 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 | Some (_, text) -> printfn "lane: %s" text
                 | None -> ()
                 printfn "build: %s" (Blade.Toolchain.describePoolRetention poolLane retention)
+                printfn "build: %s" (Blade.Toolchain.describePoolPlacement (poolLane = Blade.Toolchain.PoolLaneLlvm) (Blade.Toolchain.poolPlacement ()))
                 // The print form the program's prints use (P3-26, Blade.PrintForm),
                 // with where it came from; a second `build:` line, after the pool's.
                 printfn "build: print form: %s" (Blade.PrintForm.describe ())

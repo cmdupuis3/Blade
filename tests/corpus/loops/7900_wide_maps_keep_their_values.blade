@@ -1,0 +1,40 @@
+// TEST: Wide Maps Keep Their Values
+// A long unit-stride map asks for 512-bit vectors (BLADE_VECTOR_WIDTH); its values do not depend on the
+// width. Lengths on both sides of the 64-cell threshold, one that is no multiple of 8 or 16, both float
+// types, an integer map, a map that walks across rows (kept narrow) and a halo.
+type S = Idx<61>
+type E = Idx<64>
+type L = Idx<1003>
+type R = Idx<131>
+type C = Idx<67>
+
+function h(k: Int64) -> Int64 = (k * 1103515245 + 12345) % 1048576
+
+let short = method_for(range<S>) <@> lambda(i) -> h(Int64(i)) |> compute
+let edge = method_for(range<E>) <@> lambda(i) -> h(Int64(i)) |> compute
+let ints = method_for(range<L>) <@> lambda(i) -> h(Int64(i)) |> compute
+let wide64 = method_for(ints) <@> lambda(k) -> Float64(k) * 0.5 + 1.0 |> compute
+let wide32: Array<Float32 like L> = method_for(range<L>) <@> lambda(i) -> Float32(Int64(i)) * 0.25 |> compute
+let grid = method_for(range<R, C>) <@> lambda(r, c) -> Float64(Int64(r) * 100 + Int64(c)) |> compute
+let across = method_for(range<C, R>) <@> lambda(c, r) -> grid(r, c) * 2.0 |> compute
+let slope = method_for(halo<L, [-1, 0, 1]>) <@> lambda(w) -> wide64(w(1)) - wide64(w(-1)) |> compute
+
+let short_sum = reduce(short, (+))
+let edge_sum = reduce(edge, (+))
+let int_sum = reduce(ints, (+))
+let sum64 = reduce(wide64, (+))
+let last32 = wide32(1002)
+let across_sum = reduce(across, (+), axes = 2)
+let corner = across(66, 130)
+let slope_first = slope(0)
+let slope_last = slope(1000)
+
+// EXPECT: short_sum = 32513219
+// EXPECT: edge_sum = 33925280
+// EXPECT: int_sum = 526194094
+// EXPECT: sum64 = 263098050.0
+// EXPECT: last32 = 250.5
+// EXPECT: across_sum = 114680282.0
+// EXPECT: corner = 26132.0
+// EXPECT: slope_first = 413293.0
+// EXPECT: slope_last = 413293.0

@@ -1,0 +1,119 @@
+== pairdist
+pairdist.base.x: checksum = 26342647.670129724 
+pairdist.cpp256.x: checksum = 26342647.670129724 
+pairdist.cpp.x: checksum = 26342647.670129724 
+pairdist.llvm.x: checksum = 26342647.670129728 
+pairdist.gf16.x: checksum = 2.6342647670129806E+007 
+pairdist.gf16w.x: checksum = 2.6342647670129810E+007 
+pairdist.ifx.x: checksum = 2.6342647670129806E+007 
+pairdist.ifxw.x: checksum = 2.6342647670129806E+007 
+    16.168 ms median      15.706 min      16.490 max  spread   4.8%  x 1.000 of first   pairdist.base.x
+     9.014 ms median       8.725 min       9.336 max  spread   6.8%  x 0.558 of first   pairdist.cpp256.x
+     9.019 ms median       8.535 min       9.201 max  spread   7.4%  x 0.558 of first   pairdist.cpp.x
+     8.772 ms median       8.734 min       8.929 max  spread   2.2%  x 0.543 of first   pairdist.llvm.x
+    11.651 ms median      11.117 min      11.868 max  spread   6.4%  x 0.721 of first   pairdist.gf16.x
+    11.630 ms median      11.213 min      13.031 max  spread  15.6%  x 0.719 of first   pairdist.gf16w.x
+    11.977 ms median      11.869 min      12.172 max  spread   2.5%  x 0.741 of first   pairdist.ifx.x
+    11.514 ms median      11.217 min      11.789 max  spread   5.0%  x 0.712 of first   pairdist.ifxw.x
+== tree
+tree.base.x: v = 6.09034574030901 
+tree.cpp256.x: v = 6.09034574030901 
+tree.cpp.x: v = 6.09034574030901 
+tree.llvm.x: v = 6.09034574030901 
+tree.gcc.x: v = 6.090345740309 
+tree.gccw.x: v = 6.090345740309 
+tree.clang.x: v = 6.090345740309 
+tree.clangw.x: v = 6.090345740309 
+   261.230 ms median     259.541 min     262.144 max  spread   1.0%  x 1.000 of first   tree.base.x
+   213.634 ms median     212.301 min     216.598 max  spread   2.0%  x 0.818 of first   tree.cpp256.x
+   179.353 ms median     178.172 min     179.515 max  spread   0.7%  x 0.687 of first   tree.cpp.x
+   169.167 ms median     168.327 min     169.912 max  spread   0.9%  x 0.648 of first   tree.llvm.x
+   209.679 ms median     207.502 min     407.834 max  spread  95.5%  x 0.803 of first   tree.gcc.x
+   183.392 ms median     181.021 min     183.815 max  spread   1.5%  x 0.702 of first   tree.gccw.x
+   190.162 ms median     188.433 min     190.897 max  spread   1.3%  x 0.728 of first   tree.clang.x
+   163.836 ms median     162.358 min     170.380 max  spread   4.9%  x 0.627 of first   tree.clangw.x
+== heat
+heat.base.x: u = 3.0 
+heat.cpp256.x: u = 3.0 
+heat.cpp.x: u = 3.0 
+heat.llvm.x: u = 3.0 
+heat.gcc.x: u = 3.000000000000 
+heat.gccw.x: u = 3.000000000000 
+heat.clang.x: u = 3.000000000000 
+heat.clangw.x: u = 3.000000000000 
+    35.462 ms median      34.897 min      35.824 max  spread   2.6%  x 1.000 of first   heat.base.x
+    23.259 ms median      23.155 min      23.468 max  spread   1.3%  x 0.656 of first   heat.cpp256.x
+    24.582 ms median      24.227 min      24.783 max  spread   2.3%  x 0.693 of first   heat.cpp.x
+    22.592 ms median      22.116 min      22.738 max  spread   2.8%  x 0.637 of first   heat.llvm.x
+    24.414 ms median      24.290 min      24.547 max  spread   1.1%  x 0.688 of first   heat.gcc.x
+    27.264 ms median      26.990 min      36.656 max  spread  35.5%  x 0.769 of first   heat.gccw.x
+    20.174 ms median      19.910 min      20.316 max  spread   2.0%  x 0.569 of first   heat.clang.x
+    20.402 ms median      20.312 min      20.582 max  spread   1.3%  x 0.575 of first   heat.clangw.x
+== recur_ring
+recur_ring.base.x: checksum = 5495637.675343812 
+recur_ring.cpp256.x: checksum = 5495637.675343812 
+recur_ring.cpp.x: checksum = 5495637.675343812 
+recur_ring.llvm.x: checksum = 5495637.675343812 
+recur_ring.gf16.x: checksum = 5.4956376753438115E+006 
+recur_ring.gf16w.x: checksum = 5.4956376753438124E+006 
+recur_ring.ifx.x: checksum = 5.4956376753438115E+006 
+recur_ring.ifxw.x: checksum = 5.4956376753438124E+006 
+     4.789 ms median       4.636 min       4.802 max  spread   3.5%  x 1.000 of first   recur_ring.base.x
+     4.605 ms median       4.520 min       4.682 max  spread   3.5%  x 0.961 of first   recur_ring.cpp256.x
+     3.254 ms median       3.207 min       3.339 max  spread   4.0%  x 0.679 of first   recur_ring.cpp.x
+     2.959 ms median       2.863 min       3.037 max  spread   5.9%  x 0.618 of first   recur_ring.llvm.x
+     4.881 ms median       4.849 min       4.930 max  spread   1.7%  x 1.019 of first   recur_ring.gf16.x
+     3.622 ms median       3.593 min       3.637 max  spread   1.2%  x 0.756 of first   recur_ring.gf16w.x
+     5.942 ms median       5.796 min       6.020 max  spread   3.8%  x 1.241 of first   recur_ring.ifx.x
+     3.666 ms median       3.617 min       3.728 max  spread   3.0%  x 0.765 of first   recur_ring.ifxw.x
+== edit_wide
+edit_wide.base.x: d = 12872 
+edit_wide.cpp256.x: d = 12872 
+edit_wide.cpp.x: d = 12872 
+edit_wide.llvm.x: d = 12872 
+edit_wide.gcc.x: d = 12872 
+edit_wide.gccw.x: d = 12872 
+edit_wide.clang.x: d = 12872 
+edit_wide.clangw.x: d = 12872 
+   124.861 ms median     124.729 min     125.172 max  spread   0.4%  x 1.000 of first   edit_wide.base.x
+   117.818 ms median     117.640 min     118.062 max  spread   0.4%  x 0.944 of first   edit_wide.cpp256.x
+   101.199 ms median     100.853 min     101.476 max  spread   0.6%  x 0.810 of first   edit_wide.cpp.x
+   100.889 ms median     100.521 min     101.164 max  spread   0.6%  x 0.808 of first   edit_wide.llvm.x
+   120.007 ms median     119.801 min     120.335 max  spread   0.4%  x 0.961 of first   edit_wide.gcc.x
+   105.917 ms median     105.573 min     107.264 max  spread   1.6%  x 0.848 of first   edit_wide.gccw.x
+   120.924 ms median     120.689 min     121.228 max  spread   0.4%  x 0.968 of first   edit_wide.clang.x
+    99.026 ms median      98.582 min      99.284 max  spread   0.7%  x 0.793 of first   edit_wide.clangw.x
+== gs_long
+gs_long.base.x: total = 1.54244152729003 
+gs_long.cpp256.x: total = 1.54244152729003 
+gs_long.cpp.x: total = 1.54244152729003 
+gs_long.llvm.x: total = 1.54244152729003 
+gs_long.gcc.x: total = 1.542441527290 
+gs_long.gccw.x: total = 1.542441527290 
+gs_long.clang.x: total = 1.542441527290 
+gs_long.clangw.x: total = 1.542441527290 
+   290.770 ms median     289.233 min     291.095 max  spread   0.6%  x 1.000 of first   gs_long.base.x
+   289.556 ms median     287.346 min     290.885 max  spread   1.2%  x 0.996 of first   gs_long.cpp256.x
+   202.043 ms median     200.862 min     203.773 max  spread   1.4%  x 0.695 of first   gs_long.cpp.x
+   234.040 ms median     233.052 min     235.074 max  spread   0.9%  x 0.805 of first   gs_long.llvm.x
+   246.413 ms median     244.991 min     250.819 max  spread   2.4%  x 0.847 of first   gs_long.gcc.x
+   241.606 ms median     240.376 min     242.999 max  spread   1.1%  x 0.831 of first   gs_long.gccw.x
+   227.913 ms median     226.895 min     230.114 max  spread   1.4%  x 0.784 of first   gs_long.clang.x
+   190.290 ms median     189.408 min     192.862 max  spread   1.8%  x 0.654 of first   gs_long.clangw.x
+== gs_small
+gs_small.base.x: total = 2.19196228850191 
+gs_small.cpp256.x: total = 2.19196228850191 
+gs_small.cpp.x: total = 2.19196228850191 
+gs_small.llvm.x: total = 2.19196228850191 
+gs_small.gcc.x: total = 2.191962288502 
+gs_small.gccw.x: total = 2.191962288502 
+gs_small.clang.x: total = 2.191962288502 
+gs_small.clangw.x: total = 2.191962288502 
+   120.027 ms median     119.618 min     121.473 max  spread   1.5%  x 1.000 of first   gs_small.base.x
+   117.841 ms median     116.351 min     118.635 max  spread   1.9%  x 0.982 of first   gs_small.cpp256.x
+   105.366 ms median     104.671 min     108.751 max  spread   3.9%  x 0.878 of first   gs_small.cpp.x
+   113.670 ms median     113.091 min     114.706 max  spread   1.4%  x 0.947 of first   gs_small.llvm.x
+   120.769 ms median     120.081 min     121.445 max  spread   1.1%  x 1.006 of first   gs_small.gcc.x
+   128.704 ms median     127.713 min     129.914 max  spread   1.7%  x 1.072 of first   gs_small.gccw.x
+   111.995 ms median     111.376 min     113.155 max  spread   1.6%  x 0.933 of first   gs_small.clang.x
+   113.668 ms median     113.006 min     114.839 max  spread   1.6%  x 0.947 of first   gs_small.clangw.x

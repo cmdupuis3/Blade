@@ -1,10 +1,8 @@
-// TEST: Math mode_product chain fills each result in place
-// mode-product-dest v1 (BLADE_MODE_PRODUCT_DEST=1, PM31, opt-in): each generated mode
-// product fills its rank-3 result in place instead of a flat work array plus a
-// rank-3 reshape copy -- one tensor-sized pool fewer per product, the same
-// cells (each one ascending chain from +0.0 over the mode index). The three
-// ordered mode products of tensorop (I, then J, then K) over odd extents and
-// integer-valued data, so the pins are exact (python reference).
+// TEST: Math mode_product chain over the three axes of a tensor
+// Each generated mode product is one map over the output's cells, a sum over the
+// mode index, written straight into its result. The three ordered mode products of
+// tensorop (I, then J, then K) over odd extents and integer-valued data, so the pins
+// are exact (python reference).
 import math as m
 type I = Idx<3>
 type J = Idx<5>

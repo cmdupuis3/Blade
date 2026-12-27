@@ -1,0 +1,15 @@
+gram: MB: gram.blade.out 27 <, gram.gf 50, gram.ifx 50, gram.c 38
+antisym: MB: antisym.blade.out 19 <, antisym.gf 31, antisym.ifx 31, antisym.c 31
+comoment3 (small): MB: comoment3.blade.out 11, comoment3.gf 10, comoment3.ifx 10, comoment3.c 12
+tensorop: MB: tensorop.blade.out 32, tensorop.gf 30, tensorop.ifx 30, tensorop.c 32
+groupagg: MB: groupagg.blade.out 19, groupagg.gf 18, groupagg.ifx 19, groupagg.c 20
+groupagg_dyn: MB: groupagg_dyn.blade.out 19, groupagg_dyn.gf 18, groupagg_dyn.ifx 19, groupagg_dyn.c 20
+hashjoin (small): MB: hashjoin.blade.out 4, hashjoin.gf 3, hashjoin.ifx 4, hashjoin.c 5
+maskagg: MB: maskagg.blade.out 16, maskagg.gf 14, maskagg.ifx 15, maskagg.c 16, mm 7 <
+mm_3_5_7 (small): MB: mm_3_5_7.loop 4, mm_3_5_7.tile 4
+mm_8_8_8 (small): MB: mm_8_8_8.loop 4, mm_8_8_8.tile 4
+mm_16_16_16 (small): MB: mm_16_16_16.loop 4, mm_16_16_16.tile 4
+n=8 (small): MB: m8 4, f8 3, i8 3
+n=10 (small): MB: m10 4, f10 3, i10 3
+n=24: MB: m24 4 <, f24 3 <, i24 4 <, sv_fun 20 <, sv_dc 20 <, sv_dense 50, spmv 18 <
+14 groups, 7 too small to judge, 9 arms under 3/4 of their group's largest peak

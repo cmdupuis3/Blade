@@ -1,0 +1,13 @@
+// TEST: A Kernel That Reads A Struct's Field Cannot Fail
+// `let pair = method_for(..) <@> ..` waits, and the one fold that reads it runs its kernel cell by cell: no
+// array is stored for it (`compute-elision`). The kernel reads a field of a parameter struct, a plain load.
+type Body = Idx<5>
+type Coord = Array<Float64 like Body>
+struct Params { soft: Float64, g: Float64 }
+function pull(p: Params, x: Coord, m: Coord, at: Float64) -> Float64 = {
+    let pair = method_for(zip(x, m)) <@> lambda(a, mj) -> mj * p.g / ((a - at) * (a - at) + p.soft) |> compute
+    reduce(pair, (+))
+}
+let weight = pull(Params { soft = 1.0, g = 2.0 }, Float64([0.0, 1.0, 2.0, 3.0, 4.0]), Float64([1.0, 1.0, 2.0, 1.0, 1.0]), 2.0)
+// 2 * (1/5 + 1/2 + 2 + 1/2 + 1/5)
+// EXPECT: weight = 6.8

@@ -1,0 +1,77 @@
+// TEST: A Guarded Solver Keeps Two Rows Of Its Stacked State
+// Conjugate gradients on a small field, the state stacked as [solution, residual, direction]. The step is a
+// block: its stack is taken apart (`row-dest`), the recursion keeps a ring although it has a `while` guard
+// (`guard-ring`), and the scalar factor of the last field is evaluated once (`invariant-hoist`).
+// The values are checked against the residual equation, not against another build.
+type Y = Idx<9>
+type X = Idx<11>
+type Field = Array<Float64 like Y, X>
+type Part = Idx<3>
+type Iter = Idx<200>
+
+function laplace(p: Field) -> Field =
+    method_for(range<Y>, range<X>) <@> lambda(i, j) -> {
+        let north = if i == 0 then 0.0 else p(i - 1, j)
+        let south = if i == 8 then 0.0 else p(i + 1, j)
+        let west = if j == 0 then 0.0 else p(i, j - 1)
+        let east = if j == 10 then 0.0 else p(i, j + 1)
+        4.0 * p(i, j) - north - south - west - east
+    } |> compute
+function dot2(a: Field, b: Field) -> Float64 = reduce(a * b, (+), axes = 2)
+
+function solve(b: Field, tol: Float64) -> Array<Float64 like Part, Y, X> = {
+    let start: Field = zero |> compute
+    let rec cg: Array<Float64 like Iter, Part, Y, X> =
+        match cg with
+        | zero -> zero
+        | zero :: s -> zero :: stack(start, b, b)
+        | prefix :: n while dot2(prefix(n - 1, 1), prefix(n - 1, 1)) > tol -> prefix :: {
+            let x = prefix(n - 1, 0)
+            let r = prefix(n - 1, 1)
+            let p = prefix(n - 1, 2)
+            let ap = laplace(p)
+            let rr = dot2(r, r)
+            let alpha = rr / dot2(p, ap)
+            let r2 = r - alpha * ap |> compute
+            stack(x + alpha * p, r2, r2 + (dot2(r2, r2) / rr) * p)
+        }
+    cg((199 : Iter)) |> compute
+}
+let b: Field = method_for(range<Y>, range<X>) <@> lambda(i, j) -> Float64((Int64(i) * 5 + Int64(j) * 3) % 7) - 3.0 |> compute
+let (solved, residual_small) = {
+    let s = solve(b, 1.0e-22)
+    let x: Field = s(0) |> compute
+    let left = laplace(x) - b
+    (dot2(left, left) < 1.0e-18, dot2(s(1), s(1)) < 1.0e-22)
+}
+// EXPECT: solved = true
+// EXPECT: residual_small = true
+
+// a guard that never stops before the last step but one, and one that stops at once: the last rows
+function halve(limit: Float64) -> Array<Float64 like Idx<2>> = {
+    let rec v: Array<Float64 like Idx<12>, Idx<2>> =
+        match v with
+        | zero -> zero
+        | zero :: s -> zero :: Float64([1024.0, 1.0])
+        | prefix :: n while prefix(n - 1, 0) > limit -> prefix :: [prefix(n - 1, 0) / 2.0, prefix(n - 1, 1) + 1.0]
+    v(11) |> compute
+}
+let late = halve(1.0)
+// EXPECT: late = [1.0, 11.0]
+let at_once = halve(2000.0)
+// EXPECT: at_once = [1024.0, 1.0]
+let middle = halve(40.0)
+// EXPECT: middle = [32.0, 6.0]
+
+// lag two, and both last rows read behind the loop
+function pair(limit: Float64) -> Tuple<Float64, Float64> = {
+    let rec f: Array<Float64 like Idx<30>> =
+        match f with
+        | zero -> zero
+        | zero :: s -> zero :: 1.0
+        | prefix :: n while prefix(n - 1) < limit -> prefix :: prefix(n - 1) + prefix(n - 2)
+    (f(28), f(29))
+}
+let (before_last, last) = pair(100.0)
+// EXPECT: before_last = 144.0
+// EXPECT: last = 144.0

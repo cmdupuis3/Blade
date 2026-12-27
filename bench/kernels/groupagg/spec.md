@@ -92,17 +92,14 @@ the aggregate-only plan may leave ungathered. `s`, `q`, `c` are named, stored ar
   key guard, `acc_s = first value, then acc_s + x` and `acc_q = 0 + x·x` per row, the
   count — with no permutation and no gathered pool; the peels read the states. Both lanes.
   Expected: parity-ish with the expert (both one pass; Blade adds the BL8006 key guard).
-- **licensed** (default): the per-group folds are licensed builtin `+` folds whose current
-  form is a per-group K-lane tree; the one pass's ascending chain would be a different
-  association, so the plan DECLINES and the CSR (two key passes + a scattered permutation),
-  the gather and the K-lane peels run. Expected: a loss to the expert. `BLADE_GROUP_AGG=licensed`
-  takes the ascending chain (an association change, bits may differ; not the default).
+- **licensed** (default): the same pass, each group in the written order (the owner's decision of
+  2026-12-26, gap G71). The licence to reorder is not used. `BLADE_GROUP_AGG=0` gives the old form:
+  the CSR (two key passes and a scattered permutation), the gather and the peels.
 
 ## Hypothesis
 
-repro: Blade ≈ expert (one sweep each over 16 MB of inputs, ~24 KB of state); vs natural a
-large win. licensed: Blade loses to the expert by the CSR + gather + peel passes (today ~64
-MB of logical traffic in 6 sweeps against the expert's 16 MB in 1).
+Blade ≈ expert in both regimes (one sweep each over 16 MB of inputs, ~24 KB of state); vs natural a
+large win. The old form made 6 sweeps over ~64 MB.
 
 ## Risks
 

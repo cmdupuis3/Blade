@@ -1,0 +1,2 @@
+halofold (time the program reports: fills, kernel, sums; bla (small): MB: ./blade-cpp 5, ./blade-cpp-stored 5, ./blade-llvm 4, ./blade-mt1 5, ./c-gcc 3, ./c-clang 3, ./c-gcc-512 3, ./c-clang-512 3
+1 groups, 1 too small to judge, 0 arms under 3/4 of their group's largest peak

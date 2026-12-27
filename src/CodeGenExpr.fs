@@ -1937,8 +1937,10 @@ and private renderProdSumFold (args: IRExpr list) (opStrs: string list) : string
     let serialBound = prodSumBound headTy (List.head argStrs)
     let serialForm =
         $"[&]() {{ {elemStr} __ps = 0; for (size_t __pt = 0; __pt < {serialBound}; __pt++) {{ __ps += {product}; }} return __ps; }}()"
-    if not (fpReassocEnabled ()) then
-        recordFoldForm "" "serial (repro)" "prodsum"
+    if not (fpReassocEnabled ()) || Blade.LinAlgPatterns.reproScopeActive () then
+        // the build's demand, or the enclosing `where repro` body's: `prodsum` has no kernel to carry the
+        // function's veto, so the scope is asked (gap G1250)
+        recordFoldForm "" (if fpReassocEnabled () then "serial (no reorder licence: the enclosing `where repro` function keeps the ordered chain)" else "serial (repro)") "prodsum"
         serialForm
     else
         // The default build (BLADE_FP_REPRO unset): the same summation,
@@ -3419,8 +3421,22 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
                 | Error why -> Some why
             else None
         let mayLane = fpReassocEnabled () && foldReorderLicensed callable && foldFail.IsNone
+        // A maximum or a minimum runs in vectors whatever the licence (the serial
+        // chain's bits); a licensed (+) or (*) in the interleaved chains of
+        // blade_fold::terms, whose first cell is the array's first, so an aligned
+        // pool is read aligned.
+        let pick = pickFoldOf callable elemStr reduceBound
+        let chains =
+            if not mayLane || filledByShortCopy arrExpr reduceBound then None
+            else fpReassocSimdOp callable elemStr |> Option.bind (fun op -> termsFoldChains reduceBound |> Option.map (fun b -> (op, b)))
+        let cells = if isCompound then $"{arrStr}.data" else $"&{arrStr}[0]"
+        let truth = if mayLane then truthFoldOf callable elemStr else None
+        if pick.IsSome || chains.IsSome || truth.IsSome then (foldLanesUsedCell ()).Value <- true
         recordFoldForm ""
-            (if mayLane then $"K-lanes({foldLaneCount})"
+            (if pick.IsSome then pickFoldLabel pick.Value
+             elif truth.IsSome then truthFoldLabel
+             elif chains.IsSome then termsFoldLabel (snd chains.Value)
+             elif mayLane then $"K-lanes({foldLaneCount})"
              elif foldFail.IsSome then $"serial ({foldFail.Value}: a reassociated form would apply the kernel to operand pairs the serial chain never forms, and a reorder licence reorders values, not failures)"
              elif foldReorderLicensed callable then serialFoldForm ()
              else unlicensedFoldForm callable)
@@ -3431,6 +3447,13 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
             // ALL elements. The empty fold is defined (it is init), so no
             // emptiness guard is needed for any extent, static or dynamic.
             let initStr = exprToCppCore subst names initE
+            match pick, chains with
+            | _ when truth.IsSome -> $"({truthFoldCells truth.Value (Some initStr) cells reduceBound})"
+            | Some kind, _ ->
+                $"""[&]() {{ {ompNote}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind initStr "__rp" reduceBound}; }}()"""
+            | None, Some (op, b) ->
+                $"""[&]() {{ {ompNote}{wrapperStr} const {elemStr}* __rp = {cells}; return {wname}({initStr}, {termsFoldCall elemStr elemStr op b reduceBound "__ri" [] "__rp[__ri]"}); }}()"""
+            | None, None ->
             if mayLane then laneForm "0" initStr ""
             else
             sprintf "[&]() { %s%s %s __r = %s; for (size_t __ri = 0; __ri < %s; __ri++) { __r = %s(__r, %s); } return __r; }()"
@@ -3439,6 +3462,13 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         let guard =
             if reduceNonEmpty then ""
             else $"if ({reduceBound} == 0) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {(declPanicArgs ())}); }} "
+        match pick, chains with
+        | _ when truth.IsSome -> $"[&]() {{ {ompNote}{guard}return {truthFoldCells truth.Value None cells reduceBound}; }}()"
+        | Some kind, _ ->
+            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind "__rp[0]" "__rp" reduceBound}; }}()"""
+        | None, Some (op, b) ->
+            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {termsFoldCall elemStr elemStr op b reduceBound "__ri" [] "__rp[__ri]"}; }}()"""
+        | None, None ->
         if mayLane then laneForm "1" (reduceAccAt "0") guard
         else
         sprintf "[&]() { %s%s%s %s __r = %s; for (size_t __ri = 1; __ri < %s; __ri++) { __r = %s(__r, %s); } return __r; }()"
@@ -4659,8 +4689,8 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
                 declareMask () ]
             @ loop,
             // Raw `new bool[n]` backing plus whatever `<varName>_extents` turned
-            // out to own. A downstream compound() copies the bits into a
-            // std::vector<bool> at construction (genCompoundIndexFromMask), so
+            // out to own. A downstream compound() copies the bits at
+            // construction (genCompoundIndexFromMask), so
             // nothing outlives this scope by pointing INTO the mask.
             [MatRawData (varName, ownedExtents)],
             countVar.IsSome,
@@ -4687,102 +4717,48 @@ and setOpOperandWalk (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr)
         ($"{nm}.idx->cardinality", (fun i -> $"{nm}.data[{i}]"))
     | _ -> ($"{nm}.extents[0]", (fun i -> $"{nm}[{i}]"))
 
-and materializeIntersectForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // SQL INTERSECT: unique values appearing in BOTH arrays, output in
-    // first-occurrence order from A. Two-pass with set reuse, mirroring
-    // unique() -- first pass counts unique A-elements that are also in
-    // B, second pass emits them in order.
-    //
-    // The `__seen.insert(x).second` idiom is a one-shot "is-first?"
-    // check: returns true iff x wasn't previously in the set. Used in
-    // both passes so each unique A-element is counted exactly once
-    // (regardless of how often it repeats in A).
-    let (aBound, aAt) = setOpOperandWalk subst names aExpr
-    let (bBound, bAt) = setOpOperandWalk subst names bExpr
-    // The cardinality is data-dependent, so this is always the heap arm of the
-    // shared companion-extents rule -- which is what lets the result be
-    // returned out of the function body that computed it.
+/// The result of a set op is its `<v>__seen` index's key array, copied out at its
+/// exact size (the cardinality is data-dependent, so always the heap arm of the
+/// shared companion-extents rule: the result can leave the body that computed it).
+and setOpResult (varName: string) (elemTypeStr: string) (scan: string list) : (string list * MaterializedAlloc list) option =
     let (extentsDecl, ownedExtents) =
         emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__b_set;"
-        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__b_set.insert({bAt "__si"});"""
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    {elemTypeStr} __x = {aAt "__si"};"""
-        $"    if ({varName}__b_set.count(__x) && {varName}__seen.insert(__x).second) {varName}__count++;"
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    {elemTypeStr} __x = {aAt "__si"};"""
-        $"    if ({varName}__b_set.count(__x) && {varName}__seen.insert(__x).second) {varName}[{varName}__fill++] = __x;"
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
+    Some (
+        [ $"blade_rt::first_index<{elemTypeStr}> {varName}__seen;" ]
+        @ scan
+        @ [ $"size_t {varName}__count = {varName}__seen.size();" ]
+        @ extentsDecl
+        @ [ $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
+            $"for (size_t __si = 0; __si < {varName}__count; __si++) {varName}[__si] = {varName}__seen.keys[__si];" ],
+        [MatRawData (varName, ownedExtents)])
 
+and materializeIntersectForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
+    // SQL INTERSECT: the distinct values of A that B holds, in first-occurrence
+    // order from A.
+    let (aBound, aAt) = setOpOperandWalk subst names aExpr
+    let (bBound, bAt) = setOpOperandWalk subst names bExpr
+    setOpResult varName elemTypeStr [
+        $"blade_rt::first_index<{elemTypeStr}> {varName}__b_set;"
+        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__b_set.insert({bAt "__si"});"""
+        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
+        $"""    {elemTypeStr} __x = {aAt "__si"};"""
+        $"    if ({varName}__b_set.find(__x) != {varName}__b_set.npos) {varName}__seen.insert(__x);"
+        "}" ]
 
 and materializeUnionForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // SQL UNION: unique values appearing in EITHER array, output in
-    // first-occurrence order across the concatenation A ++ B. Two-pass
-    // with set reuse. Each pass walks A then B; the shared seen set
-    // ensures A's elements appear before B's, and within each, only
-    // first occurrences survive.
+    // SQL UNION: the distinct values of A, then those of B that A lacks, each in
+    // first-occurrence order.
     let (aBound, aAt) = setOpOperandWalk subst names aExpr
     let (bBound, bAt) = setOpOperandWalk subst names bExpr
-    // Data-dependent cardinality: always the heap arm (see the intersect form).
-    let (extentsDecl, ownedExtents) =
-        emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__si"}).second) {varName}__count++;"""
-        "}"
-        $$"""for (size_t __si = 0; __si < {{bBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({bAt "__si"}).second) {varName}__count++;"""
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__si"}).second) {varName}[{varName}__fill++] = {aAt "__si"};"""
-        "}"
-        $$"""for (size_t __si = 0; __si < {{bBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({bAt "__si"}).second) {varName}[{varName}__fill++] = {bAt "__si"};"""
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
-
+    setOpResult varName elemTypeStr [
+        $"""for (size_t __si = 0; __si < {aBound}; __si++) {varName}__seen.insert({aAt "__si"});"""
+        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__seen.insert({bAt "__si"});""" ]
 
 and materializeUniqueForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // First pass: insert each element into an unordered_set; count
-    // first-occurrences. Second pass: clear the set, rescan, emit on
-    // first occurrence. Two passes keep allocation exact (no
-    // intermediate vector) while preserving first-occurrence order.
-    // Both passes walk the operand through setOpOperandWalk: a rank-1
-    // compound / sparse operand (the filtered key set) has no `.extents` or
-    // `operator[]`, so it walks its compact buffer.
+    // The distinct values of A in first-occurrence order.
     let (aBound, aAt) = setOpOperandWalk subst names aExpr
-    // Data-dependent cardinality: always the heap arm (see the intersect form).
-    let (extentsDecl, ownedExtents) =
-        emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __ui = 0; __ui < {{aBound}}; __ui++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__ui"}).second) {varName}__count++;"""
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __ui = 0; __ui < {{aBound}}; __ui++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__ui"}).second) {varName}[{varName}__fill++] = {aAt "__ui"};"""
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
+    setOpResult varName elemTypeStr [
+        $"""for (size_t __ui = 0; __ui < {aBound}; __ui++) {varName}__seen.insert({aAt "__ui"});""" ]
 
 
 // WALKER: evaluator -- emits sort(A, key) for a resolved one-parameter key, a key that is a function value (called as the value) or the identity-source / gather forms; an unresolved non-function key is refused (exprError), never sorted by a constant key
@@ -4963,13 +4939,48 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             @ [ for d in 0 .. rank - 1 ->
                 let ind = String.replicate d "    "
                 $"{ind}for (size_t {(srcVar d)} = 0; {(srcVar d)} < {bounds[d]}; {(srcVar d)}++) {{" ]
+        // A matrix is copied by DESTINATION rows, through the two pools: the
+        // writes are one contiguous run and the reads have one stride, so the
+        // inner loop vectorizes; in source order both sides walk a row table
+        // and nothing does. 256 source rows at a time, so that a tall source
+        // does not touch more lines (and pages) a column than the caches hold.
+        // Measured (bench/perf-review/c1/transpose.cpp): 0.31 to 0.75 of the
+        // source-ordered copy from 11 x 13 up; a run of 3 or 5 cells is slower,
+        // so under 8 known source rows the plain nest stays. Every cell is
+        // written once either way.
+        let byDestinationRows =
+            rank = 2 && d1 <> d2
+            && Blade.OptimizeGates.directRowsEnabled ()
+            && not arrTy.IsVirtual && List.forall isPlainDenseAxis arrTy.IndexTypes
+            && (match arrExpr with IRVar _ -> true | _ -> false)
+            && (match literalExtentOfArray arrTy 0 with Some m -> m >= 8L | None -> true)
         // dst's dimension d is fed by source dimension swapDim(d).
         let srcIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar d)}]" ] |> String.concat ""
         let dstIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar (swapDim d))}]" ] |> String.concat ""
         let bodyInd = String.replicate rank "    "
         let body = [ $"{bodyInd}{varName}{dstIdx} = {arrName}{srcIdx};" ]
         let closeLoops = [ for d in rank - 1 .. -1 .. 0 -> $"""{(String.replicate d "    ")}}}""" ]
-        Some (extentDecl @ [allocDecl] @ openLoops @ body @ closeLoops,
+        let copy =
+            if not byDestinationRows then openLoops @ body @ closeLoops
+            else
+                recordCodegenDecision "direct-rows" varName Blade.Effects.Applied
+                    [ "transpose: copied by destination rows through the two pools, 256 source rows at a time" ]
+                let (i, j) = (srcVar 0, srcVar 1)
+                let (m, n) = (bounds[0], bounds[1])
+                // an empty array has no first row to take the pool from
+                boundDecls
+                @ [ $"if ({m} > 0 && {n} > 0) {{"
+                    $"    {elemTypeStr}* BLADE_RESTRICT __tdst = nested_array_utilities::pool_base({varName}.data);"
+                    $"    const {elemTypeStr}* __tsrc = nested_array_utilities::pool_base({arrName}.data);"
+                    $"    for (size_t __tlo = 0; __tlo < {m}; __tlo += 256) {{"
+                    $"        const size_t __thi = {m} - __tlo < 256 ? {m} : __tlo + 256;"
+                    $"        for (size_t {j} = 0; {j} < {n}; {j}++) {{"
+                    "            BLADE_IVDEP"
+                    $"            for (size_t {i} = __tlo; {i} < __thi; {i}++) __tdst[{j} * {m} + {i}] = __tsrc[{i} * {n} + {j}];"
+                    "        }"
+                    "    }"
+                    "}" ]
+        Some (extentDecl @ [allocDecl] @ copy,
               [MatPool (varName, elemTypeStr, rank, "nullptr", None, ownedExtents)])
      | _ -> None)
 
@@ -5965,6 +5976,9 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                 (Blade.Effects.Declined "BLADE_SYRK_TILE=0/off: the triangular gram jam (A/B knob)")
                                 [ "packed syrk tile" ]
                             None
+                        elif tileMustRound () then
+                            recordCodegenDecision "microkernel" varName (Blade.Effects.Declined tileMustRoundText) [ "packed syrk tile" ]
+                            None
                         else
                         match lit mExtent, lit nExtent with
                         | Some p, Some k when packedTriWorth outElemStr RivalChain p k ->
@@ -6101,6 +6115,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                         None
                     let shapeText m k p = $"M={m} K={k} P={p}"
                     let entry = $"{(packedTileLetter outElemStr)}gemm_nt"
+                    let sepArg = if tileMustRound () then ", true" else ""
                     let tileLines =
                         match lit mExtent, lit nExtent, lit pExtent with
                         | _ when isComplexElem outElem -> None
@@ -6122,7 +6137,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                     ompThreadsSuppressedBlockMarker () + " "
                             recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                                 [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; shapeText m k p ]
-                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), (size_t)({pExtent}), {lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
+                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}{sepArg}>({lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
                         | Some m, Some k, Some p ->
                             declineTile "below the packed-gram crossover (packedGramWorth): the dense gram jam" (shapeText m k p)
                         | _ -> declineTile "non-literal extents: the dense gram jam" "non-literal extents"
@@ -6549,16 +6564,14 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                       "        }"
                       "    }"
                       "}" ]
-                // PACKED KERNEL (cpp/blade_packed_gemm.hpp): B packed into
-                // NR-wide column panels, A into MR-tall row panels, an MR x NR
-                // register tile (6 x 8, Float32 6 x 16; 8 x 24 and 8 x 48 with AVX-512), K blocked by 256. Byte-identical to the loop
-                // above -- every cell still starts at `T()` and adds its
-                // products in ascending t, and the tile is written in vector
-                // extensions so contraction follows the SAME flag -- measured
-                // bitwise under both -ffp-contract=off and =fast. 2-3.9x
-                // single-threaded from ~30^3 up; below the `packedGemmWorth`
-                // crossover the loop wins
-                // and runs instead. The decision is made HERE, on
+                // REGISTER TILE (cpp/blade_packed_gemm.hpp): MR x NR (6 x 8, Float32
+                // 6 x 16; 8 x 24 and 8 x 48 with AVX-512), the extents in the call's
+                // type, K blocked by 256. Byte-identical to the loop above -- every
+                // cell still starts at `T()` and adds its products in ascending t,
+                // and the tile is written in vector extensions so contraction
+                // follows the SAME flag -- measured bitwise under -ffp-contract=off.
+                // Below the `packedGemmWorth` crossover the loop runs instead. The
+                // decision is made HERE, on
                 // literal extents: inferMatmul refuses operands whose extents
                 // are not static (BL5200), so a non-literal one cannot reach
                 // this arm today, and if one ever does it keeps the loop. The
@@ -6567,8 +6580,9 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
                 let tileOk = packedTileElem outElemStr && irTypeToCpp ra.ElemType = outElemStr
                 let entry = $"{(packedTileLetter outElemStr)}gemm_nn"
+                let sepArg = if tileMustRound () then ", true" else ""
                 let pgemmCall =
-                    $"blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({kExtent}), (size_t)({nExtent}), ({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
+                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}{sepArg}>(({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
                 match lit mExtent, lit kExtent, lit nExtent with
                 | Some m, Some k, Some n when not tileOk ->
@@ -6581,7 +6595,7 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                         (Blade.Effects.Declined "BLADE_GEMM_TILE=0/off: the i-t-j loop (A/B knob)")
                         [ "packed gemm"; $"M={m} K={k} N={n}" ]
                     itjLoop ()
-                | Some m, Some k, Some n when packedGemmWorth outElemStr m k n ->
+                | Some m, Some k, Some n when packedGemmWorth m k n ->
                     (packedGemmUsedCell ()).Value <- true
                     recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                         [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; $"M={m} K={k} N={n}" ]
@@ -6820,6 +6834,12 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand */ int {infoName} = {entry}({nName}, {aName}.data, {luName}.data, {pivName}.data);"
                   $$"""if ({{infoName}} != 0) { {{panicLine}} }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
+                  $"const size_t {nName} = {fst nDim};"
+                  $"blade_dense::copy_rows<{elemStr}>({nName}, {nName}, {aName}.data, nested_array_utilities::pool_base({luName}.data));"
+                  $$"""if (!blade_dense::lu<{{elemStr}}>({{nName}}, nested_array_utilities::pool_base({{luName}}.data), {{pivName}}.data)) { {{panicLine}} }""" ]
             | None ->
                 [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
                   $"const size_t {nName} = {nExtent};"
@@ -6889,7 +6909,9 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
         match shimEntry with
         | Some _ -> (lapackUsedCell ()).Value <- true
         | None -> ()
-        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [(nExtent, false)]
+        // (a static table where the type fixes the length, as lu's)
+        let nDim = extentDimOfArray la lName 0
+        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
             $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
         let modeWord = if transposed then "transposed" else "plain"
@@ -6904,6 +6926,11 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord} */ int {infoName} = {entry}({nName}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
                   $$"""if ({{infoName}} != 0) { blade_rt::panic("BL8007", "lu_solve: the stored factorization is invalid", {{declPanicArgs ()}}); }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                let entry = if transposed then "lu_solve_t" else "lu_solve"
+                [ $"/* {entry} from the stored factors, {modeWord} */"
+                  $"blade_dense::{entry}<{outElemStr}>({fst nDim}, {lName}.data, {pName}.data, {bName}.data, {varName}.data);" ]
             | None when not transposed ->
                 [ "/* lu solve: pivots, then L (unit lower), then U */"
                   $"const size_t {nName} = {nExtent};"
@@ -7009,10 +7036,11 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
         match shimEntry with
         | Some _ -> (lapackUsedCell ()).Value <- true
         | None -> ()
-        // Shared companion-extents rule: `n` is a runtime read, so this is the
-        // heap arm, and `solve`'s answer survives leaving the frame.
-        let (extentDecl, ownedExtents) =
-            emitExtentsTable "" extentsName 1 [(nExtent, false)]
+        // Shared companion-extents rule: a static table where the type fixes the
+        // length, as lu's; else a heap table, and `solve`'s answer survives
+        // leaving the frame.
+        let nDim = extentDimOfArray aa aName 0
+        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
             $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
         // BLOCK comments only, never `//`: these lines are SPACE-JOINED into a
@@ -7035,6 +7063,13 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: solve(A, b) -> x, dense square operand, single right-hand side */ int {infoName} = {entry}({nName}, {aName}.data, {bName}.data, {varName}.data);"
                   $$"""if ({{infoName}} != 0) { {{(panicLine "")}} }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                let call =
+                    match System.Int64.TryParse ((fst nDim).TrimEnd([| 'U'; 'L' |])) with
+                    | true, n when snd nDim && n <= 8L -> $"blade_dense::fixed::solve<{n}, {outElemStr}>("
+                    | _ -> $"blade_dense::solve<{outElemStr}>({fst nDim}, "
+                [ $$"""if (!{{call}}{{aName}}.data, {{bName}}.data, {{varName}}.data)) { {{(panicLine "")}} }""" ]
             | None ->
                 [ $"const size_t {nName} = {nExtent};"
                   // The working copy. LU overwrites it, so A itself is never

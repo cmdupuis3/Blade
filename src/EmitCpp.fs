@@ -64,7 +64,7 @@ let arrayAlloc (a: ArrayAlloc) : string =
 type CompactScatter = {
     Ind: string
     Name: string     // compact binding name; prefixes every local (_r/_c/_t/...)
-    IdxName: string  // compound_index_t instance (supplies the mask vector)
+    IdxName: string  // compound_index_t instance (its `_grid` and `_pool` are the mask's cells)
     /// Is the trailing extent STATICALLY 1 (no trailing dims)? Then the copy
     /// is one element per grid cell and the BRANCHLESS form is emitted -- see
     /// the note below for why that is gated on this and not emitted always.
@@ -130,12 +130,12 @@ let compactScatter (s: CompactScatter) : string =
         + $$"""{ size_t {{n}}_r = 0; """
         + $$"""for (size_t {{n}}_c = 0; {{n}}_c < {{s.IdxName}}_grid; {{n}}_c++) { """
         + $"{n}_compact[{n}_r] = {n}_densepool[{n}_c]; "
-        + $$"""{{n}}_r += (size_t)(!!{{s.IdxName}}_maskvec[{{n}}_c]); } }"""
+        + $$"""{{n}}_r += (size_t)(!!{{s.IdxName}}_pool[{{n}}_c]); } }"""
     else
         s.Ind
         + $$"""{ size_t {{n}}_r = 0; """
         + $"for (size_t {n}_c = 0; {n}_c < {s.IdxName}_grid; {n}_c++) "
-        + $$"""if ({{s.IdxName}}_maskvec[{{n}}_c]) { """
+        + $$"""if ({{s.IdxName}}_pool[{{n}}_c]) { """
         + $"for (size_t {n}_t = 0; {n}_t < {n}_trail; {n}_t++) "
         + $"{n}_compact[{n}_r * {n}_trail + {n}_t] = {n}_densepool[{n}_c * {n}_trail + {n}_t]; "
         + $$"""{{n}}_r++; } }"""

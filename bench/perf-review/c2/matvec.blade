@@ -1,0 +1,16 @@
+function gen(k: Int64, seed: Int64) -> Float64 = {
+    let h1 = ((k + seed) * 1103515245 + 12345) % 2147483648
+    let h2 = (h1 * (h1 / 4096 + 1)) % 2147483648
+    let h3 = (h2 * 1103515245 + 12345) % 2147483648
+    Float64(h3) / 2147483648.0
+}
+type R = Idx<41>
+type S = Idx<20011>
+let x = method_for(range<S>) <@> lambda(i) -> gen(Int64(i), 10000019) |> compute
+let y = method_for(range<S>) <@> lambda(i) -> gen(Int64(i), 20000038) |> compute
+let c = method_for(range<R>) <@> lambda(r) -> gen(Int64(r), 77) |> compute
+type P = Idx<1301>
+let m1 = method_for(range<P>, range<P>) <@> lambda(i, j) -> gen(Int64(i) * 1301 + Int64(j), 3) |> compute
+let v = method_for(range<P>) <@> lambda(i) -> gen(Int64(i), 5) |> compute
+let z = method_for(range<R>, range<P>) <@> lambda(r, i) -> c(r) * reduce(method_for(range<P>) <@> lambda(j) -> m1(i, j) * v(j), (+)) |> compute
+let checksum = reduce(reduce(z, (+)), (+))

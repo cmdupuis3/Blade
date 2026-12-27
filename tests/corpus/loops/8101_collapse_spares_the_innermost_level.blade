@@ -1,0 +1,30 @@
+// TEST: Collapse Spares The Innermost Level
+// ============================================================================
+// A rectangular map licensed over every level threads its outer levels only,
+// when they alone have at least 128 iterations; the innermost loop then
+// vectorizes (BLADE_COLLAPSE_ROWS; `blade plan` says it in the `omp` line).
+// `wide` has 131 outer iterations, `deep` 11 * 13 = 143 over two levels, and
+// `short` 5, which keeps the collapse of both levels. Cell for cell the same
+// values as the unlicensed map.
+// ============================================================================
+type A = Idx<131>
+type B = Idx<7>
+type C = Idx<11>
+type D = Idx<13>
+type E = Idx<5>
+
+let wide = method_for(range<A, B>) <@> lambda(i, j) where omp(i: 1, j: 1) -> Int64(i) * 7 + Int64(j) |> compute
+let wide_plain = method_for(range<A, B>) <@> lambda(i, j) -> Int64(i) * 7 + Int64(j) |> compute
+let deep = method_for(range<C, D, E>) <@> lambda(i, j, k) where omp(i: 1, j: 1, k: 1) -> Int64(i) * 65 + Int64(j) * 5 + Int64(k) |> compute
+let deep_plain = method_for(range<C, D, E>) <@> lambda(i, j, k) -> Int64(i) * 65 + Int64(j) * 5 + Int64(k) |> compute
+let short = method_for(range<E, B>) <@> lambda(i, j) where omp(i: 1, j: 1) -> Int64(i) * 10 + Int64(j) |> compute
+
+let wide_wrong = reduce(Int64(wide != wide_plain), (+), axes = 2)
+let deep_wrong = reduce(Int64(deep != deep_plain), (+), axes = 3)
+let wide_sum = reduce(wide, (+), axes = 2)
+let deep_sum = reduce(deep, (+), axes = 3)
+// EXPECT: wide_wrong = 0
+// EXPECT: deep_wrong = 0
+// EXPECT: wide_sum = 419986
+// EXPECT: deep_sum = 255255
+// EXPECT: short = [[0, 1, 2, 3, 4, 5, 6], [10, 11, 12, 13, 14, 15, 16], [20, 21, 22, 23, 24, 25, 26], [30, 31, 32, 33, 34, 35, 36], [40, 41, 42, 43, 44, 45, 46]]

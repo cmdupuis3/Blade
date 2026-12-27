@@ -1,0 +1,28 @@
+// TEST: Dynamic Rows Claimed In Runs
+// ============================================================================
+// Threaded loops over rows of unequal work (groups, ragged rows, a triangle)
+// hand a thread a run of neighbouring rows at a time, not one row
+// (blade_omp_row_chunk). Enough rows here for runs of several on a small team:
+// 1201 groups, 1201 rows of a triangle. Every row is computed once.
+// ============================================================================
+type N = Idx<6007>
+let keys = method_for(range<N>) <@> lambda(i) -> (Int64(i) * 7) % 1201 |> compute
+let vals = method_for(range<N>) <@> lambda(i) -> Int64(i) |> compute
+let gk = group_keys(keys)
+let g = group_by(vals, gk)
+let sums = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) |> compute
+let sizes = method_for(g) <@> lambda(r) where omp(r: 1) -> extents(r) |> compute
+let total = reduce(sums, (+))
+let cells = reduce(Int64(sizes), (+))
+let first = sums(0)
+// EXPECT: total = 18039021
+// EXPECT: cells = 6007
+// EXPECT: first = 18015
+
+type M = Idx<1201>
+let a = method_for(range<M>) <@> lambda(i) -> Int64(i) |> compute
+let pairs = method_for(a, a) <@> lambda(x, y) where comm(x, y), omp(x: 1) -> x * y |> compute
+let corner = pairs(1200, 1199)
+let trace = reduce(method_for(range<M>) <@> lambda(i) -> pairs(i, i), (+))
+// EXPECT: corner = 1438800
+// EXPECT: trace = 576720200

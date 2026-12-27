@@ -1,0 +1,30 @@
+// TEST: mode products over the first, middle and last axis run as contractions on the register tile
+// contraction v1: mode 0 broadcasts U over 9 rows and vectorizes the two axes behind it as
+// one run of 17 x 29 cells; mode 1 is a batch of 9 products; mode 2 gathers the two
+// leading axes as rows and packs U by rows. U is not square, so the result's extents
+// differ from the operand's. Integer-valued data: every pin is exact (python reference).
+import math as m
+type I = Idx<13>
+type J = Idx<17>
+type K = Idx<29>
+type P = Idx<9>
+type Q = Idx<11>
+let X: Array<Float64 like I, J, K> = method_for(range<I, J, K>) <@> lambda(i, j, k) -> Float64((Int64(i) * 7 + Int64(j) * 3 + Int64(k)) % 5) + 1.0 |> compute
+let A: Array<Float64 like P, I> = method_for(range<P, I>) <@> lambda(a, i) -> Float64((Int64(a) + 2 * Int64(i)) % 3) - 1.0 |> compute
+let B: Array<Float64 like J, J> = method_for(range<J, J>) <@> lambda(b, j) -> Float64((2 * Int64(b) + Int64(j)) % 4) - 1.0 |> compute
+let C: Array<Float64 like Q, K> = method_for(range<Q, K>) <@> lambda(c, k) -> Float64((Int64(c) + 3 * Int64(k)) % 5) - 2.0 |> compute
+let T1: Array<Float64 like P, J, K> = m.mode_product(X, A, 0)
+let T2: Array<Float64 like P, J, K> = m.mode_product(T1, B, 1)
+let Y: Array<Float64 like P, J, Q> = m.mode_product(T2, C, 2)
+let s1 = reduce(T1 * T1, (+), axes = 3)
+// EXPECT: s1 = 41460.0
+let s2 = reduce(T2 * T2, (+), axes = 3)
+// EXPECT: s2 = 1781934.0
+let sy = reduce(Y * Y, (+), axes = 3)
+// EXPECT: sy = 9921120.0
+let t1 = T1(8, 16, 28)
+// EXPECT: t1 = 5.0
+let t2 = T2(3, 1, 27)
+// EXPECT: t2 = -23.0
+let y = Y(7, 2, 10)
+// EXPECT: y = 0.0

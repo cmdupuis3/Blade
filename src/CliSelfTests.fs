@@ -85,16 +85,16 @@ let internal suiteClearedKnobs =
       "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
       "BLADE_LAPACK_LINK"; "BLADE_LAPACK_INCLUDE"
       "BLADE_PRINT"; "BLADE_PRINT_BITS"; "BLADE_MEMBER_VERBOSE"; "BLADE_JOIN_REPORT"
-      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_GCC_PERM_GUARD"
+      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_MATH"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_VECTOR_WIDTH"; "BLADE_GCC_PERM_GUARD"
       "BLADE_OMP_THREADS"
       "BLADE_REC_BAND_ROWS"; "BLADE_REC_BAND_FRONTS"
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
       "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
-      "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
+      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_NATIVE_BODIES"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
-      "BLADE_POOL_RETAIN"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
+      "BLADE_POOL_RETAIN"; "BLADE_POOL_HUGE"; "BLADE_POOL_ALIGN"; "BLADE_POOL_MID"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
       "BLADE_SESSION_INTERP_STEPS" ]
     @ Blade.Optimize.optimizerGates
 
@@ -1456,7 +1456,7 @@ let private cliVerbsSimplexDeclineCases (rowEnv: string -> (string | null) -> (s
               OutHas "declined -- BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest"
               OutLacks "fold form: simplex tile (shared C core)" ] } ]
 
-let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (hashedLine: string) : CliCase list =
+let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (rankedLine: string) : CliCase list =
     [ for llvm in ([ null; "1" ]: (string | null) list) do
           let lane = if isNull llvm then "C++ lane" else "BLADE_LLVM=1"
           yield
@@ -1472,10 +1472,10 @@ let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (st
           // which is the executable that will run).
           yield
               { cliCase with
-                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as the hashed index"
+                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as mask bits"
                   Args = [ "plan"; "compound2.blade" ]
                   Env = compoundEnv llvm
-                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas hashedLine; OutLacks compactionLine ] } ]
+                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas rankedLine; OutLacks compactionLine ] } ]
 
 let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
     let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
@@ -1610,7 +1610,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // THE COMPOUND REPRESENTATION (G9): a rank-1 `compound(dense,
                 // mask)` is the compaction in both lanes (the plan line passes
                 // through unchanged under BLADE_LLVM=1, which emits exactly
-                // these compounds); a rank-2 mask keeps the hashed index.
+                // these compounds); a rank-2 mask is indexed by its bits.
                 File.WriteAllText(Path.Combine(dir, "compound1.blade"),
                     "type I = Idx<9>\n"
                     + "let a: Array<Int64 like I> = [5, -1, 4, -2, 3, -3, 2, -4, 1]\n"
@@ -1629,9 +1629,9 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // positions elided (v2, T4b's demand census).
                 let compactionLine =
                     ": applied [representation: rank-1 compaction (counted in the mask pass, gathered in one pass -- compaction fusion; no hash table; positions elided: the demand census found no consumer that reads them)"
-                let hashedLine =
-                    "declined -- hashed SparseIdx: a rank-2 mask has no closed-form rank, so compound_index_t<2> keeps one tuple->rank hash entry per present cell"
-                runCases (cliVerbsCompoundCases compoundEnv compactionLine hashedLine)
+                let rankedLine =
+                    "applied [representation: mask bits with a kept-cell count per word (compound_index_t<2>; a keyed read is two loads and a popcount; no hash table;"
+                runCases (cliVerbsCompoundCases compoundEnv compactionLine rankedLine)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 
@@ -2714,14 +2714,16 @@ type private CancelArm =
 // gives 2 for the first group (5.0 in all); today's C++ K-lane
 // form gives 0 (1.0); the LLVM lane's flagged recurrence gives 2.
 let private cancelFive = "checksum = 5.0 #4014000000000000"
-let private cancelOne = "checksum = 1.0 #3ff0000000000000"
+/// The C++ lane's value with the gate off in a default build: the CSR form reorders the
+/// licensed sum, so this is the value of ONE reordering, not a contract. It was 1.0 until
+/// the fold took 32 chains (perf review, lane b2, 6e910f4a) and is 2.0 since.
+let private cancelTwo = "checksum = 2.0 #4000000000000000"
 
 let private cancelArms : CancelArm list =
     [ { Arm = "strict, gate on"; Gate = null; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
       { Arm = "strict, gate off"; Gate = "0"; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "disabled" }
-      { Arm = "default build, gate on (declined)"; Gate = null; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "licensed arm"; Gate = "licensed"; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" } ]
+      { Arm = "default build, gate on"; Gate = null; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
+      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelTwo; WantLlvm = cancelFive; Plan = "disabled" } ]
 
 /// THE CANCELLATION FIXTURE, every arm (review finding 6): exit 0,
 /// the route, and the exact expected value with its bits.
@@ -2749,7 +2751,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
     // 3a+b fold, an empty group, the three failure orders (066 / 073 / 074),
     // the review's failing count-only / unused producers and its mixed-type
     // fold; and every arm of the CANCELLATION fixture with its exact expected
-    // value (the licensed arm's chain changes today's C++ K-lane result).
+    // value (the pass keeps the written order in every build: gap G71).
     if not capabilities.Value.HasGpp || selfExe.IsNone then
         record "group aggregate: the C core and the knob at run time" TH.Skip "requires g++ and the Blade executable"
     else
@@ -5281,6 +5283,37 @@ let private runIdeEvalTests () : TH.BlockResult =
         | [_; probe] when code = 0 && probe.Contains "\"value\":\"19" -> record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
+        // 2c. A caller that arrives in a LATER cell. Cell 1 alone proves g's read in range (rule
+        // `range-proof`, src/OptimizeRanges.fs, THE CLOSED WORLD), so g has no check there. The session
+        // lowers every cell again, the later call counts, and the read stops. A session that kept g's
+        // code, or a value holding it (the waiting map, the lambda), would read past A here.
+        let axis = "type L = Idx<3>\nlet A: Array<Float64 like L> = [1.0, 2.0, 3.0]\nfunction g(m: T^1, k: Int64) = m(k)\n"
+        let laterCalls =
+            [ "a function", "let s = g(A, 1)", "g(A, 2)", "let z = g(A, 7)"
+              "a forwarding function", "function h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)", "h(A, 2)", "let z = h(A, 7)"
+              "a waiting map", "let r = method_for(range<L>) <@> lambda(i) -> g(A, Int64(i))", "r(2)", "let q: Int64 = 7\nlet z = r(q)"
+              "a lambda", "let f = lambda(k: Int64) -> g(A, k)\nlet s = f(1)", "f(2)", "let z = f(7)"
+              "a function that nothing called", "function never() = g(A, 7)\nlet s = g(A, 1)", "g(A, 2)", "let z = never()" ]
+        for (what, first, inRange, outOfRange) in laterCalls do
+            let (code, responses, _) =
+                drive [ evalReq 1 "late" (axis + first); evalReq 2 "late" inRange; evalReq 3 "late" outOfRange
+                        evalReq 4 "late" "z"; evalReq 5 "late" inRange; shutdownReq ]
+            let name = $"{what} from an earlier cell, called out of range later, stops with BL8006"
+            match responses with
+            | [ defined; inside; outside; unbound; again ]
+                when code = 0 && defined.Contains "\"kept\":true" && inside.Contains "\"value\":\"3.0\""
+                     && outside.Contains "\"kept\":false" && outside.Contains "BL8006"
+                     && unbound.Contains "\"kept\":false" && again.Contains "\"value\":\"3.0\"" -> record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+        // ... and one whose argument a later cell assigns
+        let (code, responses, _) =
+            drive [ evalReq 1 "late2" (axis + "let mut k: Int64 = 1\nlet s = g(A, k)"); evalReq 2 "late2" "k = 7\nlet z = g(A, k)"; shutdownReq ]
+        let name = "a position that a later cell assigns is checked again"
+        match responses with
+        | [ first; later ] when code = 0 && first.Contains "\"kept\":true" && later.Contains "\"kept\":false" && later.Contains "BL8006" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
         // 3. THE session test. Rebinding `x` replaces the earlier snippet IN
         // PLACE, so the dependent expression recomputes rather than seeing a
         // shadowed duplicate (which would not even compile).
@@ -7477,6 +7510,8 @@ let internal testKeyTable : TestKeyRow list =
       // the scalar model of the lane tree in both contraction modes, the
       // Path B partition threaded vs serial-within-chunk, vfmadd census.
       { Keys = [ "fold-lanes"; "foldlanes" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runFoldLanesTests ] }
+      // The vector bodies of exp, log, pow, sin and cos: raw bits vs the scalar libm, and the includes.
+      { Keys = [ "vector-math" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runVectorMathTests ] }
       // Structural pins for the doctor's rows and JSON shape; the probes
       // run for real but machine-dependent statuses are not asserted.
       { Keys = [ "doctor" ]; Run = Blocks [ Blade.Tests.DoctorTests.runDoctorTests ] }

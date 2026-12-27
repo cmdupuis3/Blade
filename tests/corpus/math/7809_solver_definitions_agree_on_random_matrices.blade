@@ -1,0 +1,174 @@
+// TEST: the dense solvers' two definitions agree on random matrices
+// The native bodies (blade_dense.hpp, licensed C++ builds) and the source that defines them
+// (the interpreter, every reproducible build) are held to the SAME pins, so
+// neither can drift from the other. The matrices are uniform_at draws in [-1, 1), one stream
+// a size. The sizes are the edges of the native code: 3 and 8 are straight code, 9 is loops,
+// 40 the last size without blocks and 41 the first with them, 97 two blocks and a cell. A pin
+// is a sum with uneven weights, so an exchanged row, a sign or one wrong cell shows; the
+// pivots are pinned too. The LLVM lane refuses `m.lu` and `uniform_at` (it falls back to C++):
+// math/7811 is its test.
+import math as m
+import rand as r
+function wt(i: Int64) -> Float64 = 1.0 + Float64(i * 37 % 11) / 7.0
+
+type N3 = Idx<3>
+let u3: Array<Float64 like Idx<9>> = r.uniform_at(7809, 3, 0, 9)
+let A3: Array<Float64 like N3, N3> = method_for(range<N3, N3>) <@> lambda(i, j) -> u3(Int64(i) * 3 + Int64(j)) * 2.0 - 1.0 |> compute
+let b3: Array<Float64 like N3> = method_for(range<N3>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU3, P3) = m.lu(A3)
+let lu3 = reduce(method_for(range<N3, N3>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU3(i, j), (+), axes = 2)
+let piv3 = reduce(method_for(range<N3>) <@> lambda(i) -> P3(i) * (Int64(i) * Int64(i) + 1), (+))
+let x3 = m.lu_solve((LU3, P3), b3)
+let y3 = m.solve(A3, b3)
+let z3 = m.lu_solve_t((LU3, P3), b3)
+let sol3 = reduce(method_for(range<N3>) <@> lambda(i) -> wt(Int64(i)) * x3(i) + wt(Int64(i) + 2) * y3(i) + wt(Int64(i) + 7) * z3(i), (+))
+let det3 = m.det(A3)
+let V3 = m.inv(A3)
+let inv3 = reduce(method_for(range<N3, N3>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V3(i, j), (+), axes = 2)
+let S3: Array<Float64 like N3, N3> = method_for(range<N3, N3>) <@> lambda(i, j) -> A3(i, j) + A3(j, i) + (if Int64(i) == Int64(j) then Float64(6.9) else Float64(0.0)) |> compute
+let C3 = m.cholesky(S3)
+let chol3 = reduce(method_for(range<N3, N3>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C3(i, j), (+), axes = 2)
+let (Q3, R3) = m.qr(A3)
+let qr3 = reduce(method_for(range<N3, N3>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q3(i, j) + R3(i, j)), (+), axes = 2)
+
+type N8 = Idx<8>
+let u8: Array<Float64 like Idx<64>> = r.uniform_at(7809, 8, 0, 64)
+let A8: Array<Float64 like N8, N8> = method_for(range<N8, N8>) <@> lambda(i, j) -> u8(Int64(i) * 8 + Int64(j)) * 2.0 - 1.0 |> compute
+let b8: Array<Float64 like N8> = method_for(range<N8>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU8, P8) = m.lu(A8)
+let lu8 = reduce(method_for(range<N8, N8>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU8(i, j), (+), axes = 2)
+let piv8 = reduce(method_for(range<N8>) <@> lambda(i) -> P8(i) * (Int64(i) * Int64(i) + 1), (+))
+let x8 = m.lu_solve((LU8, P8), b8)
+let y8 = m.solve(A8, b8)
+let z8 = m.lu_solve_t((LU8, P8), b8)
+let sol8 = reduce(method_for(range<N8>) <@> lambda(i) -> wt(Int64(i)) * x8(i) + wt(Int64(i) + 2) * y8(i) + wt(Int64(i) + 7) * z8(i), (+))
+let det8 = m.det(A8)
+let V8 = m.inv(A8)
+let inv8 = reduce(method_for(range<N8, N8>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V8(i, j), (+), axes = 2)
+let S8: Array<Float64 like N8, N8> = method_for(range<N8, N8>) <@> lambda(i, j) -> A8(i, j) + A8(j, i) + (if Int64(i) == Int64(j) then Float64(11.3) else Float64(0.0)) |> compute
+let C8 = m.cholesky(S8)
+let chol8 = reduce(method_for(range<N8, N8>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C8(i, j), (+), axes = 2)
+let (Q8, R8) = m.qr(A8)
+let qr8 = reduce(method_for(range<N8, N8>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q8(i, j) + R8(i, j)), (+), axes = 2)
+
+type N9 = Idx<9>
+let u9: Array<Float64 like Idx<81>> = r.uniform_at(7809, 9, 0, 81)
+let A9: Array<Float64 like N9, N9> = method_for(range<N9, N9>) <@> lambda(i, j) -> u9(Int64(i) * 9 + Int64(j)) * 2.0 - 1.0 |> compute
+let b9: Array<Float64 like N9> = method_for(range<N9>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU9, P9) = m.lu(A9)
+let lu9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU9(i, j), (+), axes = 2)
+let piv9 = reduce(method_for(range<N9>) <@> lambda(i) -> P9(i) * (Int64(i) * Int64(i) + 1), (+))
+let x9 = m.lu_solve((LU9, P9), b9)
+let y9 = m.solve(A9, b9)
+let z9 = m.lu_solve_t((LU9, P9), b9)
+let sol9 = reduce(method_for(range<N9>) <@> lambda(i) -> wt(Int64(i)) * x9(i) + wt(Int64(i) + 2) * y9(i) + wt(Int64(i) + 7) * z9(i), (+))
+let det9 = m.det(A9)
+let V9 = m.inv(A9)
+let inv9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V9(i, j), (+), axes = 2)
+let S9: Array<Float64 like N9, N9> = method_for(range<N9, N9>) <@> lambda(i, j) -> A9(i, j) + A9(j, i) + (if Int64(i) == Int64(j) then Float64(12.0) else Float64(0.0)) |> compute
+let C9 = m.cholesky(S9)
+let chol9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C9(i, j), (+), axes = 2)
+let (Q9, R9) = m.qr(A9)
+let qr9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q9(i, j) + R9(i, j)), (+), axes = 2)
+
+type N40 = Idx<40>
+let u40: Array<Float64 like Idx<1600>> = r.uniform_at(7809, 40, 0, 1600)
+let A40: Array<Float64 like N40, N40> = method_for(range<N40, N40>) <@> lambda(i, j) -> u40(Int64(i) * 40 + Int64(j)) * 2.0 - 1.0 |> compute
+let b40: Array<Float64 like N40> = method_for(range<N40>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU40, P40) = m.lu(A40)
+let lu40 = reduce(method_for(range<N40, N40>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU40(i, j), (+), axes = 2)
+let piv40 = reduce(method_for(range<N40>) <@> lambda(i) -> P40(i) * (Int64(i) * Int64(i) + 1), (+))
+let x40 = m.lu_solve((LU40, P40), b40)
+let y40 = m.solve(A40, b40)
+let z40 = m.lu_solve_t((LU40, P40), b40)
+let sol40 = reduce(method_for(range<N40>) <@> lambda(i) -> wt(Int64(i)) * x40(i) + wt(Int64(i) + 2) * y40(i) + wt(Int64(i) + 7) * z40(i), (+))
+let det40 = m.det(A40)
+let V40 = m.inv(A40)
+let inv40 = reduce(method_for(range<N40, N40>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V40(i, j), (+), axes = 2)
+let S40: Array<Float64 like N40, N40> = method_for(range<N40, N40>) <@> lambda(i, j) -> A40(i, j) + A40(j, i) + (if Int64(i) == Int64(j) then Float64(25.3) else Float64(0.0)) |> compute
+let C40 = m.cholesky(S40)
+let chol40 = reduce(method_for(range<N40, N40>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C40(i, j), (+), axes = 2)
+let (Q40, R40) = m.qr(A40)
+let qr40 = reduce(method_for(range<N40, N40>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q40(i, j) + R40(i, j)), (+), axes = 2)
+
+type N41 = Idx<41>
+let u41: Array<Float64 like Idx<1681>> = r.uniform_at(7809, 41, 0, 1681)
+let A41: Array<Float64 like N41, N41> = method_for(range<N41, N41>) <@> lambda(i, j) -> u41(Int64(i) * 41 + Int64(j)) * 2.0 - 1.0 |> compute
+let b41: Array<Float64 like N41> = method_for(range<N41>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU41, P41) = m.lu(A41)
+let lu41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU41(i, j), (+), axes = 2)
+let piv41 = reduce(method_for(range<N41>) <@> lambda(i) -> P41(i) * (Int64(i) * Int64(i) + 1), (+))
+let x41 = m.lu_solve((LU41, P41), b41)
+let y41 = m.solve(A41, b41)
+let z41 = m.lu_solve_t((LU41, P41), b41)
+let sol41 = reduce(method_for(range<N41>) <@> lambda(i) -> wt(Int64(i)) * x41(i) + wt(Int64(i) + 2) * y41(i) + wt(Int64(i) + 7) * z41(i), (+))
+let det41 = m.det(A41)
+let V41 = m.inv(A41)
+let inv41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V41(i, j), (+), axes = 2)
+let S41: Array<Float64 like N41, N41> = method_for(range<N41, N41>) <@> lambda(i, j) -> A41(i, j) + A41(j, i) + (if Int64(i) == Int64(j) then Float64(25.6) else Float64(0.0)) |> compute
+let C41 = m.cholesky(S41)
+let chol41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C41(i, j), (+), axes = 2)
+let (Q41, R41) = m.qr(A41)
+let qr41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q41(i, j) + R41(i, j)), (+), axes = 2)
+
+type N97 = Idx<97>
+let u97: Array<Float64 like Idx<9409>> = r.uniform_at(7809, 97, 0, 9409)
+let A97: Array<Float64 like N97, N97> = method_for(range<N97, N97>) <@> lambda(i, j) -> u97(Int64(i) * 97 + Int64(j)) * 2.0 - 1.0 |> compute
+let b97: Array<Float64 like N97> = method_for(range<N97>) <@> lambda(i) -> wt(Int64(i) + 3) |> compute
+let (LU97, P97) = m.lu(A97)
+let lu97 = reduce(method_for(range<N97, N97>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * LU97(i, j), (+), axes = 2)
+let piv97 = reduce(method_for(range<N97>) <@> lambda(i) -> P97(i) * (Int64(i) * Int64(i) + 1), (+))
+let x97 = m.lu_solve((LU97, P97), b97)
+let y97 = m.solve(A97, b97)
+let z97 = m.lu_solve_t((LU97, P97), b97)
+let sol97 = reduce(method_for(range<N97>) <@> lambda(i) -> wt(Int64(i)) * x97(i) + wt(Int64(i) + 2) * y97(i) + wt(Int64(i) + 7) * z97(i), (+))
+let det97 = m.det(A97)
+let V97 = m.inv(A97)
+let inv97 = reduce(method_for(range<N97, N97>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * V97(i, j), (+), axes = 2)
+let S97: Array<Float64 like N97, N97> = method_for(range<N97, N97>) <@> lambda(i, j) -> A97(i, j) + A97(j, i) + (if Int64(i) == Int64(j) then Float64(39.4) else Float64(0.0)) |> compute
+let C97 = m.cholesky(S97)
+let chol97 = reduce(method_for(range<N97, N97>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C97(i, j), (+), axes = 2)
+let (Q97, R97) = m.qr(A97)
+let qr97 = reduce(method_for(range<N97, N97>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q97(i, j) + R97(i, j)), (+), axes = 2)
+// EXPECT: lu3 = -11.1354730909932
+// EXPECT: piv3 = 15
+// EXPECT: sol3 = -137.212969207947
+// EXPECT: det3 = 0.20432585338219
+// EXPECT: inv3 = -56.829500450914
+// EXPECT: chol3 = 20.7665927796842
+// EXPECT: qr3 = -1.85410401103898
+// EXPECT: lu8 = -0.992227062580797
+// EXPECT: piv8 = 887
+// EXPECT: sol8 = -2.27907671273147
+// EXPECT: det8 = 0.847187302335171
+// EXPECT: inv8 = 14.0266729668972
+// EXPECT: chol8 = 74.3917812922137
+// EXPECT: qr8 = 23.9840271400257
+// EXPECT: lu9 = -38.5455033107384
+// EXPECT: piv9 = 1542
+// EXPECT: sol9 = -127.507650219237
+// EXPECT: det9 = 1.35792768331964
+// EXPECT: inv9 = -46.4734709568538
+// EXPECT: chol9 = 91.9438858837171
+// EXPECT: qr9 = 5.8785384300238
+// EXPECT: lu40 = 89.9438860925407
+// EXPECT: piv40 = 710721
+// EXPECT: sol40 = -187.450204282417
+// EXPECT: det40 = -8756855362995.21
+// EXPECT: inv40 = -48.0127833516258
+// EXPECT: chol40 = 594.625058280035
+// EXPECT: qr40 = 341.72233169143
+// EXPECT: lu41 = 66.9350807387891
+// EXPECT: piv41 = 790924
+// EXPECT: sol41 = 13.393970200766
+// EXPECT: det41 = 280682912375014.0
+// EXPECT: inv41 = -4.5316110798868
+// EXPECT: chol41 = 605.47773623571
+// EXPECT: qr41 = 355.094434903318
+// EXPECT: lu97 = -193.031647740539
+// EXPECT: piv97 = 25363120
+// EXPECT: sol97 = -198.696476549149
+// EXPECT: det97 = 4.5263353580024e+51
+// EXPECT: inv97 = -56.1006769783546
+// EXPECT: chol97 = 1737.55559430298
+// EXPECT: qr97 = 1079.13462576142

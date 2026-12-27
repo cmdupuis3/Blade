@@ -1,0 +1,23 @@
+// TEST: The Folds Of Two Halo Maps Ride Their Shared Walk
+// ============================================================================
+// y1 and y2 are two halo maps over x with different reaches, both stored, both
+// folded (bench twofir). `sibling-maps v1` gives them one walk; `cell-epilogue v1`
+// lets each fold take a cell where the walk stores it, the five centres at each
+// end that only y1 has included. All values are small dyadic numbers, so the
+// sums are exact in every order. `total` is a plain (not squared) fold.
+type I = Idx<1003>
+function kernel(x: Array<Float64 like I>) -> (Float64, Float64, Float64, Float64) = {
+    let y1 = method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) where omp -> 0.25 * x(w(-1)) + 0.5 * x(w(0)) + 0.25 * x(w(1)) |> compute
+    let y2 = method_for(halo<I, [-6, 0, 6]>) <@> lambda(w) where omp -> x(w(6)) - x(w(-6)) + 0.5 * x(w(0)) |> compute
+    let s1 = reduce(method_for(y1) <@> lambda(v) -> v * v, lambda(p, q) where omp -> p + q, 1.0)
+    let s2 = reduce(method_for(y2) <@> lambda(v) -> v, lambda(p, q) where omp -> p + q, 2.0)
+    (s1, s2, y1(0) + y1(1000), y2(0) + y2(990))
+}
+let (squares, total, ends1, ends2) = {
+    let x = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 7) |> compute
+    kernel(x)
+}
+// EXPECT: squares = 10886.875
+// EXPECT: total = 1493.0
+// EXPECT: ends1 = 2.75
+// EXPECT: ends2 = 7.0

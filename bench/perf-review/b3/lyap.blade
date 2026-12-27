@@ -1,0 +1,86 @@
+// Section 2 of examples/11_storm_ring_assimilation.blade: the Lyapunov spectrum of Lorenz-96
+// from 40 tangent vectors (ad.jvp of the RK4 step), re-orthogonalised every step.
+import ad as ad
+from stats import mean
+
+type Site = Idx<40>
+type Step = Idx<3001>
+type Mode = Idx<40>
+type State = Array<Float64 like Site>
+type Run = Array<Float64 like Step, Site>
+type Frame = Array<Float64 like Mode, Site>
+
+let F_TRUE: Float64 = 8.0
+let DT: Float64 = 0.05
+
+function tendency(x: State, f: Float64) -> State = {
+    let dxdt = method_for(range<Site>) <@> lambda(i: Site) ->
+        (x((i + 1) % 40) - x((i + 38) % 40)) * x((i + 39) % 40) - x(i) + f |> compute
+    dxdt
+}
+
+/// One RK4 step: six hours.
+function step(x: State, f: Float64) -> State = {
+    let k1 = tendency(x, f)
+    let k2 = tendency(x + 0.5 * DT * k1, f)
+    let k3 = tendency(x + 0.5 * DT * k2, f)
+    let k4 = tendency(x + DT * k3, f)
+    x + (DT / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+}
+
+/// Tangent-linear model: how the perturbation v of x evolves over one step.
+function tangent(x: State, f: Float64, v: State) -> State = {
+    let (y, dy) = ad.jvp(step)(x, f, v, 0.0)
+    dy
+}
+
+/// 750 days of the model from x0.
+function simulate(x0: State, f: Float64) -> Run = {
+    let rec x: Array<Float64 like Step, Site> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: x0
+        | prefix :: n -> prefix :: step(prefix(n - 1), f)
+    x
+}
+
+/// v less its projection on every row of u. The rows a recursion has not built
+/// yet read as zero, and a zero row takes nothing away.
+function reject_from(u: Frame, v: State) -> State = {
+    let coef = method_for(u) <@> lambda(row: State) -> {
+        let len2 = prodsum(row, row)
+        if len2 > 0.0 then prodsum(v, row) / len2 else Float64(0.0)
+    } |> compute
+    v - (method_for(transpose(u, [0, 1])) <@> lambda(col: Array<Float64 like Mode>) -> prodsum(col, coef))
+}
+
+function orthogonalise(v: Frame) -> Frame = {
+    let rec u: Array<Float64 like Mode, Site> =
+        match u with
+        | zero -> zero
+        | prefix :: j -> prefix :: reject_from(prefix, v(j))
+    u
+}
+
+function push_frame(x: State, frame: Frame) -> Frame = {
+    let grown = method_for(frame) <@> lambda(row: State) -> tangent(x, F_TRUE, row / sqrt(prodsum(row, row))) |> compute
+    orthogonalise(grown)
+}
+
+let (total, leading) = {
+    let x_climate: State = 8.0 + 0.01 * Float64(range<Site>)
+    let nature = simulate(x_climate, F_TRUE)
+    let rec frames: Array<Float64 like Step, Mode, Site> =
+        match frames with
+        | zero -> zero
+        | zero :: s -> zero :: method_for(range<Mode, Site>) <@> lambda(k, i) -> Float64(Int64(k) == Int64(i))
+        | prefix :: n -> prefix :: push_frame(nature(n - 1), prefix(n - 1))
+    // the first 500 steps only turn the frame onto the right directions
+    let log_growth = method_for(range<Mode>, 501..3001) <@> lambda(k, n) -> {
+        let row = frames((n : Step), k)
+        0.5 * log(prodsum(row, row))
+    } |> compute
+    let ly = method_for(log_growth) <@> lambda(row) -> mean(row) / DT |> compute
+    (reduce(ly, (+)), ly((0 : Mode)))
+}
+

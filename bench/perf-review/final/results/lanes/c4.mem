@@ -1,0 +1,14 @@
+the result of f(x) |> compute, freed (100,000 calls): MB: ./forced.old 771, ./forced.new 5 <, ./forced.lold 784, ./forced.lnew 3 <
+a read-only copy of 24 MB: MB: ./ro.old 50, ./ro.new 50, ./ro.lold 48, ./ro.lnew 48
+complex maps, three 24 MB arrays (gfortran, ifx: no huge pag: MB: ./cplx.old 72, ./cplx.new 72, ./cplx.gf 72, ./cplx.ifx 72
+(3 x 3, 3) returned in a tuple, 2,000,000 calls (small): MB: ./tup.old 4, ./tup.new 4, ./tup.lold 2, ./tup.lnew 2
+the same in a struct, and two joined maps (small): MB: ./st.old 4, ./st.new 4, ./st.lold 4, ./st.lnew 4
+a recursion whose steps make 150 x 150 arrays (the LLVM lane: MB: ./steps.old 319, ./steps.new 7 <
+a recursion of 400,000 steps over 3 x 3 matrices (small): MB: ./m3.old 4, ./m3.new 4, ./m3.gf 3, ./m3.ifx 3
+bench saxpy, 2,000,003 cells: MB: ./saxpy.old 50, ./saxpy.new 50, ./saxpy.nohuge 50, ./saxpy.lold 48, ./saxpy.lnew 48, ./saxpy.gf 49, ./saxpy.ifx 49
+two stored maps a call, 203 cells (nomid: without the 1 to 1 (small): MB: ./maps_203.old 4, ./maps_203.new 4, ./maps_203.nomid 4, ./maps_203.gf 3, ./maps_203.ifx 4, ./maps_203_kept.gf 3, ./maps_203_kept.ifx 3, ./maps_203_kept.gf512 3
+two stored maps a call, 1003 cells (nomid: without the 1 to  (small): MB: ./maps_1003.old 4, ./maps_1003.new 4, ./maps_1003.nomid 4, ./maps_1003.gf 3, ./maps_1003.ifx 4, ./maps_1003_kept.gf 3, ./maps_1003_kept.ifx 4, ./maps_1003_kept.gf512 3
+two stored maps a call, 5003 cells (nomid: without the 1 to  (small): MB: ./maps_5003.old 4, ./maps_5003.new 4, ./maps_5003.nomid 4, ./maps_5003.gf 3, ./maps_5003.ifx 4, ./maps_5003_kept.gf 3, ./maps_5003_kept.ifx 4, ./maps_5003_kept.gf512 3
+two stored maps a call, 20011 cells (nomid: without the 1 to (small): MB: ./maps_20011.old 4, ./maps_20011.new 4, ./maps_20011.nomid 4, ./maps_20011.gf 3, ./maps_20011.ifx 4, ./maps_20011_kept.gf 3, ./maps_20011_kept.ifx 4, ./maps_20011_kept.gf512 3
+two stored maps a call, 700001 cells (nomid: without the 1 t: MB: ./maps_700001.old 20, ./maps_700001.new 20, ./maps_700001.nomid 20, ./maps_700001.gf 18, ./maps_700001.ifx 19, ./maps_700001_kept.gf 19, ./maps_700001_kept.ifx 19, ./maps_700001_kept.gf512 19
+13 groups, 7 too small to judge, 3 arms under 3/4 of their group's largest peak

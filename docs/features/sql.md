@@ -302,8 +302,9 @@ Full **SQL set semantics** — value-based and deduplicating:
   km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
   literal array takes the other's width.
 
-Result extent is dynamic (runtime cardinality). Implementation: two-pass
-`unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
+Result extent is dynamic (runtime cardinality). Implementation: one
+pass over a first-occurrence key index (`src/cpp/blade_first_index.hpp`), which `unique` and
+`group_keys` use too. VALUE EQUALITY is the class of §9's key order, in every lane:
 every NaN is ONE value, `-0.0` and `+0.0` are one value, other values by `==`;
 each class keeps its FIRST occurrence (a `-0.0` before a `0.0` stays `-0.0`).
 The same holds for `unique` (§4). `contains` (§5) stays the scalar `==`: a NaN
@@ -319,7 +320,7 @@ Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 unique : Array<T> -> Array<T>   // rank-1, dynamic extent ≤ input
 ```
 
-First-occurrence dedup; two-pass set for exact allocation. Works for integer and
+First-occurrence dedup in one pass. Works for integer and
 float element types. Tests: `sql-unique-contains/001–003`.
 
 ## 5. `contains(A, x)` — membership
@@ -864,13 +865,11 @@ in ascending source order, from its own seed (or its first value), with its own
 kernel — the pass only interleaves independent chains — and the failures are
 where they were (a bad positional / EnumIdx key aborts at the grouping, row by
 row; an unseeded fold's empty group raises BL8003 at that fold, with the same
-location and frames as before). In the default build a LICENSED float fold (a
-builtin `+` over Float64, a Float64 prodsum) keeps today's form in both lanes --
-the C++ lane's per-group lane tree, the LLVM lane's flagged recurrence --
-because the one pass's ascending chain is a different association;
-`BLADE_FP_REPRO=1` takes the pass, and the experimental
-`BLADE_GROUP_AGG=licensed` opts into the association change. Integer folds,
-counts and kernels with no reorder licence take it in every build. Every
+location and frames as before). Every build takes the pass, for floats too: each group is summed in the written
+order, first row to last, so the value is the one that `BLADE_FP_REPRO=1` and
+the interpreter give (only the rounding of `a * b + c` may still differ, see
+[fast folds](fast-folds.md)). `BLADE_GROUP_AGG=0` gives the old form, in which a
+float sum may run in lanes per group. Every
 grouped value source -- count-only and unused ones included -- must be proved
 stored with a write-free producer (a parameter through every call site's
 argument), and each fold's state, kernel parameters, kernel result, element and

@@ -1,0 +1,21 @@
+adeleq: MB: adeleq.bc 111, adeleq.bl 109, adeleq.g16 50 <, adeleq.cl 50 <
+adrec: MB: adrec.bc 19, adrec.bl 17, adrec.g16 11 <, adrec.cl 11 <
+adsten: MB: adsten.bc 95, adsten.bl 94, adsten.g16 50 <, adsten.cl 50 <
+band1: MB: band1.bc 129, band1.g16 128, band1.cl 128
+bandmv: MB: bandmv.bc 66, bandmv.bl 33 <, bandmv.g16 35 <, bandmv.cl 35 <, bandmv.gf 34 <, bandmv.ifx 35 <
+cmpd2: MB: cmpd2.bc 423, cmpd2.g16 119 <, cmpd2.cl 120 <, cmpd2.gf 136 <, cmpd2.ifx 136 <
+cmpdkey: MB: cmpdkey.bc 237, cmpdkey.g16 51 <, cmpdkey.cl 51 <
+gapply: MB: gapply.bc 66, gapply.g16 65, gapply.cl 65, gapply.gf 64, gapply.ifx 65
+grp2k: MB: grp2k.bc 129, grp2k.g16 77 <, grp2k.cl 77 <
+grpdyn: MB: grpdyn.bc 104, grpdyn.bl 97, grpdyn.g16 67 <, grpdyn.cl 67 <
+grpmed: MB: grpmed.bc 69, grpmed.g16 50 <, grpmed.cl 50 <
+jvplin: MB: jvplin.bc 20, jvplin.bl 17, jvplin.g16 19, jvplin.cl 19
+lu: MB: lu.bc 19, lu.g16 22, lu.cl 22
+selsort: MB: selsort.bc 81, selsort.g16 61, selsort.cl 61
+small3: MB: small3.bc 54, small3.g16 8 <, small3.cl 8 <
+smallsolve (small): MB: smallsolve.bc 6, smallsolve.g16 5, smallsolve.cl 5
+sort1: MB: sort1.bc 84, sort1.g16 95, sort1.cl 95
+symv: MB: symv.bc 65, symv.bl 63, symv.g16 65, symv.cl 65
+tabdom (small): MB: tabdom.bc 11, tabdom.g16 4, tabdom.cl 4
+uniq: MB: uniq.bc 68, uniq.g16 59, uniq.cl 59
+20 groups, 2 too small to judge, 25 arms under 3/4 of their group's largest peak

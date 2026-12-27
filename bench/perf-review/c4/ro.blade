@@ -1,0 +1,9 @@
+type Ix = Idx<3000017>
+type A = Array<Float64 like Ix>
+function readonly(x: A) -> Float64 = { let b = x
+    reduce(b * b, (+)) }
+function f(k: Int64) -> Float64 = {
+    let u: A = method_for(range<Ix>) <@> lambda(i) -> Float64(i) * 0.5 + Float64(k) |> compute
+    readonly(u)
+}
+let s = f(1)

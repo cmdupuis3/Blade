@@ -30,7 +30,9 @@ let private poolPolicies () : (string * string * string) list =
       build "BLADE_POOL_RETAIN=0" "_off" (Some "0")
       build "BLADE_POOL_RETAIN=1" "_retain1" (Some "1")
       build "BLADE_POOL_RETAIN=32:64" "_retain32_64" (Some "32:64")
-      build "BLADE_POOL_RETAIN=small" "_small" (Some "small") ]
+      build "BLADE_POOL_RETAIN=small" "_small" (Some "small")
+      // (gap G1311: the blocks new[] does not make, which the counting builds leave out)
+      ("placed blocks", "_placed", " -DBLADE_POOL_TEST_PLACED=1") ]
 
 /// Run the standalone C++ allocation-layout test suite (cpp/alloc_layout_tests.cpp).
 ///

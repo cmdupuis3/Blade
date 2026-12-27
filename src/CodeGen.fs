@@ -1651,6 +1651,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 hoistCode @ emitBodyLet (id, value')
     let emitStatement (id: IRId, value: IRExpr) : string list =
         siblingArmBegin id (localVarName id) siblingPreflight
+        blockedMapBegin id (localVarName id)
         let mark = allocRegistrationMark ()
         let lines = emitBodyLet (id, value)
         lines @ siblingArmEnd id (localVarName id) @ holdPinned indent mark
@@ -1957,6 +1958,12 @@ or return a scalar and materialize at the call site"
             // and the next multi-pool form inherits it.
             let allocMark = allocRegistrationMark ()
             let (retCode, _) = genBinding bodyCtx tempBinding builder
+            // ROW DESTINATION (OptimizeRowDest): a step that ends in a stack
+            // fills the caller's row when one was passed.
+            let retCode =
+                match r, ctx.MemoCallable |> Option.bind Blade.OptimizeRowDest.RowDestTable.tryCallee with
+                | IRStack _, Some p -> writeIntoRowDest retCode retVarName (rowDestElem p) p.Cells.Length
+                | _ -> retCode
             suppressAllocsSince allocMark
             stmts @ retCode @ popAllocScopeFrees indent @ [$"{indent}return {retVarName};"]
         | IRIf (cond, thenE, elseE)
@@ -2524,7 +2531,8 @@ let private panicFreeNamespaces =
       // real `^`, the run-time libm); its faulting forms live in blade_rt.
       // Both are in blade_runtime.hpp, whose tripwire (tests/Test_Diagnostics.fs)
       // checks that neither namespace names a panic.
-      "blade_arith::"; "blade_libm::" ]
+      "blade_arith::"; "blade_libm::"; "blade_own::"
+      "blade_dense::"; "blade_fft::" ]
 
 /// Call-shaped tokens in emitted C++: an optionally-qualified `ns::name(`,
 /// plus the three spellings that name no identifier before the paren --
@@ -2844,6 +2852,84 @@ let private withFramePools (funcDef: IRFuncDef) (retType: string) (ind: string) 
           $"{ind}auto* const __fr_pools = &__fr_held;" ]
         @ body
 
+/// The body of a library kernel that has a NATIVE one (IRCallable.NativeBody: `m.inv`,
+/// `m.det`, `m.cholesky`, `m.qr`, and the transforms of `spectra`): a call into
+/// blade_dense.hpp or blade_fft.hpp, in place of the Blade source that defines the
+/// kernel. Taken in licensed builds only, and never under `where repro`: the two
+/// agree to rounding. The interpreter and the LLVM lane always run the source.
+///
+/// The lines have the shape every array-returning body has (one `allocate`d pool a
+/// result, returned by name), so the passes over the finished text treat them alike.
+/// A solver of size 8 or less goes to the straight-line form (`blade_dense::fixed`).
+let private nativeFuncBody (builder: IRBuilder) (funcDef: IRFuncDef) (names: Map<IRId, string>) (ind: string) : string list option =
+    let sizes =
+        match funcDef.Params with
+        | [ { Type = ArrayElem at } ] ->
+            at.IndexTypes |> List.map (fun ix ->
+                match ix.Extent with
+                | IRLit (IRLitInt n) when ix.Rank = 1 && ix.IxKind = IxKPlain -> n
+                | _ -> 0L)
+        | _ -> []
+    match funcDef.NativeBody, funcDef.Params with
+    | Some kernel, [ p ] when nativeBodiesEnabled () && not funcDef.IsRepro && not sizes.IsEmpty && List.forall (fun n -> n > 0L) sizes ->
+        let real = match p.Type with ArrayElem at when at.ElemType = IRTScalar ETFloat32 || at.ElemType = IRTScalar ETComplex64 -> "float" | _ -> "double"
+        let a = Map.tryFind p.VarId names |> Option.defaultValue (sanitizeCppName p.Name)
+        let result (elem: string) (dims: int64 list) =
+            let name = $"__ret{builder.FreshId()}"
+            let text = dims |> List.map string |> String.concat ", "
+            (name, [ $"{ind}static constexpr const size_t {name}_extents[{dims.Length}] = {{ {text} }};"
+                     $"{ind}Array<{elem}, {dims.Length}> {name} = {{ allocate<typename promote<{elem}, {dims.Length}>::type, nullptr>({name}_extents), {name}_extents }};" ])
+        let pool (name: string) = $"nested_array_utilities::pool_base({name}.data)"
+        // a solver call up to its first argument, the matrix as its row pointers
+        let solver (n: int64) (f: string) =
+            if n <= 8L then $"blade_dense::fixed::{f}<{n}, {real}>({a}.data" else $"blade_dense::{f}<{real}>({n}UL, {a}.data"
+        // The kernel reports a refusal by its result, and it is raised here, with the location `at`.
+        let refusing (n: int64) (call: string) (code: string, message: string, at: string) =
+            let (r, decl) = result real [ n; n ]
+            decl @ [ $"{ind}if (!{call}, {pool r})) {{ blade_rt::panic(\"{code}\", \"{message}\", {at}); }}"
+                     $"{ind}return {r};" ]
+        // The refusal the defining source writes itself (`sConverged`): its code, its text and its call site's line, so
+        // the two definitions abort with the same report.
+        let sourceRefusal () =
+            let mutable found = None
+            iterIRExpr (function
+                | IRConstraintCheck (_, code, message, span) when found.IsNone -> found <- Some (code, message, panicSpanArgs span)
+                | _ -> ()) funcDef.Body
+            found
+        // a transform: the tables of its length are built once per site
+        let transform (planType: string) (dir: string) (elem: string) =
+            let (r, decl) = result elem sizes
+            let args = sizes |> List.map (fun n -> $"{n}UL") |> String.concat ", "
+            decl @ [ $"{ind}static const blade_fft::{planType}<{real}> __plan({args});"
+                     $"{ind}__plan.{dir}({a}.data, {r}.data);"
+                     $"{ind}return {r};" ]
+        let body =
+            match kernel, sizes with
+            | "det", [ m; n ] when m = n -> Some [ $"""{ind}return {solver n "det"});""" ]
+            | "inv", [ m; n ] when m = n ->
+                // (raised in the source by the `lu` inside, at the enclosing declaration)
+                Some (refusing n (solver n "inverse") ("BL8007", "lu(A): the matrix is SINGULAR -- LU factorization found an exactly-zero pivot", declPanicArgs ()))
+            | "cholesky", [ m; n ] when m = n -> sourceRefusal () |> Option.map (refusing n $"blade_dense::cholesky<{real}>({n}UL, {a}.data")
+            | "qr", [ m; n ] ->
+                let (q, qDecl), (r, rDecl) = result real [ m; min m n ], result real [ min m n; n ]
+                Some (qDecl @ rDecl
+                      @ [ $"{ind}blade_dense::qr<{real}>({m}UL, {n}UL, {a}.data, {pool q}, {pool r});"
+                          $"{ind}return std::make_tuple({q}, {r});" ])
+            | "fft", [ _ ] -> Some (transform "real_plan" "forward" $"std::complex<{real}>")
+            | "ifft", [ _ ] -> Some (transform "real_plan" "inverse" real)
+            | "fft2", [ _; _ ] -> Some (transform "plane_plan" "forward" $"std::complex<{real}>")
+            | "ifft2", [ _; _ ] -> Some (transform "plane_plan" "inverse" real)
+            | _ -> None
+        body |> Option.iter (fun _ ->
+            let spectral = kernel.EndsWith "fft" || kernel.EndsWith "fft2"
+            (if spectral then fftUsedCell () else denseUsedCell ()).Value <- true
+            let shape = sizes |> List.map string |> String.concat " x "
+            let header = if spectral then "blade_fft.hpp" else "blade_dense.hpp"
+            recordCodegenDecision "native-body" funcDef.SourceName Blade.Effects.Applied
+                [ $"{kernel} of {shape}: {header} in place of the defining source (licensed build; the interpreter runs the source)" ])
+        body
+    | _ -> None
+
 let rec genFuncDef (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: IRFuncDef) : string list * CodeGenContext =
     // A body the closed-form domain cell loops reach renders `Float64(x)` of
     // an Int64 as the vectorizable split; every other body the plain cast
@@ -3002,11 +3088,17 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
             if funcDef.IsRepro then
                 (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value + 1
+                let attr = (emission ()).Unit.ReproAttrDepth
+                attr.Value <- attr.Value + 1
                 try genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
                 finally
+                    attr.Value <- attr.Value - 1
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
-            else genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
+            else
+                match nativeFuncBody builder funcDef bodyNames bodyInd with
+                | Some lines -> lines
+                | None -> genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None)
     // a certified body whose return arm was never reached (an emitted spine
     // the frame did not render as certified) records its decline here
@@ -3130,7 +3222,10 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
                 finally
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
-            else genFuncBodyWith bodyCtx builder bodyNames bodyInd None (returnedTablesOf funcDef.Id) funcDef.Body
+            else
+                match nativeFuncBody builder funcDef bodyNames bodyInd with
+                | Some lines -> lines
+                | None -> genFuncBodyWith bodyCtx builder bodyNames bodyInd None (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None)
     let reproNote =
         if funcDef.IsRepro
@@ -3211,18 +3306,24 @@ let private fileScopeLines (m: EmittedModule) : string list =
 
 /// Small arrays of fixed shape move into the frame that frees them, and a second
 /// body of a function writes its result in place (CodeGenSmallStorage.settleCpp).
-let private settleSmallStorage (m: EmittedModule) : EmittedModule =
+let private settleSmallStorage (types: IRTypeDef list) (m: EmittedModule) : EmittedModule =
+    // the fields of each struct, in the order its literal gives them
+    let structs =
+        types |> List.choose (function
+            | IRTDStruct (name, fields) -> Some (typeCppName name, fields |> List.map (fst >> fieldCppName))
+            | _ -> None)
+        |> Map.ofList
     let settle (section: int) (items: EmittedItem list) =
         items |> List.map (fun it -> (section, { CppItem.Name = it.Callable; Forward = it.Forward; Lines = it.Lines }))
-    let settled = settleCpp (settle 0 m.Functions @ settle 1 m.Setup @ settle 2 m.Compute)
+    let settled = settleCpp structs (settle 0 m.Functions @ settle 1 m.Setup @ settle 2 m.Compute)
     let section (k: int) =
         settled |> List.choose (fun (s, it) -> if s = k then Some { Callable = it.Name; Forward = it.Forward; Lines = it.Lines } else None)
     { m with Functions = section 0; Setup = section 1; Compute = section 2 }
 
 /// resolveShadowFrames over a module's items, all analyzed together (a
 /// file-scope function and a main-local lambda call each other).
-let private settleFrames (m: EmittedModule) : EmittedModule =
-    let m = settleSmallStorage m
+let private settleFrames (types: IRTypeDef list) (m: EmittedModule) : EmittedModule =
+    let m = settleSmallStorage types m
     let settled =
         List.map2 (fun (it: EmittedItem) lines -> { it with Lines = lines })
             (m.Functions @ m.Setup @ m.Compute)
@@ -4627,7 +4728,7 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
     // Settle every shadow-frame marker before the code leaves this function:
     // every item is analyzed together (a file-scope function and a
     // main-local lambda call each other across them) and rewritten apart.
-    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = []; Compute = List.ofSeq compute }
+    settleFrames modul.Types { Preamble = preamble; Functions = List.ofSeq functions; Setup = []; Compute = List.ofSeq compute }
 
 /// Low-level callers supply one module without whole-program demand evidence:
 /// (file-scope text, main's statements), every callable as emitted (the
@@ -4755,7 +4856,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
     cell.Value <- cell.Value @ finalCtx.Warnings.Value
     (moduleTupleChildrenCell ()).Value <- finalCtx.TupleChildren
     // See genModule: markers are resolved across all the items at once.
-    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = List.ofSeq setup; Compute = List.ofSeq compute }
+    settleFrames modul.Types { Preamble = preamble; Functions = List.ofSeq functions; Setup = List.ofSeq setup; Compute = List.ofSeq compute }
 
 /// (file-scope text, setup statements, compute statements); see genModule.
 let genModuleSplit (modul: IRModule) (builder: IRBuilder) : string list * string list * string list =
@@ -6316,6 +6417,48 @@ let providerIncludes (modul: IRModule) : string list =
     (fromProviders @ (if anyPacked then ["#include \"linearized_storage.hpp\""] else []))
     |> List.distinct
 
+/// THE VECTOR FORMS OF THE MATH FUNCTIONS (rule `vector-math v1`, BLADE_VECTOR_MATH; src/cpp/blade_vecmath.h). A
+/// transcendental is the platform libm's value (formalism 2.4), so g++ may not call a vector library of its own choice.
+/// blade_vecmath.h holds vector bodies with the scalar functions' bits and declares them as the vector forms of
+/// `blade_libm_<fn>`; a loop that g++ vectorizes then calls them, and the text of the loop does not change. The header
+/// costs compile time, so it is included for the functions the text calls, one BLADE_VEC_<FN> define each.
+let private vectorMathIncludes (lines: string list) : string list =
+    let forms =
+        vectorMathFunctions |> List.map (fun fn ->
+            fn, (if fn = "pow" then [ "blade_arith::fpow("; "blade_arith::fpowf(" ] else [ $"blade_libm::{fn}(" ]))
+    let called =
+        forms |> List.filter (fun (_, calls) ->
+            lines |> List.exists (fun line -> calls |> List.exists (fun (c: string) -> line.Contains c)))
+        |> List.map fst
+    // Blade's own functions: their header holds the definition itself, so the knob takes only its vector forms away
+    let own = Blade.IR.ownMathNames |> List.filter (fun fn -> lines |> List.exists (fun line -> line.Contains $"blade_own::{fn}(" || fn = "pow" && line.Contains "blade_own::fpow"))
+    let kept = called |> List.filter (fun fn -> List.contains fn Blade.IR.ownMathNames)
+    if not own.IsEmpty then
+        recordCodegenDecision "math-functions" (String.concat ", " own) Blade.Effects.Applied
+            [ "Blade's own function: the same bits in every lane, on every system and at every place in an array" ]
+    if not kept.IsEmpty then
+        let why =
+            if Blade.Toolchain.fpReproEnabled () then "a repro build takes the platform libm's value"
+            elif Blade.Toolchain.platformMath () then "BLADE_MATH=libm"
+            else "a call in a `where repro` function, or over a complex number, takes the platform library's value"
+        recordCodegenDecision "math-functions" (String.concat ", " kept) (Blade.Effects.Declined why) []
+    let ownLines =
+        if own.IsEmpty then [] else
+        (if Blade.OptimizeGates.vectorMathEnabled () then [] else [ "#define BLADE_MATH_SCALAR_ONLY" ])
+        @ (own |> List.map (fun fn -> $"#define BLADE_MATH_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_math.h\"" ]
+    let names = String.concat ", " called
+    let vectorLines =
+        if called.IsEmpty then []
+        elif not (Blade.OptimizeGates.vectorMathEnabled ()) then
+            recordCodegenDecision "vector-math" names (Blade.Effects.Declined "disabled by BLADE_VECTOR_MATH")
+                [ "every call is the scalar libm's" ]
+            []
+        else
+            recordCodegenDecision "vector-math" names Blade.Effects.Applied
+                [ "a loop that g++ vectorizes calls the four-cell or eight-cell form, with the scalar libm's bits (x86-64 glibc, AVX2 and FMA; elsewhere the calls stay scalar)" ]
+            (called |> List.map (fun fn -> $"#define BLADE_VEC_{fn.ToUpperInvariant ()}")) @ [ "#include \"blade_vecmath.h\"" ]
+    ownLines @ vectorLines
+
 /// Assemble ONE (possibly merged) module into a translation unit. Every
 /// per-program emission cell was reset by the caller,
 /// genSelfContainedProgramFromIR (`beginProgramAssembly`): the collectors
@@ -6405,6 +6548,8 @@ let private genSelfContainedProgram (planSpool: IRModule -> Blade.OptimizePrivat
     // blade_fold_lanes.hpp only when a fold took the explicit K-lane vector
     // form or the Path B partition called blade_fold::chunk_lo.
     let includes = if (foldLanesUsedCell ()).Value then includes @ ["#include \"blade_fold_lanes.hpp\""] else includes
+    let includes = if (denseUsedCell ()).Value then includes @ ["#include \"blade_dense.hpp\""] else includes
+    let includes = if (fftUsedCell ()).Value then includes @ ["#include \"blade_fft.hpp\""] else includes
     // blade_orbit_scatter.hpp only when a fold took the ordered orbit scatter.
     let includes = if (orbitScatterUsedCell ()).Value then includes @ ["#include \"blade_orbit_scatter.hpp\""] else includes
     // blade_member.h and one zero-initialized file-scope structure per
@@ -6461,6 +6606,10 @@ let private genSelfContainedProgram (planSpool: IRModule -> Blade.OptimizePrivat
     let symmDecls = (symmDeclsCell ()).Value
     // S0: module-level bindings promoted to namespace scope (declaration only).
     let moduleGlobalDecls = (moduleGlobalDeclsCell ()).Value
+
+    // blade_vecmath.h: vector forms of the libm calls the program's text holds.
+    let includes =
+        includes @ vectorMathIncludes (funcDefs @ mainBody @ moduleGlobalDecls)
 
     // (the record reads the text as emitted, a function left out included)
     let rrLines = runRecordLines modul testName mpiOn (fileScopeLines emitted @ itemLines emitted.Setup @ itemLines emitted.Compute @ printCode)

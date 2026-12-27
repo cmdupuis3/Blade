@@ -389,19 +389,25 @@ let domainBox (p: DomainPlan) =
     p.Levels |> List.map (fun l ->
         { Field = l.Field; Lo = endpoint List.max l.Lo; Hi = endpoint List.min l.Hi })
 
+/// The coordinate a front does not walk: it follows from the front's number and the others, so its weight is one. The
+/// last one where it can be; else the first, whose front is then the row itself (weights 1, 0, .., 0).
+let frontSolvedAxis (tau: int64 list) : int =
+    if List.last tau = 1L then tau.Length - 1 else List.findIndex ((=) 1L) tau
+
 /// Change coordinates to (s, x0, ..., x[r-2]), eliminating the unit last
 /// coefficient of s = tau.x. Undo rounded bounds to exact inequalities
 /// before substitution. No key enumeration, key sorting or scan of the box.
 let frontPlan (p: DomainPlan) (tau: int64 list) =
     let box = domainBox p
-    let kept = List.take (box.Length - 1) box
+    let solved = frontSolvedAxis tau
+    let kept = List.removeAt solved box
     let bound pick = (tau, box) ||> List.map2 (fun a b -> a * pick b) |> List.sum
     let time = { Field = "__front"; Lo = bound _.Lo; Hi = bound _.Hi }
     let unit i = { K = 0L; Vars = Map.ofList [(i, 1L)] }
     let last =
-        tau |> List.take kept.Length |> List.mapi (fun i a -> linScale -a (unit (i+1)))
+        tau |> List.removeAt solved |> List.mapi (fun i a -> linScale -a (unit (i+1)))
         |> List.fold linAdd (unit 0)
-    let coord i = if i = kept.Length then last else unit (i+1)
+    let coord i = if i = solved then last elif i < solved then unit (i+1) else unit i
     let constrain i lower (b: DomainAffine) =
         let rhs = b.Coefs |> List.fold (fun acc (j, a) -> linAdd acc (linScale a (coord j))) { K = b.Const; Vars = Map.empty }
         let diff = linAdd (linScale (abs b.Divisor) (coord i)) (linNeg rhs)

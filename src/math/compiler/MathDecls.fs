@@ -115,6 +115,12 @@ let mkFunc name (ps: (string * TypeExpr) list) retTy body : FunctionDecl =
       IsStatic = false
       NameSpan = noSpan }
 
+/// mkFunc for a kernel with a native body (blade_dense.hpp, blade_fft.hpp): the source stays the definition.
+let mkNativeFunc (kernel: string) name ps retTy body : FunctionDecl =
+    { mkFunc name ps retTy body with
+        WhereClause = Some { Commutativity = []; Antisymmetry = []; Parallel = []; Repro = false; TDims = []
+                             Custom = [ (Blade.Constraints.nativeBodyConjunct, [ kernel ]) ] } }
+
 let absE e = syn (ExprApp (v "abs", [e]))
 let sqrtE e = syn (ExprApp (v "sqrt", [e]))
 let negOne = syn (ExprUnaryOp (OpNeg, fLit 1.0))
@@ -777,26 +783,6 @@ let unfoldDecl (p: Prec) (name: string) (dims: int list) (mode: int) : FunctionD
             Some (nestedFromFlat "o" rows cols))
     mkFunc name [ ("x", tyFloatTensor dims) ] (tyFloatMat rows cols) body
 
-/// BLADE_MODE_PRODUCT_DEST (rule `mode-product-dest v1`, PM31), an OPT-IN arm:
-/// `1`/`on` = the mode product fills its rank-N result in place; unset/`0`/`off` = the
-/// flat work array plus its rank-N reshape copy (the default). Measured on bench
-/// tensorop (full, 89 x 97 x 101; 11 interleaved runs): peak 39.5 -> 32.9 MB but wall
-/// 172 -> 189 ms (the nested-pointer cell store is slower than the flat one), so the
-/// flat form stays the default. Read per call.
-let modeProductDestEnabled () = Blade.Toolchain.envFlag Blade.Knobs.modeProductDest false
-
-/// The decision record (one per generated mode-product instance).
-let recordModeProductDest (name: string) (applied: bool) (dims: int list) (mode: int) (jOut: int) =
-    let shape = dims |> List.map string |> String.concat " x "
-    let cells = dims |> List.mapi (fun k d -> if k = mode then jOut else d) |> List.fold (*) 1
-    Blade.Effects.Decisions.record
-        { Blade.Effects.Rule = "mode-product-dest"; Version = 1
-          Span = noSpan; Subject = name
-          Outcome = (if applied then Blade.Effects.Applied else Blade.Effects.Declined "opt-in (BLADE_MODE_PRODUCT_DEST=1): the in-place fill measured slower than the flat work array on bench tensorop (wall 172 -> 189 ms) while saving one tensor of peak (39.5 -> 32.9 MB)")
-          Evidence =
-            [ sprintf "mode-%d product of a %s tensor: the rank-%d result (%d cells) is filled in place, each cell one ascending chain from +0.0 over the mode index" mode shape dims.Length cells
-              sprintf "cost: peak -%d cells (no flat work array beside the result) and one copy pass fewer; the contraction order is unchanged" cells ] }
-
 /// The forced rank-N map over static ranges: `method_for(range<Idx<d0>>, .., range<Idx<dk>>) <@> lambda(n0, .., nk)
 /// -> cell |> compute`. The declarative form of a loop nest whose every iteration writes its own output cell once
 /// (class P of the P3-24 census): the cell is computed straight into the result's pool, no flat work array, no reshape.
@@ -815,52 +801,17 @@ let sumRange (n: int) (var: string) (term: Expr) (seed: Expr) : Expr =
                             syn (ExprLambda (ps, None, term))))
     syn (ExprReduce (m, syn (ExprSection OpAdd), Some seed, None))
 
-/// A rank-N zero tensor: `method_for(range<Idx<d0>>, .., range<Idx<dk>>) <@> lambda(..) -> 0.0 |> compute`.
-let zerosN (p: Prec) (dims: int list) : Expr =
-    let fLit = fLitP p
-    let names = dims |> List.mapi (fun k _ -> sprintf "__zn%d" k)
-    let ops = dims |> List.map (fun d -> syn (ExprRange [ TyIdx (iLit d) ]))
-    let ps : LambdaParam list = names |> List.map (fun nm -> { Name = nm; Type = None; Default = None; NameSpan = noSpan })
-    syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply, syn (ExprMethodFor ops), syn (ExprLambda (ps, None, fLit 0.0))))))
-
 /// Mode-n product for a fixed shape: Y = X x_mode U with U: jOut x I_mode -- Y(..., r, ...) = Sum_t U(r,t)*X(..., t, ...).
-/// Output shape = dims with dims[mode] := jOut. The nest runs over the OUTPUT multi-index; `acc` is hoisted.
+/// Output shape = dims with dims[mode] := jOut. The declarative form, one map over the output's multi-index whose cell
+/// is a sum over t: a contraction of two dense operands, which the C++ lane runs on matmul's register tile
+/// (CodeGenLoopNest.tryGenContraction). No work array, no reshape: the map writes the result.
 let modeProductDecl (p: Prec) (name: string) (dims: int list) (mode: int) (jOut: int) : FunctionDecl =
-    let fLit = fLitP p
-    let zerosLit = zerosLitP p
-    let tyFloatMat (r: int) (c: int) = tyArrP p [ r; c ]
-    let tyFloatTensor (dims: int list) = tyArrP p dims
-    let nRank = dims.Length
-    let iMode = dims[mode]
     let outDims = dims |> List.mapi (fun k d -> if k = mode then jOut else d)
-    let outStrides = [ for k in 0 .. nRank - 1 -> prodInts (List.skip (k + 1) outDims) ]
-    let ovars = [ for k in 0 .. nRank - 1 -> $"o{k}" ]
-    let flatOut =
-        [ for k in 0 .. nRank - 1 -> mul (v ovars[k]) (iLit outStrides[k]) ]
-        |> List.reduce add
-    let readX =
-        syn (ExprApp (v "x", [ for k in 0 .. nRank - 1 -> if k = mode then v "t" else v ovars[k] ]))
-    // DESTINATION FORM (PM31, round 4 wave 4 lane F item F3; BLADE_MODE_PRODUCT_DEST,
-    // rule `mode-product-dest v1`): the product used to fill a FLAT work array and
-    // return its rank-N reshape -- a second tensor-sized pool and a copy pass. It now
-    // fills the rank-N result in place (`o(o0, .., oN) = acc`) and returns it: the
-    // same cells, each the same ascending chain from the same +0.0 seed, one pool.
-    // OPT-IN (`1`): measured slower, see modeProductDestEnabled.
-    let dest = modeProductDestEnabled ()
-    recordModeProductDest name dest dims mode jOut
-    let inner =
-        [ sAssign (v "acc") (fLit 0.0)
-          sFor "t" 0 iMode [ sAccum (v "acc") (mul (idx2 "u" (v ovars[mode]) (v "t")) readX) ]
-          (if dest then sAssign (syn (ExprApp (v "o", ovars |> List.map v))) (v "acc")
-           else sAssign (idx "o" flatOut) (v "acc")) ]
-    let body =
-        blockE (
-            sLetMut "o" (if dest then zerosN p outDims else zerosLit (prodInts outDims))
-            :: sLetMut "acc" (fLit 0.0)
-            :: loopNest ovars outDims inner,
-            Some (if dest then v "o" else nestedFromFlatN "o" outDims 0))
-    mkFunc name [ ("x", tyFloatTensor dims); ("u", tyFloatMat jOut iMode) ]
-        (tyFloatTensor outDims) body
+    let ovars = dims |> List.mapi (fun k _ -> $"o{k}")
+    let readX = syn (ExprApp (v "x", ovars |> List.mapi (fun k o -> if k = mode then v "t" else v o)))
+    let cell = sumRange dims[mode] "t" (mul (idx2 "u" (v ovars[mode]) (v "t")) readX) (fLitP p 0.0)
+    mkFunc name [ ("x", tyArrP p dims); ("u", tyArrP p [ jOut; dims[mode] ]) ] (tyArrP p outDims)
+        (mapRanges outDims ovars cell)
 
 // det / inv / cholesky / qr -- the direct (one-pass, no iteration budget) dense kernels
 
@@ -907,7 +858,7 @@ let detDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                         [ sAssign (wAt (v "i") (v "j")) (sub (wAt (v "i") (v "j")) (mul (v "factor") (wAt (v "k") (v "j")))) ] ] ] ],
             // (`+ 0.0`: a zero determinant is +0.0 whatever the exchanges did to its sign)
             Some (add (v "d") (fLit 0.0)))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
+    mkNativeFunc "det" name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
 
 /// The inverse of an n x n matrix, row by row from one LU factorization: row j of A^-1 is the x with A^T x = e_j, so each
 /// row is written in place by one `lu_solve_t`. A singular matrix is BL8007, raised by the factorization.
@@ -925,7 +876,7 @@ let invDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                     (blockE (
                         [ sLet "e" (over "i" (ifE (cmp OpEq (v "i") (v "j"), fLitP p 1.0, fLitP p 0.0))) ],
                         Some (syn (ExprApp (v "__math_lu_solve_t", [ half 0L; half 1L; v "e" ])))))))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "inv" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The Cholesky factor of a symmetric positive-definite n x n matrix: lower-triangular L with A = L L^T and a positive
 /// diagonal. Row by row (Cholesky-Banachiewicz): every inner sum runs along two rows of the row-major factor. Only the
@@ -945,7 +896,7 @@ let choleskyDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                   sConverged (cmp OpGt (v "d") (fLitP p 0.0)) "cholesky: the matrix is not positive definite"
                   sAssign (lAt (v "i") (v "i")) (sqrtE (v "d")) ] ],
             Some (nestedFromFlat "l" n n))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "cholesky" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The thin QR factorization of an m x n matrix, r = min(m, n): A = Q R with Q m x r (orthonormal columns) and R r x n,
 /// upper triangular with a diagonal that is not negative -- which makes the factors unique when A has full rank.
@@ -1005,7 +956,7 @@ let qrDecl (p: Prec) (name: string) (m: int) (n: int) : FunctionDecl =
                                   ifE (cmp OpEq (v "i") (v "j"), absE (idx "diag" (v "i")),
                                        ifE (cmp OpLt (idx "diag" (v "i")) (fLit 0.0), flip (cAt (v "j") (v "i")), cAt (v "j") (v "i")))))) ],
             Some (tupleE [ v "qm"; v "rm" ]))
-    mkFunc name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
+    mkNativeFunc "qr" name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
 
 // hosvd -- orchestration over generated helpers (never inlined: the body only chains calls, respecting the g++ compile budget)
 

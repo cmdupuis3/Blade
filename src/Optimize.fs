@@ -95,6 +95,11 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // this stage to optimized IR, retain the established lifetime regions.
     if (modul.Functions |> List.exists (fun f -> containsPoolLifetimeEvent f.Body))
        || (modul.Bindings |> List.exists (fun b -> containsPoolLifetimeEvent b.Value)) then modul else
+    // the checks that index sets and conditions prove go first: a body without
+    // one is total, and the passes below admit it
+    // (without a census, only a program of one module has no callers elsewhere)
+    let callersElsewhere = if singleModule && Option.isNone foreignCensus then Some Set.empty else foreignCensus
+    let modul = OptimizeRanges.proveRangeChecksModule programFuncs callersElsewhere (foldConstMatchesModule modul)
     recordGramApplyAdvisory modul
     recordSegmentStreaming modul
     // call elision first: a jointly lowered call leaves a fused fold or a
@@ -120,9 +125,13 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // PM35: right behind row-fold fusion (it consumes that pass's in-sweep
     // folds and the threaded-step table), before hoisting and sibling folds.
     |> (fun m -> windowRecFoldsModule m builder programFuncs foreignCensus singleModule)
+    // G1261: a guarded recursion read at its last row keeps a ring
+    |> OptimizeGuardRing.guardRingModule programFuncs
     // a literal row is stored cell by cell (G521): after the ring passes, which
     // read the desugar's copy loop
     |> (fun m -> storeLiteralRowsModule m builder)
+    // behind the passes that read the type checker's accumulator nest
+    |> foldNestsModule builder programFuncs
     |> hoistKernelInvariantsModule builder programFuncs
     // LAST (it sees every fold the passes above left in place); before
     // IRLift and CSE, so the pass dedupes repeated legs itself.

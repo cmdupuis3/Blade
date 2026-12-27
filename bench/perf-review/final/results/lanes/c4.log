@@ -1,0 +1,86 @@
+== the result of f(x) |> compute, freed (100,000 calls)
+   218.339 ms median     213.578 min     224.514 max  spread   5.0%  x 1.000 of first   ./forced.old
+     6.812 ms median       6.761 min       6.836 max  spread   1.1%  x 0.031 of first   ./forced.new
+   304.403 ms median     186.594 min     308.671 max  spread  40.1%  x 1.394 of first   ./forced.lold
+     6.902 ms median       6.861 min       6.956 max  spread   1.4%  x 0.032 of first   ./forced.lnew
+== a read-only copy of 24 MB
+    13.643 ms median      12.536 min      14.515 max  spread  14.5%  x 1.000 of first   ./ro.old
+    11.122 ms median      10.790 min      11.869 max  spread   9.7%  x 0.815 of first   ./ro.new
+    13.311 ms median      12.521 min      14.113 max  spread  12.0%  x 0.976 of first   ./ro.lold
+     9.755 ms median       8.915 min      11.058 max  spread  22.0%  x 0.715 of first   ./ro.lnew
+== complex maps, three 24 MB arrays (gfortran, ifx: no huge pages asked for)
+    33.429 ms median      31.323 min      35.746 max  spread  13.2%  x 1.000 of first   ./cplx.old
+    24.121 ms median      22.636 min      25.703 max  spread  12.7%  x 0.722 of first   ./cplx.new
+    27.362 ms median      26.764 min      29.881 max  spread  11.4%  x 0.819 of first   ./cplx.gf
+    34.322 ms median      33.708 min      35.713 max  spread   5.8%  x 1.027 of first   ./cplx.ifx
+== (3 x 3, 3) returned in a tuple, 2,000,000 calls
+    95.601 ms median      95.300 min      99.599 max  spread   4.5%  x 1.000 of first   ./tup.old
+    25.954 ms median      25.839 min      28.955 max  spread  12.0%  x 0.271 of first   ./tup.new
+    32.564 ms median      31.277 min      33.687 max  spread   7.4%  x 0.341 of first   ./tup.lold
+    36.205 ms median      36.027 min      36.510 max  spread   1.3%  x 0.379 of first   ./tup.lnew
+== the same in a struct, and two joined maps
+   199.017 ms median     194.513 min     248.553 max  spread  27.2%  x 1.000 of first   ./st.old
+    61.603 ms median      60.511 min      63.864 max  spread   5.4%  x 0.310 of first   ./st.new
+   197.261 ms median     194.993 min     202.140 max  spread   3.6%  x 0.991 of first   ./st.lold
+    61.505 ms median      61.268 min      63.039 max  spread   2.9%  x 0.309 of first   ./st.lnew
+== a recursion whose steps make 150 x 150 arrays (the LLVM lane refuses it and falls back to C++)
+   205.816 ms median     204.578 min     218.619 max  spread   6.8%  x 1.000 of first   ./steps.old
+    29.785 ms median      28.929 min      30.774 max  spread   6.2%  x 0.145 of first   ./steps.new
+== a recursion of 400,000 steps over 3 x 3 matrices
+    19.542 ms median      19.262 min      19.674 max  spread   2.1%  x 1.000 of first   ./m3.old
+    20.184 ms median      20.070 min      22.891 max  spread  14.0%  x 1.033 of first   ./m3.new
+    23.045 ms median      22.666 min      23.184 max  spread   2.2%  x 1.179 of first   ./m3.gf
+    22.149 ms median      21.576 min      22.199 max  spread   2.8%  x 1.133 of first   ./m3.ifx
+== bench saxpy, 2,000,003 cells
+    26.579 ms median      25.876 min      26.969 max  spread   4.1%  x 1.000 of first   ./saxpy.old
+    14.091 ms median      13.794 min      14.603 max  spread   5.7%  x 0.530 of first   ./saxpy.new
+    16.236 ms median      15.341 min      16.651 max  spread   8.1%  x 0.611 of first   ./saxpy.nohuge
+    16.898 ms median      15.941 min      17.928 max  spread  11.8%  x 0.636 of first   ./saxpy.lold
+    13.605 ms median      12.884 min      14.187 max  spread   9.6%  x 0.512 of first   ./saxpy.lnew
+    17.985 ms median      16.954 min      19.148 max  spread  12.2%  x 0.677 of first   ./saxpy.gf
+    21.746 ms median      20.627 min      22.454 max  spread   8.4%  x 0.818 of first   ./saxpy.ifx
+== two stored maps a call, 203 cells (nomid: without the 1 to 16 KB band, equal to new where the compiler has none; Fortran allocating as Blade does; _kept: the caller keeps the buffers)
+   133.458 ms median     132.430 min     142.158 max  spread   7.3%  x 1.000 of first   ./maps_203.old
+    55.212 ms median      54.042 min      57.236 max  spread   5.8%  x 0.414 of first   ./maps_203.new
+   102.023 ms median     101.228 min     102.808 max  spread   1.5%  x 0.764 of first   ./maps_203.nomid
+   122.787 ms median     122.058 min     129.476 max  spread   6.0%  x 0.920 of first   ./maps_203.gf
+   157.479 ms median     155.078 min     161.071 max  spread   3.8%  x 1.180 of first   ./maps_203.ifx
+    62.205 ms median      61.344 min      65.828 max  spread   7.2%  x 0.466 of first   ./maps_203_kept.gf
+    49.269 ms median      48.874 min      49.772 max  spread   1.8%  x 0.369 of first   ./maps_203_kept.ifx
+    42.638 ms median      42.441 min      45.568 max  spread   7.3%  x 0.319 of first   ./maps_203_kept.gf512
+== two stored maps a call, 1003 cells (nomid: without the 1 to 16 KB band, equal to new where the compiler has none; Fortran allocating as Blade does; _kept: the caller keeps the buffers)
+   125.991 ms median     125.295 min     130.846 max  spread   4.4%  x 1.000 of first   ./maps_1003.old
+    41.970 ms median      41.803 min      42.728 max  spread   2.2%  x 0.333 of first   ./maps_1003.new
+    69.075 ms median      68.596 min      75.311 max  spread   9.7%  x 0.548 of first   ./maps_1003.nomid
+    95.168 ms median      94.942 min      98.276 max  spread   3.5%  x 0.755 of first   ./maps_1003.gf
+    89.671 ms median      89.256 min      95.022 max  spread   6.4%  x 0.712 of first   ./maps_1003.ifx
+    82.390 ms median      82.030 min      82.539 max  spread   0.6%  x 0.654 of first   ./maps_1003_kept.gf
+    59.161 ms median      59.003 min      59.398 max  spread   0.7%  x 0.470 of first   ./maps_1003_kept.ifx
+    60.492 ms median      60.264 min      61.424 max  spread   1.9%  x 0.480 of first   ./maps_1003_kept.gf512
+== two stored maps a call, 5003 cells (nomid: without the 1 to 16 KB band, equal to new where the compiler has none; Fortran allocating as Blade does; _kept: the caller keeps the buffers)
+   229.599 ms median     229.125 min     230.607 max  spread   0.6%  x 1.000 of first   ./maps_5003.old
+   172.574 ms median     171.893 min     173.406 max  spread   0.9%  x 0.752 of first   ./maps_5003.new
+   172.320 ms median     169.801 min     174.143 max  spread   2.5%  x 0.751 of first   ./maps_5003.nomid
+   177.360 ms median     176.536 min     177.604 max  spread   0.6%  x 0.772 of first   ./maps_5003.gf
+   178.447 ms median     177.205 min     181.001 max  spread   2.1%  x 0.777 of first   ./maps_5003.ifx
+   174.928 ms median     173.056 min     176.589 max  spread   2.0%  x 0.762 of first   ./maps_5003_kept.gf
+   173.938 ms median     170.450 min     174.611 max  spread   2.4%  x 0.758 of first   ./maps_5003_kept.ifx
+   188.765 ms median     188.167 min     189.230 max  spread   0.6%  x 0.822 of first   ./maps_5003_kept.gf512
+== two stored maps a call, 20011 cells (nomid: without the 1 to 16 KB band, equal to new where the compiler has none; Fortran allocating as Blade does; _kept: the caller keeps the buffers)
+   201.397 ms median     201.031 min     202.959 max  spread   1.0%  x 1.000 of first   ./maps_20011.old
+   168.564 ms median     168.225 min     169.467 max  spread   0.7%  x 0.837 of first   ./maps_20011.new
+   169.116 ms median     168.388 min     169.654 max  spread   0.7%  x 0.840 of first   ./maps_20011.nomid
+   565.110 ms median     560.291 min     613.693 max  spread   9.4%  x 2.806 of first   ./maps_20011.gf
+   559.342 ms median     556.262 min     598.136 max  spread   7.5%  x 2.777 of first   ./maps_20011.ifx
+   201.054 ms median     200.265 min     202.433 max  spread   1.1%  x 0.998 of first   ./maps_20011_kept.gf
+   165.416 ms median     163.972 min     167.920 max  spread   2.4%  x 0.821 of first   ./maps_20011_kept.ifx
+   191.881 ms median     191.721 min     192.261 max  spread   0.3%  x 0.953 of first   ./maps_20011_kept.gf512
+== two stored maps a call, 700001 cells (nomid: without the 1 to 16 KB band, equal to new where the compiler has none; Fortran allocating as Blade does; _kept: the caller keeps the buffers)
+   284.313 ms median     277.062 min     287.205 max  spread   3.6%  x 1.000 of first   ./maps_700001.old
+   277.129 ms median     269.234 min     279.839 max  spread   3.8%  x 0.975 of first   ./maps_700001.new
+   276.828 ms median     268.949 min     278.122 max  spread   3.3%  x 0.974 of first   ./maps_700001.nomid
+   522.045 ms median     508.976 min     529.575 max  spread   3.9%  x 1.836 of first   ./maps_700001.gf
+  1289.599 ms median    1266.932 min    1332.357 max  spread   5.1%  x 4.536 of first   ./maps_700001.ifx
+   285.355 ms median     281.843 min     293.007 max  spread   3.9%  x 1.004 of first   ./maps_700001_kept.gf
+   396.425 ms median     391.408 min     405.665 max  spread   3.6%  x 1.394 of first   ./maps_700001_kept.ifx
+   286.610 ms median     282.755 min     292.250 max  spread   3.3%  x 1.008 of first   ./maps_700001_kept.gf512

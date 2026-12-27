@@ -1,0 +1,10 @@
+// TEST: A Condition That Proves Too Little Leaves The Check (aborts)
+// ABORT: BL8006
+// `k < 6` lets k + 1 reach 6: the range proof must not drop the check of x(k + 1), and cell 5 fails it.
+type I = Idx<6>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+let y = method_for(range<I>) <@> lambda(i) -> {
+    let k = Int64(i)
+    if k >= 0 && k < 6 then x(k + 1) else 0.0
+} |> compute
+// WARN: BL4003  (a computed position into a named axis)

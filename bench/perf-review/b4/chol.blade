@@ -1,0 +1,7 @@
+// KERNEL: L
+// PRINT: chk
+import math as m
+type N = Idx<1003>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> 1.0 / (1.0 + Float64(abs(Int64(i) - Int64(j)))) + (if Int64(i) == Int64(j) then Float64(10.0) else Float64(0.0)) |> compute
+let L = m.cholesky(A)
+let chk = L(0, 0) + L(17, 5) * 2.0 + L(500, 499) * 3.0

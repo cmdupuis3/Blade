@@ -196,20 +196,22 @@ let runOwnedMoveTests () : BlockResult =
         |> List.tryFind File.Exists
         |> Option.map (fun p -> let s = File.ReadAllText p in s.Substring(s.IndexOf '\n' + 1))
     let mutable stemN = 0
-    /// Emit (decisions captured), optionally compile and run.
-    let emit (src: string) : Result<string * Effects.Decision list, string> =
+    /// Emit (decisions captured); `uncalled`: with the functions nothing calls, which a build leaves out.
+    let emitWith (uncalled: bool) (src: string) : Result<string * Effects.Decision list, string> =
         try
             Effects.Decisions.start ()
             match lower src with
             | Error e -> ignore (Effects.Decisions.drain ()); Error ("lower: " + e)
             | Ok ir ->
                 stemN <- stemN + 1
-                let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}")
+                let text () = CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}"
+                let (cpp, _) = if uncalled then withUncalled text else text ()
                 CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
                 Ok (cpp.Replace("\r\n", "\n"), Effects.Decisions.drain ())
         with ex ->
             ignore (Effects.Decisions.drain ())
             Error ("codegen raised: " + ex.Message)
+    let emit = emitWith true
     // A build the block SKIPS (K17: by the failure's TYPE, at the Build boundary; the rules the block applied by
     // text before -- "Skipped", "sanitize", "vcvars", "memcheck"): not attempted, a missing memcheck toolchain, or
     // the SANITIZER toolchain rejecting a memcheck build (its own output names the sanitizer). Any other compile
@@ -270,18 +272,34 @@ let runOwnedMoveTests () : BlockResult =
                 elif want |> List.exists (fun w -> not (tBig.Contains w)) then fail name ($"ASan build values: {tBig}")
                 else pass name ($"outstanding blocks {b} at {big} = {s} at {small}; the pointer move (BLADE_OWNED_MOVE=0) leaves {ob} vs {os}; ASan clean")
             | _ -> fail name ($"no census line: {tBig}")
-    // Fresh carrier members have no owned-move knob: compare trip counts,
-    // and require a member free in C++ so a value-only test cannot hide a leak.
+    // Fresh carrier members have no owned-move knob: compare trip counts. The member is a
+    // small array of fixed shape, so by default it lives in the caller's frame (stack-cells,
+    // G1314): no pool is made for it and none is freed. With BLADE_STACK_CELLS=0 it is a pool,
+    // and the caller must free it: a value-only test cannot hide a leak.
     let memberFree = Text.RegularExpressions.Regex(
                         @"deallocate<[^;\n]+>\((?:std::get<\d+>\(\w+\)|\w+\.\w+)\.data")
-    for file in [ "115_fresh_tuple_member.blade"; "116_fresh_struct_member.blade" ] do
-        let name = "fresh return member (D2): " + file
+    let bodyOf (cpp: string) (fname: string) =
+        let m = Text.RegularExpressions.Regex.Match(cpp.Replace("\r\n", "\n"), @"\nstatic [^\n;]*\b" + fname + @"\([^\n;]*\{\n(?s:.*?)\n\}\n")
+        if m.Success then Some m.Value else None
+    for (file, maker) in [ ("115_fresh_tuple_member.blade", "two"); ("116_fresh_struct_member.blade", "mk") ] do
+      for heap in [ false; true ] do
+        let name = "fresh return member (D2)" + (if heap then ", on the heap: " else ", in the caller's frame: ") + file
+        use _cells = pinEnv "BLADE_STACK_CELLS" (if heap then "0" else null)
+        let fault (cpp: string) =
+            if heap then (if memberFree.IsMatch cpp then None else Some "no caller member free")
+            else
+            match bodyOf cpp "f", bodyOf cpp ("__into_" + maker) with
+            | Some caller, Some callee ->
+                if not (caller.Contains "blade_fixed_cells<" && caller.Contains ("__into_" + maker + "(")) then Some "the member is not in the caller's frame"
+                elif [ caller; callee ] |> List.exists (fun t -> t.Contains "allocate<") then Some "a pool is made or freed for a member that lives in the frame"
+                else None
+            | _ -> Some $"no definition of `f` and `__into_{maker}`"
         match corpusSrc ("memfree/" + file) with
         | None -> fail name "corpus file not found"
         | Some src ->
             match emit src with
             | Error e -> fail name e
-            | Ok (cpp, _) when not (memberFree.IsMatch cpp) -> fail name "no caller member free"
+            | Ok (cpp, _) when (fault cpp).IsSome -> fail name (fault cpp).Value
             | Ok _ ->
                 let small = src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
                 match run src true "", run small true "" with
@@ -291,8 +309,9 @@ let runOwnedMoveTests () : BlockResult =
                     if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
                     elif not (big.Contains "total = 860.0" && little.Contains "total = 14.0") then fail name (big + little)
                     else
+                        let made = if heap then "member free present" else "no pool made or freed for the member"
                         match blocks big, blocks little with
-                        | Some b, Some s when b = s -> pass name "member free present; 40 and 4 calls leave the same blocks; ASan clean"
+                        | Some b, Some s when b = s -> pass name $"{made}; 40 and 4 calls leave the same {b} blocks; ASan clean"
                         | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4")
                         | _ -> fail name "no pool census line"
     (match corpusSrc "memfree/117_return_member_declines.blade" with
@@ -401,7 +420,9 @@ let runOwnedMoveTests () : BlockResult =
      match corpusSrc "memfree/677_waiting_members_a_function_computes_are_freed.blade" with
      | None -> fail name "corpus file not found"
      | Some src ->
-        match emit src with
+        // (the program as it is built: a function that writes its small arrays into the caller's
+        // frame has a second body for it, and the first one, which nothing calls, copies too)
+        match emitWith false src with
         | Error e -> fail name e
         | Ok (cpp, _) ->
             // maps, beside, computed, twice and of_module name g or q nine times in all

@@ -1,0 +1,9 @@
+// TEST: A Row Of Unknown Length Keeps Its Check (aborts)
+// ABORT: BL8006
+// `x: T^1` has no length the compiler knows, so nothing proves x(i + s) for i in 0 .. 2: with s = 1 the
+// four cells suffice (a = 9.0), with s = 2 the last read is past the end.
+type I = Idx<3>
+function pick(x: T^1, s: Int64) -> T^0 = reduce(method_for(range<I>) <@> lambda(i) -> x(Int64(i) + s), (+), 0.0)
+let x: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let a = pick(x, 1)
+let b = pick(x, 2)

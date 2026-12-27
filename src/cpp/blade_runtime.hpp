@@ -24,10 +24,10 @@
 #include <locale>
 #include <initializer_list>
 #include <functional>
-#include <unordered_set>
 #include <sstream>
 #include <string>
 #include <vector>
+#include "blade_first_index.hpp"  // unique, intersect, union, group_keys
 #include "blade_shortest.h"  // the display print form's float spelling (P3-26)
 #if !defined(__CUDA_ARCH__)
 // ---- AddressSanitizer builds (--memcheck, GCC and clang) ------------------
@@ -226,6 +226,9 @@ namespace blade_arith {
     const float ac = a * c, bd = b * d, ad = a * d, bc = b * c;
     return std::complex<float>(ac - bd, ad + bc);
   }
+  // Complex128: libgcc's product (__muldc3), with its Annex-G recovery of infinities. blade_quiet::c128_mul is the
+  // product without the recovery, which a loop can vectorize.
+  inline std::complex<double> c128_mul(std::complex<double> x, std::complex<double> y) { return x * y; }
   inline std::complex<float> c64_div(std::complex<float> x, std::complex<float> y) {
     const float a = x.real(), b = x.imag(), c = y.real(), d = y.imag();
     if (std::fabs(c) >= std::fabs(d)) {
@@ -366,6 +369,15 @@ namespace blade_arith {
   template <int64_t... K> struct key_table { static constexpr int64_t tab[sizeof...(K)] = { K... }; };
 }
 namespace blade_rt {
+
+// Do two runs of cells share no byte? A loop that writes one and reads the other may then run its cells in any
+// order (CodeGenBinding.genForRangeBinding, the wide form of a gradient's pass).
+template <typename A, typename B>
+inline bool disjoint(const A* a, std::size_t na, const B* b, std::size_t nb) {
+    const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
+    return x + na * sizeof(A) <= y || y + nb * sizeof(B) <= x;
+}
+
   // sort(A, key)'s key order (docs/features/sql.md section 9; the
   // interpreter's F# `compare`): ascending under a TOTAL preorder -- every NaN
   // key before every other key and all NaNs tie, -0.0 and +0.0 tie, other keys
@@ -375,27 +387,6 @@ namespace blade_rt {
     if constexpr (std::is_floating_point<K>::value) return a < b || (a != a && b == b);
     else return a < b;
   }
-  // The SET EQUALITY of unique / intersect / union (docs/features/sql.md
-  // section 3; gap G126): the classes of sort's key order -- every NaN ONE
-  // value, -0.0 and +0.0 one value, other keys by `==` -- the interpreter's
-  // `compare = 0`. Each class keeps its FIRST occurrence. (`contains` stays
-  // the scalar `==`: NaN matches nothing.)
-  template <class K> struct set_eq {
-    bool operator()(const K& a, const K& b) const {
-      if constexpr (std::is_floating_point<K>::value) return a == b || (a != a && b != b);
-      else return a == b;
-    }
-  };
-  template <class K> struct set_hash {
-    std::size_t operator()(const K& k) const {
-      if constexpr (std::is_floating_point<K>::value) {
-        if (k != k) return static_cast<std::size_t>(0x9e3779b97f4a7c15ull); // every NaN: one class
-        if (k == K(0)) return std::hash<K>{}(K(0));                           // -0.0 and +0.0
-      }
-      return std::hash<K>{}(k);
-    }
-  };
-  template <class K> using set_of = std::unordered_set<K, set_hash<K>, set_eq<K>>;
 }
 namespace blade_rt {
   struct Frame { const char* fn; const char* file; int line; };
@@ -1137,6 +1128,87 @@ namespace blade_rt {
   inline float digamma(float x) { return static_cast<float>(digamma(static_cast<double>(x))); }
   template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double lgamma(I x) { return lgamma(static_cast<double>(x)); }
   template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double digamma(I x) { return digamma(static_cast<double>(x)); }
+}
+// ---- quiet twins (check-replay v1, CodeGenLoopNest.replayedLoop) ----------
+//
+// Each stands for the blade_rt operation of its name in the vector pass of a
+// block: where that operation would fail, or where the twin's own shortcut is
+// not exact, it returns some defined value and sets `bad`, and the block runs
+// again with the operation itself. No branch and no call, so the loop
+// vectorizes. Where `bad` stays 0 the value is the operation's, bit for bit.
+// The trailing arguments (the failure's place) are accepted and not used.
+//
+// The 64-bit quotient through double: for |a|, |b| <= 2^52 both convert
+// exactly, and the rounded quotient truncates to the integer one. The closest
+// case is a = k*b - 1, whose quotient lies 1/b >= k * 2^-52 below k, more than
+// the half step k * 2^-53 that could round it up. 32-bit operands always fit.
+namespace blade_quiet {
+  inline int64_t f2i64(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x >= -0x1p63 && x < 0x1p63;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<int64_t>(ok ? x : 0.0);
+  }
+  inline int32_t f2i32(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x >= -0x1p31 && x < 0x1p31;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<int32_t>(ok ? x : 0.0);
+  }
+  inline uint64_t f2in64(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x > -1.0 && x < 0x1p64;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<uint64_t>(ok ? x : 0.0);
+  }
+  inline uint32_t f2in32(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x > -1.0 && x < 0x1p32;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<uint32_t>(ok ? x : 0.0);
+  }
+  inline int32_t idiv32(int64_t& bad, int32_t a, int32_t b, const char* = nullptr, int = 0) {
+    bad |= static_cast<int64_t>(b == 0);
+    const double q = static_cast<double>(a) / static_cast<double>(b == 0 ? 1 : b);
+    return static_cast<int32_t>(static_cast<int64_t>(q));   // MIN / -1 wraps, as idiv's
+  }
+  inline int32_t imod32(int64_t& bad, int32_t a, int32_t b, const char* = nullptr, int = 0) {
+    const uint32_t q = static_cast<uint32_t>(idiv32(bad, a, b));
+    return static_cast<int32_t>(static_cast<uint32_t>(a) - q * static_cast<uint32_t>(b));
+  }
+  inline int64_t idiv64(int64_t& bad, int64_t a, int64_t b, const char* = nullptr, int = 0) {
+    constexpr uint64_t lim = 1ull << 52;
+    bad |= static_cast<int64_t>((b == 0) | (static_cast<uint64_t>(a) + lim > 2 * lim) | (static_cast<uint64_t>(b) + lim > 2 * lim));
+    const double q = static_cast<double>(a) / static_cast<double>(b == 0 ? 1 : b);
+    // (a flagged operand can push q out of range: clamped, for the cast)
+    return static_cast<int64_t>(q < 0x1p62 && q > -0x1p62 ? q : 0.0);
+  }
+  inline int64_t imod64(int64_t& bad, int64_t a, int64_t b, const char* = nullptr, int = 0) {
+    const uint64_t q = static_cast<uint64_t>(idiv64(bad, a, b));
+    return static_cast<int64_t>(static_cast<uint64_t>(a) - q * static_cast<uint64_t>(b));
+  }
+  // The Complex128 product without libgcc's recovery. The two differ only where both parts come out NaN, so it needs no
+  // flag of its own: a flag in the loop costs what it saves. Where every such NaN reaches the output
+  // (CodeGenLoopNest.nanReachesOutput), the block's output is searched for one when the loop is done.
+  inline std::complex<double> c128_mul(std::complex<double> x, std::complex<double> y) {
+    return std::complex<double>(x.real() * y.real() - x.imag() * y.imag(), x.real() * y.imag() + x.imag() * y.real());
+  }
+  // (with AVX2 by hand, two vectors to a comparison: a search of a block that holds none is all a map pays for this)
+  inline int64_t holds_nan(const double* p, size_t n) {
+    int64_t found = 0;
+    size_t i = 0;
+#if defined(__GNUC__) && defined(__AVX2__) && !defined(__CUDACC__)
+    typedef double V __attribute__((vector_size(32)));
+    typedef double U __attribute__((vector_size(32), aligned(8), may_alias));
+    typedef long long M __attribute__((vector_size(32)));
+    M a = {0, 0, 0, 0}, b = {0, 0, 0, 0};
+    for (; i + 16 <= n; i += 16) {
+      a |= (M)__builtin_ia32_cmppd256((V)*(const U*)(p + i), (V)*(const U*)(p + i + 4), 3);
+      b |= (M)__builtin_ia32_cmppd256((V)*(const U*)(p + i + 8), (V)*(const U*)(p + i + 12), 3);
+    }
+    a |= b;
+    found = a[0] | a[1] | a[2] | a[3];
+#endif
+    for (; i < n; i++) found |= static_cast<int64_t>(p[i] != p[i]);
+    return found;
+  }
+  inline int64_t holds_nan(const std::complex<double>* p, size_t n) { return holds_nan(reinterpret_cast<const double*>(p), 2 * n); }
 }
 #define BLADE_FRAME(fn, file, line) blade_rt::Scope __blade_frame_(fn, file, line)
 #else

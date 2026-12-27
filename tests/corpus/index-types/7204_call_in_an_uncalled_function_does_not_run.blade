@@ -1,0 +1,12 @@
+// TEST: An Out-Of-Range Call In A Function That Nothing Calls
+// `never` is not called, so its call of g cannot run: it does not count among g's callers, g reads
+// without a check, and the program runs. (A program that calls `never` stops with BL8006:
+// index-types/7205.)
+type L = Idx<3>
+let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
+function g(m: T^1, k: Int64) = m(k)
+function never() = g(A, 7)
+let s = g(A, 1)
+let r = method_for(range<L>) <@> lambda(i) -> g(A, Int64(i)) * 2.0 |> compute
+// EXPECT: s = 2.0
+// EXPECT: r = [2.0, 4.0, 6.0]

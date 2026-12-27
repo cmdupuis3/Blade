@@ -1,0 +1,23 @@
+// TEST: Computed Subscripts Proved By Ranges And Branch Conditions
+// ============================================================================
+// A computed position into a named axis is checked (BL8006) unless it is proved
+// in range (rule `range-proof`). Proved here: a remainder of a non-negative
+// number, a position behind a condition, a quotient of two loop positions, one
+// of them captured from the outer map. `edge` is NOT proved (i + 1 may be 6 for
+// all the compiler knows of `bound`) and keeps its check, which passes.
+// ============================================================================
+type I = Idx<6>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) * Int64(i)) |> compute
+let ring = method_for(range<I>) <@> lambda(i) -> x((Int64(i) + 1) % 6) - x((Int64(i) + 4) % 6) |> compute
+let inner = method_for(range<I>) <@> lambda(i) -> {
+    let k = Int64(i)
+    if k > 0 && k < 5 then x(k - 1) + x(k + 1) else 0.0
+} |> compute
+let halves = method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<I>) <@> lambda(j) -> x((Int64(i) + Int64(j)) / 2), (+)) |> compute
+let mut bound: Int64 = 5
+let edge = method_for(range<I>) <@> lambda(i) -> if Int64(i) < bound then x(Int64(i) + 1) else -1.0 |> compute
+// EXPECT: ring = [-15.0, -21.0, 9.0, 15.0, 21.0, -9.0]
+// EXPECT: inner = [0.0, 4.0, 10.0, 20.0, 34.0, 0.0]
+// EXPECT: halves = [10.0, 19.0, 28.0, 43.0, 58.0, 79.0]
+// EXPECT: edge = [1.0, 4.0, 9.0, 16.0, 25.0, -1.0]
+// WARN: BL4003  (a computed position into a named axis)

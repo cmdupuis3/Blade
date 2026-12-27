@@ -165,6 +165,27 @@ let private transitivePureGuardRecognized =
 
 /// An elementwise chain the fusion pass fuses into one nest (plan-fortran-
 /// killer.md arc 1): the decision record must say so.
+let private planMapRowSrc =
+    "type I = Idx<3>\ntype L = Idx<100>\n"
+    + "let a: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, l) -> Float64(Int64(i) + Int64(l)) |> compute\n"
+    + "function f(x: Array<Float64 like I, L>) -> Array<Float64 like I, L> =\n"
+    + "    method_for(x) <@> lambda(row: Array<Float64 like L>) -> row * 2.0 + row(0) |> compute\n"
+    + "let r = f(a)\n"
+
+let private elisionRank2Src =
+    "type I = Idx<5>\ntype J = Idx<7>\n"
+    + "function k(a: Array<Float64 like I, J>, b: Array<Float64 like I, J>) -> Array<Float64 like I, J> = {\n"
+    + "    let t = a * b\n    t + a\n}\n"
+    + "let a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + Float64(j) * 0.5 |> compute\n"
+    + "let r = k(a, a)\n"
+
+let private fusionRank2Src =
+    "type I = Idx<5>\ntype J = Idx<7>\n"
+    + "let a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + Float64(j) * 0.5 |> compute\n"
+    + "let b = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
+    + "let c = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i - j) |> compute\n"
+    + "let r = a * b + c\n"
+
 let private fusionChain =
     "type I = Idx<5>\n"
     + "let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]\n"
@@ -370,8 +391,9 @@ let private sliceWriteRk4Emission () =
         let stepCalls = System.Text.RegularExpressions.Regex.Matches(body, @"\bstep\(").Count
         let rowDeallocs = System.Text.RegularExpressions.Regex.Matches(body, @"deallocate<typename promote<double, 1>").Count
         // (row n's slot: `n`, or `n % R` when rec-fold-ring rings the
-        // trajectory -- its only consumer is the fused row fold)
-        let rowStore = System.Text.RegularExpressions.Regex.IsMatch(body, @"__v\d+\[(__kv\d+|\(static_cast<int64_t>\(__kv\d+\) % \d+LL?\))\]\[__kv\d+\] = __v\d+;")
+        // trajectory -- its only consumer is the fused row fold; n is never
+        // negative, so the remainder is the unsigned one, sign-free-division v1)
+        let rowStore = System.Text.RegularExpressions.Regex.IsMatch(body, @"__v\d+\[(__kv\d+|static_cast<int64_t>\(static_cast<uint64_t>\(static_cast<int64_t>\(__kv\d+\)\) % \d+ULL\))\]\[__kv\d+\] = __v\d+;")
         if start >= 0 && stepCalls = 0 && rowDeallocs = 0 && rowStore then
             resultLine Pass name "kernel: no step call, no rank-1 temporary freed, cells stored straight into the trajectory row"
             true
@@ -527,17 +549,17 @@ let private joinShareReadByDirectFold () =
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         // One in the lifted kernel body, one in the share's per-iteration const.
-        let exps = System.Text.RegularExpressions.Regex.Matches(cpp, @"blade_libm::exp\(").Count
+        let exps = System.Text.RegularExpressions.Regex.Matches(cpp, @"blade_own::exp\(").Count
         let shared = cpp.Contains "sharing e per iteration"
         // Wrapper call (repro build) or the vectorized join's builtin update
         // (the 2026-10-17 default): either way the leg reads the share `e`.
         let legReadsShare =
             System.Text.RegularExpressions.Regex.IsMatch(cpp, @"_j0\(\w+_0, e\);|(\w+_0) = \1 \+ \(e\);")
         if exps = 2 && shared && legReadsShare then
-            resultLine Pass name "2 blade_libm::exp sites (kernel body + share const); the fold leg reads `e`"
+            resultLine Pass name "2 blade_own::exp sites (kernel body + share const); the fold leg reads `e`"
             true
         else
-            resultLine Fail name ($"expected 2 blade_libm::exp sites, the share note and `_j0(.., e)`; got exps={exps}, shared={shared}, legReadsShare={legReadsShare}")
+            resultLine Fail name ($"expected 2 blade_own::exp sites, the share note and `_j0(.., e)`; got exps={exps}, shared={shared}, legReadsShare={legReadsShare}")
             false
 
 /// `reduce(method_for(q, k) <@> lambda(a, b) -> f(a, b), (+))` under the
@@ -563,7 +585,7 @@ let private outerProductPartialFoldStreams () =
         // The wrapper form (repro build) or the vectorized fold's builtin
         // update (the 2026-10-17 default); both fold the exp in the row kernel.
         let fusedFold =
-            System.Text.RegularExpressions.Regex.IsMatch(cpp, @"= __wrap_\d+_\w+\(\w+, blade_libm::exp\(|(\w+) = \1 \+ blade_libm::exp\(")
+            System.Text.RegularExpressions.Regex.IsMatch(cpp, @"= __wrap_\d+_\w+\(\w+, blade_own::exp\(|(\w+) = \1 \+ blade_own::exp\(")
         if pools = 0 && not rowMode && fusedFold then
             resultLine Pass name "no rank-2 pool, no row-mode scaffolding; exp folded inside the wrapper"
             true
@@ -829,14 +851,14 @@ let private fusionRepeatedParamBoundOnce () =
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
         // The fused nest is the line writing `z`; the inner map's own lifted
-        // kernel (`return blade_libm::exp(...)`) is emitted separately.
-        let nest = cpp.Split('\n') |> Array.filter (fun l -> l.Contains "z[") |> Array.filter (fun l -> l.Contains "blade_libm::exp(")
-        let perLine = nest |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"blade_libm::exp\(").Count)
+        // kernel (`return blade_own::exp(...)`) is emitted separately.
+        let nest = cpp.Split('\n') |> Array.filter (fun l -> l.Contains "z[") |> Array.filter (fun l -> l.Contains "blade_own::exp(")
+        let perLine = nest |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"blade_own::exp\(").Count)
         if nest.Length >= 1 && perLine |> Array.forall (fun c -> c = 1) then
             resultLine Pass name "the fused nest evaluates exp once per cell"
             true
         else
-            resultLine Fail name ($"expected one blade_libm::exp per fused cell; got per-line counts {perLine}")
+            resultLine Fail name ($"expected one blade_own::exp per fused cell; got per-line counts {perLine}")
             false
 
 /// Let-level CSE: `reduce(y, (+))` computed twice in one body (once for the
@@ -869,7 +891,7 @@ let private cseDropsRepeatedFold () =
     match withRecomputeOff (fun () -> cppOfSource name cseSrc) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double __r = ").Count
+        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double\* __rp = &").Count
         if folds = 1 then
             resultLine Pass name "one scalar fold in the specialized body; the duplicate was dropped"
             true
@@ -962,7 +984,7 @@ let private scalarPreReadCases () : bool list =
 
 /// The flagship case's EMISSION, both ways: windowed, the C++ allocates the
 /// 2-row ring (extents { 2, 2, 2 }) and no 200-row buffer, and indexes it
-/// `% 2LL`; with BLADE_REC_WINDOW=0 the 200-row buffer is back and the
+/// `% 2ULL` (a step number is never negative: sign-free-division v1); with BLADE_REC_WINDOW=0 the 200-row buffer is back and the
 /// decision says why.
 let private recWindowEmission () : bool list =
     let path = System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "033_ring_rk4_block_local_final_read.blade")
@@ -975,9 +997,9 @@ let private recWindowEmission () : bool list =
         match cppOfSource name src with
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
-            let ring = cpp.Contains "_extents[3] = { 2, 2, 2 }" && cpp.Contains "% 2LL)"
+            let ring = cpp.Contains "_extents[3] = { 2, 2, 2 }" && cpp.Contains "% 2ULL)"
             let full = cpp.Contains "{ 200, 2, 2 }"
-            if ring && not full then resultLine Pass name "ring extents { 2, 2, 2 }, `% 2LL` subscripts, no { 200, 2, 2 } allocation"; true
+            if ring && not full then resultLine Pass name "ring extents { 2, 2, 2 }, `% 2ULL` subscripts, no { 200, 2, 2 } allocation"; true
             else resultLine Fail name $"ring={ring} full200={full}"; false
     let off =
         let name = "rec_window_emission_gate_off: BLADE_REC_WINDOW=0 keeps the 200-row buffer and records why"
@@ -1065,7 +1087,12 @@ let private recFrontCorpusTable : (string * (string * Result<string, string>) li
       "211_front_licence_unused.blade",
       [ ("rec-front", Error "stored whole"); ("omp", Error "a history read moves forward on one factor")
         ("rec-front", Error "stored whole"); ("omp", Error "tile teams are formed over two factors, this key has 3")
-        ("rec-front", Error "short fronts"); ("omp", Error "short fronts") ] ]
+        ("rec-front", Error "short fronts"); ("omp", Error "short fronts") ]
+      "7300_row_fronts_of_one_kept_cell.blade",
+      [ ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 2 fronts with a point snapshot")
+        ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 2 fronts with a point snapshot")
+        ("rec-front", Ok "tau = (1, 0); projected integer bounds; ring of 3 fronts with a point snapshot")
+        ("rec-front", Error "no uniform dependence proof") ] ]
 
 let private recFrontCorpusCases () : bool list =
     let dir = System.IO.Path.Combine("tests", "corpus", "recursive-arrays")
@@ -1102,9 +1129,9 @@ let private recFoldEmission () : bool list =
         match cppOfSource name src46 with
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
-            let ring = cpp.Contains "_extents[1] = { 2 }" && cpp.Contains "% 2LL)"
+            let ring = cpp.Contains "_extents[1] = { 2 }" && cpp.Contains "% 2ULL)"
             let full = cpp.Contains "{ 1001 }"
-            if ring && not full then resultLine Pass name "ring extents { 2 }, `% 2LL` subscripts, no { 1001 } allocation"; true
+            if ring && not full then resultLine Pass name "ring extents { 2 }, `% 2ULL` subscripts, no { 1001 } allocation"; true
             else resultLine Fail name $"ring={ring} full1001={full}"; false
     // DEFAULT ON since round 4 wave 6 (gap G94): an explicit `0` / `off`
     // keeps the full trajectory and records the disabled decline (the
@@ -1613,7 +1640,9 @@ let private hotRowEmitted () =
         let store = System.Text.RegularExpressions.Regex.Match(cpp, @"__hr_ss\[__i0\] = ")
         let outerOpen = cpp.IndexOf "for (size_t __i0 = 0; __i0 < 7; __i0++)"
         let innerOpen = cpp.IndexOf "for (size_t __i1 = 0; __i1 < 9; __i1++)"
-        let combine = cpp.IndexOf "ss = ss + __hr_ss["
+        // (the threaded fold reads the row values through a pointer of its own)
+        let source = cpp.IndexOf "__rsrc0_ss = &__hr_ss[0];"
+        let combine = if source < 0 then -1 else cpp.IndexOf ("ss = ss + __rsrc0_ss[", source)
         if store.Success && outerOpen >= 0 && innerOpen > outerOpen && store.Index > innerOpen
            && combine > store.Index && cpp.Contains "Array<double, 1> __hr_ss = " then
             resultLine Pass name "row-sum array allocated, filled behind each produced row, folded by the consumer"
@@ -1639,7 +1668,7 @@ let private hotRowGuardedSeed () =
         let at (p: string) = (System.Text.RegularExpressions.Regex.Match(cpp, p)).Index
         let store = at @"__hr_\w+\[__i0\] = "
         let test = at @"BL8003"
-        let combine = at @"= __wrap_\w+\(\w+, __hr_\w+\["
+        let combine = at @"__rp_\w+ = &__hr_\w+\[0\]"
         let ok = store > 0 && test > store && combine > test
         resultLine (if ok then Pass else Fail) name $"row values stored at {store}, tested at {test}, combined at {combine}"
         ok
@@ -1784,7 +1813,11 @@ let private recReplayEmission () : bool list =
             else resultLine Fail name $"full6={full} replay_sweep calls={runs}"; false
     let parallelSource =
         System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "960_replay_parallel_step.blade"))
-    let persistentCase gate wanted =
+    // The ring stays under a licensed step either way (the lane c3 change of the 2026-12
+    // performance review): with BLADE_REC_STEP_OMP=0 the stored form would open a team
+    // per step as the ring does, so storing every row gains nothing. `persistent` is
+    // whether the one team of the whole time loop is there.
+    let persistentCase gate persistent =
         let name = $"rec_replay_persistent: step-omp={gate}"
         match withGate "BLADE_OMP_MIN_LENGTH" "0" (fun () ->
                   withGate "BLADE_REC_STEP_OMP" gate (fun () -> cppOfSource name parallelSource)) with
@@ -1796,8 +1829,8 @@ let private recReplayEmission () : bool list =
             let barrier = cpp.Contains "#pragma omp barrier"
             let single = cpp.Contains "#pragma omp single"
             let runs = count cpp "blade_rt::replay_sweep("
-            let ok = ring = wanted && full <> wanted && team = wanted
-                     && barrier = wanted && single = wanted && runs = (if wanted then 2 else 0)
+            let ok = ring && not full && team = persistent
+                     && barrier = persistent && single = persistent && runs = 2
             resultLine (if ok then Pass else Fail) name $"ring={ring}, full={full}, team={team}, barrier={barrier}, single={single}, sweeps={runs}"
             ok
     let foldSource =
@@ -4815,7 +4848,7 @@ let private eplFailureFixtureRoute () =
         let feeds = countOf "blade_fold::feed_sum<double, 8>(__epl_ls_" m
         let lastStore = m.LastIndexOf "[__fk] = (__fp_"
         let boom = m.IndexOf "blade_rt::idiv64(10L"
-        let joined (s: string) = s.Contains "for (size_t __i0 = 0; __i0 < 1003; __i0++)"
+        let joined (s: string) = s.Contains "const size_t __jn = 1003;"
         let (accOn, gepOn, loopsOn) = llvmFusedLoop llOn
         let (accOff, gepOff, loopsOff) = llvmFusedLoop llOff
         let llvmRec = ds |> List.exists (fun d -> d.Rule = "epilogue-legs" && applied d && evidenceMentions "llvm lane: legs x-sum, y-sum folded inside" d)
@@ -6114,7 +6147,7 @@ let private cseGateOffKeepsFolds () =
     match withGate "BLADE_RECOMPUTE" "0" (fun () -> withGate "BLADE_CSE" "0" (fun () -> cppOfSource name cseSrc)) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double __r = ").Count
+        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double\* __rp = &").Count
         if folds = 2 then
             resultLine Pass name "two scalar folds in the body with BLADE_CSE=0"
             true
@@ -7782,7 +7815,7 @@ let private planCases () =
       // dense jam below it and under the switch.
       for (label, elem, m, k, p, knob, ok, what) in
           ([ ("plan_gram_pair_tile_applied", "Float64", 61, 257, 25, null, true, "dgemm_nt")
-             ("plan_gram_pair_tile_declined_small", "Float64", 5, 7, 6, null, false, "packed-gram crossover")
+             ("plan_gram_pair_tile_declined_small", "Float64", 5, 2, 6, null, false, "packed-gram crossover")
              ("plan_gram_pair_tile_float32", "Float32", 61, 257, 25, null, true, "sgemm_nt, 6x16 register tile")
              ("plan_gram_pair_tile_declined_knob", "Float64", 61, 257, 25, "0", false, "BLADE_GEMM_TILE=0") ]
            : (string * string * int * int * int * (string | null) * bool * string) list) do
@@ -7862,7 +7895,7 @@ let private planCases () =
       for (p, n) in [ (61, 401); (61, 600) ] do
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
               planCase $"plan_antisym_tile_route_{p}x{n}" (planAntiSrc p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential" d)
+                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile blocked" d)
                   $"antisym tile at {p} x {n}")
       withGate "BLADE_ANTISYM_TILE" "4x4" (fun () ->
           planCase "plan_antisym_tile_paired_knob" (planAntiSrc 61 401) "fold-form"
@@ -7878,56 +7911,19 @@ let private planCases () =
               "BLADE_TILE_TUNE anti_kc=100 blocks the chain inside the tile visit"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
-          planCase "plan_antisym_tile_whole_chain_default" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile" d
-                        && not (evidenceMentioning "sample blocks" d))
-              "unset: the whole chain in one block"))
-      // Row-panel groups (BLADE_TILE_TUNE anti_g): forced, and the default
-      // compile-time cache budget -- n = 401 fits 4 groups' A pairs plus the
+          planCase "plan_antisym_tile_blocked_default" (planAntiSrc 61 401) "fold-form"
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile blocked, 96 rows x 240 columns x 256 samples at a time" d
+                        && not (evidenceMentioning "row groups" d))
+              "unset: the blocked schedule"))
+      // Row-panel groups of the whole-chain visit (BLADE_TILE_TUNE anti_g): forced, and the
+      // compile-time cache budget (anti_g=0) -- n = 401 fits 4 groups' A pairs plus the
       // active B pair in 256 KiB, a long chain (n = 1201) does not fit 2.
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=2" (fun () ->
           planCase "plan_antisym_tile_row_groups_knob" (planAntiSrc 61 401) "fold-form"
               (fun d -> applied d && evidenceMentioning "whole chain per tile, row groups of 2 (BLADE_TILE_TUNE anti_g=2)" d)
               "BLADE_TILE_TUNE anti_g=2 names the row group"))
-      // The DEFAULT (unset) is PER REGIME (round 3, W2-0b, measured in the
-      // wave-1 harness A/B): a SERIAL tile keeps G = 1, the previous order; a
-      // TEAM-ELIGIBLE tile -- licence + thread emission + the driver's static
-      // work cap (p * p * n) >> 20 >= 2 -- takes the cache-budget groups. The
-      // cap is what the driver itself checks: 61 x 401 (cap 1) and 29 x 11
-      // (cap 0) never form a team, 193 x 401 (cap 14) and 61 x 1201 (cap 4)
-      // may. anti_g=0 / 1..8 force either regime's choice unconditionally.
-      let serialBy (why: string) = Blade.CodeGenExprSupport.antisymSerialDefaultNote why
-      let eligible (cap: int) = Blade.CodeGenExprSupport.antisymTeamEligibleNote (bigint cap)
       let seq6x8 = "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, "
-      let antiDefault (name: string) (src: string) (threads: string | null) (rule: string) (want: Blade.Effects.Decision -> bool) (describe: string) =
-          withGate "BLADE_ANTISYM_TILE" null (fun () ->
-           withGate "BLADE_TILE_TUNE" null (fun () ->
-            withGate "BLADE_OMP_THREADS" threads (fun () -> planCase name src rule want describe)))
-      antiDefault "plan_antisym_tile_row_groups_default" (planAntiSrc 61 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy Blade.CodeGenExprSupport.antisymNoTeamRequested) d)
-          "unset, no omp licence (a serial tile in a threaded build): row groups of 1, the serial-tile default named"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible" (planAntiOmpSrc 193 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + "row groups of 4 (cache budget 200 KiB of 256 KiB" + eligible 14 + ")") d)
-          "unset, licence, threads on, 193 x 401 (static cap 14): row groups of 4 by the cache budget, the team-eligible default named"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible_micro_g4" (planAntiOmpSrc 193 401) null "microkernel"
-          (fun d -> applied d && evidenceMentioning "P=193 N=401 components=(0,1) KC=0 G=4" d)
-          "unset, team-eligible tile: the microkernel record carries G=4"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible_long_chain" (planAntiOmpSrc 61 1201) null "fold-form"
-          (fun d -> applied d && evidenceMentioning ("row groups of 1 -- cache budget: B pair + 2 row panels = 376 KiB > 256 KiB" + eligible 4) d)
-          "unset, team-eligible tile (cap 4), n = 1201: the cache budget falls to 1, the regime named"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_one_serial" (planAntiOmpSrc 61 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy (Blade.CodeGenExprSupport.antisymNoTeamByWorkCap 1I)) d)
-          "unset, licence, threads on, 61 x 401: static cap 1, so no team can form -- row groups of 1, the cause named"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_one_micro_g1" (planAntiOmpSrc 61 401) null "microkernel"
-          (fun d -> applied d && evidenceMentioning "P=61 N=401 components=(0,1) KC=0 G=1" d)
-          "unset, cap-1 tile: the microkernel record carries G=1"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_zero_serial" (planAntiOmpSrc 29 11) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (serialBy (Blade.CodeGenExprSupport.antisymNoTeamByWorkCap 0I)) d)
-          "unset, licence, threads on, 29 x 11: static cap 0 -- row groups of 1"
-      antiDefault "plan_antisym_tile_row_groups_default_threads_suppressed" (planAntiOmpSrc 193 401) "1" "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy Blade.CodeGenExprSupport.antisymNoTeamRequested) d)
-          "unset, licence, BLADE_OMP_THREADS=1 (no team requested), 193 x 401: row groups of 1, the serial-tile default"
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=1" (fun () ->
         withGate "BLADE_OMP_THREADS" null (fun () ->
@@ -7963,9 +7959,9 @@ let private planCases () =
               "anti_g=0: the microkernel record carries G=4"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
-          planCase "plan_antisym_tile_default_micro_records_g1" (planAntiSrc 61 401) "microkernel"
-              (fun d -> applied d && evidenceMentioning "P=61 N=401 components=(0,1) KC=0 G=1" d)
-              "unset: the microkernel record carries G=1"))
+          planCase "plan_antisym_tile_default_micro_records_blocked" (planAntiSrc 61 401) "microkernel"
+              (fun d -> applied d && evidenceMentioning "dantisym_tri, blocked" d && evidenceMentioning "P=61 N=401 components=(0,1)" d)
+              "unset: the microkernel record names the blocked schedule"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" "syrk_g=2, anti_kc=0" (fun () ->
@@ -8099,8 +8095,38 @@ let private planCases () =
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
           planCase "plan_fold_lanes_reduce_not_dot_keeps_simd" planFoldLanesDotSrc "fold-form"
+              (fun d -> applied d && d.Subject = "not_dot" && evidenceMentioning "fold form: chains(16) over terms" d)
+              "a body that is not a bare product takes the interleaved chains"))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_TERMS" "0" (fun () ->
+          planCase "plan_fold_terms_knob_off" planFoldLanesDotSrc "fold-form"
               (fun d -> applied d && d.Subject = "not_dot" && evidenceMentioning "fold form: simd-reduction" d)
-              "a body that is not a bare product keeps the simd reduction"))
+              "BLADE_FOLD_TERMS=0 keeps the one-accumulator simd reduction"))
+      let extremeSrc = "let x: Array<Float64 like Idx<101>> = method_for(range<Idx<101>>) <@> lambda(i) -> Float64(Int64(i) % 7) |> compute\nlet top = reduce(x, lambda(a, b) -> if a > b then a else b)\n"
+      withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_pick_fold_repro" extremeSrc "fold-form"
+              (fun d -> applied d && d.Subject = "top" && evidenceMentioning "maximum in vectors" d)
+              "a maximum runs in vectors in the reproducible build too")
+      // a fold right behind a plain copy of a few cells keeps scalar lanes (a vector load would wait for the copy)
+      let copiedSrc = "let x: Array<Float64 like Idx<101>> = method_for(range<Idx<101>>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet r = 1.0 + reduce(subset(x, 0, 3..48), (+))\nlet q = 1.0 + reduce(x, (+))\n"
+      planCase "plan_fold_behind_short_copy" copiedSrc "fold-form"
+          (fun d -> applied d && d.Subject = "r" && evidenceMentioning "fold form: K-lanes(8)" d)
+          "a subset of 45 cells is folded in scalar lanes"
+      planCase "plan_fold_of_short_array" copiedSrc "fold-form"
+          (fun d -> applied d && d.Subject = "q" && evidenceMentioning "fold form: chains(16) over terms" d)
+          "101 stored cells are folded in chains"
+      withGate "BLADE_PICK_FOLDS" "0" (fun () ->
+          planCase "plan_pick_fold_knob_off" extremeSrc "fold-form"
+              (fun d -> d.Subject = "top" && declinedMentioning "serial" d)
+              "BLADE_PICK_FOLDS=0 folds cell by cell")
+      // the row tile over a stored matrix: a fold of every row, a matrix times a vector (its machine code: OmpTests, row_fold_machine_code)
+      let rowsSrc = "type R = Idx<403>\ntype C = Idx<251>\ntype M = Array<Float64 like R, C>\ntype V = Array<Float64 like C>\nfunction rowsum(a: M) -> Array<Float64 like R> = reduce(a, (+))\nfunction matvec(a: M, u: V) -> Array<Float64 like R> = method_for(a) <@> lambda(r) -> prodsum(r, u) |> compute\nlet m: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(Int64(i) + Int64(j)) |> compute\nlet v: V = method_for(range<C>) <@> lambda(j) -> Float64(Int64(j)) |> compute\nlet s = rowsum(m)\nlet t = matvec(m, v)\n"
+      planCase "plan_row_tile_rowsum" rowsSrc "microkernel" (fun d -> applied d && evidenceMentioning "row-fold tile (partial reduce over rows)" d && evidenceMentioning "8 rows at once" d) "a fold of every row: eight rows at once"
+      planCase "plan_row_tile_matvec" rowsSrc "microkernel" (fun d -> applied d && evidenceMentioning "matvec tile (row-map prodsum)" d && evidenceMentioning "8 rows at once" d) "a matrix times a vector: eight rows at once"
+      let columnsSrc = "type R = Idx<9>\ntype C = Idx<13>\ntype M = Array<Float64 like R, C>\nfunction columns(a: M) -> Array<Float64 like C> = reduce(transpose(a, [0, 1]), (+))\nlet m: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(Int64(i) + Int64(j)) |> compute\nlet c = columns(m)\n"
+      planCase "plan_column_fold" columnsSrc "column-fold" (fun d -> applied d && d.Subject = "columns") "the transpose is not built"
+      withGate "BLADE_COLUMN_FOLDS" "0" (fun () ->
+          planCase "plan_column_fold_knob_off" columnsSrc "column-fold" (declinedMentioning "BLADE_COLUMN_FOLDS") "BLADE_COLUMN_FOLDS=0 builds the transpose")
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
         withGate "BLADE_OMP_THREADS" null (fun () ->
@@ -8131,6 +8157,11 @@ let private planCases () =
           planCase "plan_fold_lanes_threads_off_dot" planFoldLanesThreadedSrc "fold-form"
               (fun d -> applied d && d.Subject = "dot_ab" && evidenceMentioning "fold form: simd K-lanes(8) dot" d)
               "BLADE_OMP_THREADS=1: the serial vector tree over the whole sweep")))
+      // The row of a map, written into the output by the kernel's second body (G1242).
+      withGate "BLADE_ROW_DEST" null (fun () ->
+          planCase "plan_row_dest_of_a_map" planMapRowSrc "row-dest"
+              (fun d -> applied d && evidenceMentioning "is written into the output's row" d)
+              "a map kernel returning a computed row: no array and no copy a row")
       // The short form of the same folds (G678): the inline ascending chain.
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
@@ -8543,6 +8574,15 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*BLADE_OMP_PARALLEL_FOR_COLLAPSE\(2\)\s*"
          + header 0 @"\1" + @"[^}]*?" + header 1 @"\2" ],
        [ @"__i\d < [uv]\.extents" ])
+      // sign-free-division v1: proved by the index set; a dividend that may be negative stays signed
+      ("sign_free_remainder_of_an_index", body "(Int64(i) * 7919 + 13) % 1024",
+       [ @"static_cast<int64_t>\(static_cast<uint64_t>\(.*7919LL\).* % 1024ULL\)" ], [ @" % 1024LL" ])
+      // (from -7919 up; its slope wraps too often for wrap-split, which would leave no division to test)
+      ("sign_free_declines_a_dividend_below_zero", body "(Int64(i) * 7919 - 7919) % 1024",
+       [ @" % 1024LL" ], [ @" % 1024ULL" ])
+      // (2^54 + 1: the product passes 2^63 at i = 512, below the 1003 cells)
+      ("sign_free_declines_a_product_that_may_wrap", body "(Int64(i) * 18014398509481985) % 1024",
+       [ @" % 1024LL" ], [ @" % 1024ULL" ])
       ("nest_bound_of_a_triangle_is_the_array's_own",
        arrays + "let r = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n",
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" + @"[^}]*?" + header 1 @"\1 - __i0" ],
@@ -8565,8 +8605,20 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"const size_t (__lb\d+_0) = g\.extents\[0\];\s*" + header 0 @"\1"; @"const size_t (__lb\d+_0) = c\.extents\[0\];\s*" + header 0 @"\1" ],
        [ @"__i0 < \w+\.extents" ])
       ("copy_nests_read_their_bounds_once",
-       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
-       [ @"__lb\d+_1 = o\.extents\[1\];\s*for \(size_t __tt_0" ], [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents" ])
+       arrays + "let o = method_for(u, v, u) <@> lambda(a, b, c) -> a * 100 + b * 10 + c |> compute\nlet t = transpose(o, [0, 1])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
+       [ @"const size_t (__lb\d+)_0 = o\.extents\[0\];\s*const size_t \1_1 = o\.extents\[1\];\s*const size_t \1_2 = o\.extents\[2\];\s*"
+         + @"for \(size_t __tt_0 = 0; __tt_0 < \1_0; __tt_0\+\+\) \{\s*for \(size_t __tt_1 = 0; __tt_1 < \1_1; __tt_1\+\+\) \{\s*for \(size_t __tt_2 = 0; __tt_2 < \1_2;" ],
+       [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents"; "__tdst" ])
+      // a matrix is copied by destination rows, its bounds read once above the copy (values: index-types/7904)
+      ("matrix_transpose_by_destination_rows_reads_its_bounds_once",
+       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\n",
+       [ @"const size_t (__lb\d+)_0 = o\.extents\[0\];\s*const size_t \1_1 = o\.extents\[1\];\s*if \(\1_0 > 0 && \1_1 > 0\) \{"
+         + @"[^{}]*for \(size_t __tlo = 0; __tlo < \1_0; __tlo \+= 256\) \{[^{}]*for \(size_t __tt_1 = 0; __tt_1 < \1_1; __tt_1\+\+\) \{\s*"
+         + @"BLADE_IVDEP\s*for \(size_t __tt_0 = __tlo; __tt_0 < __thi; __tt_0\+\+\) __tdst\[__tt_1 \* \1_0 \+ __tt_0\] = __tsrc\[__tt_0 \* \1_1 \+ __tt_1\];" ],
+       [ @"for \(size_t __t\w+ = \w+; \w+ < \w+\.extents"; @"[^_]t\[__tt_1\]\[__tt_0\]" ])
+      ("transpose_of_few_rows_keeps_its_nest",
+       "let o = method_for(range<Idx<7>>, range<Idx<11>>) <@> lambda(i, j) -> Int64(i) * 11 + Int64(j) |> compute\nlet t = transpose(o, [1, 0])\n",
+       [ @"for \(size_t __tt_0 = 0; __tt_0 < 7; __tt_0\+\+\) \{\s*for \(size_t __tt_1 = 0; __tt_1 < 11; __tt_1\+\+\) \{\s*t\[__tt_1\]\[__tt_0\] = o\[__tt_0\]\[__tt_1\];" ], [ "__tdst" ])
       ("object_loop_of_a_writing_function_keeps_the_read",
        arrays + "let mut n: Array<Int64 like Idx<1>> = [0]\nfunction tick(x: Int64) -> Int64 = {\n    n(0) = n(0) + 1\n    x * 2\n}\nlet r = object_for(tick) <@> u |> compute\n",
        [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
@@ -8575,7 +8627,7 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"for \(size_t __p = gk__offsets\[__g\], __pe = gk__offsets\[__g \+ 1\]; __p < __pe; __p\+\+\)" ], [ @"__p < gk__offsets" ])
       // G432: the one level of a rank-1 nest writes through a hoisted pointer (values: loops/1453)
       ("index_map_hoists_its_output", "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> x(i) * 2.0 |> compute\n",
-       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
+       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP_WIDE\(8\)\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
       ("index_map_that_writes_keeps_its_loop",
        "type I = Idx<1003>\nlet mut x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> { x(i) = 1.0\n    x(i) * 2.0 } |> compute\n",
        [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
@@ -8584,7 +8636,7 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
       ("index_map_under_a_team_keeps_its_pragma",
        "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> x(i) * 2.0 |> compute\n",
-       [ @"BLADE_OMP_PARALLEL_FOR\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
+       [ @"BLADE_OMP_PARALLEL_FOR_WIDE\(8\)\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
       ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
       ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
       ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])
@@ -8608,19 +8660,23 @@ let private nestBoundAndCounterCases () : bool list =
             ok)
 
 /// The joined program's loop structure in `main`: loops over the axis, the
-/// accumulator seeds in declaration order, and the simd-reduction clause arity
-/// (0 = no clause).
+/// accumulator seeds in declaration order, and the number of reordered legs (the
+/// simd clause's arity, or the legs with interleaved chains; 0 = none).
 let private siblingShape (cpp: string) =
     let m = mainOf cpp
-    let loops = System.Text.RegularExpressions.Regex.Matches(m, @"for \(size_t __i0 = 0; __i0 < 1009;").Count
+    let loops = System.Text.RegularExpressions.Regex.Matches(m, @"for \(size_t __i0 = 0; __i0 < 1009;|const size_t __jn = 1009;").Count
     let seeds =
         System.Text.RegularExpressions.Regex.Matches(m, @"double __v\d+_\d+ = ([^;]+);")
         |> Seq.map (fun x -> x.Groups[1].Value) |> List.ofSeq
     let clause = System.Text.RegularExpressions.Regex.Match(m, @"BLADE_OMP_SIMD_REDUCTION\(\+:([^)]*)\)")
-    let arity = if clause.Success then clause.Groups[1].Value.Split(',').Length else 0
+    let chained = System.Text.RegularExpressions.Regex.Matches(m, @"blade_fold::sum_leg<'\+', 32, double>").Count
+    let arity = if clause.Success then clause.Groups[1].Value.Split(',').Length else chained
     (loops, seeds, arity)
 
-let private siblingSerialPins : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", "1"); ("BLADE_SIBLING_FOLDS", null) ]
+let private siblingSerialPins : (string * (string | null)) list =
+    // (BLADE_BLOCKED_SWEEP=0: these cases count the join's own loop, which a blocked
+    // sweep would open over blocks; its cases are blockedSweepCases)
+    [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", "1"); ("BLADE_SIBLING_FOLDS", null); ("BLADE_BLOCKED_SWEEP", "0") ]
 
 /// OMP_THREADS=1 + FP_REPRO=1: ONE loop over a and b in main, three
 /// accumulators seeded 0.0 (the kernel's own seed), -(0.0), -(0.0).
@@ -8661,6 +8717,53 @@ let private siblingConvergence (label: string) (pins: (string * (string | null))
 let private siblingPlanCase (name: string) (pins: (string * (string | null)) list) (src: string)
                             (want: Blade.Effects.Decision -> bool) (describe: string) =
     withGates pins (fun () -> planCase name src "sibling-folds" want describe)
+
+/// Blocked sweeps and the folds of a shared halo walk (perf review a1): the plan's
+/// record, and in the C++ the block loop with the maps' stores in it.
+let private blockedSweepCases () : bool list =
+    let on = [ ("BLADE_OMP_THREADS", null); ("BLADE_FP_REPRO", null); ("BLADE_BLOCKED_SWEEP", null) ]
+    let plan name pins src rule want describe = withGates pins (fun () -> planCase name src rule want describe)
+    let text (name: string) (pins: (string * (string | null)) list) (src: string) (wanted: string) =
+        match withGates pins (fun () -> cppOfSource name src) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let ok = System.Text.RegularExpressions.Regex.IsMatch(cpp, wanted, System.Text.RegularExpressions.RegexOptions.Singleline)
+            resultLine (if ok then Pass else Fail) name (if ok then "as pinned" else $"the C++ does not match {wanted}")
+            ok
+    let twice = @"for \(size_t __bk = {LO}; __bk < {HI}; __bk \+= 512\) \{.*__orow_\w+\[__i0\] = .*__orow_\w+\[__i0\] = .*for \(size_t __i0 = __bk; __i0 < __be;"
+    let unlicensed = siblingDotSrc.Replace("where omp ", "")
+    let short = siblingDotSrc.Replace("1009", "509")
+    [ plan "decision_blocked_sweep_applied" on unlicensed "blocked-sweep"
+          (fun d -> applied d && evidenceMentioning "2 stored map(s) and the join over them run in one sweep of 1009 cells" d
+                    && evidenceMentioning "who owns the loop: the blocks are this rule's, the folds in them keep the join's own form (chains(32) for each of 3 legs" d) "applied: both maps in the join's loop, around its chains"
+      // the join in chains (BLADE_FOLD_TERMS, the default), and its simd form
+      text "blocked_sweep_around_the_chains" on unlicensed
+           @"for \(size_t __bk = 0; __bk < __jn; __bk \+= 512\) \{.*__orow_\w+\[__i0\] = .*__orow_\w+\[__i0\] = .*for \(; __be - __jb >= 32; __jb \+= 32\) \{"
+      text "blocked_sweep_serial_loop" (on @ [ ("BLADE_FOLD_TERMS", "0") ]) unlicensed (twice.Replace("{LO}", "0").Replace("{HI}", "1009UL"))
+      plan "decision_blocked_sweep_declined_threads_differ" on siblingDotSrc "blocked-sweep"
+          (declinedMentioning "the maps' threading") "declined: the join opens a team and the maps ask for none"
+      text "blocked_sweep_threaded_loop" on (siblingDotSrc.Replace("lambda(i) ->", "lambda(i) where omp ->")) (twice.Replace("{LO}", "__rlo").Replace("{HI}", "__rhi"))
+      plan "decision_blocked_sweep_disabled" [ ("BLADE_BLOCKED_SWEEP", "0") ]
+          (unlicensed.Replace("let a = inputs(1.0)", "let a = method_for(range<Ix>) <@> lambda(i) -> Float64(i) + 1.0 |> compute")) "blocked-sweep"
+          (declinedMentioning "disabled by BLADE_BLOCKED_SWEEP") "declined: disabled by BLADE_BLOCKED_SWEEP"
+      // the calls of `fill` are written out; the function they leave behind passes `cell` an
+      // unknown k, and must not widen what `cell` may assume (OptimizeRanges.moduleFacts)
+      plan "decision_sign_free_behind_a_written_out_call" on
+          ("type Ix = Idx<1009>\nfunction cell(k: Int64, seed: Int64) -> Float64 = Float64((k + seed) % 8)\n"
+           + "function fill(seed: Int64) -> Array<Float64 like Ix> = {\n    method_for(range<Ix>) <@> lambda(i) where omp -> cell(Int64(i), seed) |> compute\n}\n"
+           + "let (s, t) = {\n    let a = fill(3)\n    let b = fill(5)\n    (reduce(a, (+)), reduce(b, (+)))\n}\n") "sign-free-division"
+          (fun d -> d.Subject = "cell" && applied d) "applied to cell: k is an index and seed one of two literals"
+      withGates on (fun () ->
+          match cppOfSource "blocked_sweep_short_arrays_keep_the_calls" short with
+          | Ok cpp when not (cpp.Contains "__bk") && cpp.Contains "= inputs(1.0)" ->
+              resultLine Pass "blocked_sweep_short_arrays_keep_the_calls" "509 cells: the calls and the join's own loop stay"; true
+          | Ok _ -> resultLine Fail "blocked_sweep_short_arrays_keep_the_calls" "a block loop, or a call written out, for 509 cells"; false
+          | Error e -> resultLine Fail "blocked_sweep_short_arrays_keep_the_calls" e; false)
+      (match corpusSource "sibling-maps/7100_halo_folds_ride_shared_walk.blade" with
+       | Error e -> resultLine Fail "decision_cell_epilogue_shared_halo_walk" e; false
+       | Ok src ->
+           plan "decision_cell_epilogue_shared_halo_walk" on src "cell-epilogue"
+               (fun d -> applied d && evidenceMentioning "folded in the sibling maps' shared walk" d) "applied: a halo map's fold rides the shared walk") ]
 
 /// Threads on, licensed, BLADE_JOIN_THREADS=0: declined on the thread gate,
 /// and the kernel's Path B team is still planned.
@@ -9012,7 +9115,9 @@ let private siblingFailingCalleeSite () =
             false
 
 let private siblingCases () =
-    let serialLicensed : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", null); ("BLADE_SIBLING_FOLDS", null) ]
+    let serialLicensed : (string * (string | null)) list = [ ("BLADE_OMP_THREADS", "1"); ("BLADE_FP_REPRO", null); ("BLADE_SIBLING_FOLDS", null); ("BLADE_BLOCKED_SWEEP", "0") ]
+    blockedSweepCases ()
+    @
     [ siblingDotOneLoop ()
       siblingPlanCase "decision_sibling_folds_applied" siblingSerialPins siblingDotSrc
           (fun d -> applied d && evidenceMentioning "3 folds over {a, b} share one traversal (Ix: 1009 cells)" d
@@ -9637,18 +9742,19 @@ let private groupAggDecisionCases () =
           (fun d -> gaApplied d && evidenceHas "EnumIdx (3 declared members; the stored key of each, in declared order: [0, 1, 2]): groups in the DECLARED enumeration order (never sorted by value)" d
                     && evidenceHas "negative members valid (an EnumIdx key never drops)" d)
           "applied: EnumIdx in declared order, negative member valid"
-      decisionCase "decision_group_agg_licensed_float_declined" gaFloatSrc gaRule
-          (fun d -> d.Subject = "agg" && declinedMentioning "`s` is a licensed Float64 fold: the one pass's ascending chain is a different association from today's licensed forms (the C++ lane's per-group K-lane tree; the LLVM lane's flagged recurrence), so v1 declines in both lanes -- a conservative shared gate" d)
-          "default build: a licensed Float64 fold keeps today's form (strict first)"
+      // one form in every build (gap G71, the owner's decision of 2026-12-26)
+      decisionCase "decision_group_agg_licensed_float_applied" gaFloatSrc gaRule
+          (fun d -> gaApplied d && evidenceHas "`s`: UNSEEDED reduce (first value copied and consumed once; empty group: BL8003 at the peel), the written order, first row to last" d
+                    && evidenceHas "`q`: PRODSUM (acc = 0, then acc += a * b), the written order, first row to last" d)
+          "default build: a licensed Float64 fold takes the pass in the written order"
       withGate "BLADE_FP_REPRO" "1" (fun () ->
           decisionCase "decision_group_agg_repro_float_applied" gaFloatSrc gaRule
               (fun d -> gaApplied d && evidenceHas "`s`: UNSEEDED reduce (first value copied and consumed once; empty group: BL8003 at the peel), strict (the repro build): the chain as written" d
                         && evidenceHas "`q`: PRODSUM (acc = 0, then acc += a * b), strict (the repro build)" d)
               "repro build: the Float64 states take the strict pass")
-      withGate "BLADE_GROUP_AGG" "licensed" (fun () ->
-          decisionCase "decision_group_agg_licensed_arm" gaFloatSrc gaRule
-              (fun d -> gaApplied d && evidenceHas "LICENSED (BLADE_GROUP_AGG=licensed, an EXPERIMENTAL arm): the ascending chain in place of today's form -- in the C++ lane a per-group K-lane tree, in the LLVM lane a recurrence carrying the fold's fast-math flags" d)
-              "BLADE_GROUP_AGG=licensed: the licensed float arm, recorded as an association change")
+      withGate "BLADE_GROUP_AGG" "0" (fun () ->
+          decisionCase "decision_group_agg_disabled_float" gaFloatSrc gaRule
+              (fun d -> d.Subject = "agg" && declinedMentioning "disabled by BLADE_GROUP_AGG" d) "declined: disabled, for a float fold too")
       withGate "BLADE_GROUP_AGG" "0" (fun () ->
           decisionCase "decision_group_agg_disabled" gaDynSrc gaRule
               (fun d -> d.Subject = "agg" && declinedMentioning "disabled by BLADE_GROUP_AGG" d) "declined: disabled by BLADE_GROUP_AGG")
@@ -13135,7 +13241,7 @@ let private transposeNormalFormWave3Cases () =
       // rule 3: absorption into a licensed fold; declined under the fold-order rule
       tnfEmission "transpose_fold_absorbed_nest" tnfFoldSrc (fun cpp ->
           let h = hardCopies cpp
-          if h = 0 && cpp.Contains "+ M[" then Ok "the accumulator nest folds M in source order: no transpose copy"
+          if h = 0 && cpp.Contains "M____i0 = M.data[__i0];" then Ok "the fold reads M's own rows in source order: no transpose copy"
           else Error ($"hard={h}"))
       decisionCase "decision_transpose_fold_absorbed_nest" tnfFoldSrc "transpose-normal-form"
           (fun d -> d.Subject = "s2" && applied d && d.Evidence |> List.exists (fun e -> e.Contains "absorbed into the full fold"))
@@ -13368,11 +13474,11 @@ let private hashJoinGateOffEmission () =
     match withGate "BLADE_HASH_JOIN" "0" (fun () -> cppOfSource name hjSrc) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let six = [ "matched__dense"; "matched__masksrc__arr"; "std::vector<bool> matched_idx_maskvec"; "new compound_index_t<2>(\"matched_idx\", matched_idx_extents, matched_idx_maskvec)"; "matched_densepool" ]
+        let six = [ "matched__dense"; "matched__masksrc__arr"; "new compound_index_t<2>(\"matched_idx\", matched_idx_extents, matched_idx_pool)"; "matched_densepool" ]
         let missing = six |> List.filter (cpp.Contains >> not)
         let csr = cpp.Contains "blade_join_build_i64(&"
         if missing.IsEmpty && not csr then
-            resultLine Pass name "gate off: the as-written passes (dense payload pool, Bool pool, identity mask, bit vector, hashed index, scatter); no CSR"
+            resultLine Pass name "gate off: the as-written passes (dense payload pool, Bool pool, identity mask, compound index, scatter); no CSR"
             true
         else
             resultLine Fail name ($"missing: {missing}; CSR present: {csr}")
@@ -13557,7 +13663,9 @@ let private sortFormCases () : bool list =
 // ---------------------------------------------------------------------------
 // Join to aggregate (round 4 wave 4 D2, rule `join-aggregate v1`,
 // BLADE_JOIN_AGG): an unprinted equijoin read only by strict folds and
-// extents is never stored; each fold walks the probe at its own site.
+// extents is never stored. The counting pass feeds every fold whose seed is a
+// literal or absent (one walk of the probe where each fold used to have its own);
+// a fold with another seed still walks the probe at its own site.
 let private joinAggSrc = """
 type LeftRow = Idx<3>
 type RightRow = Idx<4>
@@ -13583,6 +13691,7 @@ let total = reduce(matched, (+), 0.0)
 """
 
 let private joinAggCases () : bool list =
+    let walks (cpp: string) = countOf "blade_join_lookup_i64(" cpp
     let rule = "join-aggregate"
     let check (name: string) (f: unit -> string list) =
         try
@@ -13598,13 +13707,24 @@ let private joinAggCases () : bool list =
             | Ok ds, Ok cpp ->
                 [ if not (mine ds |> List.exists (fun d -> applied d && evidenceHas "folds fed straight from the probe" d)) then yield "no applied plan for matched"
                   if cpp.Contains "matched_compact" then yield "the relation buffer is still built"
-                  if not (cpp.Contains "// join-aggregate v1: `total` folds the unstored equijoin") then yield "total does not walk the probe"
-                  if not (cpp.Contains "// join-aggregate v1: `fp` folds the unstored equijoin") then yield "fp does not walk the probe"
-                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: the last fold") then yield "the CSR is not freed after the last fold"
+                  if not (cpp.Contains "// join-aggregate v1: `total` was folded over the unstored equijoin `matched` by its counting pass") then yield "total is not fed by the counting pass"
+                  if not (cpp.Contains "// join-aggregate v1: `fp` was folded over the unstored equijoin `matched` by its counting pass") then yield "fp is not fed by the counting pass"
+                  if walks cpp <> 1 then yield $"the probe is walked {walks cpp} times, not once"
+                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: this pass fed every fold") then yield "the CSR is not freed after the one pass"
                   if not (cpp.Contains "if (matched__card == 0) { blade_rt::panic(\"BL8003\"") then yield "the unseeded fold has no empty guard" ]))
+      check "join_aggregate_seed_from_a_name_walks_again" (fun () ->
+        // its seed is evaluated at its own site, so the fold runs there, and the CSR lives to it
+        let src = joinAggSrc + "let start: Int64 = match_count + 5\nlet late = reduce(matched, lambda(a, b) -> a * 7 + b, start)\n"
+        withGates [ ("BLADE_PRINT", "match_count,total,fp,late"); ("BLADE_JOIN_AGG", "1") ] (fun () ->
+            match cppOfSource "join_agg_named_seed" src with
+            | Error e -> [ e ]
+            | Ok cpp ->
+                [ if walks cpp <> 2 then yield $"the probe is walked {walks cpp} times, not twice"
+                  if not (cpp.Contains "// join-aggregate v1: `late` folds the unstored equijoin") then yield "late does not walk the probe"
+                  if not (cpp.Contains "blade_join_free_i64(&matched__csr); // join-aggregate v1: the last fold") then yield "the CSR is not freed after late" ]))
       check "join_aggregate_with_a_residual_predicate" (fun () ->
         // D3 (ST15): join -> predicate -> strict aggregate, the predicate a total
-        // residual conjunct of the key kernel, tested in the count AND each fold's probe
+        // residual conjunct of the key kernel, tested once a pair: the count and the folds share the pass
         let src = joinAggSrc.Replace("lambda(l, r) -> l == r,", "lambda(l, r) -> l == r && l > 1,")
         withGates [ ("BLADE_PRINT", "match_count,total,fp"); ("BLADE_JOIN_AGG", "1") ] (fun () ->
             match decisionsOf src, cppOfSource "join_agg_residual" src with
@@ -13613,7 +13733,7 @@ let private joinAggCases () : bool list =
                 let tests = System.Text.RegularExpressions.Regex.Matches(cpp, @"if \(!__wrap_\d+_matched__key\(").Count
                 [ if not (mine ds |> List.exists applied) then yield "no applied plan with the residual"
                   if cpp.Contains "matched_compact" then yield "the relation buffer is still built"
-                  if tests <> 3 then yield $"the residual is tested {tests} times (the count and two folds: 3)" ]))
+                  if tests <> 1 then yield $"the residual is tested {tests} times (one pass counts and folds: 1)" ]))
       check "join_aggregate_declines_a_type_extent_reader_and_an_interval_write" (fun () ->
         // Codex round 1: J inside a range bound; a callee writing a source through `mut`
         let ext = joinAggSrc + "let xs = 0..(reduce(matched, (+), 0))\n"
@@ -13716,8 +13836,8 @@ let private joinAggCases () : bool list =
                 [ if not (mine ds |> List.exists (fun d -> applied d && evidenceHas "payload predicate (H1, ST15)" d)) then yield "no applied ST15 plan"
                   if cpp.Contains "big_compact" || cpp.Contains "matched_compact" then yield "a relation or selection buffer is still built"
                   if cpp.Contains "Compound<bool, 2> keep" then yield "the mask over J is still built"
-                  if not (cpp.Contains "// join-aggregate v1: `sfp` folds the unstored equijoin") then yield "sfp does not walk the probe"
-                  if not (cpp.Contains "if (!__wrap_") then yield "no payload predicate on the probe" ]))
+                  if not (cpp.Contains "// join-aggregate v1: `sfp` was folded over the unstored equijoin `matched` by its counting pass") then yield "sfp is not fed by the counting pass"
+                  if not (System.Text.RegularExpressions.Regex.IsMatch(cpp, @"if \(__wrap_\d+_matched__f\d+__sel\(matched__v\)\)")) then yield "no payload predicate in the pass" ]))
       check "join_aggregate_st15_declines" (fun () ->
         let baseSel = joinAggSrc + "let keep = mask(matched, lambda(v) -> v > 25)\nlet big = compound(matched, keep)\nlet stotal = reduce(big, (+), 0)\n"
         let printedKeep = baseSel
@@ -13806,6 +13926,44 @@ let private rowDestCases () : bool list =
       judge "row_dest_off: BLADE_ROW_DEST=0 declines every admitted step" true
       emission ]
 
+/// Lane b3 of the performance review: one program's decisions, by rule, and the same with a gate off.
+let private wholeProgramCases () : bool list =
+    let judge (folder: string) (file: string) (gate: string option) (want: (string * string * string option) list) =
+        let name = $"{file}: " + (match gate with Some g -> g + "=0" | None -> "decisions")
+        let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", folder, file))
+        let run () = codegenDecisionsOf src
+        match (match gate with Some g -> withGate g "0" run | None -> run ()) with
+        | Error e -> resultLine Fail name e; false
+        | Ok ds ->
+            let holds (rule: string, subject: string, declined: string option) =
+                ds |> List.exists (fun d ->
+                    d.Rule = rule && d.Subject = subject
+                    && (match d.Outcome, declined with
+                        | Blade.Effects.Applied, None -> true
+                        | Blade.Effects.Declined why, Some w -> why.Contains w
+                        | _ -> false))
+            match want |> List.filter (holds >> not) with
+            | [] -> resultLine Pass name $"{want.Length} decision(s)"; true
+            | missing ->
+                let mine = ds |> List.filter (fun d -> want |> List.exists (fun (r, _, _) -> r = d.Rule)) |> List.map Blade.Effects.Decisions.render |> String.concat " | "
+                resultLine Fail name ((missing |> List.map (fun (r, s, _) -> r + " " + s) |> String.concat ", ") + " not found in: " + mine); false
+    let periodic = "7700_periodic_neighbours_split.blade"
+    let solver = "7702_stacked_state_and_guard_ring.blade"
+    let split s = "wrap-split", s, None
+    [ // G1260: the innermost loop cut at its wraps
+      judge "loops" periodic None
+        [ split "both"; split "named"; split "branch"; split "signs"; split "grid"; split "tail"; split "threaded"; split "fixed_ends"
+          "wrap-split", "comb", Some "no long stretch" ]
+      judge "loops" periodic (Some "BLADE_WRAP_SPLIT") [ ("wrap-split", "both", Some "disabled by BLADE_WRAP_SPLIT") ]
+      // G1261 / G1262: a guarded recursion's ring, and its stacked row
+      judge "recursive-arrays" solver None
+        [ "guard-ring", "solve", None; "guard-ring", "halve", None; "guard-ring", "pair", None; "row-dest", "solve", None ]
+      // G1264: a factor with a running sum of its own
+      judge "functions" "7703_scalar_factor_with_local_sum.blade" None
+        [ "invariant-hoist", "(*) in called", None; "invariant-hoist", "(*) in in_place", None; "invariant-hoist", "(*) in recursion", None ]
+      // G1263: a struct's field is a plain load
+      judge "functions" "7704_fold_over_a_named_map_that_reads_a_struct.blade" None [ ("compute-elision", "pull.pair", None) ] ]
+
 /// Small storage (stack-cells v1, BLADE_STACK_CELLS, G685 / G686): what the plan
 /// says of memfree/686, and what is left on the heap of memfree/687.
 let private stackCellsCases () : bool list =
@@ -13845,14 +14003,96 @@ let private stackCellsCases () : bool list =
         [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
       cpp ]
 
-/// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
-let private modeProductDestCases () : bool list =
-    let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
-    [ withGate "BLADE_MODE_PRODUCT_DEST" "1" (fun () ->
-          planCase "decision_mode_product_dest_applied_opt_in" src "mode-product-dest"
-              (fun d -> applied d && evidenceMentioning "filled in place" d) "applied under BLADE_MODE_PRODUCT_DEST=1: each mode product fills its result in place")
-      planCase "decision_mode_product_dest_declined_default" src "mode-product-dest"
-          (fun d -> declinedMentioning "opt-in (BLADE_MODE_PRODUCT_DEST=1)" d) "declined by default: the opt-in arm measured slower" ]
+/// Copy elision (copy-elision v1, opt-in: BLADE_COPY_ELIDE=1). The corpus runs it off, so the programs about it are
+/// compiled and run here with it on: their own pins must hold, and it changes exactly the functions named. In every other
+/// function with a copy something writes one of the two arrays or keeps the second name (gaps G1318 and G1319). Without g++ the values are not checked.
+let private copyElideCases () : bool list =
+    let decisions (src: string) = decisionsOf src |> Result.map (List.filter (fun d -> d.Rule = "copy-elision"))
+    [ for (folder, file, wanted) in
+          [ "mutability", "8201_copies_nobody_can_tell.blade", [ "read_only"; "captured"; "one_written" ]
+            "memfree", "8205_return_in_place_of_an_array_with_two_names.blade", [ "folded"; "waiting" ]
+            "arity", "8206_second_names_a_length_or_an_instance_keeps.blade", [ "members"; "selected" ]
+            "mutability", "047_array_kept_by_a_closure_is_a_copy.blade", []
+            "mutability", "050_writes_inside_a_filter_or_a_pipeline_count.blade", []
+            "mutability", "8207_a_second_name_that_something_keeps.blade", [ "kernel_only" ] ] do
+        let number = file.Split('_')[0]
+        let name = $"copy_elide: {folder}/{number} with BLADE_COPY_ELIDE=1"
+        let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", folder, file))
+        match withGate "BLADE_COPY_ELIDE" "1" (fun () -> decisions src), withGate "BLADE_COPY_ELIDE" null (fun () -> decisions src) with
+        | Ok on, Ok off ->
+            let elided = on |> List.filter applied |> List.map _.Subject |> Set.ofList
+            if elided <> Set.ofList wanted || on.IsEmpty then
+                resultLine Fail name (on |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+            elif off.IsEmpty || off |> List.exists (declinedMentioning "opt-in (BLADE_COPY_ELIDE=1)" >> not) then
+                resultLine Fail name "without the switch the plan does not say `opt-in` for every function with a copy"; false
+            else
+                let outputDir = System.IO.Path.Combine("generated_cpp_tests", "copy_elide")
+                System.IO.Directory.CreateDirectory outputDir |> ignore
+                CodeGen.deployRuntimeHeaders outputDir
+                let (outcome, detail) =
+                    withGate "BLADE_COPY_ELIDE" "1" (fun () -> Runner.classifyWithDetail (Runner.runFullTest ("copy_elide_" + number) src outputDir true))
+                let names = String.concat ", " elided
+                resultLine outcome name $"elided in: {names}; {detail}"
+                outcome <> Fail
+        | Error e, _ | _, Error e -> resultLine Fail name e; false ]
+
+/// Direct rows (direct-rows v1, BLADE_DIRECT_ROWS): the row views of loops/7300 are addressed as runs of their pools, and
+/// come from the row table again with the switch off.
+let private directRowsCases () : bool list =
+    let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "loops", "7300_kernel_rows_read_as_runs_of_the_pool.blade"))
+    let run (value: string) (test: Blade.Effects.Decision list -> string -> bool) =
+        let name = $"direct_rows: loops/7300 with BLADE_DIRECT_ROWS={value}"
+        match withGate "BLADE_DIRECT_ROWS" value (fun () -> codegenDecisionsOf src), withGate "BLADE_DIRECT_ROWS" value (fun () -> cppOfSource name src) with
+        | Ok ds, Ok cpp ->
+            let mine = ds |> List.filter (fun d -> d.Rule = "direct-rows")
+            let ok = test mine cpp
+            resultLine (if ok then Pass else Fail) name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    let hasSubjects (ds: Blade.Effects.Decision list) = [ "dist"; "mixed"; "firsts" ] |> List.forall (fun s -> ds |> List.exists (fun d -> d.Subject = s))
+    [ run "1" (fun ds cpp ->
+        hasSubjects ds && ds |> List.forall (fun d -> d.Outcome = Blade.Effects.Applied)
+        && cpp.Contains "pts.data[0] + (__i1 + __i0) * pts.extents[1]")
+      run "0" (fun ds cpp ->
+        hasSubjects ds && ds |> List.forall (fun d -> d.Outcome = Blade.Effects.Declined "disabled by BLADE_DIRECT_ROWS")
+        && cpp.Contains "pts.data[__i1 + __i0]") ]
+
+/// Contractions on the register tile (contraction v1): mode products, products written as maps, and the declines.
+let private contractionCases () : bool list =
+    let corpus (file: string) = try System.IO.File.ReadAllText ("tests/corpus/math/" + file) with _ -> ""
+    let modes = corpus "7400_contraction_mode_products.blade"
+    let maps = corpus "7401_contraction_written_as_maps.blade"
+    let declines = corpus "7402_contraction_declines.blade"
+    [ planCase "decision_contraction_mode_product" modes "contraction"
+          (fun d -> applied d && evidenceMentioning "batches=" d) "applied: a mode product over the middle axis is a batch of products"
+      planCase "decision_contraction_written_as_a_map" maps "contraction"
+          (fun d -> applied d && evidenceMentioning "register tile" d) "applied: a matrix product written as a map takes matmul's tile"
+      planCase "decision_contraction_declines_a_shared_innermost_axis" declines "contraction"
+          (fun d -> declinedMentioning "both operands have the innermost output axis" d) "declined: the sum is over an outer axis of both"
+      withGate "BLADE_GEMM_TILE" "0" (fun () ->
+          planCase "decision_contraction_knob_off" maps "contraction"
+              (fun d -> declinedMentioning "BLADE_GEMM_TILE" d) "declined: the tile's A/B knob") ]
+
+/// The vector width of a recurrence's cell loops (vector-width v1, BLADE_VECTOR_WIDTH): recursive-arrays/7301.
+let private wideCellLoopCases () : bool list =
+    let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "7301_wide_cell_loops.blade"))
+    let run (width: string) (test: string list -> string -> bool) =
+        let name = $"wide_cell_loops: recursive-arrays/7301 with BLADE_VECTOR_WIDTH={width}"
+        match withGate "BLADE_VECTOR_WIDTH" width (fun () -> codegenDecisionsOf src), withGate "BLADE_VECTOR_WIDTH" width (fun () -> cppOfSource name src) with
+        | Ok ds, Ok cpp ->
+            let mine =
+                ds |> List.filter (fun d -> d.Rule = "vector-width" && d.Evidence |> List.exists _.Contains("the cells of a recurrence's step"))
+                |> List.map Blade.Effects.Decisions.render
+            let ok = test mine cpp
+            resultLine (if ok then Pass else Fail) name (mine |> String.concat " | "); ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    let says (parts: string list) (lines: string list) = lines |> List.exists (fun l -> parts |> List.forall l.Contains)
+    // the loop header under the wide annotation, not the annotation alone: the program's maps ask for it too
+    let wideLoop (lanes: int) (cpp: string) = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"BLADE_IVDEP_WIDE\({lanes}\)\s*for \(int64_t __kv")
+    [ run "auto" (fun lines cpp ->
+        says [ "rows"; "applied"; "203 a loop" ] lines && says [ "fronts"; "applied"; "100 a loop" ] lines
+        && wideLoop 8 cpp && wideLoop 16 cpp)
+      run "256" (fun lines cpp ->
+        lines <> [] && lines |> List.forall (fun l -> l.Contains "declined -- BLADE_VECTOR_WIDTH=256") && not (cpp.Contains "BLADE_IVDEP_WIDE")) ]
 
 /// The assembly destination fill (assembly-dest v1, BLADE_ASSEMBLY_DEST, PM26):
 /// the corpus witnesses' emission and decisions.
@@ -14478,6 +14718,12 @@ let runOptimizeTests () =
               (declinedMentioning "step ordinal") "declined for the step ordinal"
           decisionCase "decision_fusion_applied" fusionChain "elementwise-fusion" applied
               "elementwise-fusion applied"
+          // one entry per iteration LEVEL, not per array: rank 2 and 3 chains fuse as rank 1 does
+          decisionCase "decision_fusion_applied_rank2" fusionRank2Src "elementwise-fusion"
+              (fun d -> applied d && d.Evidence |> List.exists (fun e -> e.Contains "-> 3 operand(s), one nest"))
+              "a * b + c over matrices: one nest, no stored temporary"
+          decisionCase "decision_compute_elision_applied_rank2" elisionRank2Src "compute-elision" applied
+              "a named rank-2 intermediate with one pointwise reader has no pool"
           decisionCase "decision_fusion_declined_conditional_abort" fusionMayAbortConditional "elementwise-fusion"
               (declinedMentioning "may abort") "declined: the inner kernel may abort under a branch"
           decisionCase "decision_fusion_applied_unconditional_abort" fusionMayAbortUnconditional "elementwise-fusion" applied
@@ -14517,7 +14763,11 @@ let runOptimizeTests () =
           yield! recFoldCorpusCases ()
           yield! recFrontCorpusCases ()
           yield! rowDestCases ()
+          yield! wholeProgramCases ()
           yield! stackCellsCases ()
+          yield! copyElideCases ()
+          yield! directRowsCases ()
+          yield! wideCellLoopCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()
@@ -14554,7 +14804,7 @@ let runOptimizeTests () =
           yield! groupViewCases ()
           yield! groupRowMapCases ()
           yield! assemblyDestCases ()
-          yield! modeProductDestCases ()
+          yield! contractionCases ()
           // Provider sink destination passing (PM45, round 4 wave 2).
           yield! providerSinkCases ()
           yield! sinkStreamCases ()

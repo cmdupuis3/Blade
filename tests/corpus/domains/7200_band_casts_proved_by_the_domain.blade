@@ -1,0 +1,26 @@
+// TEST: Casts Of A Domain's Fields Are Proved By Its Bounds
+// ============================================================================
+// `(i : Nx)` is checked at run time (BL8006) unless the position is proved in
+// range. Here the fields' declared bounds prove both casts (rule `range-proof`,
+// `blade plan`), so the walk has no second exit. The upper cast of `s2` is not
+// proved by the declared bounds alone: the condition i + 1 <= n - 1 of the
+// branch proves it.
+// s1 = sum of x(i) x(j) over |i - j| <= 2, x = 0..8: 0 + 1 + .. as the oracle
+// sum below, which the dense loop recomputes with a condition instead.
+// ============================================================================
+let static n: Int64 = 9
+type Nx = Idx<n>
+static struct Band {
+    i: Int64<min=0, max=n-1>,
+    j: Int64<min=0, max=n-1>
+} where abs(i - j) <= 2
+
+let x: Array<Float64 like Nx> = method_for(range<Nx>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+let s1 = reduce(method_for(range<Band>) <@> lambda(i, j) -> x((i : Nx)) * x((j : Nx)), (+))
+let dense = reduce(method_for(range<Nx, Nx>) <@> lambda(i, j) ->
+    if abs(Int64(i) - Int64(j)) <= 2 then x(i) * x(j) else 0.0, (+), axes = 2)
+let s2 = reduce(method_for(range<Band>) <@> lambda(i, j) ->
+    if i + 1 <= n - 1 then x((i + 1 : Nx)) * x((j : Nx)) else 0.0, (+))
+// EXPECT: s1 = 806.0
+// EXPECT: dense = 806.0
+// EXPECT: s2 = 773.0

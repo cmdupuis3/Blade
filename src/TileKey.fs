@@ -58,7 +58,7 @@ let private placedFields : (Type * string list) list =
       typeof<IRCallable>,
           [ "Id"; "Name"; "SourceName"; "Params"; "RetType"; "Body"; "IsStatic"; "IsCommutative"; "CommGroups"; "AntisymGroups"
             "FoldAssoc"; "Parallelism"; "IsOmpParallel"; "IsCudaKernel"; "CudaBlockSize"; "IsMpiParallel"; "IsArityPoly"
-            "ArityParam"; "IsRepro"; "Captures"; "SignParities"; "Effects"; "HoistFrame" ] ]
+            "ArityParam"; "IsRepro"; "NativeBody"; "Captures"; "SignParities"; "Effects"; "HoistFrame" ] ]
 
 /// The fields of the records above that nobody has placed, `Record.Field`: a
 /// task is not keyed while there is one. Empty in a compiler whose tests pass.
@@ -292,6 +292,10 @@ let private callable (p: Printer) (n: int) (c: IRCallable) : unit =
     p.Out ")"
     // `where repro` fixes the operations of the body: its bits may differ from the same body's without it
     if c.IsRepro then p.Out " repro"
+    // a library kernel run from its native body agrees with its source to rounding only
+    match c.NativeBody with
+    | Some kernel when not c.IsRepro && Blade.CodeGenState.nativeBodiesEnabled () -> p.Out (" native " + kernel)
+    | _ -> ()
     p.Out " -> "; ty p c.RetType; p.Out " = "; expr p c.Body
 
 /// The exact text of a tiled task, or why it cannot be keyed exactly.

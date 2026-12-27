@@ -529,6 +529,52 @@ let b = x ^ 2.5
 let i = n ^ n
 """
 
+/// Literal integer exponents: written out as products.
+let private literalPowSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> x ^ 5 + x ^ -3 |> compute
+"""
+
+/// sqrt at both widths and one libm call with no intrinsic form here.
+let private mathCallsSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let ys: Array<Float32 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> sqrt(x) + exp(x) |> compute
+let b = method_for(ys) <@> lambda(y) -> sqrt(y) |> compute
+"""
+
+/// The two guarded operations a loop meets most: a conversion and a division.
+let private arithBodiesSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let k = method_for(xs) <@> lambda(x) -> Int64(floor(x)) |> compute
+let q = method_for(k) <@> lambda(d) -> 100 / d |> compute
+"""
+
+/// A checked conversion behind a function call.
+let private noteTwinSource = """
+function bin(v: Float64) -> Int64 = Int64(floor(v / 10.0))
+let xs: Array<Float64 like Idx<40>> = method_for(range<Idx<40>>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute
+let k = method_for(xs) <@> lambda(x) -> bin(x) |> compute
+"""
+
+/// A recurrence reads the array it fills, and converts: replaying is unsafe.
+let private selfReadSource = """
+type Step = Idx<40>
+let rec q: Array<Int64 like Step> =
+    match q with
+    | zero -> zero
+    | zero :: s -> zero :: 3
+    | prefix :: n -> prefix :: Int64(floor(Float64(prefix(n - 1)) * 1.5)) % 1000
+"""
+
+/// The sum of each row of 45 cells.
+let private longRowSumSource = """
+type M = Idx<7>
+type N = Idx<45>
+let b: Array<Float64 like M, N> = method_for(range<M>, range<N>) <@> lambda(i, j) -> Float64(Int64(i) * Int64(j)) |> compute
+let a = method_for(range<M>) <@> lambda(i) -> prodsum(b(i), b(i)) |> compute
+"""
+
 /// A band over a static struct (structural/06): the fold streams the nest.
 let private domainBandFoldSource = """
 let static n: Int64 = 23
@@ -1071,7 +1117,7 @@ let smoothed = (method_for(range<I>) <@> lambda(i) -> {
     u / z
 }) |> compute
 """
-    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @exp(" 1
+    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @blade_own_exp(" 1
     let slotShareSource = """
 type I = Idx<6>
 let ph: Array<Float64 like I> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
@@ -1080,8 +1126,8 @@ let ct = cos <@> ph
 let st = sin <@> ph
 let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(ct, ct), prodsum(ct, st))
 """
-    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @cos(" 1
-    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @sin(" 1
+    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @blade_own_cos(" 1
+    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @blade_own_sin(" 1
 
     printSubHeader "function and parameter attributes"
     check "a non-recursive module claims termination" [] licensedFoldSource
@@ -1151,16 +1197,60 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
 
     printSubHeader "the arithmetic contract: `^` by exponent kind"
     // docs/formalism.md 2.4: the exponent of `^` is polymorphic. Float ^ Int
-    // is the shim's repeated squaring (blade_fpowi, the twin of
-    // blade_arith::fpowi) -- NEVER llvm.powi, whose multiply order LangRef
+    // is repeated squaring (blade_fpowi, the twin of blade_arith::fpowi; the
+    // same products written out for a literal exponent) -- NEVER llvm.powi, whose multiply order LangRef
     // leaves unspecified, whose exponent is i32, and which clang lowers to a
     // libm pow call on x86_64-w64-mingw32 (it differed from the squaring loop
-    // in most of a 300k-case sweep). Float ^ Float stays libm (blade_fpow);
+    // in most of a 300k-case sweep). Float ^ Float is Blade's own pow;
     // Int ^ Int stays the exact blade_ipow. The VALUES are pinned bit for bit
     // by corpus basic/501, which the differential below sweeps.
-    check "float ^ int squares in the shim, float ^ float is libm" [] powKindsSource
-        [ "call double @blade_fpowi("; "call double @blade_fpow("; "call i64 @blade_ipow(" ]
-        [ "llvm.powi"; "@pow(" ]
+    check "float ^ int squares in the shim, float ^ float is Blade's own pow" [] powKindsSource
+        [ "call double @blade_fpowi("; "call double @blade_own_pow("; "call i64 @blade_ipow(" ]
+        [ "llvm.powi" ]
+    check "a literal integer exponent is its products, in the shim's order" [] literalPowSource
+        [ "fmul contract double" ] [ "@blade_fpowi("; "_pow("; "llvm.powi" ]
+    check "arith:off calls the shim again" [ ("BLADE_LLVM_FACTS", Some "arith:off") ] literalPowSource
+        [ "call double @blade_fpowi(" ] [ "@pow("; "llvm.powi" ]
+
+    printSubHeader "library math without side effects"
+    check "sqrt is the intrinsic at its own width, exp has no side effects" [] mathCallsSource
+        [ "call double @llvm.sqrt.f64("; "call float @llvm.sqrt.f32("; "call double @blade_own_exp("; "willreturn memory(none)"
+          "_ZGV_LLVM_N8v_blade_own_exp(_ZGVeN8v_blade_own_exp)" ]
+        [ "@sqrt(" ]
+    check "BLADE_MATH=libm: the platform's exp under its vector names" [ ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @blade_libm_exp("; "_ZGV_LLVM_N8v_blade_libm_exp(_ZGVeN8v_exp)" ] [ "blade_own" ]
+    check "libm:off calls libm as before" [ ("BLADE_LLVM_FACTS", Some "libm:off"); ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @sqrt("; "call double @exp(" ] [ "llvm.sqrt"; "memory(none)" ]
+    // A vector symbol that is declared but not defined would be taken from
+    // glibc's libmvec, whose bits are others: only what the target has is named.
+    (let name = "the vector forms declared are those of the target"
+     let four = Build.vecmathDeclarations [ 4 ] [ "exp"; "atan2" ]
+     let both = Build.vecmathDeclarations [ 4; 8 ] [ "exp" ]
+     if four.Contains "@_ZGVdN4v_exp(<4 x double>)" && four.Contains "@_ZGVdN4vv_atan2(<4 x double>, <4 x double>)"
+        && not (four.Contains "_ZGVe") && both.Contains "@_ZGVeN8v_exp(<8 x double>)" && Build.vecmathDeclarations [] [ "exp" ] = ""
+     then pass name "4 lanes, 4 and 8 lanes, none"
+     else fail name (four + both))
+    check "BLADE_VECTOR_MATH=off calls libm's exp" [ ("BLADE_VECTOR_MATH", Some "off"); ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @exp("; ") nobuiltin" ] [ "_ZGV"; "@blade_libm_exp(" ]
+    check "BLADE_VECTOR_MATH=off keeps Blade's own exp, without vector names" [ ("BLADE_VECTOR_MATH", Some "off") ] mathCallsSource
+        [ "call double @blade_own_exp(" ] [ "_ZGV"; "@exp(" ]
+    check "a checked conversion and a run-time divisor are bodies in the module" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64("; "define internal i64 @blade_idiv("
+          "error[BL8013]: integer division by zero"; "error[BL8014]: float-to-integer" ]
+        [ "declare i64 @blade_f2i64("; "declare i64 @blade_idiv(" ]
+
+    printSubHeader "loops: checks that leave the loop"
+    // LlvmLoops: a loop whose cells can stop the program runs first as a copy
+    // that notes the failure, then (only on a failure) as it was.
+    check "a conversion in a map runs without the loop's exit first" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64_note("; "note1.replay:"; "call i64 @blade_f2i64(" ] []
+    check "a function that converts gets a twin that notes" [] noteTwinSource
+        [ "define internal i64 @bl_bin_"; "_note(double noundef %a0, ptr %flag)"; "note1.step:" ] []
+    check "a loop that reads the storage it writes keeps its exits" [] selfReadSource
+        [ "call i64 @blade_f2i64(" ] [ "note1.replay:" ]
+    check "BLADE_CHECK_REPLAY=off leaves every loop as it was" [ ("BLADE_CHECK_REPLAY", Some "off") ] arithBodiesSource
+        [ "call i64 @blade_f2i64(" ] [ "_note("; "note1." ]
+    check "no sum is noted: unrolling stays LLVM's choice" [] longRowSumSource [ "fadd reassoc" ] [ "llvm.loop" ]
 
     printSubHeader "shadow frames: kept where a panic is reachable, dropped elsewhere"
     // The twin of the C++ lane's BLADE_FRAME elision (EmitLlvm.resolveFrames):
@@ -3125,6 +3215,11 @@ let runLlvmTilesRawBitTests () : BlockResult =
                                 |> Array.takeWhile (fun l -> not (l.Contains "-- End function"))
                             sym, body |> Array.filter (fun l -> l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd") |> Array.length)
                 let txt = census |> List.map (fun (s, k) -> $"{s} {k}") |> String.concat ", "
+                // the maxima and minima of the same object: no arithmetic to fuse, but every entry point there
+                let picks = [ for place in [ ""; "at_" ] do for t in [ "f64"; "f32"; "i64"; "i32" ] -> $"{EmitLlvm.pickSymbolPrefix}{place}{t}" ]
+                let lost = picks |> List.filter (fun p -> not (lines |> Array.exists (fun l -> l.StartsWith (p + ":"))))
+                if lost.IsEmpty then pass $"pick entry points contract={mode}" (String.concat ", " picks)
+                else fail $"pick entry points contract={mode}" $"""missing from the assembly: {(String.concat ", " lost)}"""
                 if census |> List.exists (fun (_, k) -> k < 0) then
                     fail $"vfmadd census contract={mode}" $"an entry point is missing from the assembly: {txt}"
                 elif mode = "off" then
@@ -4767,6 +4862,14 @@ int main(void) {
     void *huge = blade_alloc_cells(pol[0] / 8 + 1, 8);   /* one cell past the block cap */
     blade_free(small); blade_free(huge);
     check("small_and_huge_not_retained", st(2) == t0);
+    /* the middle band (gap G1316): twenty lengths of 1 KB to 16 KB beside the 24 KB pool, which stays */
+    void *mid[20];
+    int n, held = 1;
+    for (n = 0; n < 20; n++) { mid[n] = blade_alloc_cells(200 + 8 * n, 8); *(double *)mid[n] = n; held = held && ((unsigned long long)mid[n] & 63u) == 0; }
+    for (n = 0; n < 20; n++) { held = held && *(double *)mid[n] == n; blade_free(mid[n]); }
+    void *last = blade_alloc_cells(200 + 8 * 19, 8);
+    check("mid_band_keeps_its_own", held && (!on || (last == mid[19] && st(3) == 0)));
+    blade_free(last);
     long long third = pol[1] * 3 / 8 / 8;                    /* 3/8 of the budget, in doubles */
     void *x = blade_alloc_cells(third, 8), *y = blade_alloc_cells(third, 8), *w = blade_alloc_cells(third, 8);
     long long e0 = st(3);

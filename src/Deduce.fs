@@ -4563,7 +4563,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             | OpCaret ->
                 (match b with
                  | WInt n -> Some (WFloat (atWidth kind (floatPowInt p n)))
-                 | _ -> Some (WFloat (atWidth kind (if q = 2.0 then p * p else System.Math.Pow (p, q)))))
+                 | _ -> Some (WFloat (atWidth kind (Blade.BladeMath.powOfBuild p q))))
             | OpMath2 "atan2" -> Some (WFloat (System.Math.Atan2 (p, q)))
             | OpEq -> Some (WBool (p = q))
             | OpNeq -> Some (WBool (p <> q))

@@ -435,6 +435,21 @@ type internal SibStash =
 type internal SegStash =
     { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
 
+/// A blocked sweep being emitted (OptimizeBlockedSweep): the maps' nest records,
+/// stashed at their own statements, until the join's loop takes them.
+type internal BlockedEmission =
+    { Plan: Blade.OptimizePlans.BlockedSweepPlan
+      mutable Maps: SibStash list
+      /// By map: the lanes of its loop's 512-bit form, asked once for all arms.
+      Wide: System.Collections.Generic.Dictionary<string, int option>
+      /// The join's emission is running.
+      mutable Active: bool
+      /// Decided at the join's nest, once for all its arms: Ok (the form the join's
+      /// own loop keeps inside the blocks) = the maps ride it; Error = why not.
+      mutable Rides: Result<string, string> option
+      /// The maps' cells are written (in the join's loop, or by their own loops).
+      mutable Done: bool }
+
 type internal SibEmission =
     { Group: Blade.Optimize.SiblingMapGroup
       mutable Committed: bool
@@ -677,6 +692,15 @@ type internal EmissionUnit =
       /// appends that include only then. Same collect-then-append shape as
       /// tilesUsedCell.
       FoldLanesUsed: bool ref
+      /// How many `where repro` functions whose C++ definition carries
+      /// BLADE_REPRO_FN (contraction off) enclose the text being rendered: 1 inside
+      /// one, 0 elsewhere, and 0 in a main-local lambda, which cannot carry it.
+      ReproAttrDepth: int ref
+      /// Set when a solver was emitted as a `blade_dense::` call (nativeBodiesEnabled);
+      /// the assembly appends blade_dense.hpp only then.
+      DenseUsed: bool ref
+      /// The same for the transforms of `blade_fft::`.
+      FftUsed: bool ref
       /// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
       /// kernel in blade_packed_gemm.hpp); the assembly appends that include only
       /// then. Same collect-then-append shape as tilesUsedCell.
@@ -948,6 +972,10 @@ type internal EmissionHandoffs =
       /// The member being emitted, keyed by its C++ output name (the apply emitter
       /// knows the name, not the let id): (group id, member position).
       SiblingPending: System.Collections.Generic.Dictionary<string, int * int>
+      /// Blocked sweeps: by the join's id; a map's C++ name to its join while its
+      /// statement is emitted.
+      Blocked: System.Collections.Generic.Dictionary<IRId, BlockedEmission>
+      BlockedPending: System.Collections.Generic.Dictionary<string, IRId>
       /// The C++ holders a fold over a deferred computation declared for its
       /// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
       /// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
@@ -1090,6 +1118,9 @@ let internal newCppEmission () : CppEmission =
             LapackUsed = ref false
             TilesUsed = ref false
             FoldLanesUsed = ref false
+            ReproAttrDepth = ref 0
+            DenseUsed = ref false
+            FftUsed = ref false
             PackedGemmUsed = ref false
             OrbitScatterUsed = ref false
             OmpApiUsed = ref false
@@ -1135,6 +1166,8 @@ let internal newCppEmission () : CppEmission =
             PreReadNests = ref 0
             SiblingEmission = System.Collections.Generic.Dictionary<int, SibEmission>()
             SiblingPending = System.Collections.Generic.Dictionary<string, int * int>()
+            Blocked = System.Collections.Generic.Dictionary<IRId, BlockedEmission>()
+            BlockedPending = System.Collections.Generic.Dictionary<string, IRId>()
             ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)
             ReduceRangeHolderDecls = System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>() }
       Scope =
@@ -1675,6 +1708,29 @@ let fpReassocEnabled () : bool = not (fpReproEnabled ())
 let domainDiagonalEnabled () : bool =
     Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal <> Blade.Toolchain.SwitchOff
 
+/// BLADE_DOMAIN_DIAGONAL=single: one diagonal per inner run in the C++ lane, not groups of them.
+let domainDiagonalGroups () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal with
+    | Blade.Toolchain.SwitchOther w when w.ToLowerInvariant() = "single" -> false
+    | _ -> true
+
+/// `BLADE_WALKED_READS`: unset/`1`/`on` reads an array stored over the key set the
+/// loop walks by position (`CodeGenLoopNest.walkedReads`); `0`/`off` looks each
+/// key up, for A/B. A function, re-read per call, like every knob here.
+let walkedReadsEnabled () : bool =
+    Blade.Toolchain.envSwitch Blade.Knobs.walkedReads <> Blade.Toolchain.SwitchOff
+
+/// May this build run a library kernel from its native body (`blade_dense.hpp`)
+/// (or `blade_fft.hpp`) instead of the source that defines it? Only where the reorder licence holds:
+/// the two agree to rounding, not to the bit. `BLADE_NATIVE_BODIES=0` compiles
+/// the source, for A/B. A `where repro` body declines library routes, and an `lu`, `lu_solve` or
+/// `solve` it performs is emitted inside it, so it keeps the source; a kernel it CALLS
+/// (`inv`, `det`, ...) is a function of its own, and the demand is not transitive
+/// (docs/formalism.md §2.4). A function, re-read per call, like every knob here.
+let nativeBodiesEnabled () : bool =
+    fpReassocEnabled () && not (Blade.LinAlgPatterns.reproScopeActive ())
+    && Blade.Toolchain.envSwitch Blade.Knobs.nativeBodies <> Blade.Toolchain.SwitchOff
+
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
 /// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`
@@ -2044,6 +2100,10 @@ let tilesUsedCell () : bool ref = (emission ()).Unit.TilesUsed
 
 /// The emission state's `Unit.FoldLanesUsed` (CppEmission, CodeGenState.fs).
 let foldLanesUsedCell () : bool ref = (emission ()).Unit.FoldLanesUsed
+/// The emission state's `Unit.DenseUsed`.
+let denseUsedCell () : bool ref = (emission ()).Unit.DenseUsed
+/// The emission state's `Unit.FftUsed`.
+let fftUsedCell () : bool ref = (emission ()).Unit.FftUsed
 
 /// The emission state's `Unit.OrbitScatterUsed` (CppEmission, CodeGenState.fs).
 let orbitScatterUsedCell () : bool ref = (emission ()).Unit.OrbitScatterUsed
@@ -2484,6 +2544,9 @@ let noteDeferredUnstored (id: IRId) (name: string) : unit =
 let noteDeferredStored (id: IRId) : unit =
     let cell = deferredUnstoredCell ()
     if Map.containsKey id cell.Value then cell.Value <- Map.remove id cell.Value
+
+/// Is this binding deferred and not materialized so far: a name with no array behind it?
+let isDeferredUnstored (id: IRId) : bool = Map.containsKey id (deferredUnstoredCell ()).Value
 
 /// The deferred value of a module binding a callable may capture (the marker table,
 /// CppEmission.Tables.DeferredCaptureValues); None for anything else.
