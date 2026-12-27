@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-782 hand-written IR walkers in src/: 211 in state 2, 551 in state 3, 20 open findings, 0 unclassified.
+783 hand-written IR walkers in src/: 212 in state 2, 551 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -210,6 +210,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `kernelBodyContainsInnerLoop` | 9 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `readsAtUnitStride` | 41 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `readsAtUnitStride/readsAnArray` | 4 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `traversesAnArray` | 13 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `independentCells/pure'` | 15 | 3 | whitelist -- pure scalar arithmetic over plain rank-1 reads; default false = "not independent", safe because the loop then keeps its ordinary form |
 | src/CodeGenLoopNest.fs | `withoutLiteralDivisions` | 6 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `calleesCannotFail/calls` | 4 | 2 | generic descent |

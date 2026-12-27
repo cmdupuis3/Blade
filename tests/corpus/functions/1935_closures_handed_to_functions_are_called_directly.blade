@@ -1,0 +1,78 @@
+// TEST: A closure handed to a function is called directly there
+// G1152 (bench/rvsearch): the step of a recursion that calls a block's own function
+// was handed it as a `std::function` built at every step. Every way a closure is
+// handed on gives the values it gave: to a recursion's step, to a function taking a
+// function, through a second one, beside a declared function, and where it writes.
+type Step = Idx<6>
+type S = Idx<3>
+type V = Array<Float64 like S>
+let k: Float64 = 2.0
+let xs: V = [1.0, 2.0, 4.0]
+function twice(f: Float64 -> Float64, x: Float64) -> Float64 = f(f(x))
+function relay(f: Float64 -> Float64, x: Float64) -> Float64 = twice(f, x) + f(x)
+function plain(x: Float64) -> Float64 = x - 1.0
+function mixed(f: Float64 -> Float64, x: Float64) -> Float64 = f(x) * 10.0
+function both(f: Float64 -> Float64, g: Float64 -> Float64, x: Float64) -> Float64 = if x < 3.0 then f(g(x)) else g(f(x))
+function chosen(f: Float64 -> Float64, x: Float64) -> Float64 = {
+    let g = if x > 0.0 then f else plain
+    g(x)
+}
+function down(f: Float64 -> Float64, n: Int64, x: Float64) -> Float64 = if n <= 0 then x else down(f, n - 1, f(x))
+function shifted(x: Float64) -> Float64 = x + k
+// the step of a recursion over rows calls `side`, which captures two arrays
+function run(a: V, b: V) -> Float64 = {
+    let side = lambda(n: Int64, i: Int64) -> if n % 2 == 0 then a((i : S)) else b((i : S)) * Float64(n)
+    let rec x: Array<Float64 like Step, S> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<S> <@> lambda(i) -> side(0, Int64(i))) |> compute)
+        | prefix :: n -> prefix :: {
+            let was = prefix(n - 1)
+            (range<S> <@> lambda(i) -> was(i) * 0.5 + side(Int64(n), Int64(i)) + side(Int64(n) - 1, Int64(i))) |> compute
+        }
+    reduce(x, (+), axes = 2)
+}
+// a step that makes a row for each of three columns: each row is a function's result
+function rows(a: V, b: V) -> Float64 = {
+    let side = lambda(c: Int64, n: Int64, i: Int64) -> if c == 0 then a((i : S)) else b((i : S)) * Float64(n + c)
+    let rec x: Array<Float64 like Step, S, S> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: ((range<S, S> <@> lambda(c, i) -> Float64(Int64(c) + Int64(i))) |> compute)
+        | prefix :: n -> prefix :: ((range<S> <@> lambda(c) -> {
+            let was = prefix(n - 1, c)
+            let e = (range<S> <@> lambda(i) -> side(Int64(c), Int64(n) - 1, Int64(i)) - was(i) * 0.5) |> compute
+            (range<S> <@> lambda(i) -> was(i) * 0.25 + e(i)) |> compute
+        }) |> compute)
+    reduce(x, (+), axes = 3)
+}
+function handed(c: Float64) -> Float64 = {
+    let scaled = lambda(v: Float64) -> v * c + 1.0
+    let less = lambda(v: Float64) -> v - c
+    relay(scaled, 1.0) + both(scaled, less, 2.0) * 100.0 + both(less, scaled, 5.0) * 1000.0 + mixed(scaled, 1.0)
+}
+let r_step = run(xs, xs * 0.25)
+let r_rows = rows(xs, xs * 0.25)
+let r_handed = handed(3.0)
+let r_plain = mixed(plain, 4.0)
+let r_chosen = chosen(shifted, 1.0) + chosen(shifted, -1.0) * 100.0
+let r_down = down(shifted, 4, 1.0)
+let r_top = twice(shifted, 1.0) + relay(shifted, 1.0) * 100.0
+let r_map = method_for(xs) <@> lambda(x) -> twice(shifted, x) |> compute
+let mut calls: Int64 = 0
+let counted = lambda(v: Float64) -> {
+    calls = calls + 1
+    v * 2.0
+}
+let r_counted = relay(counted, 1.5)
+let n_calls = calls
+// EXPECT: r_step = 102.703125
+// EXPECT: r_rows = 95.7099609375
+// EXPECT: r_handed = 6857.0
+// EXPECT: r_plain = 30.0
+// EXPECT: r_chosen = -197.0
+// EXPECT: r_down = 9.0
+// EXPECT: r_top = 805.0
+// EXPECT: r_map = [5.0, 6.0, 8.0]
+// EXPECT: r_counted = 9.0
+// EXPECT: n_calls = 3

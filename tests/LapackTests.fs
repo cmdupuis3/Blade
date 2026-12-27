@@ -527,10 +527,11 @@ let runLapackEmissionTests () : BlockResult =
         resultLine Fail name detail
 
     // A refusal is one report whichever definition runs: the native body and the source raise the same
-    // panic, the line it names included.
+    // panic, the line it names included. A site is spelled `panic(..)`, or `panic_in("<function>", ..)`
+    // where its function keeps no call record on entry (gap G1157): the report is what follows.
     let refusals (cpp: string) =
-        System.Text.RegularExpressions.Regex.Matches (cpp, @"blade_rt::panic\(""BL800[78]""[^;]*;")
-        |> Seq.map _.Value |> Seq.distinct |> Seq.sort |> List.ofSeq
+        System.Text.RegularExpressions.Regex.Matches (cpp, @"blade_rt::panic(?:\(|_in\(""[^""]*"", )(""BL800[78]""[^;]*;)")
+        |> Seq.map (fun m -> m.Groups[1].Value) |> Seq.distinct |> Seq.sort |> List.ofSeq
     for (kernel, call) in [ ("solve", "m.solve(A, bv)"); ("lu", "m.lu(A)"); ("inv", "m.inv(A)"); ("cholesky", "m.cholesky(A)") ] do
         let name = $"{kernel}_refuses_alike_in_both_definitions"
         let src = sysF64 + $"let x = {call}\n"

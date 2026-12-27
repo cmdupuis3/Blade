@@ -78,6 +78,90 @@ let internal visitCppIdentifiers (text: string) (visit: int -> string -> unit) :
             i <- (if close < 0 then n else close + 2)
         else i <- i + 1
 
+/// `text` with every comment and the inside of every string and character
+/// literal turned to spaces, position for position (line ends stay): what is
+/// left is the code, lexed as visitCppIdentifiers lexes it.
+let internal blankCppLiterals (text: string) : string =
+    let n = text.Length
+    let out = System.Text.StringBuilder(text)
+    let isPart (c: char) = System.Char.IsLetterOrDigit c || c = '_'
+    let blank (a: int) (b: int) =
+        for k in a .. (min b n) - 1 do
+            if out[k] <> '\n' && out[k] <> '\r' then out[k] <- ' '
+    let rec literalEnd (q: char) (i: int) : int =
+        if i >= n then n
+        elif text[i] = '\n' then i
+        elif text[i] = '\\' then literalEnd q (i + 2)
+        elif text[i] = q then i + 1
+        else literalEnd q (i + 1)
+    let mutable i = 0
+    while i < n do
+        let c = text[i]
+        if System.Char.IsDigit c then
+            while i < n && (isPart (text[i]) || text[i] = '.') do i <- i + 1
+        elif isPart c then
+            while i < n && isPart (text[i]) do i <- i + 1
+        elif c = '"' || c = '\'' then
+            let stop = literalEnd c (i + 1)
+            // the quotes stay: the literal is still one token of the code
+            blank (i + 1) (if stop <= n && stop > i + 1 && text[stop - 1] = c then stop - 1 else stop)
+            i <- stop
+        elif c = '/' && i + 1 < n && text[i + 1] = '/' then
+            let start = i
+            while i < n && text[i] <> '\n' do i <- i + 1
+            blank start i
+        elif c = '/' && i + 1 < n && text[i + 1] = '*' then
+            let close = text.IndexOf("*/", i + 2, System.StringComparison.Ordinal)
+            let stop = if close < 0 then n else close + 2
+            blank i stop
+            i <- stop
+        else i <- i + 1
+    out.ToString()
+
+/// The top-level pieces of an argument or parameter list, `at` just past its
+/// opening parenthesis: each piece's start and trimmed text. None when the list
+/// does not close. A `<` that touches a name opens a template's list (the
+/// emitters write a comparison with spaces).
+let internal listPieces (text: string) (at: int) : (int * string) list option =
+    let pieces = ResizeArray<int * string>()
+    let opens = Stack<char>()
+    let isPart (c: char) = System.Char.IsLetterOrDigit c || c = '_'
+    let add (start: int) (stop: int) =
+        let raw = text.Substring(start, stop - start)
+        pieces.Add (start + raw.Length - raw.TrimStart().Length, raw.Trim())
+    let rec literalEnd (q: char) (i: int) : int =
+        if i >= text.Length then i
+        elif text[i] = '\\' then literalEnd q (i + 2)
+        elif text[i] = q then i + 1
+        else literalEnd q (i + 1)
+    let mutable start = at
+    let mutable i = at
+    let mutable closed = false
+    while not closed && i < text.Length do
+        let c = text[i]
+        if c = '"' || (c = '\'' && not (isPart (text[i - 1]))) then i <- literalEnd c (i + 1)
+        elif c = '/' && i + 1 < text.Length && text[i + 1] = '*' then
+            let close = text.IndexOf("*/", i + 2, System.StringComparison.Ordinal)
+            i <- (if close < 0 then text.Length else close + 2)
+        elif c = '/' && i + 1 < text.Length && text[i + 1] = '/' then
+            let close = text.IndexOf('\n', i)
+            i <- (if close < 0 then text.Length else close)
+        else
+            (match c with
+             | '(' | '[' | '{' -> opens.Push c
+             | '<' when isPart (text[i - 1]) && i + 1 < text.Length && (isPart (text[i + 1]) || text[i + 1] = '>') -> opens.Push c
+             | '>' when opens.Count > 0 && opens.Peek() = '<' && text[i - 1] <> '-' -> opens.Pop() |> ignore
+             | ')' when opens.Count = 0 ->
+                (if pieces.Count > 0 || text.Substring(start, i - start).Trim() <> "" then add start i)
+                closed <- true
+             | ')' | ']' | '}' -> if opens.Count > 0 then opens.Pop() |> ignore
+             | ',' when opens.Count = 0 ->
+                add start i
+                start <- i + 1
+             | _ -> ())
+            i <- i + 1
+    if closed then Some (List.ofSeq pieces) else None
+
 let private spelledIn (text: string) : HashSet<string> =
     let names = HashSet<string>(System.StringComparer.Ordinal)
     visitCppIdentifiers text (fun _ name -> names.Add name |> ignore)
@@ -172,8 +256,9 @@ let private heldResultRe = Regex(@"^\s*(?:auto|Array<.+, \d+>) __fr_value = (.*)
 let private returnTupleRe = Regex(@"^\s*return std::make_tuple\((.*)\);\s*$", RegexOptions.Compiled)
 let private returnStructRe = Regex(@"^\s*return (\w+) \{ (.*) \};\s*$", RegexOptions.Compiled)
 let private returnNameRe = Regex(@"^\s*return (\w+);\s*$", RegexOptions.Compiled)
+/// A table of fixed lengths: `{ 3, 3 }`, or `{3, 3}` as an array literal's is written.
 let private tableRe =
-    Regex(@"^\s*static constexpr const size_t (\w+)\[\d+\] = \{ (\d+(?:, \d+)*) \};", RegexOptions.Compiled)
+    Regex(@"^\s*static constexpr const size_t (\w+)\[\d+\] = \{ ?(\d+(?:, \d+)*) ?\};", RegexOptions.Compiled)
 let private headerRe = Regex(@"^(\s*)((?:BLADE_REPRO_FN )?)(\S.*?) (\w+)\((.*)\) \{$", RegexOptions.Compiled)
 let private closureRe = Regex(@"^(\s*)std::function<.*> (\w+) = \[&\]\((.*)\) -> (.+?) \{$", RegexOptions.Compiled)
 let private bindsNewNameRe = Regex(@"(?:^|[;{(]\s*|\s)(?:auto|auto&&|auto&|const auto|const auto&|Array<[^;={}]*>)\s+\w+\s*=$", RegexOptions.Compiled)
@@ -290,9 +375,9 @@ let private placesOf (lines: string[]) : Place[] option =
             { Depth = depth; Fewest = fewest; Lambdas = lams })
     if readable && not comment && opens.Count = 0 then Some places else None
 
-/// What a line does with the array `n`, when that is more than reading or
+/// What a line itself does with the array `n`, when that is more than reading or
 /// writing its cells or lending it to a call: the text that ends the proof.
-let private handsOn (n: string) (line: string) : string option =
+let private handsOnHere (n: string) (line: string) : string option =
     if not (line.Contains(n, System.StringComparison.Ordinal)) then None else
     let mutable why : string option = None
     let bad (reason: string) = if why.IsNone then why <- Some reason
@@ -318,6 +403,66 @@ let private handsOn (n: string) (line: string) : string option =
     if spelled && why.IsNone && (line.Contains "deallocate" || line.Contains "delete" || line.Contains "swap(" || line.Contains "std::move(") then
         bad "it is freed or handed on inside an expression"
     why
+
+let private lentParamRe = Regex(@"^Array<.*>& (\w+)$", RegexOptions.Compiled)
+
+/// WHAT A CALL MAY DO WITH AN ARRAY LENT TO IT. A parameter `Array<..>&` is the
+/// caller's own variable: a kernel that assigns the captured array (`a = [9, 9]`)
+/// frees its cells and points it at others, which cells of a frame do not survive
+/// (memfree/112, 132, 133, gap G1153). For each callable of the unit, the
+/// positions whose array it, or one it lends it to, gives other storage. A
+/// recursion that lends its own parameter on counts as one that does, and so does a
+/// name two callables share (`shared`).
+type private Lending(bodies: Dictionary<string, CppItem>, shared: HashSet<string>) =
+    let known = Dictionary<string, Set<int>>()
+    let rec repointed (f: string) : Set<int> =
+        match known.TryGetValue f with
+        | true, ps -> ps
+        | _ ->
+            StackGuard.check "small storage" Blade.Ast.noSpan
+            match bodies.TryGetValue f with
+            | true, item ->
+                let header = item.Lines.Head
+                let at = header.IndexOf($" {f}", System.StringComparison.Ordinal)
+                let paren = if at < 0 then -1 else header.IndexOf('(', at)
+                let lent =
+                    (if paren < 0 then None else listPieces header (paren + 1))
+                    |> Option.defaultValue []
+                    |> List.indexed
+                    |> List.choose (fun (i, (_, p)) ->
+                        let m = lentParamRe.Match p
+                        if m.Success then Some (i, m.Groups[1].Value) else None)
+                known[f] <- lent |> List.map fst |> Set.ofList
+                let given = lent |> List.filter (fun (_, p) -> item.Lines.Tail |> List.exists (fun l -> gives p l)) |> List.map fst |> Set.ofList
+                known[f] <- given
+                given
+            | _ -> Set.empty
+    and gives (p: string) (line: string) : bool =
+        match handsOnHere p line with
+        | Some why when why <> "it is returned" && why <> "another name takes its storage" -> true
+        | _ -> lendsToOneThatGives p line
+    and lendsToOneThatGives (n: string) (line: string) : bool =
+        if not (line.Contains(n, System.StringComparison.Ordinal)) then false else
+        let mutable found = false
+        visitCppIdentifiers line (fun start name ->
+            let next = start + name.Length
+            if not found && next < line.Length && line[next] = '(' then
+                let f = if name.StartsWith intoPrefix && not (bodies.ContainsKey name) then name.Substring intoPrefix.Length else name
+                let positions = if bodies.ContainsKey f then repointed f else Set.empty
+                if shared.Contains f || not positions.IsEmpty then
+                    match listPieces line (next + 1) with
+                    | Some args -> if args |> List.indexed |> List.exists (fun (i, (_, a)) -> a = n && (shared.Contains f || positions.Contains i)) then found <- true
+                    | None -> found <- true)
+        found
+    /// Is the array `n` lent on this line to a call that may give it other storage?
+    member _.LendsAway (n: string) (line: string) : bool = lendsToOneThatGives n line
+
+/// `handsOnHere`, and what the calls of the line may do with the array.
+let private handsOn (lending: Lending) (n: string) (line: string) : string option =
+    match handsOnHere n line with
+    | Some why -> Some why
+    | None when lending.LendsAway n line -> Some "a call may give the name other storage"
+    | None -> None
 
 /// `handsOn` for a tuple or a struct that holds arrays. Its members are read, or
 /// given names of their own (`auto a = t.p;`, answered with them), and the whole
@@ -431,7 +576,7 @@ let private rowBaseRe = Regex(@"^\s*(.+)\* __rowd = nested_array_utilities::pool
 /// `allocate` and has handed to nobody, which the call's arguments do not name: so the kernel can
 /// read no cell of the row it writes. Any length: nothing is kept in the frame.
 /// Answers the text and the callees written through.
-let private rowsInPlace (intoOf: string -> Into option) (text: string[]) : string[] * string list =
+let private rowsInPlace (lending: Lending) (intoOf: string -> Into option) (text: string[]) : string[] * string list =
     let holds (i: int) = i + 5 < text.Length && text[i + 4].Contains "__rowd[__rk] = __rows[__rk];"
     if not (Blade.OptimizeGates.gateOn Blade.Knobs.rowDest) || not (seq { 0 .. text.Length - 1 } |> Seq.exists holds) then (text, []) else
     let tables = fixedTables text
@@ -453,7 +598,7 @@ let private rowsInPlace (intoOf: string -> Into option) (text: string[]) : strin
                                         && text[i + 1].Trim() = $"const {elem}* __rows = nested_array_utilities::pool_base({row}.data);"
                                         && text[i + 4].Trim() = "for (size_t __rk = 0; __rk < __rowc; __rk++) __rowd[__rk] = __rows[__rk];"
                                         && not ((spelledIn args).Contains output)
-                                        && seq { j + 1 .. i - 1 } |> Seq.forall (fun k -> (handsOn output (text[k])).IsNone) ->
+                                        && seq { j + 1 .. i - 1 } |> Seq.forall (fun k -> (handsOn lending output (text[k])).IsNone) ->
                 let shape = { Elem = elem; Cells = [ List.last dims ] }
                 if text[i + 5].Trim() <> freeText shape row then None else
                 match intoOf f with
@@ -476,8 +621,8 @@ let private rowsInPlace (intoOf: string -> Into option) (text: string[]) : strin
 
 /// Rewrite the small arrays of one body. `intoOf` answers for a callee whose
 /// result can be written into storage of the caller.
-let private settleBody (intoOf: string -> Into option) (membersOf: string -> IntoMembers option) (refused: string option) (text: string[]) : Settled =
-    let (text, rows) = rowsInPlace intoOf text
+let private settleBody (lending: Lending) (intoOf: string -> Into option) (membersOf: string -> IntoMembers option) (refused: string option) (text: string[]) : Settled =
+    let (text, rows) = rowsInPlace lending intoOf text
     let nothing = { Lines = List.ofArray text; Kept = []; Written = []; Left = []; Rows = rows }
     if not (text |> Array.exists (fun l -> l.Contains "deallocate<")) then nothing else
     // read by statement: a block written on one line is taken apart, and joined again
@@ -546,7 +691,7 @@ let private settleBody (intoOf: string -> Into option) (membersOf: string -> Int
                         |> Option.orElseWith (fun () ->
                             others |> List.tryPick (fun j ->
                                 names |> List.tryPick (fun n ->
-                                    if (carrierHandsOn t (lines[j]) |> snd |> List.contains n) then None else handsOn n (lines[j]))))
+                                    if (carrierHandsOn t (lines[j]) |> snd |> List.contains n) then None else handsOn lending n (lines[j]))))
                 match problem with
                 | Some why -> for (_, s) in members do left.Add (s, why)
                 | None ->
@@ -576,7 +721,7 @@ let private settleBody (intoOf: string -> Into option) (membersOf: string -> Int
                                         match allocatedShape tables (lines[j]) with
                                         | Some (n, _, _) when n = y -> yield j
                                         | _ -> () ] with
-                            | [ j ] -> places[j].Depth = 1 && seq { j + 1 .. lines.Length - 1 } |> Seq.forall (fun k -> heldResultRe.IsMatch (lines[k]) || (handsOn y (lines[k])).IsNone)
+                            | [ j ] -> places[j].Depth = 1 && seq { j + 1 .. lines.Length - 1 } |> Seq.forall (fun k -> heldResultRe.IsMatch (lines[k]) || (handsOn lending y (lines[k])).IsNone)
                             | _ -> false)
                     let results = lines |> Array.choose (fun l -> (let m = heldResultRe.Match l in if m.Success then Some (m.Groups[1].Value) else None))
                     let leaves = lines |> Array.filter (fun l -> l.Contains "__fr_pools->leave")
@@ -599,7 +744,7 @@ let private settleBody (intoOf: string -> Into option) (membersOf: string -> Int
                         else
                             seq { i + 1 .. close - 1 }
                             |> Seq.filter (fun j -> not (List.contains j frees))
-                            |> Seq.tryPick (fun j -> handsOn name (lines[j]))
+                            |> Seq.tryPick (fun j -> handsOn lending name (lines[j]))
                 match problem with
                 | Some why -> left.Add (shape, why)
                 | None ->
@@ -668,7 +813,7 @@ let private renamedMarker (f: string) (line: string) : string =
 /// call this holds for. None for any other body, and for a `where repro` closure of
 /// main: only the call through its erased type keeps its body out of a caller that
 /// may contract.
-let private deriveInto (intoOf: string -> Into option) (f: string) (item: CppItem) : Into option =
+let private deriveInto (lending: Lending) (intoOf: string -> Into option) (f: string) (item: CppItem) : Into option =
     let lines = item.Lines |> Array.ofList
     let bodyEnd =
         if lines |> Array.exists (fun l -> l.Contains reproClosureNote) then None
@@ -715,7 +860,7 @@ let private deriveInto (intoOf: string -> Into option) (f: string) (item: CppIte
                             (g.Result, [ (j, $"{ind}Array<{g.Result.Elem}, {rankOf g.Result}> {x} = {intoCall (made.Groups[3].Value) (made.Groups[4].Value) intoParam};") ]))
                     | _ -> None
                 (match [ for j in 1 .. r - 1 do if places[j].Depth = 1 then match declares j with Some d -> yield (j, d) | None -> () ] with
-                 | [ (j, (shape, changes)) ] when seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn x (lines[k])).IsNone) ->
+                 | [ (j, (shape, changes)) ] when seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn lending x (lines[k])).IsNone) ->
                     finish shape (edit changes |> Array.collect (fun l -> l.Split '\n'))
                  | _ -> None)
             else None
@@ -744,7 +889,7 @@ let private partsOf (text: string) : string list =
 /// `deriveInto` for a returned tuple or struct literal (gap G1314): each member that
 /// is a name for a small array the body allocated, or that a call writes, is written
 /// into storage of the caller. The other members are returned as they were.
-let private deriveMembers (structs: Map<string, string list>) (intoOf: string -> Into option) (f: string) (item: CppItem) : IntoMembers option =
+let private deriveMembers (lending: Lending) (structs: Map<string, string list>) (intoOf: string -> Into option) (f: string) (item: CppItem) : IntoMembers option =
     let lines = item.Lines |> Array.ofList
     let bodyEnd =
         if lines |> Array.exists (fun l -> l.Contains reproClosureNote) then None
@@ -780,7 +925,7 @@ let private deriveMembers (structs: Map<string, string list>) (intoOf: string ->
                             | Some g -> yield (j, g.Result, fun dest -> $"{ind}Array<{g.Result.Elem}, {rankOf g.Result}> {x} = {intoCall (call.Groups[3].Value) (call.Groups[4].Value) dest};")
                             | None -> ()
                           | _ -> () ] with
-                | [ (j, shape, text) ] when small shape && seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn x (lines[k])).IsNone) -> Some (j, shape, text)
+                | [ (j, shape, text) ] when small shape && seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn lending x (lines[k])).IsNone) -> Some (j, shape, text)
                 | _ -> None
             let turned =
                 members |> List.choose (fun (m, v) ->
@@ -907,6 +1052,7 @@ let settleCpp (structs: Map<string, string list>) (tagged: ('tag * CppItem) list
         | Some n when it.Lines.Length > 1 -> if not (raw.TryAdd(n, it)) then twice.Add n |> ignore
         | _ -> ()
     for n in twice do raw.Remove n |> ignore
+    let lending = Lending (raw, twice)
     let edges = Dictionary<string, HashSet<string>>()
     for KeyValue(n, it) in raw do
         let names = spelledIn (String.concat "\n" it.Lines.Tail)
@@ -923,7 +1069,7 @@ let settleCpp (structs: Map<string, string list>) (tagged: ('tag * CppItem) list
             intos[f] <- None   // (a recursion has none)
             let made =
                 match raw.TryGetValue f with
-                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveInto intoOf f it
+                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveInto lending intoOf f it
                 | _ -> None
             intos[f] <- made
             made
@@ -934,7 +1080,7 @@ let settleCpp (structs: Map<string, string list>) (tagged: ('tag * CppItem) list
         | _ ->
             let made =
                 match raw.TryGetValue f with
-                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveMembers structs intoOf f it
+                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveMembers lending structs intoOf f it
                 | _ -> None
             carriers[f] <- made
             made
@@ -944,7 +1090,7 @@ let settleCpp (structs: Map<string, string list>) (tagged: ('tag * CppItem) list
         | Some n when twice.Contains n -> Some "two functions of the program share its C++ name"
         | Some n when recursive.Contains n -> Some recursionReason
         | _ -> None
-    let settled = items |> List.map (fun it -> (it, settleBody intoOf membersOf (refusedFor it.Name) (Array.ofList it.Lines)))
+    let settled = items |> List.map (fun it -> (it, settleBody lending intoOf membersOf (refusedFor it.Name) (Array.ofList it.Lines)))
     for (it, s) in settled do
         recordRows (subjectOf it) s.Rows
         if it.Name.IsSome then recordStackCells (subjectOf it) s.Kept s.Written s.Left
@@ -962,10 +1108,10 @@ let settleCpp (structs: Map<string, string list>) (tagged: ('tag * CppItem) list
                         let f = name.Substring intoPrefix.Length
                         if not (raw.ContainsKey f) then Blade.Failure.internalError "C++ generator (small storage)" $"no body for `{f}`"
                         if not (demanded.ContainsKey f) then
-                            let derived = match intoOf f with Some i -> Some i.Item | None -> match membersOf f with Some i -> Some i.Body | None -> match deriveInto intoOf f (raw[f]) with Some i -> Some i.Item | None -> copyingInto f (raw[f])
+                            let derived = match intoOf f with Some i -> Some i.Item | None -> match membersOf f with Some i -> Some i.Body | None -> match deriveInto lending intoOf f (raw[f]) with Some i -> Some i.Item | None -> copyingInto f (raw[f])
                             match derived with
                             | Some item ->
-                                let body = settleBody intoOf membersOf (refusedFor (Some f)) (Array.ofList item.Lines)
+                                let body = settleBody lending intoOf membersOf (refusedFor (Some f)) (Array.ofList item.Lines)
                                 demanded[f] <- { item with Lines = body.Lines }
                                 demand body.Lines
                             | None -> Blade.Failure.internalError "C++ generator (small storage)" $"no second body for `{f}`")

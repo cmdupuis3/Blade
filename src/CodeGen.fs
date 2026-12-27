@@ -2511,6 +2511,16 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
 // The analysis reads EMITTED TEXT, not the IR, on purpose: this file has 20+
 // panic-emitting sites reached through as many paths, and a new one keeps its
 // frames automatically instead of needing a mirror-image rule to rot.
+//
+// A frame that IS observable need not be pushed on the way in. A body whose
+// only way to a panic is its OWN failure sites (a checked subscript, an extent
+// check: a `blade_rt::panic(` in its text, and no callee that reaches one) is
+// LAZY: it gets no `BLADE_FRAME`, and each of its sites is written
+// `blade_rt::panic_in(<its frame>, ..)`, which pushes the frame on the failing
+// path and reports. The trace is the same, frame for frame: every caller of a
+// lazy body keeps its own frame (its callee reaches a panic), and nothing a
+// lazy body calls has one. Measured on bench/rvsearch (gap G1157): four small
+// functions called at every time step of a filter, 1.12 s to 0.96 s.
 
 /// C++ keywords that are followed by `(` but are not calls.
 let private cppNonCallKeywords =
@@ -2532,7 +2542,11 @@ let private panicFreeNamespaces =
       // Both are in blade_runtime.hpp, whose tripwire (tests/Test_Diagnostics.fs)
       // checks that neither namespace names a panic.
       "blade_arith::"; "blade_libm::"; "blade_own::"
-      "blade_dense::"; "blade_fft::" ]
+      "blade_dense::"; "blade_fft::"
+      // The fold kernels of blade_fold_lanes.hpp (`blade_fold::chain<T, N>::dot`):
+      // a header the same tripwire scans. A kernel one of them is handed is
+      // written in the calling body, where this scan reads it.
+      "blade_fold::" ]
 
 /// Call-shaped tokens in emitted C++: an optionally-qualified `ns::name(`,
 /// plus the three spellings that name no identifier before the paren --
@@ -2550,7 +2564,7 @@ let private panicFreeNamespaces =
 /// loop. `table[i](x)` (call through an indexed slot) stays call-shaped.
 let private callShapedRe =
     System.Text.RegularExpressions.Regex(
-        @"(?<qual>(?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?<id>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?<ind>(?:[>)]|(?<!\[&)\])\s*\()",
+        @"(?<mem>(?:\.|->)\s*)?(?<qual>(?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?<id>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?<ind>(?:[>)]|(?<!\[&)\])\s*\()",
         System.Text.RegularExpressions.RegexOptions.Compiled)
 
 /// The C++ named casts, through the `(` of their operand. The template
@@ -2561,48 +2575,135 @@ let private namedCastRe =
         @"\b(?:static_cast|reinterpret_cast|const_cast)\s*<[^;(){}]*?>\s*\(",
         System.Text.RegularExpressions.RegexOptions.Compiled)
 
+/// A C cast to a built-in number type, through the `(` of its operand: the
+/// extent comparisons are written `(int64_t)(a.extents[0])`. The `)(` reads as
+/// a call through a value, and it calls nothing. No value is spelled as one of
+/// these types (keywords, and typedef names the name table moves).
+let private builtinCastRe =
+    System.Text.RegularExpressions.Regex(
+        @"\((?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t|double|float|bool|int|long long)\)\s*\(",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The row table of a small array kept in the frame, `__cells_<name>.rows()`
+/// (CodeGenSmallStorage): a member of the runtime's blade_fixed_cells. The
+/// receiver is an emitter name no user spelling takes (the `__cells_@` family
+/// of CodeGenEmitterNames), so this is that member and no field of the program.
+let private fixedCellsRowsRe =
+    System.Text.RegularExpressions.Regex(
+        @"\b__cells_[A-Za-z0-9_]+\.rows\(\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The end of a lambda written in parentheses and called on the spot with no
+/// argument, `([&](){ ..; })()`: the form of a subscript's bounds check. A `}`
+/// that closes a block of statements and meets a `)` can only close a lambda
+/// (the emitters write no statement expression), and its text is in the
+/// scanned body, so the `)()` calls nothing the scan has not read.
+let private calledLambdaEndRe =
+    System.Text.RegularExpressions.Regex(
+        @";\s*\}\s*\)\s*\(\s*\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// A template argument list with no nested list or parenthesis in it,
+/// touching the name it follows (the emitters write a comparison with spaces):
+/// `chain<double, 4>::dot(` and `allocate<typename promote<double, 2>::type,
+/// nullptr>(` are calls of `chain::dot` and `allocate`, removed innermost
+/// first. One whose arguments hold a parenthesis stays, and its `>(` reads as
+/// a call through a value, as before.
+let private templateArgsRe =
+    System.Text.RegularExpressions.Regex(
+        @"(?<=[A-Za-z0-9_])<[^<>;(){}]*>",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The text the call scan reads: the body's CODE (no comment, no literal: a
+/// message `"a position outside Epoch (0 .. 199)"` and a note `inner loop (..)`
+/// read as calls of `Epoch` and `loop`), with the spellings above that call
+/// nothing taken out.
+let private frameScanText (body: string) : string =
+    let rec noTemplateArgs (t: string) =
+        let u = templateArgsRe.Replace(t, "")
+        if u.Length = t.Length then t else noTemplateArgs u
+    let t = blankCppLiterals body
+    // A named cast first: its template argument may itself be a template.
+    let t = namedCastRe.Replace(t, "(")
+    let t = builtinCastRe.Replace(t, "(")
+    let t = fixedCellsRowsRe.Replace(t, "0")
+    let t = calledLambdaEndRe.Replace(t, "; } )")
+    noTemplateArgs t
+
 /// What one emitted body does that bears on whether its frame is observable.
 type private FrameFacts = {
-    /// The body itself panics, or the signature admits an indirect call.
+    /// The signature admits an indirect call.
     Forced: bool
+    /// The body holds a failure site of its own, a `blade_rt::panic(`.
+    Direct: bool
     /// The body calls something this analysis cannot follow, so it must be
     /// assumed to reach a panic.
     Unknown: bool
-    /// Calls to other emitted functions, by C++ name.
+    /// The other emitted functions the body names, by C++ name.
     Callees: Set<string>
+    /// A failure site of the body may run where the body's own frame would not
+    /// be the innermost of the running thread: in a closure that copies its
+    /// captures (`[=](..)`, `[=, &b = b](..)`: it may outlive the call), or on a
+    /// worker of a thread team the body opens. Such a body keeps its frame on
+    /// the way in.
+    Elsewhere: bool
 }
 
+let private noFrameFacts =
+    { Forced = false; Direct = false; Unknown = false; Callees = Set.empty; Elsewhere = false }
+
 /// Classify a body's calls. A call is FOLLOWED when it names another emitted
-/// function, IGNORED when it lands in a panic-free namespace or is a keyword,
-/// and UNKNOWN otherwise -- an unqualified name this analysis cannot resolve is
-/// assumed to reach a panic, because a call through a function-typed parameter
-/// (`kern(x, y)`, where `kern` is a `std::function` argument) looks exactly
-/// like one and CAN reach a panic in whatever it was bound to.
-let private scanBodyCalls (peers: Set<string>) (body: string) : bool * Set<string> =
+/// function, IGNORED when it lands in a panic-free namespace, is a keyword, or
+/// is a hoisted runtime name (CodeGenState.isHoistedRuntimeName), a FAILURE
+/// SITE when it is `blade_rt::panic(`, and UNKNOWN otherwise -- an unqualified
+/// name this analysis cannot resolve is assumed to reach a panic, because a
+/// call through a function-typed parameter (`kern(x, y)`, where `kern` is a
+/// `std::function` argument) looks exactly like one and CAN reach a panic in
+/// whatever it was bound to. So is every member (`s.f(x)`: a field may hold a
+/// function).
+///
+/// Every emitted function the body NAMES is followed, called there or not: one
+/// handed on as a value (`auto k = __lambda_7;`, an argument of a runtime
+/// function) is called by whoever received it, under this body's frame.
+let private scanBodyCalls (peers: Set<string>) (body: string) : FrameFacts =
     // A named cast (`static_cast<double>(e)`) ends in the `>(` the functor
     // alternative reads as a call through a value, which made every body that
     // converts a number UNKNOWN and kept its frame: phi(i, j) =
     // `static_cast<double>(i - j) / ...` kept a BLADE_FRAME whose stack store,
     // inlined into a domain fold's cell loop, was one of the things stopping
     // g++ from vectorizing it (bench gap G30). A cast calls nothing; its
-    // operand stays in the text and is scanned like any other.
-    let body = namedCastRe.Replace(body, "(")
-    let ms = callShapedRe.Matches body
+    // operand stays in the text and is scanned like any other. frameScanText
+    // takes it out, with the other spellings that call nothing (gap G1157).
+    let text = frameScanText body
+    let ms = callShapedRe.Matches text
     let mutable unknown = false
-    let mutable callees = Set.empty
+    let mutable direct = false
     for i in 0 .. ms.Count - 1 do
         let m = ms[i]
         if m.Groups["ind"].Success then unknown <- true
         else
             let qual = m.Groups["qual"].Value
             let id = m.Groups["id"].Value
+            let isMember = m.Groups["mem"].Success
             if qual <> "" then
-                if not (panicFreeNamespaces |> List.exists (fun ns -> qual.StartsWith ns)) then
+                if qual = "blade_rt::" && id = "panic" && not isMember then direct <- true
+                elif isMember || not (panicFreeNamespaces |> List.exists (fun ns -> qual.StartsWith ns)) then
                     unknown <- true
+            elif isMember then unknown <- true
             elif Set.contains id cppNonCallKeywords then ()
-            elif Set.contains id peers then callees <- Set.add id callees
+            elif Set.contains id peers then ()
+            elif isHoistedRuntimeName id then ()
             else unknown <- true
-    (unknown, callees)
+    let named = System.Collections.Generic.HashSet<string>()
+    // (a member of that spelling, `s.base`, is no emitted function)
+    let isMemberAt (at: int) =
+        let mutable k = at - 1
+        while k >= 0 && text[k] = ' ' do k <- k - 1
+        k >= 0 && (text[k] = '.' || (text[k] = '>' && k > 0 && text[k - 1] = '-'))
+    visitCppIdentifiers text (fun at id ->
+        if Set.contains id peers && not (isMemberAt at) then named.Add id |> ignore)
+    { Forced = false; Direct = direct; Unknown = unknown; Callees = Set.ofSeq named
+      Elsewhere = text.Contains "[=" || text.Contains "#pragma omp" || text.Contains "BLADE_OMP_PARALLEL" }
 
 /// Open an emitted function body with a resolvable shadow-frame marker.
 /// `forced` covers what the body text alone cannot see: a function-typed
@@ -2633,14 +2734,42 @@ let private shadowFrameOpen (funcDef: IRFuncDef) (bodyInd: string) : string list
 /// function's signature line as a phantom call.
 let private shadowFrameClose (bodyInd: string) : string list = [bodyInd + frameMarkEnd]
 
+/// The frame's name as the C++ literal a marker's statement carries
+/// (`BLADE_FRAME("<name>", nullptr, 0);`), quotes included.
+let private frameNameLiteral (statement: string) : string option =
+    let head = "BLADE_FRAME("
+    let tail = ", nullptr, 0);"
+    let s = statement.Trim()
+    if s.StartsWith head && s.EndsWith tail && s.Length > head.Length + tail.Length
+    then Some (s.Substring(head.Length, s.Length - head.Length - tail.Length))
+    else None
+
+/// `line` with each of its failure sites pushing the frame `name` (a C++
+/// literal) first: `blade_rt::panic(` becomes `blade_rt::panic_in(<name>, `.
+/// Only in code: a string that spells a panic call is the program's text.
+let private pushFrameAtFailureSites (name: string) (line: string) : string =
+    if not (line.Contains "blade_rt::panic(") then line else
+    let qualifier = "blade_rt::"
+    let sites = ResizeArray<int>()
+    visitCppIdentifiers line (fun at id ->
+        if id = "panic" && at >= qualifier.Length
+           && System.String.CompareOrdinal(line, at - qualifier.Length, qualifier, 0, qualifier.Length) = 0
+           && at + id.Length < line.Length && line[at + id.Length] = '(' then sites.Add at)
+    let sb = System.Text.StringBuilder(line)
+    for at in Seq.rev sites do
+        sb.Remove(at, "panic(".Length).Insert(at, $"panic_in({name}, ") |> ignore
+    sb.ToString()
+
 /// Resolve every frame marker in `buckets`: compute panic reachability over the
-/// emitted call graph, then replace each marker with its `BLADE_FRAME`
-/// statement (reachable) or drop it (not), dropping every end marker too.
-/// Buckets are analyzed together and rewritten separately, because a file-scope
-/// function and a main-local lambda land in different ones but call each other.
+/// emitted call graph, then give each body its `BLADE_FRAME` statement (a
+/// callee of it reaches a panic), or its frame at its own failure sites (only
+/// they do: a LAZY body), or nothing (no panic is reachable), dropping every
+/// marker. Buckets are analyzed together and rewritten separately, because a
+/// file-scope function and a main-local lambda land in different ones but call
+/// each other.
 let private resolveShadowFrames (buckets: string list list) : string list list =
-    // Pass 1: carve out each marked body and record its name, indent, and the
-    // statement to emit if it turns out to be observable.
+    // Pass 1: carve out each marked body and record its name and whether its
+    // signature forces the frame.
     let facts = System.Collections.Generic.Dictionary<string, FrameFacts>()
     let bodies = ResizeArray<string * string>()   // name, body text
     for bucket in buckets do
@@ -2654,20 +2783,15 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
             elif t.StartsWith frameMarkEnd then
                 match current with
                 | Some (name, forced, acc) ->
-                    let body = String.concat "\n" acc
-                    bodies.Add((name, body))
-                    let direct = forced || body.Contains "blade_rt::panic("
+                    bodies.Add((name, String.concat "\n" acc))
                     // MERGE, never overwrite: two emitted functions can share a
                     // C++ name (a file-scope one and a main-local one, or two
                     // modules merged). A call site naming it might reach either,
                     // so the node must carry the union of what both do -- taking
                     // just the last would let a panic-free twin drop the frame
                     // off a body that panics.
-                    let prev =
-                        match facts.TryGetValue name with
-                        | true, p -> p
-                        | _ -> { Forced = false; Unknown = false; Callees = Set.empty }
-                    facts[name] <- { prev with Forced = prev.Forced || direct }
+                    let prev = match facts.TryGetValue name with | true, p -> p | _ -> noFrameFacts
+                    facts[name] <- { prev with Forced = prev.Forced || forced }
                     current <- None
                 | None -> ()
             else
@@ -2677,36 +2801,64 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
     // Pass 2: classify calls now that every emitted name is known.
     let peers = facts.Keys |> Set.ofSeq
     for (name, body) in bodies do
-        let (unknown, callees) = scanBodyCalls peers body
+        let scan = scanBodyCalls peers body
         let f = facts[name]
         // Union here too, for the shared-name case (see pass 1).
-        facts[name] <- { f with Unknown = f.Unknown || unknown
-                                Callees = Set.union f.Callees callees }
-    // Pass 3: least fixpoint of `needs(f) = forced(f) || unknown(f) ||
-    // exists g in callees(f). needs(g)`. Starting from false means a function
-    // that only recurses into itself does not force its own frame.
-    let needs = System.Collections.Generic.HashSet<string>()
-    for KeyValue(name, f) in facts do
-        if f.Forced || f.Unknown then needs.Add name |> ignore
-    let mutable changed = true
-    while changed do
-        changed <- false
+        facts[name] <- { f with Direct = f.Direct || scan.Direct
+                                Unknown = f.Unknown || scan.Unknown
+                                Callees = Set.union f.Callees scan.Callees
+                                Elsewhere = f.Elsewhere || scan.Elsewhere }
+    // The least set holding `seed` and every function that names a member.
+    let closure (seed: FrameFacts -> string -> bool) =
+        let found = System.Collections.Generic.HashSet<string>()
         for KeyValue(name, f) in facts do
-            if not (needs.Contains name) && f.Callees |> Set.exists needs.Contains then
-                needs.Add name |> ignore
-                changed <- true
+            if seed f name then found.Add name |> ignore
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for KeyValue(name, f) in facts do
+                if not (found.Contains name) && f.Callees |> Set.exists found.Contains then
+                    found.Add name |> ignore
+                    changed <- true
+        found
+    // Pass 3: least fixpoint of `reaches(f) = forced(f) || unknown(f) ||
+    // direct(f) || exists g in callees(f). reaches(g)`: a panic is reachable
+    // while f runs. A function that only recurses into itself does not force
+    // its own frame.
+    let reaches = closure (fun f _ -> f.Forced || f.Unknown || f.Direct)
+    // The functions under which a recursion may run. A stack overflow reports
+    // the innermost frame the shadow stack holds (blade_runtime.hpp, BL8017),
+    // so a body that may be that frame keeps it on the way in.
+    let recurses = closure (fun f name -> f.Callees.Contains name)
+    // A LAZY body: every panic it reaches is a failure site of its own text,
+    // run by the thread that runs the body, while the body runs.
+    let isLazy (name: string) =
+        match facts.TryGetValue name with
+        | true, f ->
+            f.Direct && not f.Forced && not f.Unknown && not f.Elsewhere
+            && not (recurses.Contains name) && not (f.Callees |> Set.exists reaches.Contains)
+        | _ -> false
     // Pass 4: rewrite.
     buckets
     |> List.map (fun bucket ->
-        bucket |> List.choose (fun line ->
+        let out = ResizeArray<string>()
+        // the frame the failure sites of the body being written push
+        let mutable atSites : string option = None
+        for line in bucket do
             let t = line.TrimStart()
             if t.StartsWith frameMarkBegin then
+                atSites <- None
                 let parts = t.Split([|' '|], 4)
-                if parts.Length = 4 && parts[2] <> "N" && needs.Contains (parts[1]) then
-                    Some (line.Substring(0, line.Length - t.Length) + parts[3])
-                else None
-            elif t.StartsWith frameMarkEnd then None
-            else Some line))
+                if parts.Length = 4 && parts[2] <> "N" && reaches.Contains (parts[1]) then
+                    match (if isLazy (parts[1]) then frameNameLiteral (parts[3]) else None) with
+                    | Some name -> atSites <- Some name
+                    | None -> out.Add (line.Substring(0, line.Length - t.Length) + parts[3])
+            elif t.StartsWith frameMarkEnd then atSites <- None
+            else
+                match atSites with
+                | Some name -> out.Add (pushFrameAtFailureSites name line)
+                | None -> out.Add line
+        List.ofSeq out)
 
 /// Does the emitted text spell the identifier `name`?
 let private spellsIdentifier (name: string) (text: string) : bool =
@@ -3351,6 +3503,58 @@ let private ompCensusRe =
     System.Text.RegularExpressions.Regex(
         @"\[omp\][^\r\n]*?(?=\s*\*/|\s*[\r\n]|\s*$)", System.Text.RegularExpressions.RegexOptions.Compiled)
 
+/// A name a closure can be reached by: the local it is bound to (under a declared
+/// type, or as a block's plain `auto` in the text numbered `text`), or a parameter
+/// (by position) of a file-scope function that is handed one.
+[<Struct>]
+type private ClosureName =
+    | BoundAs of local: string
+    | BlockLocal of text: int * name: string
+    | HandedTo of callee: string * position: int
+
+/// A parameter of a file-scope function declared under a closure's type.
+type private ClosureParam = { Param: string; Type: string; ByReference: bool }
+
+let private closureParamRe =
+    System.Text.RegularExpressions.Regex(@"^(const )?(std::function<.*>)(&)? (\w+)$", System.Text.RegularExpressions.RegexOptions.Compiled)
+/// What a body whose parameter's type is a template's may not spell: there it
+/// would need a `template` or `typename` of its own.
+let private needsDependentWordRe =
+    System.Text.RegularExpressions.Regex(@"\bdecltype\(|(?:\.|->)\w+<\w", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The parameters of a file-scope function that take a closure, by position, and
+/// how many parameters it has. None when it takes none, or its text cannot be a
+/// template's (a `where repro` function keeps the call that is not inlined).
+let private closureParamsOf (name: string) (it: EmittedItem) : (Map<int, ClosureParam> * int) option =
+    match it.Lines with
+    | header :: body when it.Forward <> "" && header.Contains "std::function<" && not (header.StartsWith "BLADE_REPRO_FN") ->
+        let at = header.IndexOf($" {name}(", System.StringComparison.Ordinal)
+        if at < 0 || body |> List.exists needsDependentWordRe.IsMatch then None else
+        listPieces header (at + name.Length + 2)
+        |> Option.map (fun pieces ->
+            let taken =
+                pieces |> List.indexed |> List.choose (fun (i, (_, p)) ->
+                    let m = closureParamRe.Match p
+                    if m.Success && m.Groups[1].Success = m.Groups[3].Success then
+                        Some (i, { Param = m.Groups[4].Value; Type = m.Groups[2].Value; ByReference = m.Groups[3].Success })
+                    else None)
+            (Map.ofList taken, pieces.Length))
+        |> Option.filter (fun (taken, _) -> not taken.IsEmpty)
+    | _ -> None
+
+/// The signature of `name` with the parameters at `positions` typed by a template.
+let private templateSignature (name: string) (positions: Map<int, ClosureParam>) (signature: string) : string =
+    let typeAt (i: int) = $"__Fn{i}"
+    let retyped =
+        positions |> Map.fold (fun (s: string) i p ->
+            let was = if p.ByReference then $"const {p.Type}& {p.Param}" else $"{p.Type} {p.Param}"
+            let now = if p.ByReference then $"{typeAt i}& {p.Param}" else $"{typeAt i} {p.Param}"
+            let list = s.IndexOf($" {name}(", System.StringComparison.Ordinal)
+            let at = s.IndexOf(was, list, System.StringComparison.Ordinal)
+            s.Substring(0, at) + now + s.Substring(at + was.Length)) signature
+    let types = positions |> Map.toList |> List.map (fun (i, _) -> $"class {typeAt i}") |> String.concat ", "
+    $"template <{types}> {retyped}"
+
 /// THE CALLABLES OF THE FINISHED UNIT. Emission writes every function of the
 /// module; what the program does with each is only settled once all of it is
 /// written, so it is read off the TEXT -- the one place every channel that names
@@ -3369,7 +3573,14 @@ let private ompCensusRe =
 ///      every use of its name is a call: the parameter list and the return type
 ///      are spelled in the closure either way, so each call converts the same
 ///      arguments to the same types, and the definition already precedes every
-///      use. A name used any other way, or in its own body, keeps the type.
+///      use. Handing the name to a file-scope function counts as a call when
+///      that parameter is itself only called (or handed on in the same way) and
+///      every call of the function hands it a closure by name: the parameter's type
+///      is then a template's, so the closure is called directly there too (the
+///      step of a recursion that calls a local function, G1152). A name used any
+///      other way, or in its own body, keeps the type. A block's own closure is
+///      `auto` already; handed to such a parameter it is no longer converted to a
+///      `std::function` built, and freed, at every call.
 ///
 /// WHAT A DROPPED FUNCTION LEAVES BEHIND. Its body was emitted, so its
 /// warnings, refusals and plan decisions are recorded already. A body holding a
@@ -3388,32 +3599,110 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
     // closure name -> the declared types of its definitions (two blocks can
     // each bind a closure of one name)
     let closures = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
-    let usedAsValue = System.Collections.Generic.HashSet<string>()
+    let keptErased = System.Collections.Generic.HashSet<string>()
     for c in boundClosures () do
         (match closures.TryGetValue c.Name with
          | true, types -> types.Add c.Erased |> ignore
          | _ -> closures[c.Name] <- System.Collections.Generic.HashSet<string>([ c.Erased ]))
-        if c.KeepErased then usedAsValue.Add c.Name |> ignore
+        if c.KeepErased then keptErased.Add c.Name |> ignore
+    // the file-scope functions handed closures: name -> (parameters, how many)
+    let takers = System.Collections.Generic.Dictionary<string, Map<int, ClosureParam> * int>()
+    let literals = closureLiterals () |> List.groupBy _.Callee |> Map.ofList
+    if closures.Count > 0 || not literals.IsEmpty then
+        for it in m.Functions do
+            match it.Callable with
+            | Some name when definitions[name].Count = 1 -> closureParamsOf name it |> Option.iter (fun ps -> takers[name] <- ps)
+            | _ -> ()
+    // where each name is handed on (None: used in some other way), and what each
+    // parameter is handed (None: something that is no such name)
+    let uses = System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>()
+    let sources = System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>()
+    let note (table: System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>) (key: ClosureName) (entry: ClosureName option) =
+        match table.TryGetValue key with
+        | true, entries -> entries.Add entry
+        | _ -> table[key] <- ResizeArray<ClosureName option>([ entry ])
+    let refuseTaker (name: string) =
+        for KeyValue (i, _) in fst takers[name] do note uses (HandedTo (name, i)) None
     let written = System.Collections.Generic.HashSet<EmittedItem>(HashIdentity.Reference)
-    let pending = System.Collections.Generic.Queue<string>()
-    let write (it: EmittedItem) = if written.Add it then pending.Enqueue(String.concat "\n" it.Lines)
+    let pending = System.Collections.Generic.Queue<EmittedItem>()
+    let write (it: EmittedItem) = if written.Add it then pending.Enqueue it
     // is the name at `start` the declarator of `<erased> <name> = [`?
     let declares (text: string) (start: int) (name: string) (erased: string) =
         let at = start - 1 - erased.Length
         at >= 0 && text[start - 1] = ' '
         && System.String.CompareOrdinal(text, at, erased, 0, erased.Length) = 0
         && System.String.CompareOrdinal(text, start + name.Length, " = [", 0, 4) = 0
-    let read (text: string) =
+    // the closure literal the declaration `auto <name> = ..` at `start` binds
+    let boundLiteral (text: string) (start: int) (name: string) : ClosureLiteral option =
+        let from = start + name.Length + 3
+        if start < 5 || System.String.CompareOrdinal(text, start - 5, "auto ", 0, 5) <> 0
+           || System.String.CompareOrdinal(text, from - 3, " = [", 0, 4) <> 0 then None
+        else
+            let callOf = " { return "
+            let at = text.IndexOf(callOf, from, System.StringComparison.Ordinal)
+            let paren = if at < 0 then -1 else text.IndexOf('(', at + callOf.Length)
+            if paren < 0 then None else
+            Map.tryFind (text.Substring(at + callOf.Length, paren - at - callOf.Length)) literals
+            |> Option.bind (List.tryFind (fun l ->
+                System.String.CompareOrdinal(text, from, l.Text, 0, l.Text.Length) = 0
+                && from + l.Text.Length < text.Length && text[from + l.Text.Length] = ';'))
+    // the closures a block binds, with the types they convert to
+    let blockLocals = System.Collections.Generic.Dictionary<ClosureName, System.Collections.Generic.HashSet<string>>()
+    let mutable texts = 0
+    // `owner`: the function whose text this is, with the length of its header
+    let read (owner: (string * int) option) (text: string) =
+        texts <- texts + 1
+        let here = texts
+        let ownParams =
+            match owner with
+            | Some (f, _) when takers.ContainsKey f -> [ for KeyValue (i, p) in fst takers[f] -> (p.Param, HandedTo (f, i)) ]
+            | _ -> []
+        let nameOf (name: string) : ClosureName option =
+            match ownParams |> List.tryFind (fun (p, _) -> p = name) with
+            | Some (_, handed) -> Some handed
+            | None ->
+                if blockLocals.ContainsKey (BlockLocal (here, name)) then Some (BlockLocal (here, name))
+                elif closures.ContainsKey name then Some (BoundAs name)
+                else None
+        let headerEnd = match owner with Some (_, n) -> n | None -> 0
+        // the places in this text where a name is an argument, and whose
+        let handedAt = System.Collections.Generic.Dictionary<int, ClosureName>()
         visitCppIdentifiers text (fun start name ->
             (match definitions.TryGetValue name with
              | true, its -> for it in its do write it
              | _ -> ())
-            match closures.TryGetValue name with
-            | true, types ->
-                let next = start + name.Length
-                let called = next < text.Length && text[next] = '('
-                if not called && not (types |> Seq.exists (declares text start name)) then
-                    usedAsValue.Add name |> ignore
+            if start < headerEnd then () else
+            let next = start + name.Length
+            let called = next < text.Length && text[next] = '('
+            (match takers.TryGetValue name with
+             | true, (ps, count) ->
+                (match (if called then listPieces text (next + 1) else None) with
+                 | Some args when args.Length = count ->
+                    for KeyValue (i, _) in ps do
+                        let (at, arg) = args[i]
+                        let handed = nameOf arg
+                        note sources (HandedTo (name, i)) handed
+                        if handed.IsSome then handedAt[at] <- HandedTo (name, i)
+                 | _ -> refuseTaker name)
+             | _ -> ())
+            let bound = if takers.Count = 0 || called then None else boundLiteral text start name
+            match bound with
+            | Some literal ->
+                let key = BlockLocal (here, name)
+                (match blockLocals.TryGetValue key with
+                 | true, types -> types.Add literal.Erased |> ignore
+                 | _ -> blockLocals[key] <- System.Collections.Generic.HashSet<string>([ literal.Erased ]))
+            | None ->
+            match nameOf name with
+            | Some key when not called ->
+                let declared =
+                    match key with
+                    | BoundAs _ -> closures[name] |> Seq.exists (declares text start name)
+                    | BlockLocal _ | HandedTo _ -> false
+                if not declared then
+                    note uses key (match handedAt.TryGetValue start with
+                                   | true, handed -> Some handed
+                                   | _ -> None)
             | _ -> ())
     let deviceNames = System.Collections.Generic.HashSet<string>()
     visitCppIdentifiers (String.concat "\n" device) (fun _ name -> deviceNames.Add name |> ignore)
@@ -3421,13 +3710,56 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
     let refuses (it: EmittedItem) =
         it.Lines |> List.exists (fun l -> l.Contains "#error" || l.Contains "BLADE_CODEGEN_ERROR_")
     let keepAll = keepUncalledEnabled ()
-    read (String.concat "\n" (outside @ m.Preamble))
+    read None (String.concat "\n" (outside @ m.Preamble))
     for it in items do
         if keepAll || it.Callable.IsNone || namedByDevice it || refuses it then write it
-    while pending.Count > 0 do read (pending.Dequeue())
+    while pending.Count > 0 do
+        let it = pending.Dequeue()
+        let owner =
+            match it.Callable, it.Lines with
+            | Some name, header :: _ when it.Forward <> "" -> Some (name, header.Length)
+            | _ -> None
+        read owner (String.concat "\n" it.Lines)
+    for name in List.ofSeq takers.Keys do
+        if deviceNames.Contains name then refuseTaker name
+    // the names that are only called, directly or where they are handed: what is
+    // left when no use, source or type speaks against one (a block's own closure
+    // is `auto` whatever its uses are)
+    let direct = System.Collections.Generic.HashSet<ClosureName>()
+    for KeyValue (name, _) in closures do
+        if not (keptErased.Contains name) then direct.Add (BoundAs name) |> ignore
+    for key in blockLocals.Keys do direct.Add key |> ignore
+    for KeyValue (name, (ps, _)) in takers do
+        for KeyValue (i, _) in ps do
+            if sources.ContainsKey (HandedTo (name, i)) then direct.Add (HandedTo (name, i)) |> ignore
+    let typeOf (key: ClosureName) : string option =
+        match key with
+        | BoundAs name -> (match List.ofSeq closures[name] with [ t ] -> Some t | _ -> None)
+        | BlockLocal _ -> (match List.ofSeq blockLocals[key] with [ t ] -> Some t | _ -> None)
+        | HandedTo (f, i) -> fst takers[f] |> Map.tryFind i |> Option.map _.Type
+    let sameType (key: ClosureName) (other: ClosureName) = (typeOf key).IsSome && typeOf key = typeOf other
+    let holds (key: ClosureName) =
+        let all (table: System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>) (ok: ClosureName -> bool) =
+            match table.TryGetValue key with
+            | true, entries -> entries |> Seq.forall (function Some other -> sameType key other && ok other | None -> false)
+            | _ -> true
+        // a source that keeps its declared type is one more type for the template
+        all uses direct.Contains && all sources (fun _ -> true)
+    let rec settleDirect () =
+        match direct |> Seq.filter (holds >> not) |> List.ofSeq with
+        | [] -> ()
+        | gone ->
+            direct.ExceptWith gone
+            settleDirect ()
+    settleDirect ()
+    let templated =
+        [ for KeyValue (name, (ps, _)) in takers do
+            let positions = ps |> Map.filter (fun i _ -> direct.Contains (HandedTo (name, i)))
+            if not positions.IsEmpty then yield (name, positions) ]
+        |> Map.ofList
     let called =
         [ for KeyValue (name, types) in closures do
-            if not (usedAsValue.Contains name) then
+            if direct.Contains (BoundAs name) then
                 for erased in types do
                     yield ($"{erased} {name} = [", $"auto {name} = [") ]
     let redeclare (line: string) =
@@ -3437,7 +3769,11 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
         let lines = it.Lines |> List.map redeclare
         match lines with
         | header :: body when it.Forward <> "" && not (namedByDevice it) ->
-            { it with Forward = "static " + it.Forward; Lines = ("static " + header) :: body }
+            let signature (text: string) =
+                match it.Callable |> Option.bind (fun name -> Map.tryFind name templated |> Option.map (fun ps -> (name, ps))) with
+                | Some (name, positions) -> templateSignature name positions ("static " + text)
+                | None -> "static " + text
+            { it with Forward = signature it.Forward; Lines = signature header :: body }
         | _ -> { it with Lines = lines }
     let keep (its: EmittedItem list) = its |> List.filter written.Contains |> List.map settle
     let census =

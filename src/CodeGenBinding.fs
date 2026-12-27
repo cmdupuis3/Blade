@@ -10913,10 +10913,12 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
                 $"{ind}}}" ])
     | _ ->
     match fpReassocSimdOp callable elemStr with
-    | Some opStr when (termsFoldChains boundStr).IsSome && (memoHotBody bodyExpr).IsNone ->
+    | Some opStr when (termsFoldChains boundStr).IsSome && (memoHotBody bodyExpr).IsNone && termsSuitChains cg.KernelExpr ->
         genReduceTerms ind name elemStr chunkNote aliasDecls peels bodyExpr boundStr lvl opStr (termsFoldChains boundStr).Value
     | Some opStr ->
-        genReduceLanesSimd ind name chunkNote aliasDecls peels bodyExpr boundStr streams lvl opStr
+        let noChains =
+            if (termsFoldChains boundStr).IsSome && (memoHotBody bodyExpr).IsNone then "; no chains: a term is a loop of its own" else ""
+        genReduceLanesSimd ind name chunkNote aliasDecls peels bodyExpr boundStr streams lvl opStr noChains
     | None ->
     genReduceLanesKLane ind name wname elemStr chunkNote aliasDecls peels bodyExpr boundStr streams lvl
 
@@ -11088,7 +11090,8 @@ and private genReduceNestTerms (ctx: CodeGenContext) (ind: string) (name: string
     let foldOf (nExpr: string) (idx: string) (prelude: string list) (body: string) =
         match pickFoldOf callable elemStr nExpr, licensedOp, termsFoldChains nExpr with
         | Some kind, _, _ -> Some (pickFoldLabel kind, pickFoldTerms elemStr kind name nExpr idx prelude body)
-        | None, Some op, Some b -> Some (termsFoldLabel b, $"{name} {op} {termsFoldCall elemStr (narrowestCell elemStr (List.last cg.Bindings)) op b nExpr idx prelude body}")
+        | None, Some op, Some b when termsSuitChains cg.KernelExpr ->
+            Some (termsFoldLabel b, $"{name} {op} {termsFoldCall elemStr (narrowestCell elemStr (List.last cg.Bindings)) op b nExpr idx prelude body}")
         | _ -> None
     let flat =
         match single.ArrayTypes with
@@ -11158,7 +11161,7 @@ and private genReduceNestTerms (ctx: CodeGenContext) (ind: string) (name: string
         @ [ for k in outer.Length - 1 .. -1 .. 0 -> pad k + "}" ])
 
 /// The simd-reduction form of genReduceLanesOneLevel.
-and private genReduceLanesSimd (ind: string) (name: string) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (boundStr: string) (streams: int) (lvl: LoopIndexBinding) (opStr: string) : string list option =
+and private genReduceLanesSimd (ind: string) (name: string) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (boundStr: string) (streams: int) (lvl: LoopIndexBinding) (opStr: string) (noChains: string) : string list option =
     // SIMD FORM, and the site the two forms differ
     // most sharply at. The peels go INSIDE the
     // vectorized loop (the `prelude`), so the body
@@ -11192,7 +11195,7 @@ and private genReduceLanesSimd (ind: string) (name: string) (chunkNote: string l
     // NAMED scalar accumulators -- it has nothing to
     // say about vector-register partials, whose
     // width the compiler picks.
-    recordFoldForm name "simd-reduction" "reduce over a deferred computation (one level)"
+    recordFoldForm name "simd-reduction" ("reduce over a deferred computation (one level)" + noChains)
     Some (
         chunkNote @
         // BLOCK comments on this arm and the lane arm: a

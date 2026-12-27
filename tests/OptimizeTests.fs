@@ -6306,7 +6306,9 @@ let private pm60RuntimeShapeReuse () =
             let allocs = @" = \{ allocate<typename promote<double, 1>::type, nullptr>"
             if alias.Success && applied && literalKept
                && on.Contains ($"delete[] {reuser}_extents;")
-               && on.Contains ($"if (!({reuser}_extents[0] == {alias.Groups[2].Value}.extents[0])) {{ blade_rt::panic(\"BL9002\"")
+               // the belt's failure site: `panic`, or `panic_in("pipe", ..` where `pipe` keeps no call record on entry (gap G1157)
+               && (let belt = $"if (!({reuser}_extents[0] == {alias.Groups[2].Value}.extents[0])) {{ blade_rt::panic"
+                   on.Contains (belt + "(\"BL9002\"") || on.Contains (belt + "_in(\"pipe\", \"BL9002\""))
                && count allocs on = count allocs off - 1
                && not (off.Contains "pool reuse:") && off.Contains ($"delete[] {reuser}_extents;") then
                 resultLine Pass name $"`{reuser}` aliases `{alias.Groups[2].Value}`'s dead pool; its own run-time extents table is still freed; the BL9002 belt guards the extents; one allocation fewer than BLADE_POOL_REUSE=literal"
@@ -8115,6 +8117,24 @@ let private planCases () =
       planCase "plan_fold_of_short_array" copiedSrc "fold-form"
           (fun d -> applied d && d.Subject = "q" && evidenceMentioning "fold form: chains(16) over terms" d)
           "101 stored cells are folded in chains"
+      // a term that is a loop of its own keeps the single accumulator (gap G1158; corpus loops/8110)
+      let foldsOfFoldsSrc =
+          "type N = Idx<200>\ntype S = Idx<3>\n"
+          + "let e: Array<Float64 like N, S> = method_for(range<N>, range<S>) <@> lambda(n, s) -> Float64((Int64(n) * 5 + Int64(s) * 3) % 7) |> compute\n"
+          + "let w: Array<Float64 like S> = [1.0, 2.0, 3.0]\n"
+          + "function row_dot(n: Nat<N>) -> Float64 = prodsum(e(n), w)\n"
+          + "let plain = reduce(range<N> <@> lambda(n) -> e(n, 0) * 2.0 + 1.0, (+))\n"
+          + "let nested = reduce(range<N> <@> lambda(n) -> reduce(range<S> <@> lambda(s) -> e(n, s) * w(s), (+)), (+))\n"
+          + "let called = reduce(range<N> <@> lambda(n) -> row_dot(n) + 1.0, (+))\n"
+      let oneAccumulator (subject: string) (d: Blade.Effects.Decision) =
+          applied d && d.Subject = subject && evidenceMentioning "fold form: simd-reduction" d && evidenceMentioning "no chains: a term is a loop of its own" d
+      planCase "plan_fold_of_arithmetic_terms_in_chains" foldsOfFoldsSrc "fold-form"
+          (fun d -> applied d && d.Subject = "plain" && evidenceMentioning "fold form: chains(32) over terms" d)
+          "200 terms of arithmetic are folded in chains"
+      planCase "plan_fold_of_folds_keeps_one_accumulator" foldsOfFoldsSrc "fold-form" (oneAccumulator "nested")
+          "200 terms that are each a fold keep the single accumulator, and the plan says why"
+      planCase "plan_fold_of_calls_that_fold_keeps_one_accumulator" foldsOfFoldsSrc "fold-form" (oneAccumulator "called")
+          "the same where the fold is inside a function the term calls"
       withGate "BLADE_PICK_FOLDS" "0" (fun () ->
           planCase "plan_pick_fold_knob_off" extremeSrc "fold-form"
               (fun d -> d.Subject = "top" && declinedMentioning "serial" d)
@@ -13996,7 +14016,19 @@ let private stackCellsCases () : bool list =
             let ok = frames >= 8 && on.Contains "__into_gain(" && not (off.Contains "blade_fixed_cells<") && pools on < pools off
             resultLine (if ok then Pass else Fail) name said; ok
         | Error e, _ | _, Error e -> resultLine Fail name e; false
-    [ judge "stack_cells: decisions of memfree/686" false
+    let literals =
+        let name = "stack_cells_literals: memfree/700 leaves no small matrix on the heap, spelled `{2, 2}` or `{ 2, 2 }`"
+        match cppOfSource name (read "700_returned_literal_matrices_live_in_the_frame.blade") with
+        | Ok text ->
+            // what is left: the recursion's own 40 rows
+            let heap =
+                text.Replace("\r\n", "\n").Split '\n'
+                |> Array.filter (fun l -> System.Text.RegularExpressions.Regex.IsMatch(l, @"(?<!de)allocate<typename promote<double, [23]>") && not (l.Contains "__ret"))
+            let ok = heap.Length <= 1 && text.Contains "__into_turn(" && text.Contains "__into_inverse("
+            resultLine (if ok then Pass else Fail) name (String.concat " | " heap); ok
+        | Error e -> resultLine Fail name e; false
+    [ literals
+      judge "stack_cells: decisions of memfree/686" false
         [ "two_live", None; "named", None; "cube", None; "narrow", None; "lengths", None
           "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function" ]
       judge "stack_cells_off: BLADE_STACK_CELLS=0 declines every one" true

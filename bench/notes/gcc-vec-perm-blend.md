@@ -2,7 +2,7 @@
 
 Found on 2026-12-24 while closing G780 (`sp.ifft2` wrong at 2 x n). The generated C++ is not at fault. The guard
 is `#pragma GCC optimize ("no-tree-forwprop")` in `src/cpp/blade_portability.hpp` and `-fno-tree-forwprop` in
-`Build.optFlags`, both for g++ 15 and later; `BLADE_GCC_PERM_GUARD=off` drops both. The register row has the runs.
+`Build.optFlags`, both for g++ 15 and later (Blade's own builds use the option alone, gap G1154); `BLADE_GCC_PERM_GUARD=off` drops both. The register row has the runs.
 
 Not filed upstream. A web search on 2026-12-24 found no Bugzilla PR for this route. Trunk commit 69a4682,
 "forwprop: Fix the checks for blending vec perm sequences" (2026-12-08), rewrites the check

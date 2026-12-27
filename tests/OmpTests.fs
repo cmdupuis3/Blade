@@ -4459,7 +4459,9 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         // sign bit set) -- read raw and through arithmetic (s5). Every scalar's
         // exact uint64 representation is captured, and five builds under
         // BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off must print the SAME bits at
-        // every team size: the DEFAULT (the scatter, by precedence), `prefer`
+        // every team size (a sum that meets BOTH payloads -- s4, s5, s6 --
+        // must print one of the two, G1159: see `canon` below):
+        // the DEFAULT (the scatter, by precedence), `prefer`
         // (the row slots), BLADE_FOLD_ROW_SLOTS=0 (the scatter), threads off
         // (the serial scatter) and the true serial walk (threads off,
         // BLADE_ORBIT_SCATTER=0). Each binding's ROUTE is asserted per build.
@@ -4537,12 +4539,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _o = pinEnv "BLADE_ORBIT_SCATTER" scatter
              use _g = pinEnv "BLADE_TILE_TUNE" null
              use _t = pinEnv "BLADE_OMP_THREADS" threads
-             // The reference walk is compiled without inlining: which of two NaN
-             // operands survives an addition is g++'s choice (payloads are
-             // outside the contract, formalism 2.4), and it swaps them in an
-             // inlined walk. Uninlined, the payload is the first one met.
-             let asWritten cpp = if tag = "walk" then "#pragma GCC optimize (\"no-inline\")\n" + cpp else cpp
-             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars >> Result.map asWritten) outputDir (name + "_" + tag) src
+             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars) outputDir (name + "_" + tag) src
          let routeOf (cpp: string) (s: string) =
              let scattered = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"\b{s} = blade_scatter::scatter[23]<")
              let slotted = cpp.Contains $"__rslot_{s}[__i0] = "
@@ -4574,11 +4571,25 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              let reference = snd walkRuns.Head
              let bitsOf (s: string) =
                  reference |> List.tryPick (fun l -> if l.StartsWith ($"RAW {s} ") then Some (System.Convert.ToUInt64(l.Substring(5 + s.Length).Trim(), 16)) else None)
-             let isNaN (b: uint64) = (b &&& 0x7FF0000000000000UL) = 0x7FF0000000000000UL && (b &&& 0x000FFFFFFFFFFFFFUL) <> 0UL
              let isFinite (b: uint64) = (b &&& 0x7FF0000000000000UL) <> 0x7FF0000000000000UL
+             // G1159: which of two NaN operands an addition keeps is g++'s choice
+             // (x86 keeps its FIRST operand's, and g++ orders the operands of a
+             // commutative addition as it likes: by build, by inlining, by
+             // release), and payloads are outside the contract (formalism 2.4).
+             // So a sum that meets BOTH poked payloads (s4, s5, s6) is compared
+             // as "one of the pool's two NaNs" -- never a fresh NaN, an inf or a
+             // number --; every other scalar is compared by its exact bits, s8
+             // included (it meets one payload only, and no choice can change it).
+             let twoPayloads = [ "s4"; "s5"; "s6" ]
+             let poked (b: uint64) = b = rawNaNA || b = rawNaNB
+             let canon (lines: string list) =
+                 lines |> List.map (fun l ->
+                     match twoPayloads |> List.tryFind (fun s -> l.TrimEnd() = $"RAW {s} {rawNaNA:x16}" || l.TrimEnd() = $"RAW {s} {rawNaNB:x16}") with
+                     | Some s -> $"RAW {s} <one of the pool's two NaNs>"
+                     | None -> l)
              let differ =
                  ok |> List.collect (fun (tag, runs, _) ->
-                     runs |> List.choose (fun (t, lines) -> if lines <> reference then Some ($"""{tag} T={t} [{String.concat "; " lines}]""") else None))
+                     runs |> List.choose (fun (t, lines) -> if canon lines <> canon reference then Some ($"""{tag} T={t} [{String.concat "; " lines}]""") else None))
              if reference.Length <> rawScalars.Length then
                  fail name ($"the walk printed {reference.Length} RAW line(s), wanted {rawScalars.Length}")
              elif bitsOf "s2" <> Some 0x8000000000000000UL then
@@ -4589,15 +4600,12 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  fail name ($"""s8 (SEEDLESS rows, row 0's FIRST cell carrying payload 0x{rawNaNA:X16}) must carry that payload as the head in the walk, got {bitsOf "s8"}""")
              elif not ([ "s1"; "s3" ] |> List.forall (fun s -> bitsOf s |> Option.exists isFinite)) then
                  fail name ($"""s1 / s3 must be finite in the walk: {String.concat "; " reference}""")
-             elif not ([ "s4"; "s5"; "s6" ] |> List.forall (fun s -> bitsOf s |> Option.exists isNaN)) then
+             elif not (twoPayloads |> List.forall (fun s -> bitsOf s |> Option.exists poked)) then
                  fail name ($"""the poked NaN payloads did not reach s4 / s5 / s6 (the probe would not test them): {String.concat "; " reference}""")
-             elif bitsOf "s4" = bitsOf "s6" then
-                 fail name ($"""s4 and s6 (the same two payloads, met in opposite orders) carry the SAME bits in the walk: the payload probe would not distinguish an order change: {String.concat "; " reference}""")
              elif not differ.IsEmpty then
-                 fail name ($"""raw bits differ from the true serial walk [{String.concat "; " reference}]: {String.concat " | " differ}""")
+                 fail name ($"""raw bits differ from the true serial walk (s4 / s5 / s6: not one of the pool's two NaNs) [{String.concat "; " reference}]: {String.concat " | " differ}""")
              else
-                 let nanTxt = [ "s4"; "s5"; "s6" ] |> List.map (fun s -> $"{s} = 0x{(bitsOf s).Value:X16}") |> String.concat ", "
-                 pass name ($"""every binding's route as wanted in each build (default / slots=0 / threads-off: the scatter; prefer: the row slots; the walk), and the SAME uint64 bits at T = 1, 4, 7: cancellation (s1, s3), -0.0 (s2), poked NaN payloads 0x{rawNaNA:X16} / 0x{rawNaNB:X16} -> {nanTxt}; seedless rows (G74): s7 = -0.0, s8 = the first cell's 0x{rawNaNA:X16}""")
+                 pass name ($"""every binding's route as wanted in each build (default / slots=0 / threads-off: the scatter; prefer: the row slots; the walk), and the SAME uint64 bits at T = 1, 4, 7: cancellation (s1, s3), -0.0 (s2); the sums that meet both poked NaNs (s4, s5, s6) print one of 0x{rawNaNA:X16} / 0x{rawNaNB:X16} in every build (which one is g++'s choice, G1159); seedless rows (G74): s7 = -0.0, s8 = the first cell's 0x{rawNaNA:X16}""")
 
         // ---- G51 IDENTITY: row-view folds in threaded complete rows -------
         // The stencil input-checksum shape `reduce(u(i), op[, s])` under an
