@@ -1,0 +1,6 @@
+// TEST: Functions: arrays.argmax of an empty row (aborts)
+// ABORT: error[BL8006]
+// An empty row has no largest cell.
+import arrays
+let n = 0
+let a = arrays.argmax(method_for(0..n) <@> lambda(i) -> i |> compute)

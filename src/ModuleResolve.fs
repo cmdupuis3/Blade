@@ -389,6 +389,25 @@ let parseResolved (sources: (string * string) list) : Result<Program, Diagnostic
             | Ok p -> go (List.rev p.Modules @ acc) tl
     go [] sources
 
+/// The imports of a program assembled from a LIST of sources (the multi-file
+/// corpus, `Lowering.lowerMultiSource`) that no source listed before the
+/// importing one answers: BL2004. Nothing searches the disk or the stdlib for
+/// such a program, and the checker would type every use of the missing module
+/// as an open value, so the failure surfaced somewhere else (gap G811).
+let unansweredImports (program: Program) : Diagnostic list =
+    program.Modules
+    |> List.mapi (fun i m ->
+        let before = program.Modules |> List.take i |> List.map _.Name
+        importsOf m |> List.choose (fun (qname, span) ->
+            if isBuiltinModule qname || List.contains qname before then None
+            else
+                let dotted = String.concat "." qname
+                let why =
+                    if program.Modules |> List.exists (fun o -> o.Name = qname) then "it is listed at or after the file that imports it"
+                    else "the program is the listed files alone, and none of them is that module"
+                Some (mkError "BL2004" PhResolve span $"module '{dotted}' not found: {why}")))
+    |> List.concat
+
 /// `parseResolved` for a caller holding the resolution itself: every file that
 /// parsed during resolution is REUSED rather than parsed again (which is every
 /// file, on any path that gets as far as lowering). Only a file that failed to

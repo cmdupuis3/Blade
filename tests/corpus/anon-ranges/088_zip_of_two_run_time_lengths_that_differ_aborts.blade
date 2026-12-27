@@ -1,0 +1,8 @@
+// TEST: a zip of two stored maps whose run-time lengths differ (aborts)
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let n = Int64(floor(3.5))
+let k = n + 1
+let a = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
+let b = method_for(0..k) <@> lambda(i) -> Float64(i) |> compute
+let c = method_for(zip(a, b)) <@> lambda(x, y) -> x + y |> compute
+// ABORT: BL8011

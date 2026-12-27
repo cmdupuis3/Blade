@@ -1,41 +1,27 @@
 # icechunk_repos/
 
-Generated Icechunk fixture repos for `blade test icechunk` (see
-`tests/IcechunkTests.fs`).
+`golden_py/`, the one Icechunk repo that tests read from the checkout, and how
+`blade test icechunk` (`tests/IcechunkTests.fs`) makes the others.
 
-Every repo in here **except `golden_py/`** is written on the fly by
-`Blade.IcechunkWrite.writeRepo` (`src/providers/IcechunkWrite.fs`) at the start
-of the relevant test section — pure .NET file writes through the vendored
-FlatBuffers object API plus ZstdSharp, with no external tool and no
-icechunk-python in the loop. None of those is committed or hand-maintained, and
-each is safe to delete: the next `blade test icechunk` run recreates exactly
-what it needs.
-
-**Nothing is tracked but this README, the `.gitignore` beside it, and the
-`golden_py/` exception described below**, and the `.gitignore` is what enforces
-that. The sibling `zarr_stores/` directory carries the same promise in prose but
-has 161 generated files tracked anyway, because it never got a `.gitignore`;
-this one had both from day one so the mistake does not repeat. If `git status`
-ever shows a *generated* repo directory here as untracked-but-not-ignored, the
-`.gitignore` is what to fix — not the test.
+Every other repo is written on the fly by `Blade.IcechunkWrite.writeRepo`
+(`src/providers/IcechunkWrite.fs`) at the start of the test section that reads
+it: pure .NET file writes through the vendored FlatBuffers object API plus
+ZstdSharp, with no external tool and no icechunk-python in the loop. Those live
+outside the tracked tree, and `golden_py/` is only read: no test writes here.
 
 `writeRepo` **replaces** the root it is given (an existing directory is deleted
 first), so a fixture never inherits chunk or manifest files from an earlier
 spec — which matters here more than it does for Zarr, because Icechunk object
 files are content-addressed and several tests count or diff them.
 
-Two copies of each fixture exist during a test run, the same split as
-`zarr_stores/`:
+Two copies of each generated repo exist during a test run, because the same
+relative path string is baked into the Blade sources and must resolve from two
+working directories:
 
-- `tests/fixtures/icechunk_repos/<repo>` (this directory) — resolved at the
-  **compiler's** cwd, for compile-time ref resolution, metadata loads and
-  static folds.
-- `generated_cpp_tests/tests/fixtures/icechunk_repos/<repo>` — the mirror
-  resolved at the **test executable's** cwd, for the chunk reads the compiled
-  program performs at run time.
-
-The same relative path string (`tests/fixtures/icechunk_repos/<repo>`) is baked
-into the blade sources so it resolves correctly from either working directory.
+- `generated_cpp_tests/icechunk_repos/<repo>`, from the **compiler's** cwd, for
+  compile-time ref resolution, metadata loads and static folds;
+- `generated_cpp_tests/generated_cpp_tests/icechunk_repos/<repo>`, from the
+  **test executable's** cwd, for the chunk reads at run time.
 
 ## What a fixture repo looks like
 

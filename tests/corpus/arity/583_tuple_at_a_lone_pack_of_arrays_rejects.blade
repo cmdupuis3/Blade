@@ -1,0 +1,6 @@
+// TEST: a tuple is no element of a lone pack of arrays (G805) (rejects)
+// It was accepted as one element and the element's type was the tuple's.
+let y = [1.0, 2.0, 3.0]
+function first(args: Poly<T^1>) -> T^1 = args[0]
+let a = first((y, y))
+// ERROR: BL3002 @ 4:15

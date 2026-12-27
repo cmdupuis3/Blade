@@ -19,6 +19,7 @@ function outer(x: T^1, y: T^1) = (object_for(lambda(a, b) -> a * b) <@> (x, y)) 
 function both(x: T^1) = (x + x, (reduce(x, (+)), x))
 function total(x: T^1) = reduce(x, (+))
 function dot(x: T^1, y: T^1) = prodsum(x, y)
+function cells(x: T^1) = Float64(extents(x))
 
 // concrete: called as they stand
 function rows(x: Array<Float64 like Station, Time>) = gram(x, x)

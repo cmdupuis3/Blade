@@ -1,0 +1,9 @@
+// TEST: a field of a struct parameter is read-only (rejects)
+// A parameter is read-only: only a copy of it may be written (985).
+struct P { x: Float64, y: Float64 }
+function bad(z: P) -> Float64 = {
+    z.x = 3.0
+    z.x
+}
+let r = bad(P { x = 1.0, y = 2.0 })
+// ERROR: BL4005

@@ -57,6 +57,12 @@
 #include <atomic>
 // Runtime components that report into the record test for this (blade_member.h).
 #define BLADE_RUN_RECORD_HPP 1
+// The program's own operator new[] and delete[] (nested_array_utilities.hpp, WHERE A FRESH
+// BLOCK LIES): here, because every generated program includes this header once and no
+// standalone runtime test, which may count new[] itself, includes it.
+#if defined(BLADE_POOL_NEW_OPERATORS)
+BLADE_POOL_NEW_OPERATORS
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -352,11 +358,15 @@ namespace blade_rr {
 #else
       const char* pool_cache = "on";
 #endif
-      std::fprintf(f, ",\"pool\":{\"retain\":\"%s\",\"max_block\":%llu,\"budget\":%llu,\"budget_scope\":\"per-thread\",\"cache\":\"%s\"}",
+      std::fprintf(f, ",\"pool\":{\"retain\":\"%s\",\"max_block\":%llu,\"budget\":%llu,\"budget_scope\":\"per-thread\",\"cache\":\"%s\"",
                    ::blade_pool::kRetainArm ? "arm" : "default",
                    (unsigned long long)::blade_pool::kMaxBlock,
                    (unsigned long long)::blade_pool::kBudget,
                    pool_cache);
+      // the small-block cache (gap G677): a member only where it is compiled in
+      if (::blade_pool::kSmallBytes > 0)
+        std::fprintf(f, ",\"small_block\":%llu", (unsigned long long)::blade_pool::kSmallBytes);
+      std::fputs("}", f);
     }
 #endif
     std::fprintf(f, "},\"routes\":{\"blas\":%s,\"lapack\":%s,\"cublas\":%s},\"rng\":%s",

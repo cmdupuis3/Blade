@@ -1,0 +1,16 @@
+// TEST: an array literal as a pack element takes the width the other arguments fix (G806)
+let y64: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let i64: Array<Int64 like Idx<2>> = [1, 2]
+function last(a: T^1, args: Poly<T^1>) -> T^0 = reduce(args[0], (+))
+function second(args: Poly<T^1>) -> T^0 = args[1](0)
+function mid(args: Poly<T^1>, a: T^1) -> T^0 = args[1](0) + a(0)
+let a = last(y64, [0.1, 0.2, 0.3])
+let b = second(y64, [0.1, 0.2])
+let c = second([0.5, 0.25], [0.1, 0.2], y64)
+let d = mid(([0.1, 0.2], [0.1, 0.4]), y64)
+let e = second(i64, [3, 4])
+// EXPECT: a = 0.6
+// EXPECT: b = 0.1
+// EXPECT: c = 0.1
+// EXPECT: d = 1.1
+// EXPECT: e = 3

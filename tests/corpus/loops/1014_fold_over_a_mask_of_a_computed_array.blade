@@ -1,0 +1,15 @@
+// TEST: a fold over a map of a mask, unique or intersect whose own source is computed
+// ============================================================================
+// Found with G538, the rest of gap G458: `reduce(Int64(mask(xs + 1.0, p)), (+))`
+// was BL9002 ("arr0 was not declared"); naming `xs + 1.0` first worked.
+// ============================================================================
+let xs = [1.0, 3.0, 2.0]
+let a = reduce(Int64(mask(xs * xs, lambda(v) -> v > 3.0)), (+))
+let b = reduce(unique(xs + 1.0) * 2.0, (+), 0.0)
+let c = reduce(intersect(xs + 1.0, xs) * 2.0, (+), 0.0)
+function count(ys: Array<Float64 like Idx<3>>) = reduce(Int64(mask(ys * 2.0, lambda(v) -> v > 3.0)), (+))
+let d = count(Float64(xs))
+// EXPECT: a = 2
+// EXPECT: b = 18.0
+// EXPECT: c = 10.0
+// EXPECT: d = 2

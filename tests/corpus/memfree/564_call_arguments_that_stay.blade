@@ -1,0 +1,48 @@
+// TEST: Memfree Call Arguments That Stay
+// The neighbours of 563: an argument the callee hands back, a named one, and
+// arguments that write, which run in the order they are written.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+let mut hits: Float64 = 0.0
+function mk(x: Float64, u: A) -> A = { hits = hits + 1.0; make(x + u(0)) }
+function three(a: A, h: Float64, b: A) -> Float64 = sum_of(a) + h * 100.0 + sum_of(b)
+function same(u: A, h: Float64) -> A = u
+// the middle argument reads what the first one wrote
+function ordered(k: Int64) -> Float64 = {
+    hits = Float64(k)
+    three(mk(hits, xs), hits, mk(hits, make(hits)))
+}
+// the callee returns its argument
+function handed(k: Int64) -> Float64 = {
+    let t = same(mk(1.0, xs), hits)
+    let u = same(t, 0.0)
+    sum_of(t) + u(0)
+}
+// a named array beside a call that writes
+function named(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let t = prodsum(w, mk(0.0, w))
+    t + w(2)
+}
+// no trip reaches the call
+function idle(k: Int64) -> Float64 = {
+    if k > 99 then sum_of(half(mk(1.0, xs))) else 0.5
+}
+let ordered_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> ordered(k), (+))
+let handed_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> handed(k), (+))
+let named_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> named(k), (+))
+let idle_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> idle(k), (+))
+let total = ordered_sum + handed_sum + named_sum + idle_sum
+// EXPECT: ordered_sum = 89860.0
+// EXPECT: handed_sum = 760.0
+// EXPECT: named_sum = 67360.0
+// EXPECT: idle_sum = 20.0
+// EXPECT: total = 158000.0

@@ -1,0 +1,22 @@
+// TEST: A Wreath Array Over An EnumIdx Is Read By Labels
+// Gap G787: the class did not carry its base axis, so a label was read as a position.
+// S(i, j) = v(i) * v(j) and W(i, j, k, l) = S(i, j) + S(k, l).
+type R = EnumIdx<[2, 0, 1]>
+type P = EnumIdx<["a", "b", "c"]>
+let v: Array<Int64 like R> = [1, 2, 3]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(p, q) where comm(p, q) -> p + q |> compute
+let corner = W(2, 2, 2, 2)
+let k: Int64 = 1
+let mixed = W(k, 0, 0, 2)
+let ranged = method_for(range<R>) <@> lambda(r) -> W(r, r, 2, 2) |> compute
+let vp: Array<Int64 like P> = [1, 2, 3]
+let Sp = method_for(vp, vp) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let Wp = method_for(Sp, Sp) <@> lambda(p, q) where comm(p, q) -> p + q |> compute
+let text = Wp("c", "b", "b", "a")
+let by_text = method_for(range<P>) <@> lambda(p) -> Wp(p, p, "a", p) |> compute
+// EXPECT: corner = 2
+// EXPECT: mixed = 8
+// EXPECT: ranged = [2, 5, 10]
+// EXPECT: text = 8
+// EXPECT: by_text = [2, 6, 12]

@@ -1,0 +1,17 @@
+// TEST: private-memo 218: the negative twins of 217
+// `b` is a map over `a`, but `a` holds a shorter array by the time `m` walks the
+// two. `c` and `d` are ranges to the same name, which was assigned between them.
+// Neither pair is proved equal, no use is reached, and nothing fails.
+let n = Int64(floor(4.5))
+let mut a = Float64(0..n) |> compute
+let b = method_for(a) <@> lambda(p) -> p + 1.0 |> compute
+a = Float64(0..n - 2) |> compute
+let m = method_for(zip(a, b)) <@> lambda(p, q) -> p - q
+let mut k = Int64(floor(4.5))
+let c = Float64(0..k) |> compute
+k = 2
+let d = Float64(0..k) |> compute
+let v = method_for(zip(c, d)) <@> lambda(p, q) -> p - q
+function f(q: Int64) -> Float64 = if q > 100 then m(0) + v(0) else 1.0
+let r = f(5)
+// EXPECT: r = 1.0

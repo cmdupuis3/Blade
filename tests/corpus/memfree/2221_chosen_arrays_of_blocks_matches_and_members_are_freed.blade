@@ -1,0 +1,64 @@
+// TEST: Memfree Chosen Arrays Of Blocks Matches And Members Are Freed
+// Gap G1107, the rest of the class: the cases of a `match`, an arm that is a block with an array of its own, a row or a
+// member read off a call, a name a pattern binds; keyed and ragged arrays, and arrays of a run-time length, where one
+// call makes a table of lengths and another does not.
+type Trips = Idx<40>
+type Four = Idx<4>
+type Two = Idx<2>
+type A = Array<Float64 like Four>
+type M = Array<Float64 like Two, Four>
+type R = Array<Float64 like Two, RaggedIdx<_>>
+type J = Idx<3>
+static struct Cells { p: Nat<J>, k: Nat<Four> } where k >= p
+type Keyed = Array<Int64 like Cells>
+struct Box { v: A, s: Float64 }
+let x: A = [1.0, 2.0, 3.0, 4.0]
+let y: M = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+let nn = reduce(Int64([1, 2, 3]), (+))
+let rt = Float64(0..nn) |> compute
+function sc(v: A, c: Float64) -> A = v * c |> compute
+function sm(v: M, c: Float64) -> M = v * c |> compute
+function tot(v: A) -> Float64 = reduce(v, (+))
+function pick(k: Int64, v: mut A) -> A = if k > 2 then v else sc(v, 3.0)
+function lends(k: Int64, v: mut A) -> A = { let w = if k > 1 then sc(v, 2.0) else v
+    let s = reduce(w, (+))
+    if s > 0.0 then w else v }
+function pair(v: A) -> (A, A) = (sc(v, 2.0), sc(v, 3.0))
+function any(v: T^1, c: Float64) -> T^1 = v * c |> compute
+function twice(v: T^1) -> T^1 = join(v, v, 0)
+function keys(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function ragged(c: Float64) -> R = [[c, 2.0], [3.0, 4.0, c]]
+let kk: Keyed = keys(3)
+let rr: R = ragged(1.0)
+function cases(k: Int64, a: A) -> Float64 = { let w = match k with | 0 -> sc(a, 2.0) | 1 -> a | c -> sc(a, Float64(c))
+    let mut u = sc(a, 1.0)
+    u = match k with | 0 -> sc(a, 2.0) | _ -> a
+    reduce(w, (+)) + u(1) + tot(match k with | 1 -> sc(a, 2.0) | _ -> a) + reduce(match k with | 2 -> sc(a, 3.0) | _ -> a, (+)) }
+function blocks(k: Int64, a: A) -> Float64 = { let b = sc(a, 1.5)
+    let w = if k > 1 then { let t = sc(b, 2.0)
+        t } else b
+    let v = if k > 2 then { let mut t = sc(a, 2.0)
+        t(0) = 9.0
+        t = sc(t, 2.0)
+        t } else a
+    reduce(w, (+)) + v(0) + b(1) }
+function parts(k: Int64, a: A, m: M) -> Float64 = { let w = if k > 1 then pair(a)[0] else a
+    let v = if k > 2 then sm(m, 2.0)(1) else m(0)
+    let r = (if k > 0 then sm(m, 3.0) else m)(1)
+    let b = Box { v = if k > 1 then sc(a, 2.0) else a, s = 1.0 }
+    let t = (sc(a, 2.0), Float64(1.0))
+    let u = match t with | (p, c) -> if k > 1 then p else sc(p, c)
+    let mut d = sc(a, 1.0)
+    let e = if k > 0 then pick(k, d) else a
+    let g = lends(k, d)
+    e(0) + d(1) + g(2) + w(0) + v(1) + r(2) + b.v(3) + u(0) }
+function lengths(k: Int64, v: T^1) -> Float64 = { let w = if k > 2 then any(v, 2.0) else if k > 1 then twice(v) else v
+    reduce(w, (+)) + Float64(extents(w)) + reduce(if k > 1 then any(v, 2.0) else v, (+)) }
+function others(k: Int64) -> Float64 = { let w = if k > 1 then keys(k) else kk
+    let r = if k > 1 then ragged(5.0) else rr
+    Float64(w((1, 1)) + (if k > 2 then keys(k) else kk)((1, 2))) + r(1, 2) + (if k > 2 then ragged(7.0) else rr)(0, 0) }
+function step(k: Int64) -> Float64 = cases(k, x) + blocks(k, x) + parts(k, x, y) + lengths(k, rt) + others(k)
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [132.0, 146.0, 228.0, 244.0]
+// EXPECT: total = 7500.0

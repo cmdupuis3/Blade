@@ -19,7 +19,8 @@ template <class T, std::size_t N> struct Arg {
         for (std::size_t d = 0; d < N; ++d) extents[d] = static_cast<std::size_t>(a.extents[d]);
         std::size_t offset = 0;
         using P = typename nested_array_utilities::promote<T, N>::type;
-        array.data = nested_array_utilities::build_skeleton<P>(extents, static_cast<T*>(a.data), offset);
+        void** rows = nested_array_utilities::alloc_skeleton<P, nullptr, nullptr, true>(extents);
+        array.data = nested_array_utilities::build_skeleton<P>(extents, static_cast<T*>(a.data), offset, rows);
         array.extents = extents;
     }
     Arg(const Arg&) = delete;
@@ -103,7 +104,8 @@ template <class T, std::size_t N, const Group* GROUPS, int NGROUPS> struct Packe
         using P = typename nested_array_utilities::promote<T, N>::type;
         using At = Tables<GROUPS, std::make_index_sequence<N>>;
         std::size_t offset = 0;
-        array.data = nested_array_utilities::build_skeleton_strict<P, At::symm, At::strict>(extents, static_cast<T*>(a.data), offset);
+        void** rows = nested_array_utilities::alloc_skeleton<P, At::symm, At::strict, true>(extents);
+        array.data = nested_array_utilities::build_skeleton_strict<P, At::symm, At::strict>(extents, static_cast<T*>(a.data), offset, rows);
         array.extents = extents;
         refuse_missing<T>(a, name, [&](std::size_t flat) {
             Group group_of[N];

@@ -1,0 +1,47 @@
+// TEST: A Shared Arm That Names What The Arm Binds, Beside An Array Literal
+// Beside 1220 (gaps G795, G871): the same arms beside a literal were refused (BL6002).
+type I = Idx<2>
+type R = Idx<3>
+type A = Array<Int64 like I>
+type M = Array<Int64 like R, I>
+struct H { v: A, n: Int64 }
+function row_of(m: mut M, j: Int64) -> A = m((j : R))
+function by_call(k: Int64, m: mut M, x: mut A) -> A = if k > 0 then { let r = row_of(m, k)
+    r(0) = r(0) + 5
+    r } else [7, 8]
+function by_table(k: Int64, m: mut M, x: mut A) -> A = if k > 0 then { let at: Array<Int64 like Idx<2>> = [2, 1]
+    m((at(1) : R)) } else [7, 8]
+function by_tuple(k: Int64, m: mut M, x: mut A) -> A = if k > 0 then { let t = (x, m((1 : R)))
+    t[1] } else [7, 8]
+function by_struct(k: Int64, m: mut M, x: mut A) -> A = if k > 0 then { let h = H { v = x, n = 1 }
+    h.v } else [7, 8]
+let mut m: M = [[1, 2], [3, 4], [5, 6]]
+let mut a: A = [10, 20]
+let mut r1 = by_call(1, m, a)
+r1(1) = 50
+let m1 = m |> compute
+// EXPECT: m1 = [[1, 2], [8, 50], [5, 6]]
+let mut r2 = by_call(0, m, a)
+r2(1) = 51
+// EXPECT: r2 = [7, 51]
+let mut r3 = by_table(1, m, a)
+r3(1) = 60
+let m3 = m |> compute
+// EXPECT: m3 = [[1, 2], [8, 60], [5, 6]]
+let mut r4 = by_table(0, m, a)
+r4(1) = 61
+// EXPECT: r4 = [7, 61]
+let mut r5 = by_tuple(1, m, a)
+r5(1) = 70
+let m5 = m |> compute
+// EXPECT: m5 = [[1, 2], [8, 70], [5, 6]]
+let mut r6 = by_tuple(0, m, a)
+r6(1) = 71
+// EXPECT: r6 = [7, 71]
+let mut r7 = by_struct(1, m, a)
+r7(1) = 80
+let a7 = a |> compute
+// EXPECT: a7 = [10, 80]
+let mut r8 = by_struct(0, m, a)
+r8(1) = 81
+// EXPECT: r8 = [7, 81]

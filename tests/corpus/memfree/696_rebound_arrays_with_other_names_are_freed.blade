@@ -1,0 +1,180 @@
+// TEST: arrays rebound beside a view or a second name are freed
+// Gap G710: at the top level of a function body, inside a block, an arm, a kernel and a range bound; a sort as the new
+// array; the packed result of gram and the two arrays of lu and eigh, returned. The owned-move test counts the blocks.
+type C = Idx<3>
+type Trips = Idx<40>
+type St = Idx<5>
+type A = Array<Float64 like C>
+type M = Array<Float64 like Idx<2>, C>
+type S = Array<Float64 like SymIdx<2, 3>>
+type M3 = Array<Float64 like C, C>
+import math as m
+let glob: A = [1.0, 2.0, 3.0]
+let gsp: M3 = [[4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function mat(c: Float64) -> M = method_for(range<Idx<2>>, range<C>) <@> lambda(j, i) -> c + Float64(i) * Float64(j) |> compute
+function sym(k: Float64) -> S = method_for(glob, glob) <@> lambda(x, y) where comm(x, y) -> x * y + k |> compute
+function spd(k: Float64) -> M3 = gsp + k
+// a row view taken before
+function r_view(k: Float64) -> Float64 = {
+    let mut a = mat(k)
+    let r = a(1)
+    a = mat(k + 1.0)
+    reduce(a(0), (+)) + reduce(r, (+))
+}
+// ... and the array read into its own successor
+function r_trans(k: Float64) -> Float64 = {
+    let mut a = mat(k)
+    let r = a(0)
+    a = a * 2.0
+    a(1, 1) + r(1)
+}
+// a sort of itself
+function r_sort(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    a = sort(a, lambda(x) -> -x)
+    reduce(a, (+)) + a(0)
+}
+// a second name between two sorts
+function r_sort3(k: Float64) -> Float64 = {
+    let mut a = sort(make(k), lambda(x) -> x)
+    a = sort(a, lambda(x) -> -x)
+    let q = a
+    a = make(1.0)
+    q(0) + a(0)
+}
+// a sort in an arm
+function r_ifsort(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    if k > 2.0 then { 
+      let s = sort(glob, lambda(x) -> -x)
+      a = s } else { a(0) = 7.0 }
+    reduce(a, (+))
+}
+// in a block, with a view outside it
+function r_blk2(k: Float64) -> Float64 = {
+    let mut a = mat(k)
+    let r = a(1)
+    let q = { 
+      let s = mat(k + 2.0)
+      a = s
+      s(0, 0) }
+    a(1, 1) + q + r(2)
+}
+// in a range bound
+function r_hidden(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    let n = extents(0..{ 
+      a = make(k + 1.0)
+      3 })
+    a(0) + Float64(n)
+}
+// in the kernel of a map
+function r_kern(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    let r = method_for(range<C>) <@> lambda(i) -> { 
+      a = make(k + Float64(i))
+      a(i) } |> compute
+    reduce(a, (+)) + r(1)
+}
+// two names change places
+function r_swap(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    let mut b = make(k + 1.0)
+    let c = a
+    a = b
+    b = c
+    a(0) = 5.0
+    reduce(a, (+)) + b(2) + c(0)
+}
+// in a kernel, with a view outside
+function x_loop(k: Float64) -> Float64 = {
+    let mut a = mat(k)
+    let v = a(1)
+    let mut s: Float64 = 0.0
+    let r = method_for(range<C>) <@> lambda(i) -> { 
+       let t = mat(Float64(i))
+       a = t
+       t(1, 1) } |> compute
+    s = reduce(r, (+))
+    s + a(1, 1) + v(2)
+}
+// in a threaded kernel
+function n_omp(k: Float64) -> Float64 = {
+    let r = method_for(range<C>) <@> lambda(i) where omp -> { 
+       let mut a = make(k + Float64(i))
+       let v = a
+       a = sort(v, lambda(x) -> -x)
+       a(0) + v(0) } |> compute
+    reduce(r, (+))
+}
+// in the step of a recursion
+function l_recv(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    let mut b = make(0.0)
+    let rec x: Array<Float64 like St> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: 1.0
+        | prefix :: n -> prefix :: { 
+            b = a
+            a = make(prefix(n - 1))
+            a(1) + b(0) }
+    x(4) + a(0) + b(0)
+}
+// a packed array
+function p_symname(k: Float64) -> Float64 = {
+    let mut w = sym(k)
+    let v = sym(k + 1.0)
+    w = v
+    w(0, 1) + v(1, 1)
+}
+// the factors of lu, returned
+function e_luf(k: Float64) = m.lu(spd(k))
+function e_lu(k: Float64) -> Float64 = floor(reduce(m.lu_solve(e_luf(k), glob), (+)) * 1000000.0 + 0.5)
+// the arrays of eigh, returned
+function e_eighf(k: Float64) = m.eigh(spd(k))
+function e_eigh(k: Float64) -> Float64 = { 
+   let (v, w) = e_eighf(k)
+   floor(reduce(w, (+)) + 0.5) }
+// one of them
+function e_eigvf(k: Float64) = { 
+   let (v, w) = m.eigh(spd(k))
+   v }
+function e_eigv(k: Float64) -> Float64 = {
+   let q = e_eigvf(k)
+   floor(q(1, 0) ^ 2 + q(1, 1) ^ 2 + q(1, 2) ^ 2 + 0.5) }
+let r_view_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_view(Float64(t)), (+))
+let r_trans_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_trans(Float64(t)), (+))
+let r_sort_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_sort(Float64(t)), (+))
+let r_sort3_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_sort3(Float64(t)), (+))
+let r_ifsort_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_ifsort(Float64(t)), (+))
+let r_blk2_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_blk2(Float64(t)), (+))
+let r_hidden_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_hidden(Float64(t)), (+))
+let r_kern_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_kern(Float64(t)), (+))
+let r_swap_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_swap(Float64(t)), (+))
+let x_loop_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_loop(Float64(t)), (+))
+let n_omp_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_omp(Float64(t)), (+))
+let l_recv_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> l_recv(Float64(t)), (+))
+let p_symname_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> p_symname(Float64(t)), (+))
+let e_lu_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> e_lu(Float64(t)), (+))
+let e_eigh_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> e_eigh(Float64(t)), (+))
+let e_eigv_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> e_eigv(Float64(t)), (+))
+let total = r_view_sum + r_trans_sum + r_sort_sum + r_sort3_sum + r_ifsort_sum + r_blk2_sum + r_hidden_sum + r_kern_sum + r_swap_sum + x_loop_sum + n_omp_sum + l_recv_sum + p_symname_sum + e_lu_sum + e_eigh_sum + e_eigv_sum
+// EXPECT: r_view_sum = 4920.0
+// EXPECT: r_trans_sum = 2420.0
+// EXPECT: r_sort_sum = 3320.0
+// EXPECT: r_sort3_sum = 900.0
+// EXPECT: r_ifsort_sum = 258.0
+// EXPECT: r_blk2_sum = 2620.0
+// EXPECT: r_hidden_sum = 940.0
+// EXPECT: r_kern_sum = 3560.0
+// EXPECT: r_swap_sum = 3600.0
+// EXPECT: x_loop_sum = 1220.0
+// EXPECT: n_omp_sum = 5160.0
+// EXPECT: l_recv_sum = 5600.0
+// EXPECT: p_symname_sum = 1880.0
+// EXPECT: e_lu_sum = 6605867.0
+// EXPECT: e_eigh_sum = 2820.0
+// EXPECT: e_eigv_sum = 40.0
+// EXPECT: total = 6645125.0

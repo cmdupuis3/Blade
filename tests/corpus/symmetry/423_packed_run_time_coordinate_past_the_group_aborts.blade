@@ -1,0 +1,10 @@
+// TEST: A Coordinate Past A Packed Array Of Run-Time Extent Is Checked (aborts)
+// Gap G751: inside a generic function the group's extent is the argument's, so
+// no check was placed: `S(0, 3)` over 3 answered S(1, 1), 400.
+// ABORT: BL8006
+function cell(v: T^1, i: Int64, j: Int64) -> T^0 = {
+    let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+    S(i, j)
+}
+let A: Array<Int64 like Idx<3>> = [10, 20, 30]
+let past = cell(A, 0, 3)

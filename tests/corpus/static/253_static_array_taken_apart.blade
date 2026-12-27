@@ -1,0 +1,12 @@
+// TEST: A static tuple of arrays taken apart, and read above its declaration
+// Gaps G865, G866.
+static function g(n: Int64) -> Int64 = n + b + a(0)
+let r = g(1)
+static function f(k: Int64) = ([k, k + 1], k)
+let static (a, b) = f(3)
+let ra = rank(a)
+let total = reduce(a, (+))
+// EXPECT: r = 7
+// EXPECT: b = 3
+// EXPECT: ra = 1
+// EXPECT: total = 7

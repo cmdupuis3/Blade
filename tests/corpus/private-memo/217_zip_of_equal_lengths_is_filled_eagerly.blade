@@ -1,0 +1,24 @@
+// TEST: private-memo 217: maps that walk arrays proved equal in length cannot fail
+// Proved by literal extents (`lit`), by one array walked twice (`same`), by a
+// scalar map over the other operand, stored, through an alias (`mapped`), and
+// by ranges of the same bounds (`ranges`). `fair` has equal lengths the proof
+// does not see, so it waits for its first use and gives the same values.
+type I = Idx<4>
+let n = Int64(floor(4.5))
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let y: Array<Float64 like I> = [4.0, 3.0, 2.0, 1.0]
+let a = Float64(0..n) |> compute
+let a1 = a
+let b = method_for(a1) <@> lambda(p) -> p * p |> compute
+let c = Int64(0..n) |> compute
+let d = Float64(0..n * 1) |> compute
+let lit = method_for(zip(x, y)) <@> lambda(p, q) -> p - q
+let same = method_for(zip(a, a)) <@> lambda(p, q) -> p + 2.0 * q
+let mapped = method_for(zip(a, b)) <@> lambda(p, q) -> q - p
+let ranges = method_for(zip(a, c)) <@> lambda(p, q) -> p + Float64(q)
+let fair = method_for(zip(a, d)) <@> lambda(p, q) -> p + 3.0 * q
+function f(k: Int64) -> Float64 = if k > 100 then lit(0) + same(1) + mapped(3) + ranges(2) + fair(1) else 0.5
+let r = f(200)
+let s = f(5)
+// EXPECT: r = 14.0
+// EXPECT: s = 0.5

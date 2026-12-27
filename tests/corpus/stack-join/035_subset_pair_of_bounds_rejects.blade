@@ -1,0 +1,6 @@
+// TEST: Subset Bounds Written As A Pair (rejects)
+// The bounds are a range; the message shows the form.
+// ERROR: BL4004
+// ERROR-CONTAINS: written as a range
+let v = Float64([1.0, 2.0, 3.0])
+let w = subset(v, 0, (0, 2))

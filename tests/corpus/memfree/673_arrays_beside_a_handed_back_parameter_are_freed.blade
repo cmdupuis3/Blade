@@ -1,0 +1,119 @@
+// TEST: Memfree Arrays Beside A Handed Back Parameter Are Freed
+// Gap G964: a function that hands its `mut` parameter back in one arm (formalism 2.7)
+// and an array of its own in another. The caller frees the array only when it is no
+// storage of what it handed in, the function frees the one it did not return, and
+// `x = pick(k, x)` frees the array x held when a new one came back.
+type Trips = Idx<40>
+type J = Idx<3>
+type M = Idx<2>
+type R = Idx<3>
+type C = Idx<4>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type Keyed = Array<Int64 like Cells>
+function halved(x: A) = x * 0.5 |> compute
+function snap(x: A) = x |> compute
+function touch(x: mut A) -> A = { x(2) = x(2) + 1.0
+    x }
+function beside_literal(k: Int64, x: mut A) -> A = if k > 1 then x else [7.0, 8.0, 9.0]
+function beside_call(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function beside_copy(k: Int64, x: mut A) -> A = if k > 1 then x else snap(x)
+function beside_local(k: Int64, x: mut A) -> A = { let b = halved(x); let c = b(0); if k > 1 then x else b }
+function two_locals(k: Int64, x: mut A) -> A = { let b = halved(x); let c = halved(b); if k > 2 then x else if k > 1 then b else c }
+function by_match(k: Int64, x: mut A) -> A = match k with
+    | 0 -> x
+    | 1 -> snap(x)
+    | _ -> [1.0, 2.0, 3.0]
+function touched(k: Int64, x: mut A) -> A = if k > 1 then touch(x) else halved(x)
+function named_call(k: Int64, x: mut A) -> A = { let b = halved(x); let c = touch(x); if k > 1 then c else b }
+function row(k: Int64, m: mut AA) -> A = if k > 1 then m(1) else [7.0, 8.0, 9.0]
+function two_given(k: Int64, x: mut A, y: mut A) -> A = if k > 2 then x else if k > 1 then y else halved(x)
+function handed_on(k: Int64, y: mut A) -> A = beside_literal(k, y)
+function handed_on_named(k: Int64, y: mut A) -> A = { let r = beside_call(k, y); r }
+function handed_on_choice(k: Int64, y: mut A) -> A = { let b = halved(y); if k > 2 then beside_call(k, y) else b }
+function local_state(k: Int64) -> A = { let mut x: A = [1.0, 2.0, 3.0]; beside_literal(k, x) }
+function local_or_other(k: Int64) -> A = { let mut x: A = [1.0, 2.0, 3.0]; let b = halved(x); if k > 2 then b else beside_call(k, x) }
+function stepped(k: Int64) -> A = { let mut x: A = [1.0, 2.0, 3.0]
+    x = beside_literal(k, x)
+    x(0) = x(0) + 1.0
+    x }
+function some_length(k: Int64, n: Int64, x: mut Array<Float64 like Idx<n>>) = { let b = x * 0.5 |> compute; if k > 1 then x else b }
+type Rows = Array<Float64 like Idx<2>, RaggedIdx<_>>
+function ragged(k: Int64, a: mut Rows) = { let b: Rows = [[4.0], [5.0, 6.0]]; if k > 1 then a else b }
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(k: Int64, a: mut Keyed) = if k > 1 then a else make(5)
+function total(x: A) -> Float64 = reduce(x, (+))
+function named(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let mut y: A = [4.0, 5.0, 6.0]
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let mut a = beside_literal(k, x)
+    a(0) = 5.0
+    let mut b = beside_call(k, x)
+    b(1) = 6.0
+    let mut c = beside_copy(k, x)
+    c(1) = 7.0
+    let d = beside_local(k, x)
+    let e = two_locals(k, x)
+    let f = by_match(k, x)
+    let g = touched(k, x)
+    let h = named_call(k, x)
+    let mut i = row(k, m)
+    i(0) = 50.0
+    let j = two_given(k, x, y)
+    let l = handed_on(k, x)
+    let n = handed_on_named(k, x)
+    let o = handed_on_choice(k, x)
+    a(1) + b(0) + c(0) + d(0) + e(0) + f(1) + g(0) + h(2) + i(1) + j(1) + l(1) + n(0) + o(0) + local_state(k)(1) + local_or_other(k)(0) + stepped(k)(2) + x(0) + x(1) + m(1, 0)
+}
+function in_place(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let one = beside_literal(k, x)(1) + reduce(beside_call(k, x), (+)) + total(beside_literal(k, x))
+    let two = prodsum(beside_call(k, x), x) + Float64(extents(beside_literal(k, x)))
+    one + two + { let r = beside_local(k, x); r(0) + r(1) }
+}
+function own_name(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    x = beside_literal(k, x)
+    x(0) = x(0) + 1.0
+    x = beside_call(k + 1, x)
+    x = beside_copy(k, x)
+    x = touched(k, x)
+    reduce(x, (+))
+}
+function lengths(k: Int64, n: Int64) -> Float64 = {
+    let mut x = Float64(0..n) |> compute
+    let r = some_length(k, n, x)
+    r(1) + Float64(extents(r))
+}
+function rows(k: Int64) -> Float64 = {
+    let mut x: Rows = [[1.0], [2.0, 3.0]]
+    let p = ragged(k, x)
+    x(1, 1) = 1000.0
+    p(1, 1) + x(0, 0)
+}
+function keys(k: Int64) -> Float64 = {
+    let mut a: Keyed = make(1)
+    let b = keyed(k, a)
+    a((1, 1)) = 100
+    Float64(b((1, 1)) + a((1, 1)))
+}
+function own_keys(k: Int64) -> Float64 = {
+    let mut a: Keyed = make(1)
+    a = keyed(k, a)
+    a((1, 1)) = a((1, 1)) + 10
+    Float64(a((1, 1)) + a((1, 2)))
+}
+let by_name = method_for(range<Trips>) <@> lambda(k) -> named(k % 4) |> compute
+let read_off = method_for(range<Trips>) <@> lambda(k) -> in_place(k % 4) |> compute
+let renamed = method_for(range<Trips>) <@> lambda(k) -> own_name(k % 4) |> compute
+let run_time = method_for(range<Trips>) <@> lambda(k) -> lengths(k % 4, 3 + k % 2) |> compute
+let of_rows = method_for(range<Trips>) <@> lambda(k) -> rows(k % 4) |> compute
+let of_keys = method_for(range<Trips>) <@> lambda(k) -> keys(k % 4) + own_keys(k % 4) |> compute
+let first = [named(0), named(1), named(2), named(3)]
+let second = [in_place(0), in_place(3), own_name(0), own_name(1), own_name(2), lengths(0, 3), lengths(3, 4), keys(0), keys(3), own_keys(0), own_keys(3), rows(0), rows(3)]
+let totals = [reduce(by_name, (+)), reduce(read_off, (+)), reduce(renamed, (+)), reduce(run_time, (+)), reduce(of_keys, (+)), reduce(of_rows, (+))]
+// EXPECT: first = [56.75, 56.75, 129.0, 135.5]
+// EXPECT: second = [46.5, 34.0, 6.25, 12.5, 8.0, 3.5, 5.0, 106.0, 200.0, 23.0, 15.0, 7.0, 1001.0]
+// EXPECT: totals = [3780.0, 1610.0, 347.5, 170.0, 6880.0, 20160.0]

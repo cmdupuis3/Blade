@@ -1,0 +1,9 @@
+// TEST: A Call Through A Tuple's Member Has Its Function's Unit (rejects)
+// ERROR: BL3006
+// Gap G1054: `t[0](q)` was a bare number, which the annotation took.
+Unit meters
+Unit seconds
+function dbl(v) = v * 2.0
+let q: Float64<meters> = 3.0
+let t = (dbl, 1)
+let s: Float64<seconds> = t[0](q)

@@ -1,0 +1,10 @@
+// TEST: A generic's result ascribed another width than the row's (rejects)
+// ERROR: BL3001 @ 9:21
+// `sd` of a Float32 row is a Float32. The ascription was taken as `ve`'s width for the whole program and refused inside
+// `sd`'s body; it is refused at the ascription (ledger G454).
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+let a = sd(y64)
+let w: Float64 = sd(x32)

@@ -1,0 +1,45 @@
+// TEST: kernel parameter bound before the body writes its array
+// Gap G759: a map kernel's parameter is the cell's value, bound before the body
+// runs. The C++ lane's flat sweep read the array where the body named the
+// parameter, so `{ y(0) = 100; e }` returned 100 for cell 0. A write to a LATER
+// cell is still seen when that cell's turn comes (`scaled`, `local`).
+type I = Idx<3>
+type J = Idx<2>
+let mut y1: Array<Int64 like I> = [1, 2, 3]
+let own_cell = method_for(y1) <@> lambda(e) -> { y1(0) = 100; e } |> compute
+let mut y2: Array<Int64 like I> = [1, 2, 3]
+function w2(i: Int64) -> Int64 = { y2(0) = 100; y2(1) = 200; i }
+let scaled = method_for(y2) <@> lambda(e) -> w2(5) * e |> compute
+let mut y3: Array<Int64 like I> = [1, 2, 3]
+function w3(i: Int64) -> Int64 = { y3(0) = y3(0) + 100; i }
+let twice = method_for(y3) <@> lambda(e) -> e + w3(0) + e |> compute
+let mut y4: Array<Int64 like I> = [1, 2, 3]
+let z4: Array<Int64 like I> = [10, 20, 30]
+let zipped = method_for(zip(y4, z4)) <@> lambda(a, b) -> { y4(0) = 100; y4(2) = 7; a + b } |> compute
+let mut g5: Array<Int64 like J, J> = [[1, 2], [3, 4]]
+let rank2 = method_for(g5) <@> lambda(e: Int64) -> { g5(0, 0) = g5(0, 0) + 10; e } |> compute
+let mut y6: Array<Int64 like I> = [1, 2, 3]
+let store_first = object_for(lambda(e: Int64) -> { y6(0) = 100; e })
+let applied = store_first <@> y6 |> compute
+let mut y7: Array<Int64 like I> = [1, 1, 1]
+function w7(i: Int64) -> Int64 = { y7(0) = y7(0) + i; i }
+let lifted = w7(5) + y7
+function inside(q: Int64) -> Array<Int64 like I> = {
+    let mut v: Array<Int64 like I> = [1, 2, 3]
+    let r = method_for(v) <@> lambda(e) -> { v(0) = 100; v(1) = 200; e * q } |> compute
+    r }
+let local = inside(1)
+type K = Idx<8>
+let mut y8: Array<Float64 like K> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+let floats = method_for(y8) <@> lambda(e) -> { y8(7) = y8(7) + e; y8(0) = 100.0; e * 2.0 } |> compute
+// EXPECT: y1 = [100, 2, 3]
+// EXPECT: own_cell = [1, 2, 3]
+// EXPECT: scaled = [5, 1000, 15]
+// EXPECT: twice = [2, 4, 6]
+// EXPECT: zipped = [11, 22, 37]
+// EXPECT: rank2 = [[1, 2], [3, 4]]
+// EXPECT: applied = [1, 2, 3]
+// EXPECT: y7 = [16, 1, 1]
+// EXPECT: lifted = [6, 6, 6]
+// EXPECT: local = [1, 200, 3]
+// EXPECT: floats = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 72.0]

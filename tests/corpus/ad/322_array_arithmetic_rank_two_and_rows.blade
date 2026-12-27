@@ -1,0 +1,37 @@
+// TEST: Array arithmetic of rank 2, outer operators, rows and transposes
+// Gap G834 at more than one axis. At x = [1, 2, 3].
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+function outer(x: S) -> Float64 = {
+    let p = x [*] x
+    let q = p + 2.0 * p
+    q(0, 1) * q(2, 0)
+}
+let mut d_outer: S = [0.0, 0.0, 0.0]
+let v_outer = ad.grad(outer)(x0, d_outer)
+// EXPECT: v_outer = 54.0
+// EXPECT: d_outer = [108.0, 27.0, 18.0]
+// q = 3 x_i x_j: q01 q20 = 9 x0^2 x1 x2
+function row(x: S) -> Float64 = {
+    let p = method_for(range<I, I>) <@> lambda(i, j) -> x(i) * x(j) |> compute
+    let q = 2.0 * p
+    let r = q(1) + x
+    r(0) * r(2)
+}
+let mut d_row: S = [0.0, 0.0, 0.0]
+let v_row = ad.grad(row)(x0, d_row)
+// EXPECT: v_row = 75.0
+// EXPECT: d_row = [75.0, 60.0, 25.0]
+// r_j = x_j (2 x1 + 1): r0 r2 = x0 x2 (2 x1 + 1)^2
+function swapped(x: S) -> Float64 = {
+    let p = x [*] (x * x)
+    let q = transpose(p, [0, 1]) - p
+    q(0, 1) + reduce(q * q, (+), axes = 2)
+}
+let mut d_swapped: S = [0.0, 0.0, 0.0]
+let v_swapped = ad.grad(swapped)(x0, d_swapped)
+// EXPECT: v_swapped = 150.0
+// EXPECT: d_swapped = [72.0, -51.0, 312.0]
+// q01 = x1 x0^2 - x0 x1^2 = -2 and twice the squares (2^2 + 6^2 + 6^2) = 152

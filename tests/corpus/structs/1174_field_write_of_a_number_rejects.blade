@@ -1,0 +1,5 @@
+// TEST: A field write of a number (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: a value of type Int64
+let mut u: Int64 = 3
+u.foo = 4

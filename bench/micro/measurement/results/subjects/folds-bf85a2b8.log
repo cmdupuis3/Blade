@@ -1,0 +1,115 @@
+built mid old
+built mid blade
+no define for k_two
+no define for k_four
+no define for k_sibling
+no define for k_summary
+built mid llvm
+built mid gcc
+built mid gcc512
+built mid clang
+built mid gfort
+built mid ifx
+mid N,R,C=(100003, 403, 251)  ns per call (median of 3 runs' medians); ratio = Blade / best of the others
+kernel                old      blade       llvm        gcc     gcc512      clang      gfort        ifx     best  blade/x   llvm/x
+sum                 11517       5298       9248      16541      13976       6565      16342      10120    clang     0.81     1.41
+prod                21766      24136      27912      36551      20666      23334      36588      29187   gcc512     1.17     1.35
+max                132618       6727       5831      32863      16813     131998      32760      41801   gcc512     0.40     0.35
+maxcomm             31999       6620       5868      32981      16608     131532          -          -   gcc512     0.40     0.35
+maxabs             156662      11241      18790      33119      17929     133980      32788      40886   gcc512     0.63     1.05
+argmax             119678       6320       6358      20510       9124     112040      42160     133456   gcc512     0.69     0.70
+argmin             135753       6284       6445      20481       9299     114392          -          -   gcc512     0.68     0.69
+mean                13082       5360       9258      16457      13998       6616      16413       9703    clang     0.81     1.40
+variance            32198      11953      15657      32948      32042      17098      32744      23352    clang     0.70     0.92
+norm2               11648       8209       5795      16452      16844       8219      16489       8810    clang     1.00     0.71
+norm1               17186       5790       5985      16471      13641       7392      16425       7656    clang     0.78     0.81
+poly                22064       8907       8848      17517      15285      11907      65649      33155    clang     0.75     0.74
+count               17200       7362       7094      13881       7754       8455      10439      13070   gcc512     0.95     0.91
+masksum             19246       7126       5793      16635      13767      10662      24457      24607    clang     0.67     0.54
+any                 35521       6891      45082      20480      10406      23262      50261      12337   gcc512     0.66     4.33
+all                 35173       6861      45115      20736      10581      23345      50261      12368   gcc512     0.65     4.26
+two                 19849       6137          -      16652      16450       8867      16358      32789    clang     0.69         
+four                31511      13555          -      32997      16839      14853      32973      32940    clang     0.91         
+sibling             19613       5911          -      16466      16442       8966      16478      32785    clang     0.66         
+summary            160149      14674          -      32821      16477     131067      32988      32869   gcc512     0.89         
+cumsum              66296      65721      66282      66006      67143      66058      65907      68004    gfort     1.00     1.01
+cumrec              67659      65926      66150      65436      67468      67853      65754      66065      gcc     1.01     1.01
+emalast            131128     131313     131217     130237     132210     137007     131229     164260      gcc     1.01     1.01
+dot                 18578      16037      13651      17835      17043      19613      17942      18934   gcc512     0.94     0.80
+sqdist              21630      14668      14270      17795      19692      21087      18449      19053      gcc     0.82     0.80
+maxdiff            132548      20083      22463      33250      20718     133967      33936      34408   gcc512     0.97     1.08
+covar               95350      24706      32888      35702      38084      35098      36141      42312    clang     0.70     0.94
+wmean               17772      14930      14485      17694      18316      20091      18023      34707      gcc     0.84     0.82
+sumf32               8207       3262       5110       8149       6963       3300       8143       3140      ifx     1.04     1.63
+dotf32               3974       4016       2802       8412       8193       4136       8167       4124      ifx     0.97     0.68
+maxf32             131184       3314       2875      16390       8138     134377      16252      16636   gcc512     0.41     0.35
+sumf32w             12288       8336       7116      12308       8955       6596      12367       6725    clang     1.26     1.08
+sumi32               5831       2847       5014       4281       2831       3324       4297       4110   gcc512     1.01     1.77
+sumi32w             12322       6199       5138      12369       6408       8277      12285       8203   gcc512     0.97     0.80
+sumi64              11404       5800      10020       8969       5745       6568       8662       8247   gcc512     1.01     1.74
+maxi32               5774       2835       3504       4319       2829       3220       4290       4231   gcc512     1.00     1.24
+argmaxi32           67566       2937       3907       4807       3031       3859      96299      20801   gcc512     0.97     1.29
+sumc128             23855      24064          -      19742      16658      26527      65543     208287   gcc512     1.44         
+norm2c128          261163      90099          -      34723      33021      18693      33602      67488    clang     4.82         
+rsum               130562      65214      65762      65848      66635      65531      65458       6469    gfort     1.00     1.00
+rdot                13714      66130     108897      66380     113149     131575      65872      18446    gfort     1.00     1.65
+rvariance          256654     131582     174450     132133     175337     231726     131464      17153    gfort     1.00     1.33
+rrowsum            143773      22217      44760      25872      29562      18075      43802      10536    clang     1.23     2.48
+rowsum              22154      10291       9278      11208      10488       8626      10944      10345    clang     1.19     1.08
+rowmean             10541       8906       9250      11264      10674       8848      11066      10373    clang     1.01     1.05
+rowvar              27093      16477      27195      32245      24281      26271      32591      21205      ifx     0.78     1.28
+rowmax              97981       8379       8085      16596      10817      85128      16248      11482   gcc512     0.77     0.75
+rownorm             12116      11840      16568      13116      10528      10774      13040      10857   gcc512     1.12     1.57
+rowargmax          135723      17327      40321      44214      23315     152523     124569      37493   gcc512     0.74     1.73
+matvec              33241      10952      12701      15032      12187      11407      15059      13464    clang     0.96     1.11
+colsum             110358      13518      33807      10267      10536      11064      15826      10708      gcc     1.32     3.29
+colsum2             75684      13658      33210      10359      10534      11069      16282      10727      gcc     1.32     3.21
+allsum              66565       6561       5426      16644      14270       6467      20036      64812    clang     1.01     0.84
+allsum2             10476      13449       9517      16726      14203       6534      19983      65999    clang     2.06     1.46
+allmax             131745       7828      21443      33434      16520     132921      36572      65713   gcc512     0.47     1.30
+frob                66524       7514       5768      16895      16513       8328      20909      72784    clang     0.90     0.69
+frobop              93117       7292       5780      16764      16506       8326      20959      73774    clang     0.88     0.69
+frobdiff            66628      15002      18092      19508      18572      16345      25583      96441    clang     0.92     1.11
+quad                66612      13287      32372      15636      12280      11841      15174      13886    clang     1.12     2.73
+outerall            66799       7538      33527      11560       7373      10009      11043       8681   gcc512     1.02     4.55
+outerrow            11148       7496      11618      11055       7252       9875      10993       8536   gcc512     1.03     1.60
+blade: of 61 idioms, 30 ahead of the best C or Fortran, 20 level (within 5%), 11 behind
+llvm: of 55 idioms, 21 ahead of the best C or Fortran, 6 level (within 5%), 28 behind
+built small old
+built small blade
+no define for k_two
+no define for k_four
+no define for k_sibling
+no define for k_summary
+built small llvm
+built small gcc
+built small gcc512
+built small clang
+built small gfort
+built small ifx
+small N,R,C=(2003, 41, 51)  ns per call (median of 3 runs' medians); ratio = Blade / best of the others
+kernel                old      blade       llvm        gcc     gcc512      clang      gfort        ifx     best  blade/x   llvm/x
+rrowsum              3257        454        362        507        609        390        394        158    clang     1.16     0.93
+rowsum                455        149        404        161        181        484        160        154      ifx     0.97     2.62
+matvec                683        152        474        166        195        716        164        230    gfort     0.93     2.89
+blade: of 3 idioms, 1 ahead of the best C or Fortran, 1 level (within 5%), 1 behind
+llvm: of 3 idioms, 1 ahead of the best C or Fortran, 0 level (within 5%), 2 behind
+built large old
+built large blade
+no define for k_two
+no define for k_four
+no define for k_sibling
+no define for k_summary
+built large llvm
+built large gcc
+built large gcc512
+built large clang
+built large gfort
+built large ifx
+large N,R,C=(3000017, 2003, 1009)  ns per call (median of 3 runs' medians); ratio = Blade / best of the others
+kernel                old      blade       llvm        gcc     gcc512      clang      gfort        ifx     best  blade/x   llvm/x
+rrowsum           3253460     539324    1242925     557900     616297     525274    1234708     531696    clang     1.03     2.37
+rowsum             530478     515704     525519     520284     519799     525951     518723     524970    gfort     0.99     1.01
+matvec             695292     523810     523123     533485     511132     518216     536195     512145   gcc512     1.02     1.02
+blade: of 3 idioms, 0 ahead of the best C or Fortran, 3 level (within 5%), 0 behind
+llvm: of 3 idioms, 0 ahead of the best C or Fortran, 2 level (within 5%), 1 behind

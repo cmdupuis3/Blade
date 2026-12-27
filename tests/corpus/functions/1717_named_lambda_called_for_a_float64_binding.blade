@@ -1,0 +1,11 @@
+// TEST: a named lambda called for a Float64 binding computes in Float64
+// `v / 3.0` was once typed at the literal's width, so the Float32 instance's result
+// went into the Float64 binding converted (it printed 0.666666686534882). The lambda
+// is instantiated at the call (G538): `2.0` takes Float64 from the binding, and the
+// quotient is the Float64 one. Until the squash of 2026-12-25 this was refused (BL3001).
+let r = {
+    let f = lambda(v) -> v / 3.0
+    let b: Float64 = f(2.0)
+    b
+}
+// EXPECT: r = 0.666666666666667

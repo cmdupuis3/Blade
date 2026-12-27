@@ -1,0 +1,46 @@
+// TEST: Memfree Rows A Kernel Block Names Twice Stay
+// The neighbours of 569: a row that is a second name, a view, a re-pointed name or
+// one side of an `if`.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+type R = Idx<2>
+let grid: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// a second name of the literal
+function second(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let u: A = [Float64(k), 3.0, Float64(i)]; let v = u; v } |> compute
+    g((1 : R), (0 : C)) + g((0 : R), (2 : C))
+}
+// the name is assigned before it is yielded
+function assigned(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let mut u: A = [Float64(k), 3.0, Float64(i)]; u = sort(u, lambda(x) -> x); u } |> compute
+    g((1 : R), (0 : C)) + g((0 : R), (2 : C))
+}
+// a row of a literal, and of an array outside
+function view(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let u: Array<Float64 like R, C> = [[Float64(k), 3.0, Float64(i)], [1.0, 2.0, 3.0]]; u((1 : R)) } |> compute
+    let h = method_for(range<R>) <@> lambda(i) -> { let s = sort(xs, lambda(x) -> x); let t = grid(i); t } |> compute
+    g((1 : R), (0 : C)) + h((0 : R), (2 : C)) + sum_of(grid((0 : R)))
+}
+// one of two arrays of the block
+function sides(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let u: A = [Float64(k), 3.0, Float64(i)]; let s = sort(u, lambda(x) -> x); if i > 0 then s else u } |> compute
+    g((1 : R), (0 : C)) + g((0 : R), (2 : C))
+}
+let second_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> second(k), (+))
+let assigned_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> assigned(k), (+))
+let view_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> view(k), (+))
+let sides_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> sides(k), (+))
+let total = second_sum + assigned_sum + view_sum + sides_sum
+// EXPECT: second_sum = 780.0
+// EXPECT: assigned_sum = 825.0
+// EXPECT: view_sum = 400.0
+// EXPECT: sides_sum = 39.0
+// EXPECT: total = 2044.0

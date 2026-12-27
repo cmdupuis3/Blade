@@ -1,0 +1,6 @@
+// TEST: Sort By A Named Function Of Two Parameters (rejects)
+// ERROR: BL3002
+// ERROR-CONTAINS: takes a key of ONE parameter
+let xs = Float64([3.0, 1.0, 2.0])
+function before(a: Float64, b: Float64) -> Float64 = a - b
+let r = sort(xs, before)

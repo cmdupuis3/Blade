@@ -1,0 +1,34 @@
+omp_map_400.old
+omp_map_400.new
+== omp_map_400, 1 threads (first line of the table: baseline, second: final)
+old: s = 4859.733702501945
+new: s = 4859.733702501945
+   281.517 ms median     280.570 min     284.798 max  spread   1.5%  x 1.000 of first   omp_map_400.old
+    13.030 ms median      12.929 min      13.331 max  spread   3.1%  x 0.046 of first   omp_map_400.new
+== omp_map_400, 2 threads (first line of the table: baseline, second: final)
+old: s = 4859.733702501945
+new: s = 4859.733702501945
+   147.860 ms median     146.581 min     149.754 max  spread   2.1%  x 1.000 of first   omp_map_400.old
+    15.559 ms median      15.290 min      16.219 max  spread   6.0%  x 0.105 of first   omp_map_400.new
+== omp_map_400, 4 threads (first line of the table: baseline, second: final)
+old: s = 4859.733702501945
+new: s = 4859.733702501945
+    78.785 ms median      77.841 min     226.448 max  spread 188.6%  x 1.000 of first   omp_map_400.old
+    15.666 ms median      15.199 min      16.310 max  spread   7.1%  x 0.199 of first   omp_map_400.new
+omp_map_once.old
+omp_map_once.new
+== omp_map_once, 1 threads (first line of the table: baseline, second: final)
+old: s = 246959.7708482197
+new: s = 246959.77084821888
+     0.814 ms median       0.793 min       0.834 max  spread   5.0%  x 1.000 of first   omp_map_once.old
+     0.153 ms median       0.124 min       0.228 max  spread  68.1%  x 0.188 of first   omp_map_once.new
+== omp_map_once, 2 threads (first line of the table: baseline, second: final)
+old: s = 246959.7708482197
+new: s = 246959.77084821888
+     0.614 ms median       0.536 min       0.762 max  spread  36.8%  x 1.000 of first   omp_map_once.old
+     0.221 ms median       0.188 min       0.262 max  spread  33.8%  x 0.359 of first   omp_map_once.new
+== omp_map_once, 4 threads (first line of the table: baseline, second: final)
+old: s = 246959.7708482197
+new: s = 246959.77084821888
+     0.447 ms median       0.374 min       0.519 max  spread  32.6%  x 1.000 of first   omp_map_once.old
+     0.221 ms median       0.207 min       0.268 max  spread  27.5%  x 0.494 of first   omp_map_once.new

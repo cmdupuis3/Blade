@@ -1,0 +1,12 @@
+// TEST: Two Tuples Whose Members Differ In Magnitude (rejects)
+// ERROR: BL3006
+// Gap G1096: 0.003 km and 3 meters compared unequal inside tuples and equal outside them.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+let a: Float64<km> = 0.003
+let b: Float64<meter> = 3.0
+let s = (a, 1.0) == (b, 1.0)

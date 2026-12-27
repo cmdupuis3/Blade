@@ -1,0 +1,38 @@
+// TEST: Composed Stages And Stages Of Tuples Written Inline
+// The Linux run of gap G590: an argument that is a stage of a composition or of a
+// function with a generic parameter gives the callee its cell type, and a member
+// of a cell (`[k]`, `.f`) is read off a stage or a map written in place.
+type I = Idx<3>
+type J = Idx<2>
+struct P { x: Float64, y: Float64 }
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let m: Array<Float64 like I, J> = [[1.0, 0.0], [0.0, 4.0], [5.0, 6.0]]
+let yes: Bool = true
+let no: Bool = false
+function dbl(z: Float64) -> Float64 = z * 2.0
+function twice(z) = z + z
+function two(z: Float64) = (z, z * 3.0)
+function mk(z: Float64) -> P = P { x = z, y = z * 3.0 }
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function whole(v: Array<Float64 like I, J>) -> Float64 = reduce(v, (+), axes = 2)
+function second(v: Array<(Float64, Float64) like I>) -> Float64 = v(1)[1]
+function read(x: Array<Float64 like I>) -> Float64 = (two <$> x |> compute)(2)[1] + (dbl <$> x |> compute)(0)
+let composed = tot((dbl >> dbl) <$> guard(yes, b))
+let generic = tot(twice <$> (dbl <$> (a <|> b) |> compute))
+let rank_two = whole(dbl <$> guard(yes, m))
+let handed = second(two <$> b)
+let of_stage = (two <$> b |> compute)(2)[1] + 1.0
+let of_map = (method_for(b) <@> two |> compute)(2)[1] + 1.0
+let of_struct = (mk <$> b |> compute)(2).y
+let untaken = if no then (mk <$> b |> compute)(2).y else 1.0
+let in_body = read(b)
+// EXPECT: composed = 64.0
+// EXPECT: generic = 14.0
+// EXPECT: rank_two = 32.0
+// EXPECT: handed = 12.0
+// EXPECT: of_stage = 10.0
+// EXPECT: of_map = 10.0
+// EXPECT: of_struct = 9.0
+// EXPECT: untaken = 1.0
+// EXPECT: in_body = 27.0

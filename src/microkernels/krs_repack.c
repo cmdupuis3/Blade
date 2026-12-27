@@ -39,15 +39,12 @@
 #include <string.h>
 #include <math.h>
 #include <immintrin.h>
-#include <windows.h>
+#include "mk_port.h"
 
 #define MR 6
 #define NR 8
 
-static double wall(void){
-    LARGE_INTEGER f,c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart/(double)f.QuadPart;
-}
+static double wall(void){ return mk_now(); }
 static size_t* make_base(int n, size_t* total){
     size_t* base = (size_t*)malloc((size_t)n*n*sizeof(size_t));
     size_t cur = 0;

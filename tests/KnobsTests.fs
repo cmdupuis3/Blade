@@ -61,9 +61,16 @@ let private fmtOrigin (o: (string * Toolchain.Origin) option) =
     | Some (v, Toolchain.FromEnv) -> "Env " + fmtStr v
     | Some (v, Toolchain.FromFile) -> "File " + fmtStr v
 let private normalize (s: string) =
-    let lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+    let stores = Platforms.cacheRoot () |> Option.defaultValue "<no cache root>"
     s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<base>\\\\" else "<base>/"))
-     .Replace(lad.Replace("\\", "\\\\"), "<localappdata>")
+     .Replace(stores.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<localappdata>\\\\Blade" else "<localappdata>/Blade"))
+
+/// The recorded texts of `Build.optFlags`, here and in the K16b tables, come from a g++ that needs no permutation
+/// guard; the reader's text on a g++ 15 or later carries its flag (gap G1044).
+let private withoutPermutationGuard (flags: string) : string =
+    match Build.permutationGuardFlags () with
+    | "" -> flags
+    | guard -> flags.Replace(guard, "")
 
 /// The tables were recorded on Windows. Elsewhere a row's paths, in its setting
 /// and in the recorded text, are read as this system's: `C:\bt\cache` is
@@ -82,8 +89,6 @@ let private hostPathList (s: string) : string =
 
 let private hostTextOf (reader: string) : string -> string =
     match reader with
-    // the private spool takes a drive-letter root on every system
-    | "CodeGenPrivateSpool.knobPolicy" -> id
     | "LinAlgPatterns.blasCompileLink" | "LinAlgPatterns.lapackCompileLink" -> hostPathList
     | _ -> hostPaths
 
@@ -131,7 +136,7 @@ let private readers : (string * ((string * string option) list -> unit -> string
       "Toolchain.activePath", (fun _ () -> normalize (fmtStr (Toolchain.activePath ())))
       "Toolchain.poolRetention", (fun _ () -> fmtPool (Toolchain.poolRetention ()))
       "Toolchain.getWithOrigin", (fun _ () -> fmtOrigin (Toolchain.getWithOrigin Knobs.blasPrefer.Name))
-      "Build.optFlags", (fun _ () -> fmtStr (Build.optFlags ()))
+      "Build.optFlags", (fun _ () -> withoutPermutationGuard (fmtStr (Build.optFlags ())))
       "Build.llvmOptFlags", (fun _ () -> fmtStr (Build.llvmOptFlags ()))
       "Build.llvmEnabled", (fun _ () -> fmtBool (Build.llvmEnabled ()))
       "Build.resolveClang", (fun _ () -> fmtOpt (Build.resolveClang ()))
@@ -364,6 +369,14 @@ let private tables : (string * (string * string option) list * (string * string)
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "1:2:3") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"1:2:3\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "-1:4") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"-1:4\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "off") ], None, "off|0|4|8|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "small") ], None, "small|small|32|64|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some " Default + SMALL ") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"Default + SMALL\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "default+small") ], None, "small|small|32|64|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "ON+small") ], None, "retain|1+small|64|96|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "4:8+small") ], None, "pair|4:8+small|4|8|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"+small\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "small+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"small+small\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "8:4+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"8:4+small\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", None) ], Some [ ("BLADE_POOL_RETAIN", "1") ], "retain|1|64|96|blade.toolchain.json|None")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "") ], Some [ ("BLADE_POOL_RETAIN", "off") ], "off|0|4|8|blade.toolchain.json|None")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "2:4") ], Some [ ("BLADE_POOL_RETAIN", "1") ], "pair|2:4|2|4|env BLADE_POOL_RETAIN|None")
@@ -708,9 +721,17 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.earlyPoolReleaseEnabled", K16bFn ("Blade.OptimizeGates", "earlyPoolReleaseEnabled", [  ]), "BLADE_POOL_EARLY_RELEASE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.signFreeDivisionEnabled", K16bFn ("Blade.OptimizeGates", "signFreeDivisionEnabled", [  ]), "BLADE_SIGN_FREE_DIVISION", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.collapseRowsEnabled", K16bFn ("Blade.OptimizeGates", "collapseRowsEnabled", [  ]), "BLADE_COLLAPSE_ROWS", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.rangeProofEnabled", K16bFn ("Blade.OptimizeGates", "rangeProofEnabled", [  ]), "BLADE_RANGE_PROOF", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hoistEnabled", K16bFn ("Blade.OptimizeGates", "hoistEnabled", [  ]), "BLADE_HOIST", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hotRowEnabled", K16bFn ("Blade.OptimizeGates", "hotRowEnabled", [  ]), "BLADE_HOT_ROW", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.checkReplayEnabled", K16bFn ("Blade.OptimizeGates", "checkReplayEnabled", [  ]), "BLADE_CHECK_REPLAY", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.cellEpilogueMode", K16bFn ("Blade.OptimizeGates", "cellEpilogueMode", [  ]), "BLADE_CELL_EPILOGUE", [  ],
        [ "CellEpilogueOn"; "CellEpilogueOff"; "CellEpilogueLanes" ], "000010111010110000000000200000000000000000000000000000000000")
@@ -800,8 +821,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "SinkStreamCost"; "SinkStreamOff"; "SinkStreamAlways" ], "000010111010000000000000000000000000200000000000000000000000")
       ("OptimizeTranspose.transposeElideEnabled", K16bFn ("Blade.OptimizeTranspose", "transposeElideEnabled", [  ]), "BLADE_TRANSPOSE_ELIDE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
-      ("OptimizeGroupAgg.groupAggMode", K16bFn ("Blade.OptimizeGroupAgg", "groupAggMode", [  ]), "BLADE_GROUP_AGG", [  ],
-       [ "GroupAggStrict"; "GroupAggOff"; "GroupAggLicensed" ], "000010111010000000000000000000000000000020000000000000000000")
+      ("OptimizeGroupAgg.groupAggEnabled", K16bFn ("Blade.OptimizeGroupAgg", "groupAggEnabled", [  ]), "BLADE_GROUP_AGG", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeMemberHoist.memberHoistMode", K16bFn ("Blade.OptimizeMemberHoist", "memberHoistMode", [  ]), "BLADE_MEMBER_HOIST", [  ],
        [ "MemberHoistAuto"; "MemberHoistOff"; "MemberHoistForce(1)"; "MemberHoistForce(2)"; "MemberHoistForce(3)" ], "000010111010000000000000000000000000000002340000000000000000")
       ("OptimizeJoinAgg.joinAggEnabled", K16bFn ("Blade.OptimizeJoinAgg", "joinAggEnabled", [  ]), "BLADE_JOIN_AGG", [  ],
@@ -816,6 +837,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.foldRowSlotsPolicy", K16bFn ("Blade.CodeGenExprSupport", "foldRowSlotsPolicy", [  ]), "BLADE_FOLD_ROW_SLOTS", [  ],
        [ "RowSlotsAdmit"; "RowSlotsOff"; "RowSlotsPrefer" ], "000010111010000000000000000000000000000000000200000000000000")
+      ("CodeGenExprSupport.gemmTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "gemmTileEnabled", [  ]), "BLADE_GEMM_TILE", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.syrkTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "syrkTileEnabled", [  ]), "BLADE_SYRK_TILE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.antisymTileSchedule", K16bFn ("Blade.CodeGenExprSupport", "antisymTileSchedule", [  ]), "BLADE_ANTISYM_TILE", [  ],
@@ -856,6 +879,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "false"; "true" ], "000100000000000000000000000000000000000000000000000000000000")
       ("GradCommon.haloGatherEnabled", K16bFn ("Blade.GradCommon", "haloGatherEnabled", [  ]), "BLADE_AD_HALO_GATHER", [  ],
        [ "true"; "false" ], "000010111010110000000000000000000000000000000000000000000000")
+      ("GradCommon.adFoldEnabled", K16bFn ("Blade.GradCommon", "adFoldEnabled", [  ]), "BLADE_AD_FOLD", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("GradCommon.adGatherFuseEnabled", K16bFn ("Blade.GradCommon", "adGatherFuseEnabled", [  ]), "BLADE_AD_GATHER_FUSE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("GradCommon.adCheckpointMode", K16bFn ("Blade.GradCommon", "adCheckpointMode", [  ]), "BLADE_AD_CHECKPOINT", [  ],
@@ -904,8 +929,6 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "false"; "true" ], "000101000100000000000000000000000000000000000000000000000000")
       ("PrintSelection.names", K16bFn ("Blade.PrintSelection", "names", [  ]), "BLADE_PRINT", [  ],
        [ "None"; "Some(set[\"1\"])"; "Some(set[\"0\"])"; "Some(set[\"on\"])"; "Some(set[\"OFF\"])"; "Some(set[\"Off\"])"; "Some(set[\"off\"])"; "Some(set[\"true\"])"; "Some(set[\"False\"])"; "Some(set[\"yes\"])"; "Some(set[\"no\"])"; "Some(set[\"NO\"])"; "Some(set[\"2\"])"; "Some(set[\"3\"])"; "Some(set[\"4\"])"; "Some(set[\"8\"])"; "Some(set[\"16\"])"; "Some(set[\"64\"])"; "Some(set[\"65\"])"; "Some(set[\"-1\"])"; "Some(set[\"5\"])"; "Some(set[\"garbage\"])"; "Some(set[\"lanes\"])"; "Some(set[\"4x4\"])"; "Some(set[\"paired\"])"; "Some(set[\"6x8\"])"; "Some(set[\"strict\"])"; "Some(set[\"TOP\"])"; "Some(set[\"top\"])"; "Some(set[\"nostream\"])"; "Some(set[\"streamed\"])"; "Some(set[\"chain\"])"; "Some(set[\"literal\"])"; "Some(set[\"stencil\"])"; "Some(set[\"always\"])"; "Some(set[\"b4\"])"; "Some(set[\"gather\"])"; "Some(set[\"unshared\"])"; "Some(set[\"licensed\"])"; "Some(set[\"linear\"])"; "Some(set[\"bitmap\"])"; "Some(set[\"hash\"])"; "Some(set[\"auto\"])"; "Some(set[\"prefer\"])"; "Some(set[\"fast\"])"; "Some(set[\"FAST\"])"; "Some(set[\"body\"])"; "Some(set[\"none\"])"; "Some(set[\"native\"])"; "Some(set[\"library\"])"; "Some(set[\"mkl\"])"; "Some(set[\"C:\\\\abs\"])"; "Some(set[\"rel\\\\dir\"])"; "Some(set[\"/abs\"])"; "Some(set[\"fmf:off\"])"; "Some(set[\"-fmf\"])"; "Some(set[\"a\"; \"b\"; \"c\"])"; "Some(set[\"disk=2M\"; \"mem=1M\"; \"root=C:\\\\k16spool\"])" ], "000123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV")
-      ("Math.Decls.modeProductDestEnabled", K16bFn ("Blade.Math.Decls", "modeProductDestEnabled", [  ]), "BLADE_MODE_PRODUCT_DEST", [  ],
-       [ "false"; "true" ], "000101000100000000000000000000000000000000000000000000000000")
       ("Display.GrRender.resolveGrEnv", K16bFn ("Blade.Display.GrRender", "resolveGrEnv", [  ]), "GRDIR", [  ],
        [ "Error(\"GR unavailable: GRDIR not set\")"; "Error(\"GR unavailable: GRDIR bin missing (1\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (0\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (on\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (OFF\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (Off\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (off\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (true\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (False\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (yes\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (no\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (NO\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (2\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (3\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (4\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (8\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (16\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (64\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (65\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (-1\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (5\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (garbage\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (lanes\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (4x4\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (paired\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (6x8\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (strict\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (TOP\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (top\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (nostream\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (streamed\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (chain\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (literal\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (stencil\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (always\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (b4\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (gather\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (unshared\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (licensed\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (linear\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (bitmap\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (hash\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (auto\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (prefer\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (fast\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (FAST\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (body\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (none\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (native\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (library\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (mkl\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (C:\\\\abs\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (rel\\\\dir\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (/abs\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (fmf:off\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (-fmf\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (a, b;c\\\\bin does not exist)\")"; "Error(\"GR unavailable: GRDIR bin missing (root=C:\\\\k16spool,mem=1M,disk=2M\\\\bin does not exist)\")" ], "000123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV")
       ("ModuleResolve.envVal (inline)", K16bInline "stdlibEnv", "BLADE_STDLIB", [  ],
@@ -1051,7 +1074,9 @@ let private k16bRun (r: K16bReader) : string =
             | ty ->
             match ty.GetMethod(m, k16bFlags) with
             | null -> $"NO METHOD {t}.{m}"
-            | mi -> k16bShow mi.ReturnType (mi.Invoke((null: objnull), args |> List.map box |> Array.ofList))
+            | mi ->
+                let shown = k16bShow mi.ReturnType (mi.Invoke((null: objnull), args |> List.map box |> Array.ofList))
+                if (t, m) = ("Blade.Build", "optFlags") then withoutPermutationGuard shown else shown
         | K16bInline n -> k16bInlineNew n
     with
     | :? TargetInvocationException as e -> "THROWS " + (match e.InnerException with null -> e.GetType().Name | i -> i.GetType().Name)

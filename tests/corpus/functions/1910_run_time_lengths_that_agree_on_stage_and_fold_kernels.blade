@@ -1,0 +1,13 @@
+// TEST: Run-Time Lengths That Agree With The Written Ones Of Stage And Fold Kernels
+// Gap G560: the same kernels over rows of three cells.
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 150.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+let m = method_for(Float64([1.0, 2.0]), d) <@> lambda(a, b) -> a * b |> compute
+let folded = reduce(m, lambda(a: Array<Float64 like Idx<3>>, b: Array<Float64 like Idx<3>>) -> a + b)
+let staged = (object_for(lambda(a) -> a * 2.0) >>@ object_for(lambda(b: Array<Float64 like Idx<3>>) -> reduce(b, (+)))) <@> m |> compute
+let (one, two) = reduce((method_for(m) <@> lambda(a: Array<Float64 like Idx<3>>) -> reduce(a, (+))) <&!> (method_for(m) <@> lambda(b) -> reduce(b, (+))), (+))
+// EXPECT: folded = [3.0, 6.0, 9.0]
+// EXPECT: staged = [12.0, 24.0]
+// EXPECT: one = 18.0
+// EXPECT: two = 18.0

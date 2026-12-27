@@ -1,0 +1,17 @@
+// TEST: A generic read by an index of the array's own axis, and by integers
+// Gap G788: the instance at `Nat<I>` proves the read and holds no check; an integer keeps it.
+// EXPECT: r1 = [1.0, 2.0, 4.0]
+// EXPECT: r2 = [1.0, 2.0, 4.0]
+// EXPECT: r3 = 4.0
+// EXPECT: r4 = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+type I = Idx<3>
+type J = Idx<2>
+let A: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let M: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+function at(x: T^1, i: S) -> T^0 = x(i)
+function through(x: T^1, i: S) -> T^0 = at(x, i)
+function cell(m: T^2, i: S, j: U) -> T^0 = m(i, j)
+let r1 = method_for(range<I>) <@> lambda(i) -> at(A, i) |> compute
+let r2 = method_for(range<I>) <@> lambda(i) -> through(A, i) |> compute
+let r3 = at(A, 2)
+let r4 = method_for(range<I>, range<J>) <@> lambda(i, j) -> cell(M, i, j) |> compute

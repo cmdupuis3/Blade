@@ -1,0 +1,7 @@
+// TEST: A Filtered Array In A Tuple For A Dense Parameter (rejects)
+// Gap G1053, one level down.
+// ERROR: BL3001
+// ERROR-CONTAINS: argument 1 is a filtered array
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+function f(p: (Float64, Array<Float64 like Idx<4>>)) -> Float64 = p[0] + reduce(p[1], (+))
+let r = f((1.0, compound(fs, mask(fs, lambda(x) -> x > 2.5))))

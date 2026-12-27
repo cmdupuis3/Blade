@@ -1,0 +1,15 @@
+// TEST: prodsum Sums At Its Element Width
+// G776: the interpreter summed Int32 and Float32 products in 64 bits; the compiled lanes wrap at Int32 and
+// round each Float32 addition. The Float64 / Int64 casts show the digits a Float32 print hides.
+let i: Array<Int32 like Idx<2>> = [2000000000, 2000000000]
+let f: Array<Float32 like Idx<3>> = [16777216.0, 1.0, 1.0]
+let ones: Array<Float32 like Idx<3>> = [1.0, 1.0, 1.0]
+let wrapped = Int64(prodsum(i, i))
+let sign = prodsum(i, i) > 0
+let rounded = Float64(prodsum(f, ones))
+let F: Array<Float32 like Idx<2>, Idx<3>> = [[16777216.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+let rows = method_for(F) <@> lambda(row) -> Float64(prodsum(row, ones)) |> compute
+// EXPECT: wrapped = 991952896
+// EXPECT: sign = true
+// EXPECT: rounded = 16777216.0
+// EXPECT: rows = [16777216.0, 3.0]

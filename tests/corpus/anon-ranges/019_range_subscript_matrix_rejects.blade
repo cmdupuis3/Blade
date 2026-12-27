@@ -1,6 +1,6 @@
 // TEST: A range subscript into a matrix is refused (rejects)
 // ERROR: BL4003
-// ERROR-CONTAINS: slicing is planned
+// ERROR-CONTAINS: write `subset(A, 0, lo..hi)`
 // ============================================================================
 // The same refusal for a range into the leading axis of a matrix.
 let M = Float64([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])

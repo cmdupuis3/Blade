@@ -1,0 +1,19 @@
+// TEST: Replicate And Sequence In A Kernel, Of Units And Of Tuples
+// Gap G1082: refused in a kernel (BL7001) and for a member with a unit (BL7004), whose unit the type lost.
+Unit meters
+type I = Idx<3>
+let ks: Array<Int64 like I> = [1, 2, 3]
+let m: Array<Float64 like Idx<2>, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let h: Float64<meters> = 2.0
+let cells = method_for(ks) <@> lambda(x) -> replicate(2, x) |> compute
+let sums = method_for(ks) <@> lambda(x) -> reduce(sequence(x, x * 10) |> compute, (+)) |> compute
+let rows = method_for(m) <@> lambda(x: T^1) -> replicate(2, x) |> compute
+let lengths = replicate(2, h) |> compute
+let longer = lengths + h
+let pairs = replicate(2, (1, 2.0)) |> compute
+// EXPECT: cells = [[1, 1], [2, 2], [3, 3]]
+// EXPECT: sums = [11, 22, 33]
+// EXPECT: rows = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 4.0, 5.0, 6.0]
+// EXPECT: lengths = [2.0, 2.0]
+// EXPECT: longer = [4.0, 4.0]
+// EXPECT: pairs = [(1, 2.0), (1, 2.0)]

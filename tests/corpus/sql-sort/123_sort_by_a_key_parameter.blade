@@ -1,0 +1,20 @@
+// TEST: Sort By A Key That Is A Parameter
+// Gap G1051: `sort(v, k)` returned by a function, `k` its parameter, was BL7004 in the C++ lane
+// ("typechecker or IR bug"); bound to a name first it ran.
+let xs: Array<Float64 like Idx<4>> = [3.0, 1.0, 2.0, 0.5]
+let ys: Array<Float64 like Idx<3>> = [1.0, 3.0, 2.0]
+let z = Float64(2.0)
+function by(k, v: T^1) = sort(v, k)
+function largest(k, v: T^1) = { let s = sort(v, k)
+    s(0) }
+function neg(a: Float64) -> Float64 = 0.0 - a
+let up = by(lambda(a) -> a, xs)
+let down = by(neg, xs)
+let near = by(lambda(a) -> abs(a - z), xs)
+let other_length = by(neg, ys)
+let top = largest(neg, xs)
+// EXPECT: up = [0.5, 1.0, 2.0, 3.0]
+// EXPECT: down = [3.0, 2.0, 1.0, 0.5]
+// EXPECT: near = [2.0, 3.0, 1.0, 0.5]
+// EXPECT: other_length = [3.0, 2.0, 1.0]
+// EXPECT: top = 3.0

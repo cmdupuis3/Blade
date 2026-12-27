@@ -1,0 +1,4 @@
+// TEST: An Inline EnumIdx Of A Text And A Float (rejects)
+// Gap G1001: the rule where the type has no name.
+// ERROR: BL4003
+let v: Array<Int64 like EnumIdx<["a", 2.5]>> = [1, 2]

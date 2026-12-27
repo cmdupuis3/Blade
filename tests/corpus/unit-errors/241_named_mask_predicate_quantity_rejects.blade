@@ -1,0 +1,10 @@
+// TEST: A Named Mask Predicate's Quantity Parameter (rejects)
+// ERROR: BL3010
+// Gap G650: a lambda bound to a name, as a predicate over bare cells.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let xs: Array<Float64 like Idx<3>> = [3.0, 1.0, 2.0]
+let fast = lambda(v: Float64<speed>) -> v > 1.5
+let bad = mask(xs, fast)

@@ -1,0 +1,6 @@
+// TEST: Nat32 Into A Nat64 Let (rejects)
+// (as Int32 into an Int64 `let` is)
+let a: Nat32 = 5
+let b: Nat64 = a
+// ERROR: BL3001
+// ERROR-CONTAINS: expected Nat64, got Nat32

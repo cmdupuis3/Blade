@@ -1,0 +1,102 @@
+// TEST: A Subscript Is Read Before A Later One Writes What It Reads, Differentiated Too
+// Gap G868. In `a(k(0), nx()) += v` with `nx` writing k, the subscripts are evaluated in
+// written order (formalism 2.4). The derivative bound only `nx()` ahead of the store and
+// read `k(0)` after it: another cell, so a wrong value beside a wrong derivative.
+import ad
+let mut k: Array<Int64 like Idx<1>> = [0]
+let mut s = Int64(0)
+function nx() -> Int64 = { k(0) = 1; 0 }
+function ns() -> Int64 = { s = 1; 0 }
+function step(q: Float64) -> Float64 = { k(0) = 1; q * q }
+function count() -> Int64 = { k(0) = k(0) + 1; k(0) % 2 }
+function reset() = { k(0) = 0; s = 0 }
+function f(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(k(0), nx()) += x * x
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+let p = f(3.0)
+reset()
+let g = ad.grad(f)(3.0)
+reset()
+let t = ad.jvp(f)(3.0, 1.0)
+// a(0, 0) = 10: 100 + 30, and 2 * 10 * 2x
+// EXPECT: p = 130.0
+// EXPECT: g = (130.0, 120.0)
+// EXPECT: t = (130.0, 120.0)
+// inlined into another function, and the derivative of the derivative: 4 + 12 x^2
+function twice(y: Float64) -> Float64 = 2.0 * f(y)
+reset()
+let g2 = ad.grad(twice)(3.0)
+reset()
+let h = ad.jvp(ad.grad(f))(3.0, 1.0)
+// EXPECT: g2 = (260.0, 240.0)
+// EXPECT: h = (130.0, 120.0, 120.0, 112.0)
+// a store without an operator, and a scalar behind the subscript
+function plain(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(k(0), nx()) = x * x
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+function scalar(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(s, ns()) -= x * x
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+reset()
+let gp = ad.grad(plain)(3.0)
+reset()
+let gs = ad.grad(scalar)(3.0)
+// EXPECT: gp = (111.0, 108.0)
+// EXPECT: gs = (94.0, 96.0)
+// two subscripts that both write, and a value that writes too
+function both(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(count(), count()) += x * x
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+function three(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(k(0), nx()) += step(x) * x
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+reset()
+let gb = ad.grad(both)(3.0)
+let runs = k(0) + 0
+reset()
+let gt = ad.grad(three)(3.0)
+// EXPECT: gb = (121.0, 60.0)
+// EXPECT: runs = 2
+// EXPECT: gt = (814.0, 1512.0)
+// one subscript that reads and writes by itself, after a value that writes: a(1, 0) = 9
+function own(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(k(0), k(0) * nx()) = step(x)
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+reset()
+let go = ad.grad(own)(3.0)
+// EXPECT: go = (91.0, 60.0)
+// a value that reads what a subscript writes comes first (forward mode; 367 for reverse)
+function reads(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(0, nx()) = x * Float64(k(0) + 1)
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+reset()
+let tr = ad.jvp(reads)(3.0, 1.0)
+// EXPECT: tr = (39.0, 6.0)
+// ad.vjp: b = [a(0) x0, a(1) x1] with a = [1 + x0^2 x1, 2]
+function arr(x: Array<Float64 like Idx<2>>) -> Array<Float64 like Idx<2>> = {
+    let mut a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+    let mut b: Array<Float64 like Idx<2>> = [0.0, 0.0]
+    a(k(0)) += step(x(0)) * x(1)
+    b(0) = a(0) * x(0)
+    b(1) = a(1) * x(1)
+    b
+}
+reset()
+let mut d = Float64([0.0, 0.0])
+let v = ad.vjp(arr)([3.0, 2.0], [1.0, 10.0], d)
+// EXPECT: v = [57.0, 4.0]
+// EXPECT: d = [55.0, 47.0]

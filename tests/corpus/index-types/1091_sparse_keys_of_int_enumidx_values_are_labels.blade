@@ -1,0 +1,37 @@
+// TEST: Sparse Keys That Are Integer EnumIdx Values Are Labels
+// Gap G754: a written key was looked up by position, so `S((0, 1))` answered 77,
+// the entry of (2, 0), and a range over the keys handed out positions.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let keys: Array<(Nat<R>, Nat<R>) like Idx<3>> = [(2, 0), (0, 1), (0, 0)]
+let vals: Array<Int64 like Idx<3>> = [77, 88, 99]
+let S = sparse(vals, keys)
+let full = (S((2, 0)), S((0, 1)), S((0, 0)))
+// EXPECT: full = (77, 88, 99)
+let row = S((0, _))
+// EXPECT: row = [88, 99]
+let col = S((_, 0))
+// EXPECT: col = [77, 99]
+let i = 0
+let computed = S((i, i + 1))
+// EXPECT: computed = 88
+let named = (2, 0)
+let by_name = S(named)
+// EXPECT: by_name = 77
+let cell = keys(1)
+let by_cell = S(cell)
+// EXPECT: by_cell = 88
+let mut calls: Int64 = 0
+function key(a: Int64, b: Int64) -> (Int64, Int64) = { calls = calls + 1; (a, b) }
+let by_call = S(key(Int64(0), Int64(1)))
+// EXPECT: by_call = 88
+let once = calls
+// EXPECT: once = 1
+let D = method_for(range<SparseIdx<keys>>) <@> lambda(a, b) -> v(a) * 100 + v(b) + S((a, b)) |> compute
+let d20 = D((2, 0))
+// EXPECT: d20 = 1097
+let d01 = D((0, 1))
+// EXPECT: d01 = 2128
+let L = method_for(range<SparseIdx<keys>>) <@> lambda(a: Int64, b: Int64) -> a * 10 + b |> compute
+let l20 = L((2, 0))
+// EXPECT: l20 = 20

@@ -1,0 +1,9 @@
+// TEST: A Range Over A Dependent Index Is Refused By The Checker (rejects)
+// Gap G931: it passed the checker and g++ refused the program (BL9002). No back
+// end walks dependent rows without an array; a constrained domain does (1334).
+let static n = 4
+type I = Idx<n>
+type Dp = DepIdx<I, lambda(i) -> Idx<n - i>>
+let a = method_for(range<Dp>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) |> compute
+// ERROR: BL4003
+// ERROR-CONTAINS: range<Pairs>

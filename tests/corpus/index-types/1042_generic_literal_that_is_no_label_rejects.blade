@@ -1,0 +1,7 @@
+// TEST: A Generic Literal Subscript That Is No Label Of The Instance (rejects)
+// Gap G756: 0 is no label of R, so the instance is refused.
+// ERROR: BL4003
+type R = EnumIdx<[2, 5, 1]>
+let w: Array<Int64 like R> = [10, 20, 40]
+function lit(x: T^1) -> T^0 = x(0)
+let a = lit(w)

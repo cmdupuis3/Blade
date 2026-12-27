@@ -1,0 +1,58 @@
+// TEST: a captured array with a unit beside a parameter's cells, through a function of one type
+// ============================================================================
+// Gap G949: `lambda(x, y) -> td(x, y)` gives x and y one type variable, and in a
+// function whose array parameter is open, x's meters became the parameter's: a
+// call with seconds was BL3006, where `x * y` in place of `td(x, y)` ran.
+// ============================================================================
+Unit meter
+Unit second
+Unit km = 1000 * meter
+type I = Idx<2>
+let a: Array<Float64<meter> like I> = [1.0, 2.0]
+let m: Array<Float64<meter> like I> = [3.0, 4.0]
+let s: Array<Float64<second> like I> = [3.0, 4.0]
+let d: Array<Float64<km> like I> = [3.0, 4.0]
+let bare: Array<Float64 like I> = [3.0, 4.0]
+let M: Array<Float64<second> like Idx<2>, I> = [[1.0, 2.0], [3.0, 4.0]]
+function td(x, y) = x * y
+function rows(p: T^1, q: T^1) = reduce(p, (+)) * reduce(q, (+))
+function f(b) = method_for(zip(a, b)) <@> lambda(x, y) -> td(x, y) |> compute
+function flipped(b) = method_for(zip(b, a)) <@> lambda(x, y) -> td(x, y) |> compute
+function caret(b: T^1) = method_for(zip(a, b)) <@> lambda(x, y) -> td(x, y) |> compute
+function outer(b) = method_for(a, b) <@> td |> compute
+function byRow(b) = method_for(M, b) <@> lambda(x, y) -> rows(x, y) |> compute
+let c1: Array<Float64<meter * second> like I> = f(s)
+let c2: Array<Float64<meter^2> like I> = f(m)
+let c3: Array<Float64<meter * km> like I> = f(d)
+let c4: Array<Float64<meter> like I> = f(bare)
+let c5: Array<Float64<meter * second> like I> = flipped(s)
+let c6: Array<Float64<meter * second> like I> = caret(s)
+let c7: Array<Float64<meter * second> like I, I> = outer(s)
+// in an outer kernel over rows
+let c8: Array<Float64<meter * second> like Idx<2>, I> = method_for(M) <@> lambda(b) -> (method_for(zip(a, b)) <@> lambda(x, y) -> td(x, y) |> compute) |> compute
+let c9: Float64<meter^2> = f(d)(0)
+// through a second function, an uncalled-for product, a tuple of both, three cells
+function again(q) = f(q)
+function second(b) = method_for(zip(a, b)) <@> lambda(x, y) -> { let z = td(x, y)
+                                                                y } |> compute
+function pair(b) = method_for(zip(a, b)) <@> lambda(x, y) -> (td(x, y), y) |> compute
+function three(b, c) = method_for(zip(a, b, c)) <@> lambda(x, y, z) -> td(td(x, y), z) |> compute
+let d1: Array<Float64<meter * second> like I> = again(s)
+let d2: Array<Float64<meter^2> like I> = again(m)
+let d3: Array<Float64<second> like I> = second(s)
+let d4: Float64<second> = pair(s)(1)[1]
+let d5: Array<Float64<meter * second * km> like I> = three(s, d)
+// EXPECT: c1 = [3.0, 8.0]
+// EXPECT: c2 = [3.0, 8.0]
+// EXPECT: c3 = [3.0, 8.0]
+// EXPECT: c4 = [3.0, 8.0]
+// EXPECT: c5 = [3.0, 8.0]
+// EXPECT: c6 = [3.0, 8.0]
+// EXPECT: c7 = [[3.0, 4.0], [6.0, 8.0]]
+// EXPECT: c8 = [[1.0, 4.0], [3.0, 8.0]]
+// EXPECT: c9 = 3000.0
+// EXPECT: d1 = [3.0, 8.0]
+// EXPECT: d2 = [3.0, 8.0]
+// EXPECT: d3 = [3.0, 4.0]
+// EXPECT: d4 = 4.0
+// EXPECT: d5 = [9.0, 32.0]

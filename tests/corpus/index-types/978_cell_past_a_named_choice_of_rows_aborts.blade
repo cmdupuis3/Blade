@@ -1,0 +1,8 @@
+// TEST: A cell past the end of a chosen ragged row bound to a name aborts (aborts)
+// Gap G656: the name keeps the chosen row's length.
+// ABORT: BL8006
+let u: Array<Float64 like Idx<3>, RaggedIdx<_>> = [[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]]
+let k = 1
+let j = 1
+let row = if k > 1 then u(1) else u(0)
+let bad = row(j)

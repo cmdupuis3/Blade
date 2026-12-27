@@ -1,0 +1,23 @@
+// TEST: A tuple literal takes the widths of the tuple in the other arm
+// Gap G647: component by component, in an `if` and in a `match`.
+let n: Int64 = 1
+let t: (Int64, Float64) = (9, 0.5)
+let a = if n > 1 then t else (3, 0.1)
+let a0 = a[0] * 5000000000
+let a1 = a[1] == Float64(0.1)
+// EXPECT: a0 = 15000000000
+// EXPECT: a1 = true
+let b = match n with
+    | 0 -> (4, 0.2)
+    | 1 -> (5, 0.1)
+    | _ -> t
+let b0 = b[0] * 5000000000
+let b1 = b[1] == Float64(0.1)
+// EXPECT: b0 = 25000000000
+// EXPECT: b1 = true
+// A tuple inside the tuple, and a component that is a value.
+let q: (Int64, (Float64, Int32)) = (1, (0.5, 2))
+let c = if n > 1 then q else (n, (0.1, 3))
+let pair = c[1]
+let inner = pair[0] == Float64(0.1)
+// EXPECT: inner = true

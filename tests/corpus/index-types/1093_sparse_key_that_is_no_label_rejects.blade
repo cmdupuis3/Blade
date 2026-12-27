@@ -1,0 +1,8 @@
+// TEST: a sparse key with a component that is no label (rejects)
+// ERROR: BL4003 @ 7:15
+// Gap G754: 3 is none of R's labels.
+type R = EnumIdx<[2, 0, 1]>
+let keys: Array<(Nat<R>, Nat<R>) like Idx<2>> = [(2, 0), (0, 1)]
+let vals: Array<Int64 like Idx<2>> = [77, 88]
+let S = sparse(vals, keys)
+let x = S((3, 1))

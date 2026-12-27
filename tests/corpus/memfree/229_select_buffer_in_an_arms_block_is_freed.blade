@@ -1,0 +1,29 @@
+// TEST: Memfree Select Buffer In An Arm's Block Is Freed
+// Gap G648: an `if` with array-literal arms bound in the block of another `if`'s
+// arm. The block is part of an expression; it frees the buffer after its value is
+// read out: a cell expression, a fold, and a buffer the block writes.
+type I = Idx<2>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let xs: A = [7.0, 8.0]
+function half(u: A) -> A = u * 0.5
+function trip(k: Int64) -> Float64 = {
+    let named = if k % 2 == 0 then {
+        let a: A = if k > 19 then [1.0, 2.0] else [3.0, 4.0]
+        a(0) * 10.0 + a(1)
+    } else 0.0
+    let folded = if k % 2 == 0 then {
+        let a: A = if k > 19 then [1.0, 2.0] else half(xs)
+        reduce(a, (+))
+    } else 0.0
+    let written = if k % 2 == 1 then {
+        let mut a: A = if k > 19 then [1.0, 2.0] else xs
+        a(0) = 5.0
+        a(0) + a(1)
+    } else 0.0
+    named + folded + written
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// named 10 * 34 + 10 * 12, folded 10 * 7.5 + 10 * 3, written 10 * 13 + 10 * 7
+// EXPECT: total = 765.0
+// EXPECT: xs = [7.0, 8.0]

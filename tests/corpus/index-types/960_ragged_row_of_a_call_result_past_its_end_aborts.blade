@@ -1,0 +1,6 @@
+// TEST: A curried cell past its row of a returned ragged array aborts (aborts)
+// Gap G642: the curried spelling, inside a function.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function cell(i: Int64, j: Int64) -> Float64 = make()(i)(j)
+let bad = cell(0, 1)

@@ -117,11 +117,19 @@ that word.
 **Error responses may carry `id: null`.** A request that failed to parse, or
 one that omitted its own id, has no id to echo. Correlation by id alone
 therefore cannot settle every request, so **clients need timeouts**;
-`createClient` has them (ping 5s, fast 10s, full 30s) and kills the process on
-expiry, respawning on the next call subject to a 500ms/2s/8s backoff floor.
+`createClient` has them (ping 5s, fast 10s, full 30s). A request that outlives
+its timeout is rejected and the process is stopped, since nothing else cancels
+a computation in a single-threaded loop; the next request starts a new one.
+That is a cancellation, not a fault. A process that dies by itself, or that
+never answers its ping, is a failure: the next spawn waits out a 500ms/2s/8s
+backoff, and after three failures with no answered request in between the
+client gives up (`available()` is `"no"`).
 
 **Requests are strictly serial compiler-side** (`Ast.synthSpan` is a mutable
-global). Pipelining is allowed on the wire; it just won't buy concurrency. If
+global). Pipelining is allowed on the wire; it just won't buy concurrency.
+`createClient` does not pipeline: it writes one request at a time and queues
+the rest, so a timeout runs from the moment a request is written and a slow
+request cannot time out the ones waiting behind it. If
 you need a second concurrent lane — say a notebook eval that runs g++ for
 several seconds without stalling every keystroke's check — call `createClient`
 again for an independent process.
@@ -160,6 +168,11 @@ test compares the committed bytes against the renderer's output.
 `surface.json` and `data/diagnostics.json` are checked in, and both are
 deployed beside the binary by `Blade.fsproj`, so consumers find them under both
 a repo checkout and an installed toolchain.
+
+## Tests
+
+`npm test` (or `node scripts/client-test.js`) runs the client and the framing
+against `scripts/fake-serve.js`, a stand-in server. It needs no compiler.
 
 ## Versioning
 

@@ -1,0 +1,5 @@
+// TEST: a float literal beside a generic row's integers is refused at the integer instance (G807) (rejects)
+let n: Array<Int64 like Idx<3>> = [1, 2, 3]
+function kern(row: T^1) = method_for(row) <@> lambda(x) -> x * 0.5 |> compute
+let a = kern(n)
+// ERROR: BL3019

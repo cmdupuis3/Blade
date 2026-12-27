@@ -1,0 +1,30 @@
+// TEST: fma And complex Keep And Convert Units
+// G774: `fma(a, b, c)` has the unit rule of `a * b + c`, `complex(re, im)` that of an addition.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let sum = fma(one_d, 1.0, h)
+let metres: Float64<meter> = fma(one_d, 1.0, h)
+let area: Float64<meter^2> = fma(one_d, h, h * h)
+let n32: Float32<km> = 2.0
+let m32: Float32<meter> = 500.0
+let narrow: Float32<meter> = fma(n32, 1.0, m32)
+let z: Complex128<meter> = complex(one_d, one_d)
+let mixed = complex(one_d, h)
+let back: Complex128<km> = z
+let e: Array<Float64<meter> like Idx<2>> = [1500.0, 100.0]
+let cells = complex(d, e)
+let turned = exp(complex(0.0, one_d / h))
+// EXPECT: sum = 2.5
+// EXPECT: metres = 2500.0
+// EXPECT: area = 1250000.0
+// EXPECT: narrow = 2500.0
+// EXPECT: z = (2000.0,2000.0)
+// EXPECT: mixed = (2.0,0.5)
+// EXPECT: back = (2.0,2.0)
+// EXPECT: cells = [(1.0,1.5), (2.0,0.1)]
+// EXPECT: turned = (-0.653643620863612,-0.756802495307928)

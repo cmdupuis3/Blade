@@ -1,0 +1,8 @@
+// TEST: A Body's Waiting Tuple Member Fails Where It Is Read (aborts)
+// ABORT: error[BL8013]
+type I = Idx<3>
+type A = Array<Int64 like I>
+function g(a: A, z: Int64) -> Int64 = { let t = (method_for(a) <@> lambda(v) -> v / z, method_for(a) <@> lambda(v) -> v + z)
+    let s = reduce(t[1], (+))
+    s + reduce(t[0], (+)) }
+let r = g([1, 2, 3], 0)

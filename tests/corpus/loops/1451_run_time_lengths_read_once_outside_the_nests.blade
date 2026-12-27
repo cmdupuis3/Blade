@@ -1,0 +1,33 @@
+// TEST: loops over run-time lengths outside the two nest emitters
+// `unique` makes lengths only the run knows. An outer sum, a guard, a choice, a
+// transpose, a join, a stack, a sort and a composition each write their own
+// loop; each reads the length once, above it (gap G816; the maps are 1153 and
+// 1406). Values, and a zero length.
+let q = unique(Int64([3, 1, 4, 1, 5]))
+let r = unique(Int64([2, 7, 2]))
+let nothing = intersect(q, Int64([100, 200]))
+function dbl(x: Int64) -> Int64 = x * 2
+function inc(x: Int64) -> Int64 = x + 1
+let outer = q [+] r |> compute
+let flipped = transpose(outer, [1, 0])
+let kept = guard(q(0) > 0, q) |> compute
+let dropped = guard(q(0) > 9, q) |> compute
+let other = sort(q, lambda(x) -> -x)
+let left = q - 3 |> compute
+let chosen = (left <|> other) |> compute
+let joined = join(q, r, 0)
+let stacked = stack(q, other)
+let composed = (object_for(dbl) >>@ object_for(inc)) <@> q |> compute
+let empty_outer = nothing [+] r |> compute
+let empty_join = join(nothing, r, 0)
+// EXPECT: outer = [[5, 10], [3, 8], [6, 11], [7, 12]]
+// EXPECT: flipped = [[5, 3, 6, 7], [10, 8, 11, 12]]
+// EXPECT: kept = [3, 1, 4, 5]
+// EXPECT: dropped = [0, 0, 0, 0]
+// EXPECT: other = [5, 4, 3, 1]
+// EXPECT: chosen = [5, -2, 1, 2]
+// EXPECT: joined = [3, 1, 4, 5, 2, 7]
+// EXPECT: stacked = [[3, 1, 4, 5], [5, 4, 3, 1]]
+// EXPECT: composed = [7, 3, 9, 11]
+// EXPECT: empty_outer = []
+// EXPECT: empty_join = [2, 7]

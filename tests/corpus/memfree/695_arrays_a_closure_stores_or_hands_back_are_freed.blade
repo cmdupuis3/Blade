@@ -1,0 +1,174 @@
+// TEST: arrays a closure stores outside itself or hands back are freed
+// Gap G705: a closure of the body assigns a name or a field of the body, or returns an array it captures; a returned
+// tuple holds a struct beside an array. The owned-move test counts the blocks at 40 and at 4 trips.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+type M = Array<Float64 like Idx<2>, C>
+struct Pt { x: Float64, y: Float64 }
+struct Hold { a: A }
+let glob: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+// a name of the body
+function s_let(k: Float64) -> Float64 = {
+    let w = make(k)
+    let mut saved = make(0.0)
+    function keep(c: Float64) -> Float64 = { 
+      saved = w
+      c }
+    let c = keep(1.0)
+    reduce(saved, (+)) + c
+}
+// called twice
+function s_two(k: Float64) -> Float64 = {
+    let w = make(k)
+    let mut saved = make(0.0)
+    function keep(c: Float64) -> Float64 = { 
+      saved = w * c
+      c }
+    let c = keep(1.0) + keep(2.0)
+    reduce(saved, (+)) + c
+}
+// an array the closure made
+function s_fresh(k: Float64) -> Float64 = {
+    let mut saved = make(k)
+    function keep(c: Float64) -> Float64 = { 
+      let t = make(c)
+      saved = t
+      c }
+    let c = keep(1.0)
+    reduce(saved, (+)) + c
+}
+// a field of a struct
+function s_field(k: Float64) -> Float64 = {
+    let w = make(k)
+    let mut box = Hold { a = make(0.0) }
+    function keep(c: Float64) -> Float64 = { 
+      box.a = w
+      c }
+    let c = keep(1.0)
+    reduce(box.a, (+)) + c
+}
+// the kernel of a map
+function s_kern(k: Float64) -> Float64 = {
+    let w = make(k)
+    let mut saved = make(0.0)
+    let r = method_for(range<C>) <@> lambda(i) -> { 
+      saved = w
+      w(i) } |> compute
+    reduce(saved, (+)) + r(1)
+}
+// a closure in a closure
+function x_deep(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    function outer(c: Float64) -> Float64 = { 
+      function inner(d: Float64) -> Float64 = { 
+        a = make(d)
+        a(0) }
+      inner(c) + inner(c + 1.0) }
+    outer(k) + a(1)
+}
+// in a function that calls itself
+function x_rec(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    function put(c: Float64) -> Float64 = { 
+      a = make(c)
+      c }
+    if k > 5.0 then x_rec(k - 10.0) + put(k) + a(0) else a(1)
+}
+// at Float32
+function n_f32(k: Float64) -> Float64 = {
+    let mut a: Array<Float32 like C> = [1.0, 2.0, 3.0]
+    let v = a
+    function put(c: Float32) -> Float32 = { 
+      a = v * c
+      c }
+    let c = put(2.0)
+    Float64(a(1) + v(1) + c) + k
+}
+// a captured array handed back
+function h_back(k: Float64) -> Float64 = {
+    let w = make(k)
+    function h(c: Float64) -> A = w
+    let r = h(2.0)
+    reduce(r, (+)) + r(1)
+}
+// ... and folded in place
+function h_fold(k: Float64) -> Float64 = {
+    let w = make(k)
+    function h(c: Float64) -> A = w
+    reduce(h(2.0), (+)) + w(1)
+}
+// ... on one side of an if
+function h_if(k: Float64) -> Float64 = {
+    let w = make(k)
+    function h(c: Float64) -> A = if c > 2.0 then w else make(c)
+    let r = h(k)
+    reduce(r, (+)) + w(1)
+}
+// ... and returned further
+function h_retf(k: Float64) -> A = {
+    let w = make(k)
+    function h(c: Float64) -> A = w
+    h(1.0)
+}
+function h_ret(k: Float64) -> Float64 = reduce(h_retf(k), (+))
+// ... under a name
+function h_retnf(k: Float64) -> A = {
+    let w = make(k)
+    let h = lambda(c: Float64) -> w
+    let r = h(1.0)
+    r
+}
+function h_retn(k: Float64) -> Float64 = reduce(h_retnf(k), (+))
+// ... through a name of the inner function
+function n_outer(k: Float64) -> Float64 = {
+    let w = make(k)
+    function inner(c: Float64) -> A = { 
+      let r = w
+      r }
+    let a = inner(1.0)
+    let b = inner(2.0)
+    reduce(a, (+)) + b(1) + w(0)
+}
+// a struct of numbers beside a returned array
+function t_starrf(k: Float64) -> (Pt, A) = {
+    let w = make(k)
+    let v = make(k + 1.0)
+    (Pt { x = w(1), y = w(2) }, v)
+}
+function t_starr(k: Float64) -> Float64 = { 
+  let (q, z) = t_starrf(k)
+  reduce(z, (+)) + q.x }
+let s_let_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> s_let(Float64(t)), (+))
+let s_two_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> s_two(Float64(t)), (+))
+let s_fresh_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> s_fresh(Float64(t)), (+))
+let s_field_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> s_field(Float64(t)), (+))
+let s_kern_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> s_kern(Float64(t)), (+))
+let x_deep_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_deep(Float64(t)), (+))
+let x_rec_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_rec(Float64(t)), (+))
+let n_f32_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_f32(Float64(t)), (+))
+let h_back_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> h_back(Float64(t)), (+))
+let h_fold_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> h_fold(Float64(t)), (+))
+let h_if_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> h_if(Float64(t)), (+))
+let h_ret_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> h_ret(Float64(t)), (+))
+let h_retn_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> h_retn(Float64(t)), (+))
+let n_outer_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_outer(Float64(t)), (+))
+let t_starr_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> t_starr(Float64(t)), (+))
+let total = s_let_sum + s_two_sum + s_fresh_sum + s_field_sum + s_kern_sum + x_deep_sum + x_rec_sum + n_f32_sum + h_back_sum + h_fold_sum + h_if_sum + h_ret_sum + h_retn_sum + n_outer_sum + t_starr_sum
+// EXPECT: s_let_sum = 2500.0
+// EXPECT: s_two_sum = 5040.0
+// EXPECT: s_fresh_sum = 280.0
+// EXPECT: s_field_sum = 2500.0
+// EXPECT: s_kern_sum = 3280.0
+// EXPECT: x_deep_sum = 2460.0
+// EXPECT: x_rec_sum = 2840.0
+// EXPECT: n_f32_sum = 1100.0
+// EXPECT: h_back_sum = 3280.0
+// EXPECT: h_fold_sum = 3280.0
+// EXPECT: h_if_sum = 3280.0
+// EXPECT: h_ret_sum = 2460.0
+// EXPECT: h_retn_sum = 2460.0
+// EXPECT: n_outer_sum = 4060.0
+// EXPECT: t_starr_sum = 3400.0
+// EXPECT: total = 42220.0

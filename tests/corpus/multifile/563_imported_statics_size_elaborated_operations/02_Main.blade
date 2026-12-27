@@ -1,0 +1,21 @@
+// TEST: Imported statics size elaborated operations
+// MODULE: Main
+// Gap G737 (b): a size of `rand` or `math` that names an imported static, bare or
+// through its module, and a static computed from an imported function.
+module Main
+import rand as r
+import math as m
+import Lib as L
+from Lib import n, twice
+let a = r.uniform(7, n)
+let b = r.uniform(7, L.n)
+let same = reduce(abs(a - b), (+)) == 0.0
+// EXPECT: same = true
+let static six = twice(n)
+let c = r.uniform(7, six)
+let len_c = Int64(extents(c))
+// EXPECT: len_c = 6
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[2.0, 1.0], [1.0, 2.0]]
+let (q, lam) = m.eigh(A, L.sweeps)
+let top = abs(reduce(lam, (+)) - 4.0) < 1e-12
+// EXPECT: top = true

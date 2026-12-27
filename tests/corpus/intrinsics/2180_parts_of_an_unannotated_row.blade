@@ -1,0 +1,55 @@
+// TEST: real, imag, arg and abs of an unannotated parameter that is a row
+// ============================================================================
+// Gap G1115: over an unannotated parameter `real`, `imag` and `arg` answered
+// one Float64, so `reduce(real(r), (+))` over the rows of a complex matrix was
+// BL3025; `abs` kept the row, but typed it complex (and with no other use of
+// the row was BL9002). Each gives the row, with every cell's part.
+// ============================================================================
+type I = Idx<2>
+type J = Idx<3>
+let z: Array<Complex128 like I, J> = [[complex(1.0, 2.0), complex(3.0, 4.0), complex(5.0, 0.0)], [complex(0.0, 1.0), complex(2.0, 0.0), complex(-3.0, 4.0)]]
+let w: Array<Complex64 like I, J> = [[complex(1.0, 2.0), complex(3.0, 4.0), complex(5.0, 0.0)], [complex(0.0, 1.0), complex(2.0, 0.0), complex(-3.0, 4.0)]]
+let xs: Array<Float64 like J> = [1.0, 10.0, 100.0]
+let re = method_for(z) <@> lambda(r) -> reduce(real(r), (+)) |> compute
+let im = method_for(z) <@> lambda(r) -> reduce(imag(r), (+)) |> compute
+let ang = method_for(z) <@> lambda(r) -> reduce(arg(r), (+)) |> compute
+let mag = method_for(z) <@> lambda(r) -> reduce(abs(r), (+)) |> compute
+let cj = method_for(z) <@> lambda(r) -> reduce(conj(r), (+)) |> compute
+// the width is the component's; an angle is a Float64
+let re32: Array<Float32 like I> = method_for(w) <@> lambda(r) -> reduce(real(r), (+)) |> compute
+let mag32: Array<Float32 like I> = method_for(w) <@> lambda(r) -> reduce(abs(r), (+)) |> compute
+let ang32: Array<Float64 like I> = method_for(w) <@> lambda(r) -> reduce(arg(r), (+)) |> compute
+// arithmetic on the parts, a dot product, a name, a map, a seeded fold with a kernel
+let sq = method_for(z) <@> lambda(r) -> reduce(real(r) * real(r) + imag(r) * imag(r), (+)) |> compute
+let half = method_for(z) <@> lambda(r) -> reduce(real(r) * 0.5, (+)) |> compute
+let dot = method_for(z) <@> lambda(r) -> prodsum(real(r), xs) |> compute
+let named = method_for(z) <@> lambda(r) -> { let q = imag(r)
+                                             reduce(q, (+)) } |> compute
+let mapped = method_for(z) <@> lambda(r) -> reduce(method_for(real(r)) <@> lambda(u) -> u + 1.0 |> compute, (+)) |> compute
+let largest = method_for(z) <@> lambda(r) -> reduce(abs(r), lambda(a, b) -> if a > b then a else b, 0.0) |> compute
+let rows = method_for(z) <@> lambda(r) -> { let n = extents(r)
+                                            real(r) } |> compute
+let pairs = method_for(zip(z, z)) <@> lambda(a, b) -> reduce(real(a) * imag(b), (+)) |> compute
+// a kernel bound to a name, and cells
+let k = lambda(r) -> reduce(real(r), (+))
+let viaName = method_for(z) <@> k |> compute
+let cells = method_for(z) <@> lambda(c) -> real(c) * 2.0 |> compute
+let cells32: Array<Float32 like I, J> = method_for(w) <@> lambda(c) -> imag(c) + 1.0 |> compute
+// EXPECT: re = [9.0, -1.0]
+// EXPECT: im = [6.0, 5.0]
+// EXPECT: ang = [2.0344439357957, 3.78509376238308]
+// EXPECT: mag = [12.2360679774998, 8.0]
+// EXPECT: cj = [(9.0,-6.0), (-1.0,-5.0)]
+// EXPECT: re32 = [9.0, -1.0]
+// EXPECT: mag32 = [12.2361, 8.0]
+// EXPECT: sq = [55.0, 30.0]
+// EXPECT: half = [4.5, -0.5]
+// EXPECT: dot = [531.0, -280.0]
+// EXPECT: named = [6.0, 5.0]
+// EXPECT: mapped = [12.0, 2.0]
+// EXPECT: largest = [5.0, 5.0]
+// EXPECT: rows = [[1.0, 3.0, 5.0], [0.0, 2.0, -3.0]]
+// EXPECT: pairs = [14.0, -12.0]
+// EXPECT: viaName = [9.0, -1.0]
+// EXPECT: cells = [[2.0, 6.0, 10.0], [0.0, 4.0, -6.0]]
+// EXPECT: cells32 = [[3.0, 5.0, 1.0], [2.0, 1.0, 5.0]]

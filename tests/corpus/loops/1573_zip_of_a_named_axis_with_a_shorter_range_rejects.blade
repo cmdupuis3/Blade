@@ -1,0 +1,5 @@
+// TEST: Loops: a named axis walked together with a range of another length (rejects)
+// ERROR: BL3016
+type K = Idx<3>
+let z: Array<Float64 like K> = [1.0, 2.0, 3.0]
+let a = method_for(zip(z, 0..2)) <@> lambda(x, i) -> x * Float64(i) |> compute

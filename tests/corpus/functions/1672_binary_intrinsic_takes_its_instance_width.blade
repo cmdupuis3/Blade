@@ -1,0 +1,19 @@
+// TEST: a declaration handing its parameter to a binary intrinsic has an instance at each width
+// ============================================================================
+// Gap G540 (a) to (c): `log_base(v, 2.0)` and `atan2(v, 1.0)` fixed `v` at
+// Float64, so a Float32 argument was refused (BL3020) where the lambda in a
+// block took it.
+// ============================================================================
+function lg(v) = log_base(v, 2.0)
+let at = lambda(v) -> atan2(v, 1.0)
+let xs = [2.0, 4.0]
+let a = lg(8.0)
+let b = lg(Float64(8.0))
+let c = method_for(xs) <@> lg |> compute
+let d = at(1.0)
+let e = at(Float64(1.0))
+// EXPECT: a = 3.0
+// EXPECT: b = 3.0
+// EXPECT: c = [1.0, 2.0]
+// EXPECT: d = 0.785398
+// EXPECT: e = 0.785398163397448

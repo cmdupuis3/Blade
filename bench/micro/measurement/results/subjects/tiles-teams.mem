@@ -1,0 +1,7 @@
+omp_map_400, 1 threads (first line of the table: baseline, s (small): MB: omp_map_400.old 5, omp_map_400.new 5
+omp_map_400, 2 threads (first line of the table: baseline, s (small): MB: omp_map_400.old 5, omp_map_400.new 5
+omp_map_400, 4 threads (first line of the table: baseline, s (small): MB: omp_map_400.old 5, omp_map_400.new 5
+omp_map_once, 1 threads (first line of the table: baseline,  (small): MB: omp_map_once.old 4, omp_map_once.new 5
+omp_map_once, 2 threads (first line of the table: baseline,  (small): MB: omp_map_once.old 5, omp_map_once.new 5
+omp_map_once, 4 threads (first line of the table: baseline,  (small): MB: omp_map_once.old 5, omp_map_once.new 5
+6 groups, 6 too small to judge, 0 arms under 3/4 of their group's largest peak

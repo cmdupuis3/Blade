@@ -1,0 +1,12 @@
+// TEST: Imported kernel lambdas name dependent, product and chunked aliases
+// MODULE: Main
+module Main
+import Lib
+let static n = 7
+type I = Idx<n>
+let a = method_for(Lib.xs) <@> Lib.grid |> compute
+let b = method_for(Lib.xs) <@> Lib.inline_grid |> compute
+let c = method_for(Lib.xs) <@> Lib.rows |> compute
+// EXPECT: a = [4.0, 5.0, 6.0]
+// EXPECT: b = [10.0, 11.0, 12.0]
+// EXPECT: c = [2.0, 4.0, 6.0]

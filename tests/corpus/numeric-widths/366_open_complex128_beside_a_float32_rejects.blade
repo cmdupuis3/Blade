@@ -1,0 +1,5 @@
+// TEST: Complex128 cells beside a Float32 are refused by the mixing rule (rejects)
+let h: Float32 = 2.0
+let z: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let r = z <@> lambda(v) -> real(v * h) |> compute
+// ERROR: BL3020

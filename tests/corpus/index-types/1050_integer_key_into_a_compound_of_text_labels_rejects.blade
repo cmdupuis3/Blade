@@ -1,0 +1,12 @@
+// TEST: An Integer Into A Compound, A Packed Array And A Write Over Text Labels (rejects)
+// Gap G1001: every storage of such an axis, and a write, has the one rule.
+// ERROR: BL4003
+type P = EnumIdx<["a", "b"]>
+let w: Array<Int64 like P> = [10, 20]
+let k: Int64 = 1
+let B = compound(w, mask(w, lambda(x) -> x > 0))
+let S = method_for(w, w) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let mut q: Array<Int64 like P> = [1, 2]
+let b = B(k)
+let s = S(0, "a")
+q(k) = 5

@@ -1,0 +1,11 @@
+// TEST: A generic sum fold over a deferred map seeds each instance with its own zero
+// The `(+)` twin of functions/520: an open element's seed is the instance's
+// zero, not the float 0.0 at every instance, which the interpreter cannot fold
+// an Int64 map into.
+function total(v: T^1) -> T^0 = reduce(method_for(v) <@> lambda(x) -> x * x, (+))
+let xs: Array<Int64 like Idx<3>> = [1, 2, 3]
+let r = total(xs)
+// EXPECT: r = 14
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = total(ys)
+// EXPECT: s = 14.0

@@ -1,0 +1,9 @@
+// TEST: what a one-value lambda in a generic function computes is judged at each call (rejects)
+// Beside gap G946: `y * 2.0` in `g` is `x * 2.0`, so an integer argument is refused.
+// ERROR: BL3019
+function f(x) = {
+    let mut g = lambda(y) -> y * 2.0
+    g = lambda(y) -> y * y
+    g(x)
+}
+let r = f(3)

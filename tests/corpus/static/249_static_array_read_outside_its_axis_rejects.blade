@@ -1,0 +1,5 @@
+// TEST: A compile-time read outside a static array (rejects)
+// ERROR: BL4002
+// ERROR-CONTAINS: index 3 is outside an axis of length 3
+let static arr = [1, 2, 3]
+let static a = arr(3)

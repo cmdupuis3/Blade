@@ -1,0 +1,8 @@
+// TEST: A Compound Read By The Indices Of Another Axis (rejects)
+// Gap G753: each coordinate belongs to the mask's axis, so the nominal rule holds there too.
+// ERROR: BL4003
+type A = Idx<2>
+type C = Idx<3>
+let v: Array<Int64 like A, C> = [[10, 0, 1], [20, 21, 1]]
+let B = compound(v, mask(v, lambda(x) -> x > 0))
+let c = method_for(range<C>, range<A>) <@> lambda(c, a) -> B(c, a) |> compute

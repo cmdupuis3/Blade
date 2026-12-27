@@ -1,0 +1,13 @@
+// TEST: let static Adds Two Dimensions (rejects)
+// ERROR: BL3006
+// G770: the same line without `static` was always refused.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let static sd: Float64<km> = 2.0
+let static st: Float64<second> = 7.0
+let static b = sd + st

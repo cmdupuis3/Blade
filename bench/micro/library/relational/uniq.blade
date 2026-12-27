@@ -1,0 +1,12 @@
+// KERNEL: u
+// PRINT: n1,n2,n3,s1
+type I = Idx<3000017>
+let k = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 791919 + 13) % 100003 |> compute
+let k2 = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 7919 + 13) % 90001 + 50000 |> compute
+let u = unique(k)
+let v = intersect(k, k2)
+let w = union(k, k2)
+let n1 = extents(u)
+let n2 = extents(v)
+let n3 = extents(w)
+let s1 = reduce(u, (+)) + v(17) + w(100017)

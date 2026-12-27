@@ -1,0 +1,119 @@
+// Part A2 of examples/09_qg_atmosphere.blade (decaying 2-D turbulence, pseudo-spectral, AB3
+// steps carried as a stacked state), with an analytic start instead of the store on disk.
+import spectra as sp
+
+type Y = Idx<64>
+type X = Idx<64>
+type RF = Array<Float64 like Y, X>
+type CF = Array<Complex128 like Y, X>
+type RY = Array<Float64 like Y>
+type RX = Array<Float64 like X>
+type FA = Idx<3>
+type SLA = Array<Complex128 like FA, Y, X>
+type StepsA2 = Idx<1501>
+
+function lkm(m: Nat<_>) -> Float64 = if m < 32 then Float64(m) else Float64(m) - 64.0
+let ll = method_for(range<Y>) <@> lkm
+let kk = method_for(range<X>) <@> lkm
+let k2i = ll^2 [+] kk^2
+let ainvA = (method_for(k2i) <@> lambda(v) -> if v > 0.0 then -(1.0 / v) else 0.0) |> compute
+// spherical 2/3-style exponential filter
+let FILTR: RF = (method_for(ll, kk) <@> lambda(l: Float64, k: Float64) -> {
+    let r = sqrt(l * l + k * k) * 0.098174770424681
+    if r > 2.0 then exp(-23.6 * (r - 2.0)) else 1.0
+}) |> compute
+let ZERO2: Array<Float64 like Y, X> = zero |> compute
+let ZC: Array<Complex128 like Y, X> = zero |> compute
+
+let mag2 = object_for(lambda(z) -> real(z)^2 + imag(z)^2)
+
+function ab3_d1(s: Int64, dt: Float64) -> Float64 = if s == 0 then dt else (if s == 1 then 1.5 * dt else (23.0 / 12.0) * dt)
+function ab3_d2(s: Int64, dt: Float64) -> Float64 = if s == 0 then 0.0 else (if s == 1 then -0.5 * dt else (-16.0 / 12.0) * dt)
+function ab3_d3(s: Int64, dt: Float64) -> Float64 = if s < 2 then 0.0 else (5.0 / 12.0) * dt
+
+function invert(aa: RF, qa: CF, ab: RF, qb: CF) -> CF = aa * qa + ab * qb
+function uhat(l: RY, ph: CF) -> CF = {
+    for (ph) in range<Y, X> <@> lambda(zp, i, j) -> {
+        complex(l(i) * imag(zp), -(l(i) * real(zp)))
+    } |> compute
+}
+function vhat(k: RX, ph: CF) -> CF = {
+    for (ph) in range<Y, X> <@> lambda(zp, i, j) -> {
+        complex(-(k(j) * imag(zp)), k(j) * real(zp))
+    } |> compute
+}
+function flux(u: RF, ubg: Float64, q: RF) -> RF = (u + ubg) * q
+function tendency(k: RX, l: RY, k2: RF, qy: Float64, rek: Float64, uq: CF, vq: CF, ph: CF) -> CF = {
+    for (k2, uq, vq, ph) in range<Y, X> <@> lambda(k2ij, zu, zv, zp, i, j) -> {
+        complex(k(j) * imag(zu) + l(i) * imag(zv) + qy * k(j) * imag(zp) + rek * k2ij * real(zp),
+                -(k(j) * real(zu)) - l(i) * real(zv) - qy * k(j) * real(zp) + rek * k2ij * imag(zp))
+    } |> compute
+}
+function ab3_fold(filt: RF, q: CF, h0: CF, h1: CF, h2: CF, d1: Float64, d2: Float64, d3: Float64) -> CF = {
+    filt * (q + d1 * h0 + d2 * h1 + d3 * h2)
+}
+
+// Reductions, as towers of row folds: a bare `reduce` over a rank-2 field
+// folds its innermost axis (one value per row), and the row results fold
+// again. The weighted sum co-iterates the two fields row by row (a zip of
+// rank-2 arrays hands the kernel matching RX rows) with a `prodsum` per row.
+function fmax(a: Float64, b: Float64) -> Float64 = if a > b then a else b
+function spec_sum(w: RF, f2: RF) -> Float64 = {
+    let rows = method_for(zip(w, f2)) <@> lambda(rw: RX, rf: RX) -> prodsum(rw, rf) |> compute
+    0.5 * reduce(rows, (+)) / 16777216.0
+}
+function half_mean2(f2: RF) -> Float64 = 0.5 * reduce(reduce(f2, (+)), (+)) / 16777216.0
+function maxall(f: RF) -> Float64 = reduce(reduce(f, fmax), fmax)
+
+let mut cflAcc: Float64 = 0.0
+
+function H_single(qs: CF, beta: Float64) -> CF = {
+    let ph = invert(ainvA, qs, ZERO2, ZC)
+    let u = sp.ifft2(uhat(ll, ph))
+    let v = sp.ifft2(vhat(kk, ph))
+    let qr = sp.ifft2(qs)
+    let mu = maxall(abs(u))
+    let mv = maxall(abs(v))
+    cflAcc = fmax(cflAcc, fmax(mu, mv))
+    let UQ = sp.fft2(flux(u, 0.0, qr))
+    let VQ = sp.fft2(flux(v, 0.0, qr))
+    tendency(kk, ll, k2i, beta, 0.0, UQ, VQ, ph)
+}
+// Seed: the initial vorticity with an EMPTY tendency ladder.
+function seed_a(q0: CF) -> SLA = stack(q0, ZC, ZC)
+// Step n: read the previous state, take its tendency (= H_{n-1}), fold it with
+// the two stored lags, and re-stack — the new H displaces the oldest lag.
+function astep(n: Int64, st: SLA, beta: Float64, dt: Float64) -> SLA = {
+    let qp = st(0: FA)
+    let h1 = st(1: FA)
+    let h2 = st(2: FA)
+    let hn = H_single(qp, beta)
+    let s = n - 1
+    let qn = ab3_fold(FILTR, qp, hn, h1, h2, ab3_d1(s, dt), ab3_d2(s, dt), ab3_d3(s, dt))
+    stack(qn, hn, h1)
+}
+
+
+function start() -> RF = (method_for(range<Y>, range<X>) <@> lambda(i, j) -> {
+    let y = 0.09817477042468103 * Float64(Int64(i))
+    let x = 0.09817477042468103 * Float64(Int64(j))
+    9.0 * (sin(3.0 * x + 1.0) * cos(4.0 * y) + cos(5.0 * x - 2.0 * y) + 0.5 * sin(6.0 * y + x))
+}) |> compute
+
+let (energy, enstrophy, p0, p1) = {
+    let q0 = start()
+    let qh0: CF = sp.fft2(q0)
+    let rec qs: Array<Complex128 like StepsA2, FA, Y, X> =
+        match qs with
+        | zero -> zero
+        | zero :: s -> zero :: seed_a(qh0)
+        | prefix :: n -> prefix :: astep(n, prefix(n - 1), 0.0, 0.002)
+    let last = qs(1500)
+    let fin = last(0: FA)
+    let ph = invert(ainvA, fin, ZERO2, ZC)
+    let m = mag2 <@> ph |> compute
+    let z = mag2 <@> fin |> compute
+    let q: RF = sp.ifft2((fin : CF))
+    (spec_sum(k2i, m), half_mean2(z), q(5, 12), q(33, 47))
+}
+let cfl = cflAcc

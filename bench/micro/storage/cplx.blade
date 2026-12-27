@@ -1,0 +1,8 @@
+type Ix = Idx<1500007>
+function f(k: Float64) -> Complex128 = {
+    let a: Array<Complex128 like Ix> = method_for(range<Ix>) <@> lambda(i) -> complex(Float64(i) * 0.001, k) |> compute
+    let b: Array<Complex128 like Ix> = method_for(a) <@> lambda(z) -> z * z + 1.0 |> compute
+    let c: Array<Complex128 like Ix> = method_for(zip(a, b)) <@> lambda(z, w) -> z * w |> compute
+    reduce(c, (+)) + reduce(b, (+))
+}
+let s = f(1.0)

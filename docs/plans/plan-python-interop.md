@@ -335,10 +335,11 @@ for a unit that cancelled. A result axis that only carries an extent's name (`gr
   type-checked and never built, so units cost one compiler run and no second library.
 - **A scalar with a unit comes back as a DataArray without dimensions.** A NumPy scalar would drop the unit.
 - **C6 is open, and it shows.** `cross(x, x)` through a `T^2` parameter has no axis names, so an unannotated call
-  cannot be labelled, and a wrong name in a return annotation is found only by its length. Units are lost the same way
-  through `prodsum`, `gram`, a `-> T^0` annotation and a kernel applied inside a generic function.
-- **Mixing two axes is not refused everywhere.** `gram` and `prodsum` accept two different names, and so does a generic
-  function whose parameters have different type variables (`T^1`, `X^1`).
+  cannot be labelled, and a wrong name in a return annotation is found only by its length. (Units no longer go the
+  same way: since master of 2026-12-27 they come through `prodsum`, `gram`, a `-> T^0` annotation and a
+  kernel applied inside a generic function.)
+- **Mixing two axes is not refused everywhere.** `gram` and `prodsum` accept two different names. (A generic function
+  that co-iterates two parameters of different names is refused now, BL3027.)
 
 Known limits: a stack overflow, or running out of memory inside a packed matrix product's worker, still
 ends the process; calls into one library take turns; only Windows was tested.

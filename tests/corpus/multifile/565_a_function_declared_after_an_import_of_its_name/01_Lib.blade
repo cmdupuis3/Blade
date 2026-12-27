@@ -1,0 +1,6 @@
+// TEST: A function declared after an import of its name
+// MODULE: Lib
+module Lib
+let static n: Int64 = 3
+static function f(k: Int64) -> Int64 = k + 1
+function g(k: Int64) -> Int64 = k + 100

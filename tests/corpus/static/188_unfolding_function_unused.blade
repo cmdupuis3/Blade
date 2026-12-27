@@ -1,0 +1,11 @@
+// TEST: A static function that only unfolds may stay unused
+// (G921) Its result type is infinite, so it has no run-time form; it was BL3001 unless a static
+// former used it. The same for two that unfold through each other, and one built on another.
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+static function left(x, k) = if k <= 0 then x else (x, right(x, k - 1))
+static function right(x, k) = if k <= 0 then x else left(x, k - 1)
+static function three(x) = rep(x, 3)
+static function towers(k) = if k <= 0 then lambda(x) -> x else { let t = towers(k - 1)
+    (t, t) }
+let y = 1
+// EXPECT: y = 1

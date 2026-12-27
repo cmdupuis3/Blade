@@ -1,0 +1,8 @@
+// TEST: A negative computed coordinate of a wreath array aborts (aborts)
+// Gap G787:
+// ABORT: BL8006
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let k = 0 - reduce(Int64(mask(A, lambda(x) -> x > 2.5)), (+))
+let r = W(0, 0, k, 0)

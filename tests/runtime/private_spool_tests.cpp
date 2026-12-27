@@ -1,10 +1,17 @@
-// Standalone bounded protocol harness; NOT compiler admission. The sole runner
-// compiles this file directly. Each child has a private, empty test root.
+// Standalone bounded protocol harness; NOT compiler admission. The private-spool
+// gate (tests/PrivateSpoolTests.fs) compiles and runs it. Each child has a
+// private, empty test root.
 #define BLADE_PRIVATE_SPOOL_TESTING 1
 #include "blade_private_spool.hpp"
 #include <type_traits>
 #include <string>
 #include <cinttypes>
+#if defined(__linux__)
+#include <csignal>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#endif
 
 using namespace blade_private_spool;
 static int passed = 0, failed = 0, skipped = 0;
@@ -42,14 +49,14 @@ static void pure_plan_tests(const char* root) {
   const unsigned char text[] = "123456789";
   check("CRC64 format pin", detail::crc(text, 9) == UINT64_C(0x6c40df5f0b497347));
   Plan p{}; auto g = grant(root);
-  check("checked disk capacity N5 B2 includes manifest", bool(plan(g, p)) && p.file_bytes == 368 && p.reserved_disk == 496 && p.blocks == 3);
+  check("checked disk capacity N5 B2 includes manifest", bool(plan(g, p)) && p.file_bytes == 368 && p.reserved_disk == 368 + manifest_bytes && p.blocks == 3);
   const auto workspace = p.workspace_bytes;
-  g.disk_bytes = 495; check("quota one byte short", plan(g, p).code == Code::disk_quota);
-  g.disk_bytes = 496; check("quota exact fit", bool(plan(g, p)));
+  g.disk_bytes = 367 + manifest_bytes; check("quota one byte short", plan(g, p).code == Code::disk_quota);
+  g.disk_bytes = 368 + manifest_bytes; check("quota exact fit", bool(plan(g, p)));
   g.memory_bytes = workspace - 1; check("workspace one byte short", plan(g, p).code == Code::memory_quota);
   g.memory_bytes = workspace; check("workspace exact fit", bool(plan(g, p)));
   g.permitted = false; check("no implicit grant", plan(g, p).code == Code::no_grant);
-  g = grant(root, 0); check("empty spool is header footer manifest only", bool(plan(g, p)) && p.file_bytes == 136 && p.reserved_disk == 264 && !p.blocks);
+  g = grant(root, 0); check("empty spool is header footer manifest only", bool(plan(g, p)) && p.file_bytes == 136 && p.reserved_disk == 136 + manifest_bytes && !p.blocks);
   g.block_cells = 0; check("zero block refuses", plan(g, p).code == Code::invalid_grant);
   g.block_cells = max_block_cells + 1; check("unbounded buffer refuses", plan(g, p).code == Code::invalid_grant);
   g = grant(root, UINT64_MAX); check("payload multiplication overflow", plan(g, p).code == Code::overflow);
@@ -58,7 +65,7 @@ static void pure_plan_tests(const char* root) {
   g = grant(root, UINT64_C(1000000000000), 3); g.disk_bytes = UINT64_MAX;
   check("large shape metadata only has constant workspace", bool(plan(g, p)) && p.workspace_bytes == workspace + 8 && p.blocks == UINT64_C(333333333334));
 }
-#if defined(_WIN32)
+#ifdef BLADE_PRIVATE_SPOOL_NATIVE
 static void roundtrip(const char* root, std::uint64_t n, std::uint64_t b, bool partial = false) {
   testing::faults = {};
   auto g = grant(root, n, b); Plan p{}; (void)plan(g, p);
@@ -105,8 +112,9 @@ static bool make_sealed(const char* root, Sealed& sealed) {
   if (s) s = writer.seal(sealed);
   return bool(s);
 }
-static bool mutate(const char* path, std::uint64_t offset, bool truncate = false, bool append = false) {
-  HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+#if defined(_WIN32)
+static bool mutate(std::uint64_t offset, bool truncate = false, bool append = false) {
+  HANDLE file = CreateFileA(detail::active.data, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
   if (file == INVALID_HANDLE_VALUE) return false;
   LARGE_INTEGER where{}; where.QuadPart = static_cast<LONGLONG>(offset);
   bool ok = SetFilePointerEx(file, where, nullptr, FILE_BEGIN) != 0;
@@ -121,13 +129,22 @@ static bool mutate(const char* path, std::uint64_t offset, bool truncate = false
   if (!CloseHandle(file)) ok = false;
   return ok;
 }
+#else
+static bool mutate(std::uint64_t offset, bool truncate = false, bool append = false) {
+  const int file = detail::active.file; const auto at = static_cast<off_t>(offset);
+  if (truncate) return ::ftruncate(file, at) == 0;
+  unsigned char value = 0;
+  if (!append && ::pread(file, &value, 1, at) != 1) return false;
+  value ^= 1; return ::pwrite(file, &value, 1, at) == 1;
+}
+#endif
 static void corruptions(const char* root) {
   // Header, every block-header field, payload, footer, short and overlong file.
   const std::uint64_t offsets[] = {0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,304,312,320,328,336,344,352,360};
   for (const auto offset : offsets) {
     testing::faults = {}; Sealed sealed;
     if (!make_sealed(root, sealed)) { check("corruption fixture seals", false); return; }
-    check("bounded byte corruption injected", mutate(detail::active.data, offset));
+    check("bounded byte corruption injected", mutate(offset));
     Reader reader; auto s = sealed.open(reader); double values[2] = {};
     while (s) { std::uint64_t count = 0; s = reader.next(values, 2, count); if (!s || !count) break; }
     check("corrupt format or payload refuses", !s && s.code == Code::integrity);
@@ -137,11 +154,12 @@ static void corruptions(const char* root) {
     testing::faults = {}; Sealed sealed;
     if (!make_sealed(root, sealed)) { check("length fixture seals", false); return; }
     const auto bytes = detail::active.plan.file_bytes;
-    check("bounded truncation or trailing byte injected", mutate(detail::active.data, append ? bytes : bytes - 1, !append, append));
+    check("bounded truncation or trailing byte injected", mutate(append ? bytes : bytes - 1, !append, append));
     Reader reader; check("exact file length required", sealed.open(reader).code == Code::integrity);
     (void)sealed.cancel();
   }
 }
+#if defined(_WIN32)
 // Fixture operations use exact file handles, preserving the runtime's protected
 // ancestor directory handles. A setup failure stops THIS fixture immediately.
 static bool fixture_step(const char* label, Status actual, Code expected = Code::ok) {
@@ -221,6 +239,7 @@ static void replaced_identity_fixture(const char* root) {
   if (!fixture_step("runtime cleans owner after replacement is gone", sealed.cancel())) return;
   check("replacement fixture releases ownership", reserved_disk() == 0);
 }
+#endif
 static bool state_and_faults(const char* root) {
   testing::faults = {}; double values[2] = {}; fill(values, 0, 2);
   {
@@ -228,10 +247,12 @@ static bool state_and_faults(const char* root) {
     check("allocation failure before private files", writer.begin(grant(root)).code == Code::allocation && reserved_disk() == 0);
     testing::faults = {};
   }
+#if defined(_WIN32)
   missing_replay_fixture(root);
   if (reserved_disk()) { std::puts("STOP state/fault section: missing fixture retains an owner"); return false; }
   replaced_identity_fixture(root);
   if (reserved_disk()) { std::puts("STOP state/fault section: replacement fixture retains an owner"); return false; }
+#endif
   {
     try {
       Writer writer; check("exception owner fixture begins", bool(writer.begin(grant(root)))); throw 7;
@@ -256,10 +277,15 @@ static bool state_and_faults(const char* root) {
     if (zero) testing::faults.zero_write_at = at; else testing::faults.write_error_at = at;
     const auto s = writer.append(values, 2);
     check("short write continues until deliberate error or zero progress", s.code == (zero ? Code::zero_progress : Code::write));
+#if defined(_WIN32)
     testing::faults.remove = true;
     check("cleanup failure retains quota and primary", writer.cancel().code == Code::remove
           && reserved_disk() != 0 && primary_status().code == s.code);
     testing::faults = {}; check("explicit retry cleans pending owner", bool(writer.cancel()) && reserved_disk() == 0);
+#else
+    check("cancel retires the file and keeps the primary", bool(writer.cancel()) && reserved_disk() == 0
+          && primary_status().code == s.code);
+#endif
   }
   for (const bool close : {false, true}) {
     testing::faults = {}; Writer writer; check("seal fault begin", bool(writer.begin(grant(root, 0))));
@@ -278,6 +304,7 @@ static bool state_and_faults(const char* root) {
     check("unchecked reader cannot finish", reader.finish().code == Code::state);
     testing::faults = {}; check("read fault cleanup", bool(reader.cancel()));
   }
+#if defined(_WIN32)
   {
     testing::faults = {}; Writer writer; check("unexpected entry fixture begin", bool(writer.begin(grant(root))));
     char foreign[path_capacity] = {}; (void)detail::path(foreign, detail::active.directory, "unrelated.txt");
@@ -287,12 +314,14 @@ static bool state_and_faults(const char* root) {
     check("harness removes only its own foreign fixture", DeleteFileA(foreign) != 0);
     check("owner retry after foreign fixture removed", bool(writer.cancel()));
   }
+#endif
   {
     detail::Guard held; Writer writer;
     check("overlapping API entry fails closed", writer.begin(grant(root)).code == Code::busy);
   }
   return true;
 }
+#if defined(_WIN32)
 static void noop() {}
 static int child(const char* root, const char* mode) {
   if (!std::strcmp(mode, "hook-registration")) {
@@ -471,23 +500,115 @@ static void path_controls(const char* root) {
     check("reparse fixture removed without following", RemoveDirectoryA(alias) != 0);
   } else skip("directory symlink creation unavailable; reparse root live probe");
 }
+#elif defined(__linux__)
+static unsigned entries(const char* root) {
+  DIR* directory = ::opendir(root); if (!directory) return UINT32_MAX;
+  unsigned count = 0;
+  while (const dirent* item = ::readdir(directory))
+    if (std::strcmp(item->d_name, ".") && std::strcmp(item->d_name, "..")) ++count;
+  ::closedir(directory); return count;
+}
+static unsigned open_descriptors() { return entries("/proc/self/fd"); }
+static bool write_blocks(const char* root, Writer& writer, std::uint64_t blocks) {
+  static double values[4096]; auto g = grant(root, blocks * 4096, 4096);
+  g.disk_bytes = UINT64_C(1) << 40;
+  if (!writer.begin(g)) return false;
+  for (std::uint64_t k = 0; k < blocks; ++k) { fill(values, k * 4096, 4096); if (!writer.append(values, 4096)) return false; }
+  return true;
+}
+static int child(const char* root, const char* mode) {
+  testing::faults.no_nameless_open = !std::strcmp(mode, "hold-unlinked");
+  Writer writer; if (!write_blocks(root, writer, 64)) return 33;
+  if (!std::strcmp(mode, "return")) return 0;
+  if (!std::strcmp(mode, "exit")) std::exit(7);
+  if (!std::strcmp(mode, "panic")) blade_rt::panic("BL8005", "spool protocol primary", nullptr, 0);
+  if (!std::strcmp(mode, "orphan")) std::_Exit(9);
+  std::raise(SIGSTOP); // hold: the parent looks, then kills
+  return 36;
+}
+static void ownership(const char* root) {
+  for (const bool named : {false, true}) {
+    testing::faults = {}; testing::faults.no_nameless_open = named;
+    const auto before = open_descriptors(); Writer writer;
+    check(named ? "created-then-unlinked file begins" : "nameless file begins", bool(writer.begin(grant(root))));
+    struct stat info{};
+    check("the scratch has no name", ::fstat(detail::active.file, &info) == 0 && info.st_nlink == 0 && entries(root) == 0);
+    check("the scratch is private to its owner", (info.st_mode & 077) == 0);
+    check("a started program does not inherit it", (::fcntl(detail::active.file, F_GETFD) & FD_CLOEXEC) != 0);
+    check("cancel closes every descriptor", bool(writer.cancel()) && open_descriptors() == before);
+    testing::faults = {};
+  }
+  check("nothing to recover", recover(grant(root), "blade-spool-v1-0").code == Code::unsupported);
+  for (const char* mode : {"return", "exit", "panic", "orphan", "hold", "hold-unlinked"}) {
+    std::fflush(stdout);
+    const pid_t process = ::fork();
+    if (process == 0) { ::execl("/proc/self/exe", "private_spool_tests", root, mode, static_cast<char*>(nullptr)); std::_Exit(41); }
+    int status = 0; bool ok = process > 0;
+    if (ok && !std::strncmp(mode, "hold", 4)) {
+      ok = ::waitpid(process, &status, WUNTRACED) == process && WIFSTOPPED(status);
+      check("a live owner's scratch has no name either", ok && entries(root) == 0);
+      ok = ::kill(process, SIGKILL) == 0 && ::waitpid(process, &status, 0) == process && WIFSIGNALED(status);
+      check("kill -9 leaves nothing in the root", ok && entries(root) == 0);
+    } else {
+      const int expected = !std::strcmp(mode, "exit") ? 7 : !std::strcmp(mode, "panic") ? 1 : !std::strcmp(mode, "orphan") ? 9 : 0;
+      ok = ok && ::waitpid(process, &status, 0) == process && WIFEXITED(status) && WEXITSTATUS(status) == expected;
+      check("child keeps its exit status and leaves nothing", ok && entries(root) == 0);
+    }
+  }
+}
+static void path_controls(const char* root) {
+  const auto refuses = [&](const char* label, const std::string& path, Code code) {
+    const auto before = open_descriptors(); auto g = grant(path.c_str()); Writer writer;
+    check(label, writer.begin(g).code == code && open_descriptors() == before);
+  };
+  const std::string base(root), alias = base + "/alias", real = base + "/real";
+  refuses("relative scratch root refuses", ".", Code::root);
+  refuses("empty scratch root refuses", "", Code::root);
+  refuses("`.` component refuses", base + "/.", Code::root);
+  refuses("`..` component refuses", base + "/../" + base.substr(base.rfind('/') + 1), Code::root);
+  refuses("empty component refuses", "/" + base, Code::root);
+  refuses("missing root refuses", base + "/missing", Code::root);
+  refuses("over-long root refuses", base + "/" + std::string(path_capacity, 'x'), Code::root);
+  refuses("non-ASCII root refuses", base + "/\xc3\xa9", Code::root);
+  check("link fixture", ::mkdir(real.c_str(), 0700) == 0 && ::symlink(real.c_str(), alias.c_str()) == 0 && ::mkdir((real + "/deep").c_str(), 0700) == 0);
+  refuses("symbolic link root refuses", alias, Code::root);
+  refuses("symbolic link inside the path refuses", alias + "/deep", Code::root);
+  { Writer writer; check("one trailing slash is the same directory", bool(writer.begin(grant((real + "/").c_str()))) && bool(writer.cancel())); }
+  check("link fixture removed", ::unlink(alias.c_str()) == 0 && ::rmdir((real + "/deep").c_str()) == 0 && ::rmdir(real.c_str()) == 0);
+  struct statfs memory{};
+  if (::statfs("/dev/shm", &memory) == 0 && std::uint32_t(memory.f_type) == 0x01021994u)
+    refuses("a memory file system refuses", "/dev/shm", Code::unsupported);
+  else skip("no tmpfs at /dev/shm; memory file system probe");
+}
+#endif
 #endif
 int main(int argc, char** argv) {
   if (argc < 2) { std::fputs("usage: private_spool_tests ABSOLUTE_EMPTY_SCRATCH_ROOT [child-mode]\n", stderr); return 2; }
-#if defined(_WIN32)
+#ifdef BLADE_PRIVATE_SPOOL_NATIVE
   if (argc == 3) return child(argv[1], argv[2]);
 #endif
   pure_plan_tests(argv[1]);
-  if (!supported()) skip("private spool owner identity unsupported on this platform; no files created");
-#if defined(_WIN32)
+  if (!supported()) skip("the private spool has no file layer on this platform; no files created");
+#ifdef BLADE_PRIVATE_SPOOL_NATIVE
   else {
-    check("root exists and is initially empty of spool runs", owned_count(argv[1]) == 0);
+#if defined(_WIN32)
+    const auto left = [&] { return owned_count(argv[1]); };
+#else
+    const auto left = [&] { return entries(argv[1]); };
+#endif
+    check("root exists and is initially empty of spool runs", left() == 0);
     roundtrip(argv[1], 0, 2); roundtrip(argv[1], 1, 2); roundtrip(argv[1], 5, 2);
     roundtrip(argv[1], 17, 3, true); roundtrip(argv[1], 257, 3);
     corruptions(argv[1]);
-    if (state_and_faults(argv[1])) { path_controls(argv[1]); children_and_recovery(argv[1]); }
-    else std::puts("STOP remaining sections: preserve pending fixture evidence for inspection");
-    check("all owned spool runs cleaned", owned_count(argv[1]) == 0 && reserved_disk() == 0);
+    if (state_and_faults(argv[1])) {
+      path_controls(argv[1]);
+#if defined(_WIN32)
+      children_and_recovery(argv[1]);
+#else
+      ownership(argv[1]);
+#endif
+    } else std::puts("STOP remaining sections: preserve pending fixture evidence for inspection");
+    check("all owned spool runs cleaned", left() == 0 && reserved_disk() == 0);
   }
 #endif
   std::printf("private-spool: %d passed, %d failed, %d skipped\n", passed, failed, skipped);

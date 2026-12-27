@@ -1,0 +1,38 @@
+// TEST: A Row Beside An Array Whose Length Has Another Name
+// Gap G1131: with the lengths of both rows named (`x` over `I`, `b` a row its body has read a cell of, so shaped),
+// `pick(x, b)` was typed at x's length: a longer `x` made the map copy cells from past the end of `b`, a shorter one cut
+// it. Gap G1132: the output of a chosen row was allocated by the name `K` the signature writes (BL9002).
+function pick(a: T^1, b: T^1) -> T^1 = b
+let x: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let long: Array<Float64 like Idx<5>> = [10.0, 20.0, 30.0, 40.0, 50.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function handed(x: Array<Float64 like I>, m: Array<Float64 like J, K>) = method_for(m) <@> lambda(b: T^1) -> { let s = b(0); pick(x, b) } |> compute
+function folded(x: Array<Float64 like I>, m: Array<Float64 like J, K>) = method_for(m) <@> lambda(b: T^1) -> { let s = b(0); reduce(pick(x, b) * 2.0, (+)) } |> compute
+function chosen(x: Array<Float64 like I>, m: Array<Float64 like J, K>) = method_for(m) <@> lambda(b: T^1) -> if b(0) > 2.0 then pick(x, b) else b |> compute
+function other_arm(x: Array<Float64 like I>, m: Array<Float64 like J, K>) = method_for(m) <@> lambda(b: T^1) -> if b(0) > 2.0 then b else pick(x, b) |> compute
+function unwritten(x: Array<Float64 like I>, m: Array<Float64 like J, K>) = method_for(m) <@> lambda(b) -> if b(0) > 2.0 then pick(x, b) else b |> compute
+function letters(a: T^1, b: U^1) = { let s = a(0); let t = b(0); pick(a, b) * 2.0 }
+let h1 = handed(x, m)
+let h2 = handed(long, m)
+let f1 = folded(x, m)
+let f2 = folded(long, m)
+let c1 = chosen(x, m)
+let c2 = chosen(long, m)
+let o1 = other_arm(x, m)
+let o2 = other_arm(long, m)
+let u1 = unwritten(x, m)
+let u2 = unwritten(long, m)
+let l1 = letters(long, m(1))
+let l2 = letters(m(1), long)
+// EXPECT: h1 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: h2 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: f1 = [12.0, 30.0]
+// EXPECT: f2 = [12.0, 30.0]
+// EXPECT: c1 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: c2 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: o1 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: o2 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: u1 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: u2 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: l1 = [8.0, 10.0, 12.0]
+// EXPECT: l2 = [20.0, 40.0, 60.0, 80.0, 100.0]

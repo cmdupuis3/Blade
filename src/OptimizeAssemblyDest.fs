@@ -347,7 +347,7 @@ let planAssemblyDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     match (match writer with Some w -> Some w | None -> chainW) with
                     | Some w -> fail $"`{w}`, between `{yName}` and the {kindName}, may write (the producer inputs would differ at the {kindName})"
                     | None ->
-                    let cells = exts |> List.fold (*) 1L
+                    let cells = Blade.OrbRank.cellsOrMax exts
                     let tiled =
                         match tail with
                         | IRTranspose (_, d1, d2) when exts.Length = 2 && ((d1 = 0 && d2 = 1) || (d1 = 1 && d2 = 0)) -> true

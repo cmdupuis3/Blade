@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# perf-ab with one round, for the plumbing run of scripts that fix their own -n
+a=(); while [[ $# -gt 0 ]]; do if [[ $1 = -n ]]; then a+=(-n 1); shift 2; else a+=("$1"); shift; fi; done
+exec "$(dirname "$0")/bin/perf-ab" "${a[@]}"

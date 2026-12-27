@@ -1,0 +1,6 @@
+// TEST: A qualified name of a module imported under another name says which (rejects)
+// ERROR: BL2001 @ 5:9-5:14
+// ERROR-CONTAINS: The module 'stats' is imported here as `st`: write `st.mean`.
+import stats as st
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = stats.mean(xs)

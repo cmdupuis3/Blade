@@ -34,7 +34,7 @@
 #include <math.h>
 #include <time.h>
 #include <immintrin.h>
-#include "clangtimer.h"
+#include "mk_port.h"
 
 #define OBSERVE(p) __asm__ __volatile__("" : : "r"(p) : "memory")
 #define BARRIER()  __asm__ __volatile__("" : : : "memory")
@@ -508,11 +508,12 @@ static void bench(int n,int k,int Jb,int reps){
 int main(int argc,char**argv){
     int reps = (argc>1)?atoi(argv[1]):11;
     int only = (argc>2)?atoi(argv[2]):0;
+    int Jb   = (argc>3)?atoi(argv[3]):256;   /* column block; 256 was tuned to a 512 KB L2 */
     printf("=== syrk_orientation: packed symmetric gram, SM vs CC operand layout ===\n");
     printf("compiler %s   operands: full-mantissa random doubles in [0.5,1.5)\n",__VERSION__);
-    if(only==0 || only==1) bench(2003, 256, 256, reps);  /* packed_syr_syrk.c's headline point */
-    if(only==0 || only==2) bench( 701, 257, 256, reps);
-    if(only==0 || only==3) bench( 257,2003, 256, reps);  /* tall-thin: few features, many samples */
+    if(only==0 || only==1) bench(2003, 256, Jb, reps);  /* packed_syr_syrk.c's headline point */
+    if(only==0 || only==2) bench( 701, 257, Jb, reps);
+    if(only==0 || only==3) bench( 257,2003, Jb, reps);  /* tall-thin: few features, many samples */
     if(only==0 || only==4) bench(  61,2003, 61,  reps);  /* Blade's actual comoment3 extent */
     return 0;
 }

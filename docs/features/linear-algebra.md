@@ -13,6 +13,9 @@ Tests: `tests/corpus/math/`, `blade test linalg`, `blade test lapack`, `blade te
 | `m.matmul(A, B)` | a matrix product |
 | `m.solve(A, b)` | one linear system |
 | `m.lu(A)`, `m.lu_solve(f, b)`, `m.lu_solve_t(f, b)` | several systems with one matrix, also with its transpose |
+| `m.det(A)`, `m.inv(A)` | the determinant (0 for a singular matrix) and the inverse |
+| `m.cholesky(A)` | the lower-triangular `L` with `A = L Lᵀ`, for a symmetric positive definite `A` |
+| `m.qr(A)` | `(Q, R)` with `A = Q R`, for a matrix of any shape |
 | `m.eigh`, `m.eig`, `m.svd` | decompositions |
 
 The names with `m.` need `import math as m`.
@@ -41,23 +44,86 @@ differentiated function ([automatic-differentiation.md](automatic-differentiatio
 `gram_apply` is for the same purpose on the product side: it needs two vectors of storage, where the
 matrix would need all pairs of rows.
 
+## Determinant, inverse, Cholesky, QR
+
+```blade
+import math as m
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[4.0, 2.0], [2.0, 5.0]]
+let d = m.det(A)
+let V = m.inv(A)
+let L = m.cholesky(A)
+let W: Array<Float64 like Idx<2>, Idx<3>> = [[0.0, 2.0, 1.0], [3.0, 4.0, 5.0]]
+let (Q, R) = m.qr(W)
+// EXPECT: d = 16.0
+// EXPECT: V = [[0.3125, -0.125], [-0.125, 0.25]]
+// EXPECT: L = [[2.0, 0.0], [1.0, 2.0]]
+// EXPECT: Q = [[0.0, 1.0], [1.0, 0.0]]
+// EXPECT: R = [[3.0, 4.0, 5.0], [0.0, 2.0, 1.0]]
+```
+
+- To solve a system, use `m.solve` or `m.lu`, not `m.inv`: it is less work and more accurate. `m.inv` factors
+  once and stops the program on a singular matrix (BL8007).
+- `m.cholesky` reads only the lower triangle and assumes that the matrix is symmetric. If it is not positive
+  definite the program stops (BL8008).
+- `m.qr` of an m x n matrix gives `Q` m x r and `R` r x n, where r is the smaller of m and n. The diagonal of
+  `R` is never negative, so a matrix of full rank has one answer.
+- Like the decompositions, they need a shape known at compile time, they work at the width of the matrix, and
+  they ignore units. They have no derivatives yet: write the solve with `m.lu` inside a differentiated function.
+
 ## How they run
 
 You never call a library yourself. The compiler picks, and `blade plan` says what it picked:
 
 - **Blade's own tiles** compute several cells of the result at once, each still added first to last. They
-  are used for `gram(A, A)` and for `method_for(X, X)` with a `comm` kernel that is a row product. They
-  change no bits and need no permission to reorder. A first version, five cells at a time, ran 3.3 times
-  faster at rows of 257 and 3.5 at 2003 (2026-08-22). Current numbers are in `bench/results/stats.csv`.
+  are used for `gram(A, A)`, `gram(A, B)`, `matmul` and `m.mode_product`, for `method_for(X, X)` with a
+  `comm` kernel that is a row product, and for a product you write as a map, all in Float64 and Float32.
+  They need no permission to reorder. On a CPU with AVX-512 they use its wide vectors. The smallest sizes,
+  and a `comm` nest over a few long rows, run a plainer loop, because it is faster there. The LLVM back end
+  has the tile for the Float64 `comm` nest only. Current numbers are in `bench/results/stats.csv`.
 - **OpenBLAS or MKL** does the rest of `gram` and `matmul`, when it is installed.
 - **LAPACK** does solves and symmetric eigenvalues, when it is installed.
+- **Without LAPACK**, solves, `det`, `inv`, `cholesky` and `qr` run in C++ kernels of the runtime
+  (`src/cpp/blade_dense.hpp`): the matrix is factored 48 columns at a time and the rest updated by one
+  matrix product, and a size of 8 or less is straight code. They may add in another order than the Blade
+  source that defines each operation. A build with `BLADE_FP_REPRO=1`, the interpreter and the LLVM back
+  end run that source, which is slower. So do `lu`, `lu_solve` and `solve` written inside a `where repro`
+  function; `inv`, `det`, `cholesky` and `qr` are functions it calls, and `where repro` does not reach
+  those. `BLADE_NATIVE_BODIES=0` runs the source everywhere.
 
-`BLADE_BLAS=0` turns the libraries off, and `BLADE_BLAS_PREFER=library` prefers them over the tiles.
+`BLADE_BLAS=0` turns the libraries off. With a library on, `gram(A, A)` and the `comm` nest still use the
+tiles; `--blas-prefer library` gives them to the library for one command, and `BLADE_BLAS_PREFER=library`
+for good. Large sizes can be a little faster that way, depending on the CPU.
 Results from a library agree to rounding, not to the bit.
+
+### A product written as a map
+
+A sum of products over one index is recognised by its subscripts, not by its spelling, and runs on the same
+tile as `matmul`:
+
+```blade
+type I = Idx<19>
+type T = Idx<23>
+type J = Idx<31>
+type G = Idx<5>
+let a: Array<Float64 like G, I, T> = method_for(range<G, I, T>) <@> lambda(g, i, t) -> Float64(i + t) |> compute
+let b: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> Float64(t - j) |> compute
+let c = method_for(range<G, I, J>) <@> lambda(g, i, j) ->
+    reduce(method_for(range<T>) <@> lambda(t) -> a(g, i, t) * b(t, j), (+), 0.0) |> compute
+let one = c(0, 1, 2)
+// EXPECT: one = 3496.0
+```
+
+The other spellings are `prodsum(a(i), b(j))` over a range or over the rows of two arrays, and
+`reduce(a(i) * b(j), (+))`. The operands may be transposed, may have more axes, and one factor may stand
+behind the sum (`/ n`). `blade plan` lists each one under `contraction v1`. It stays a loop when an axis is
+read by anything but a whole index (`b(t + 1, j)`), when a length is not known at compile time, when the
+fold starts from a number other than zero, when both operands have the innermost output axis, and when one
+operand is a vector. Threads come from `where omp` on the map's kernel, as for any map.
 
 ## Not built
 
-- Cholesky, QR and least squares; solvers chosen from the type of a symmetric matrix.
+- Least squares in one call; solvers chosen from the type of a symmetric matrix; `m.cholesky` of a packed matrix.
+- Derivatives of `det`, `inv`, `cholesky`, `qr` and of the decompositions.
 - Several right-hand sides in one call.
 - A solve that also returns the size of its error, or an estimate of how sensitive the system is.
 - A linear operator as a value, for iterative solvers. `ad.jvp` and `ad.vjp` give its two actions.

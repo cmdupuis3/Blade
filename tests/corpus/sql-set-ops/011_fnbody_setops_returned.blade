@@ -10,22 +10,24 @@
 // A frame-local table here did not merely print garbage: the cardinality read
 // back as an enormous number and the first consumer to size an allocation off
 // it aborted with std::bad_alloc (BL8005).
+//
+// The results are not annotated: a stated length is a claim (G720), and none of
+// the three has the length of an operand. sql-set-ops/097 states one.
 // ----------------------------------------------------------------------------
 type P = Idx<5>
 type Q = Idx<4>
-type U = Idx<9>
 
-function isect(x: Array<Int64 like P>, y: Array<Int64 like Q>) -> Array<Int64 like P> = {
+function isect(x: Array<Int64 like P>, y: Array<Int64 like Q>) = {
     let r = intersect(x, y)
     r
 }
 
-function uni(x: Array<Int64 like P>, y: Array<Int64 like Q>) -> Array<Int64 like U> = {
+function uni(x: Array<Int64 like P>, y: Array<Int64 like Q>) = {
     let r = union(x, y)
     r
 }
 
-function uniq(x: Array<Int64 like P>) -> Array<Int64 like P> = {
+function uniq(x: Array<Int64 like P>) = {
     let r = unique(x)
     r
 }

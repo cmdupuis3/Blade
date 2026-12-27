@@ -1,0 +1,20 @@
+atan2_s (small): MB: atan2_s.cpp 4, atan2_s.llvm 2, atan2_s.gcc16 2, atan2_s.clang 2, atan2_s.mvec 2, atan2_s.gfort 3, atan2_s.ifxp 4, atan2_s.ifx 4
+atan_s (small): MB: atan_s.cpp 4, atan_s.llvm 2, atan_s.gcc16 2, atan_s.clang 2, atan_s.mvec 3, atan_s.gfort 4, atan_s.ifxp 4, atan_s.ifx 4
+cos_s (small): MB: cos_s.cpp 4, cos_s.llvm 2, cos_s.gcc16 2, cos_s.clang 2, cos_s.mvec 2, cos_s.gfort 4, cos_s.ifxp 4, cos_s.ifx 4
+cosh_s (small): MB: cosh_s.cpp 4, cosh_s.llvm 2, cosh_s.gcc16 2, cosh_s.clang 2, cosh_s.mvec 3, cosh_s.gfort 3, cosh_s.ifxp 4, cosh_s.ifx 4
+exp_s (small): MB: exp_s.cpp 4, exp_s.llvm 2, exp_s.gcc16 2, exp_s.clang 2, exp_s.mvec 3, exp_s.gfort 4, exp_s.ifxp 4, exp_s.ifx 4
+f4_exp_s (small): MB: f4_exp_s.cpp 4, f4_exp_s.llvm 2, f4_exp_s.gcc16 2, f4_exp_s.clang 2, f4_exp_s.mvec 3, f4_exp_s.gfort 4, f4_exp_s.ifxp 4, f4_exp_s.ifx 4
+i4_divvar_s (small): MB: i4_divvar_s.cpp 4, i4_divvar_s.llvm 2, i4_divvar_s.gcc16 2, i4_divvar_s.clang 2, i4_divvar_s.mvec 2, i4_divvar_s.gfort 3, i4_divvar_s.ifxp 4, i4_divvar_s.ifx 4
+i4_modinv_s (small): MB: i4_modinv_s.cpp 4, i4_modinv_s.llvm 2, i4_modinv_s.gcc16 2, i4_modinv_s.clang 2, i4_modinv_s.mvec 2, i4_modinv_s.gfort 3, i4_modinv_s.ifxp 4, i4_modinv_s.ifx 4
+i_divvar_s (small): MB: i_divvar_s.cpp 4, i_divvar_s.llvm 2, i_divvar_s.gcc16 2, i_divvar_s.clang 2, i_divvar_s.mvec 2, i_divvar_s.gfort 3, i_divvar_s.ifxp 4, i_divvar_s.ifx 4
+if_exp_s (small): MB: if_exp_s.cpp 4, if_exp_s.llvm 2, if_exp_s.gcc16 2, if_exp_s.clang 2, if_exp_s.mvec 2, if_exp_s.gfort 3, if_exp_s.ifxp 4, if_exp_s.ifx 3
+log10_s (small): MB: log10_s.cpp 4, log10_s.llvm 2, log10_s.gcc16 2, log10_s.clang 2, log10_s.mvec 3, log10_s.gfort 4, log10_s.ifxp 4, log10_s.ifx 4
+log_s (small): MB: log_s.cpp 4, log_s.llvm 2, log_s.gcc16 2, log_s.clang 3, log_s.mvec 3, log_s.gfort 4, log_s.ifxp 4, log_s.ifx 4
+magnus_s (small): MB: magnus_s.cpp 4, magnus_s.llvm 2, magnus_s.gcc16 2, magnus_s.clang 2, magnus_s.mvec 3, magnus_s.gfort 3, magnus_s.ifxp 4, magnus_s.ifx 4
+pow_s (small): MB: pow_s.cpp 4, pow_s.llvm 2, pow_s.gcc16 2, pow_s.clang 2, pow_s.mvec 3, pow_s.gfort 3, pow_s.ifxp 4, pow_s.ifx 4
+sin_s (small): MB: sin_s.cpp 4, sin_s.llvm 2, sin_s.gcc16 2, sin_s.clang 2, sin_s.mvec 3, sin_s.gfort 4, sin_s.ifxp 4, sin_s.ifx 4
+sinh_s (small): MB: sinh_s.cpp 4, sinh_s.llvm 2, sinh_s.gcc16 2, sinh_s.clang 2, sinh_s.mvec 2, sinh_s.gfort 3, sinh_s.ifxp 4, sinh_s.ifx 4
+tanh_s (small): MB: tanh_s.cpp 4, tanh_s.llvm 2, tanh_s.gcc16 2, tanh_s.clang 2, tanh_s.mvec 2, tanh_s.gfort 4, tanh_s.ifxp 4, tanh_s.ifx 4
+z_conj_s (small): MB: z_conj_s.cpp 5, z_conj_s.gcc16 3, z_conj_s.clang 3, z_conj_s.mvec 3, z_conj_s.gfort 4, z_conj_s.ifxp 4, z_conj_s.ifx 4
+z_mul_s (small): MB: z_mul_s.cpp 5, z_mul_s.gcc16 3, z_mul_s.clang 3, z_mul_s.mvec 3, z_mul_s.gfort 3, z_mul_s.ifxp 4, z_mul_s.ifx 4
+19 groups, 19 too small to judge, 0 arms under 3/4 of their group's largest peak

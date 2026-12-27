@@ -9,6 +9,8 @@
 
 **Linux multithread session (2026-11-01):** 13 kernels, blade-cpp / gfortran-expert / ifx-expert at serial, mt1, mt2, mt4 on a 4-vCPU cloud VM, through the first Linux port of the harness -- see **§18** (label `cloud-xeon4`, 258 rows, 33 live).
 
+**Microkernels on a second CPU family (2026-12-24):** the shipped tiles and the prototypes on an AVX-512 cloud VM, with the claims that hold and the ones that flip -- see **§21** (label `cloud-mk-emr`, 7,374 rows).
+
 **Round 2 (2026-10-20):** two more waves of microkernels plus an effect-analysis hardening track -- see **§15** (what landed, the wave-1 A/B, the wave-2 A/B, the gap rows it opened). Integration branch `worktree-bench-fortran`, final tip f1910060.
 
 **Status (2026-10-19):** sessions **1a** (serial x licensed x native: gram, comoment3,
@@ -3335,6 +3337,550 @@ row-pointer table; LLVM extra resident array), G184 (LLVM lane does not release 
 kernel lambda), G185 (defaults the controls question: pool block size, membership chooser thresholds, the compaction
 gather arm), G186 (join producer vs sibling-fold inlining). Not measured: per-worker retained bytes (PM53), cache /
 TLB counters (PM50), physical DRAM traffic (all), run-length mask encoding (PM56), the ST05 spool.
+
+## 21. Microkernels on a second CPU family (2026-12-24) -- Emerald Rapids cloud VM, serial
+
+Cells: `stats.csv` label `cloud-mk-emr` (7,374 rows, kernels `mk:*`; `median_s` is SECONDS PER UNIT OF WORK, the unit is
+the end of `size`, cycles are in `note`). Driver: `src/microkernels/campaign.py`. Until now every number in
+`src/microkernels/README.md` came from one Zen 3 laptop, and so did the tuning of the shipped tiles.
+
+Machine: a Claude Code cloud VM, Intel family 6 model 207, 4 vCPU, 48 KB L1d, 2 MB L2, AVX-512, 2.9 GHz measured
+(2.68-3.35 over the session). 77 jobs, 5 passes, 1,185 processes, one at a time, pinned; builds rotated in each pass.
+Every process checks its own values: 0 failures. Steal time about 0. Interquartile spread of a row: median 3.7%, 10% of
+rows above 13.5%. Ratios below are medians of the within-process ratio, five passes. Everything is single-threaded.
+
+Builds: gcc 15.2 and clang 22.1.8 (the README's compilers) and g++ 14.2 (what Blade uses here). `znver3` is the laptop's
+instruction text run on this CPU, `native` is Blade's flags, `zmm` adds `-mprefer-vector-width=512`.
+OpenBLAS is 0.3.26 on one thread with its AVX-512 kernels.
+
+**A. Shipped tiles** (g++ 14.2 native; cycles per MAC)
+
+| shape | loop | shipped tile | prototype 8x24 zmm | OpenBLAS | loop / tile (Zen 3) | tile / prototype |
+|---|---|---|---|---|---|---|
+| gemm 61x2003x61 | 0.560 | 0.204 | 0.134 | 0.151 | 2.7x (2.1x) | 1.52x |
+| gemm 203x157x211 | 0.570 | 0.154 | 0.091 | 0.094 | 3.7x (2.8x) | 1.71x |
+| gemm 257x255x253 | 0.573 | 0.153 | 0.096 | 0.096 | 3.7x (2.9x) | 1.59x |
+| gemm 1003x1001x997 | 0.854 | 0.183 | 0.097 | 0.084 | 4.7x (3.4x) | 1.94x |
+| syrk 97x513 | 1.756 | 0.226 | - | 0.148 | 7.7x (3.1x) | - |
+| syrk 1601x1001 | 1.925 | 0.169 | - | 0.084 | 11.3x (5.9x) | - |
+| antisym 1201x401 | 1.866 | 0.201 (G=1), 0.172 (G=4) | - | 0.091 | 9.3x | - |
+| simplex 171x401 | 1.744 | 0.180 | - | - | 9.7x | - |
+
+- The tiles win by more than on Zen 3. gemm runs at 69-83% of this CPU's 256-bit FMA peak from 203x157x211 up.
+- **They use half the machine.** The tile is written with 32-byte vectors, so no flag widens it. The measured 512-bit peak
+  is 1.72x the 256-bit one. The prototype (`shipped_tiles.cpp`, gemm only, 64-byte vectors) has the same bits as the loop
+  and is level with or faster than OpenBLAS up to 401x399x397; at about 1000^3 OpenBLAS is 1.15x faster. Gap G880.
+- **antisym row groups**: G = 4 is 1.20x FASTER than the serial default G = 1 at 1201x401 (Zen 3: 1-2% slower), and 1.09x
+  and 1.18x faster at n = 1001 and 3001, where the 256 KiB budget forbids it. No difference at p <= 193. Gap G882.
+- syrk G = 4 against 8 and all KC choices: within about 5%, except KC = 1008 at p = 401 (13% slower).
+- Gates: most tile gates are on the safe side. Not syrk's at 4 and 5 samples: at 16x4 and 17x5 the tile is about 2.1x SLOWER
+  than the nest (a correction: this line first said every gate was safe). gemm wins at all 15 shapes tried around
+  its gate (1.6-2.3x; 1.07-2.1x with `-fopenmp`). syrk now wins at 13x31 (1.43x, Zen 3 0.78x) and
+  9x1001 (1.65x, Zen 3 0.56x). With znver3 text gemm still loses at 17x23x23 and 23x23x23.
+- Folds: K = 4 and K = 8 tie in L1. K = 8 gains up to 15% beyond L1, so the K = 8 rule holds, though not for its stated reason.
+- Rank-2 scatter: column blocks of 16 beat the shipped 64 by 1.29x (n = 1001) and 1.14x (n = 3001).
+
+**B. The dense gram jam** (`gram(a, b)`, two arrays). The width rule picks the wrong width here.
+
+Over 17 output extents the rule's width against the best width: median 1.42x slower for double and 1.14x for float
+(gcc 15.2 native), worst 1.77x and 1.39x. On the laptop it was within 2%. The best width for double is almost
+always 3 (2 at some small p). For float, at p = 8, 16, 24 and 32 the rule's jam is about 6% SLOWER THAN NO JAM.
+Under clang the rule is within 2% at 15 of 17 extents (p = 24 is 1.11x off, p = 11 is 1.84x off).
+
+The same check on C++ that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2, one thread, m = 301, n = 257; medians
+of 7 processes; only the tile width was edited). These rows are here only, not in `stats.csv`:
+
+| program | no jam | R = 2 | R = 3 | the rule | rule / R = 3 |
+|---|---|---|---|---|---|
+| Float64, p = 303 | 0.499 ns/MAC | 0.271 | 0.227 | 0.338 (R = 6) | 1.49x |
+| Float64, p = 24 | 0.490 | 0.265 | 0.229 | 0.419 (R = 8) | 1.83x |
+| Float32, p = 24 | 0.470 | - | 0.225 | 0.502 (R = 8) | 2.24x |
+
+- Two causes. Hardware: with the laptop's own text R = 3 already wins (0.25 against 0.30 at p = 303 and 0.33 at p = 24). Code
+  generation: `native` makes R = 6 and 8 slower still. A likely reason is shuffles per cycle; there are no counters
+  here to prove it.
+- The better fix is not a new width. The packed 6x8 tile that serves matmul runs 301x299x307 at 0.158 cycles per MAC; the
+  jam at 301x257x303 takes about 1.0. `gram(a, b)` does not use the tile, while `gram(a, a)` has its own. Gap G881.
+
+**C. Prototypes** (gcc 15.2 native unless stated)
+
+| claim | Zen 3 | here | verdict |
+|---|---|---|---|
+| packed operand over the plain nest, double / float (n = 257) | 6.65x / 10.6x | 5.4x / 8.7x | holds |
+| the same over the shipped width (R = 6) | 1.9x / 3.5x | 3.7x / 6.7x | larger |
+| KRS former, share of 256-bit peak | 72.6% | 68% at 256x1024, 59% at 61x2003 | holds; 37% and 32% of the 512-bit peak |
+| KRS repack | 0.82-0.93x | 0.87x, 0.89x | holds: do not build |
+| bitwise rank-k, n = 2003 k = 256 | 5.80x | 4.6x | holds |
+| bitwise rank-k at n = 61 | loses to the jam | 2.0x FASTER than the R = 5 jam | **flips** |
+| best Jb | 256 | flat from 128 to 512 | holds |
+| hardware gather against scalar loads | loses 1.09-1.65x | wins 1.14x (n = 401), 1.26x (701), 1.06x (2003); ties at 61; loses 3% at 6007 | **flips, modestly** |
+| address recurrence | wins from n = 2003, loses below 700 | wins from n = 401 to 2003 (1.13-1.56x), loses 4% at 6007 | moves |
+| branchless compaction against branchy | 4.4x at p = 0.5 | 5.1x (4M), 13x (100k) | holds |
+| branchless as a share of SIMD, doubles, p = 0.5 | 95.6% | 71% (4M), 76% (100k) | **worse: SIMD now pays** |
+| vcompress over branchless | - | 1.2-1.9x at p = 0.10-0.75; level with the AVX2 form | new |
+| 4x4 transpose for `decompact` | 1.3x faster | 2.0x SLOWER, all four builds | **flips** |
+| packed symv over dense | 2.4x | 1.9x (n = 2003), 2.3x (n = 6007) | holds |
+| multiplicity fold | 11-20x | 9-15x | holds |
+| fused segments over `group_by` + `reduce` | 19-37x | 7-21x | smaller |
+| plain segment fold against the prefix trap | plain wins | plain wins or ties, except G = 525,337 (trap 1.4x faster, still inaccurate) | holds |
+| fixed small solve over the heap form, n = 2 / 4 / 8 | 13.3x ... 1.46x | 7.9x / 1.3x / 1.2x | mostly gone from n = 3 |
+| batched solves over the heap form | 5.5-32x | 4.9-8.2x (`K blk4`) | smaller |
+| 3x3 eigen, guarded | 4.2x | 3.5x | holds |
+| accumulators to saturate adds | 5-6 | 6 (4 give 85%) | holds |
+| single-core read | 28.5-30.2 GB/s | 14.4-15.0 GB/s | half |
+| non-temporal write | 35-43 GB/s | 18 GB/s | half |
+
+- The small-solve and segmented-fold ratios mix two changes: removing glibc's malloc saves 2-15 ns a solve here against 56-59 ns
+  for the Windows heap, and the CPU is different. This session cannot separate them.
+- `zmm` is not a free switch. It slows the plain nest (2.35 against 1.51 cycles per MAC) and every jam width.
+- No large clock drop under 512-bit code: 0-5% on a scalar chain run beside zmm FMAs. For the first microseconds after a
+  zmm burst scalar code reads 1.32x slow; after 40 us it is back within 3%.
+
+**D. After the fix: one tile shape per target, and `gram(a, b)` on the tile** (gaps G880, G881)
+
+The register tile is 8x24 with 64-byte vectors where the compiler's target has AVX-512, and 6x8 with 32-byte vectors
+elsewhere: gemm, syrk, antisym and simplex, both lanes. `gram(a, b)` over two Float64 arrays runs matmul's tile above
+`packedGramWorth`. Each cell is still one chain, so the bits do not depend on the shape.
+
+Programs that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2; medians of 5 processes, microseconds a call). "No tile"
+is `BLADE_GEMM_TILE=0 BLADE_SYRK_TILE=0`; for `gram(a, b)` that is the code before the change. These rows are here only:
+
+| program | threads | 8x24 tile | 6x8 tile | no tile | no tile / 8x24 | no tile / 6x8 |
+|---|---|---|---|---|---|---|
+| `gram(a, b)` 301x257x303 | 1 | 639 | 1110 | 7077 | 11.1x | 6.4x |
+| | 4 | 281 | 346 | 2239 | 8.0x | 6.5x |
+| `gram(a, b)` 301x257x24 | 1 | 69.9 | 113 | 714 | 10.2x | 6.3x |
+| | 4 | 36.6 | 44.9 | 201 | 5.5x | 4.5x |
+| `gram(a, b)` 61x61x61 | 1 | 10.7 | 15.7 | 70.3 | 6.6x | 4.5x |
+| `gram(a, b)` 24x65x24 | 1 | 2.56 | 3.38 | 15.3 | 6.0x | 4.5x |
+| `gram(a, b)` 12x31x16 | 1 | 1.15 | 1.06 | 2.34 | 2.0x | 2.2x |
+| `gram(a, b)` 301x257x24, Float32 | 1 | 912 | 836 | 918 | no tile | no tile |
+| `gram(a, a)` 301x257 | 1 | 387 | 591 | 3667 | 9.5x | 6.2x |
+| `matmul` 301x299x307 | 1 | 776 | 1426 | 5022 | 6.5x | 3.5x |
+
+- The gate is a cost model fitted to 1001 shapes under three tile texts (8x24, 6x8, 6x8 for `znver3`). Of the 306 shapes it takes,
+  5 run slower than 0.9 of the jam on one of the three, the worst 0.72. All were timed on this CPU: Zen 3 itself, and other AVX-512 CPUs, are not measured.
+- Kernels alone (`stats.csv`, label `cloud-mk-emr-8x24`, g++ 14.2, one thread): OpenBLAS is level with the 8x24 gemm tile at
+  61x2003x61 and 203x157x211, 1.2x faster at 257 to 401 and 1.4x at 1000^3. For syrk it is 1.1x to 1.3x faster, for antisym
+  1.3x to 1.7x.
+- Float32 `gram(a, b)` ran the jam at this point, 13 times slower here than Float64 of the same shape. Part F is the fix.
+- The 8x24 shape needed masked edges and per-vector live rows. Without them small triangles were slower than with 6x8.
+- Threads: a matmul or `gram(a, b)` team now needs 2^18 MACs a thread on Linux (2^20 on Windows, as measured there), and takes
+  column panels when there are fewer than two row panels a thread.
+- `<immintrin.h>`, for the masks, adds about 0.3 s to the compile of a program that uses a tile on an AVX-512 machine.
+
+**E. Corrections made on the way**
+
+- Eight prototypes took the clock from a `vaddsd` chain at "3 cycles". Golden Cove takes 2, so their cycle counts would
+  have read 1.5x high. `mk_port.h` uses `imul`, 3 cycles on both. Zen 3 numbers are not affected.
+- `align_probe.c`: clang moved the timed sums out of the repeat loop and printed about 0 ns. Fixed.
+- The jam is bitwise in all emitted programs tried: fold lengths 257-260, g++ 14.2 and gcc 15.2, native and znver3,
+  contraction on and off. It is NOT when the fold length is a run-time value, n mod 4 is 2 or 3, and the target is znver3
+  under `=fast`. Blade wrote a literal fold length in every program tried, generic functions included, so no program
+  is known to reach this.
+
+**F. The tile in Float32, and a corrected gate** (gaps G881, G883)
+
+The same tile text now serves Float32: 6x16 with 32-byte vectors, 8x48 with AVX-512. It runs Float32 `matmul`,
+`gram(a, b)`, `gram(a, a)` and the `comm` row product. Programs that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2;
+medians of 3 processes, microseconds a call). "Before" is the compiler of part D. These rows are here only:
+
+| Float32 program | threads | before | 6x16 tile | 8x48 tile | before / 8x48 |
+|---|---|---|---|---|---|
+| `gram(a, b)` 301x257x303 | 1 | 8411 | 616 | 402 | 20.9x |
+| | 4 | 4179 (2191 in another run) | 190 | 138 | 16x to 30x |
+| `gram(a, b)` 301x257x24 | 1 | 931 | 75.8 | 62.9 | 14.8x |
+| | 4 | 242 | 30.3 | 33.6 | 7.2x |
+| `gram(a, b)` 61x61x61 | 1 | 79.0 | 9.68 | 7.90 | 10.0x |
+| `gram(a, a)` 301x257 | 1 | 4236 | 332 | 242 | 17.5x |
+| | 4 | 1092 | 112 | 92.5 | 11.8x |
+| `gram(a, a)` 61x31 | 1 | 17.7 | 3.75 | 2.74 | 6.5x |
+| `matmul` 301x299x307 | 1 | 2712 | 763 | 436 | 6.2x |
+| | 4 | 701 | 225 | 152 | 4.6x |
+| `matmul` 61x61x61 | 1 | 16.9 | 8.88 | 6.41 | 2.6x |
+| `comm` row product 301x257 | 1 | 878 | 335 | 245 | 3.6x |
+| `comm` row product 61x31 | 1 | 12.7 | 3.69 | 2.71 | 4.7x |
+
+- Each cell is one ascending chain, so the bits do not depend on the tile's shape or the team. They differ in the last
+  place from the old Float32 forms under `=fast`.
+- **The Float64 syrk gate of part D was wrong.** It took every triangle with p >= 16 and k >= 4. The tile was up to 2.8 times
+  SLOWER than what it replaced on small ones (17x4), and about 2 times slower than the K-lane fold at 17x201. It also
+  missed wins at p = 11 to 15: `gram(a, a)` at 12x257 now takes 5.5 instead of 8.1 microseconds. There are now separate rules
+  for what the tile replaces: a chain or jam, the K-lane fold, and the LLVM lane's nest.
+- The K-lane fold is a strong rival for a `comm` nest over long rows. Over 1001 samples it is the faster form up to p = 40
+  in Float64 and p = 93 in Float32, and the nest keeps it there.
+- The gates are cost models fitted to this CPU under three tile texts (8-row AVX-512, 32-byte, 32-byte for `znver3`), one thread.
+  Of the shapes they take, 2 of 332 (`gram(a, b)`) and 8 of 157 (`matmul`) run slower than 0.9 of the rival; the worst are 0.79
+  and 0.71. The fold's edge was checked on 58 emitted programs of 11 to 101 samples: the worst shape taken is 12x17 in
+  Float64, 0.85.
+- `shipped_tiles.cpp syrk` reads the K-lane fold too slow at short rows (0.29 against 0.18 ns a MAC at k = 31 in an emitted
+  program). The cause is not known. From k = 201 the two agree.
+- Against OpenBLAS in emitted programs, one thread, `gram(a, a)` in Float32: 61x31 2.6 (tile) and 4.1 (library) microseconds,
+  301x257 219 and 203, 401x1001 1453 and 1210. The tile is the default where both can serve, so at large sizes on this
+  CPU `--blas-prefer library` is up to 1.2x faster. The default stays the tile (the owner's decision, 2026-12-24). Float64 behaves the same (2911 and 2488 at 401x1001).
+- Kernels alone (`stats.csv`, label `cloud-mk-emr-f32`, 351 rows, one thread, 5 passes, g++ 14.2 native): gemm 0.018 ns a MAC
+  from 203x157x211 up, 5.6 to 8.7 times faster than the loop; OpenBLAS is 1.04x to 1.25x faster. syrk 0.054, 0.040 and
+  0.020 at 61x257, 97x513 and 1601x1001; OpenBLAS is 1.10x to 1.27x faster. The slowest of five passes was often 1.5 times the
+  fastest, so read these to about 10%.
+- The LLVM lane calls the tile for Float64 only and keeps its nest for Float32. Its gate has not been measured there.
+
+**Not claimed.** One VM on a shared host, one session. No thread runs. The laptop was not re-run, so its column is the
+README's record; the `znver3` build stands in for its instruction text, not for its caches or memory.
+
+## 22. Performance review (2026-12-26) -- baseline 2750139 against 1f34b57b, Emerald Rapids cloud VM, serial and 1, 2, 4 threads
+
+Cells: `stats.csv` label `perf-review-2026-12-26` (498 rows). Tables, logs, store audit and driver: `bench/micro/measurement/`. The raw sessions
+are not in the repository. What was changed and why: `bench/notes/perf-review-2026-12-26.md`. The programs beside the bench kernels are in `bench/micro/`, one folder a subject; logs are named by folder.
+
+**In short.** The final build is faster than master almost everywhere: in 77 of 87 bench rows of the C++ lane the whole interval lies above 1; in the
+other ten it includes 1. Against the best Fortran arm, 512-bit vectors included, it is ahead in 45 of 63 rows and behind in 8. Most
+rows are indicative only (part H). Two plain folds, `rowsum` and `matvec`, are now slower than on master (part G).
+
+Machine: a cloud VM, Intel family 6 model 207, 4 vCPU, no SMT, 2 MB L2 a core, 16 GB, Linux 6.18. No other job ran, apart from
+the agent session that watched the run.
+Compilers: Blade's C++ by g++ 14.2.0, its LLVM lane by clang 18.1.3; the rivals gfortran 16.2.0, ifx 2026.3.0, and in the programs of `bench/micro/` also gcc
+16.2 and clang 18. The bench builds have `BLADE_BLAS=0`.
+
+Method, bench: `run.py bench`, one session a kernel, harness 2.2, regime licensed native. The two Blade builds are arms of the same session, so the
+seeded order of each round alternates them with each other and with Fortran. 21 rounds; 11 or 7 where the runs are long. Serial arms on
+core 3, threaded arms on all four. The Fortran arms are the `expert` sources, plain and with 512-bit vectors allowed
+(`-mprefer-vector-width=512`, `-qopt-zmm-usage=high`), because Blade chooses 512 bits loop by loop. The LLVM lane has no thread form.
+Intervals: 95%, round-block bootstrap. Every checksum passed its pin.
+
+Five kernels aborted on drift at 4 threads and were run once more: `dot`, `gram`, `haloadjoint` and `saxpy` completed and are shown from the
+second session; `stencil` aborted again.
+
+**A. The bench kernels.** Milliseconds, medians. `thr`: s is the serial build, 1, 2 and 4 the threaded one. `best/now` is the fastest Fortran arm over
+Blade's C++ lane, so **above 1 Blade is faster**; first among the plain arms, then among all four. `*`: indicative, the harness saw a trend
+or its controls drift. `stores`: the store audit; `fair (n)` has a note there, `-` is not audited, and **no** means that Blade leaves
+out an array that the spec names, so there is no ratio. `STORED` is the same kernel with that array kept, and the row to read.
+
+| kernel | thr | C++ base | C++ now | base/now | LLVM base | LLVM now | base/now | gfortran | 512 | ifx | 512 | best plain/now | best any/now | stores |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| antisym* | s | 38.5 | 24.4 | 1.58 [1.44, 1.85] | 38 | 32.1 | 1.18 [1.07, 1.34] | 49 | 47 | 47.1 | 45.8 | 1.93 [1.75, 1.98] | 1.88 [1.69, 2.28] | fair |
+| antisym* | 1 | 32.2 | 24.5 | 1.31 [1.28, 1.34] |  |  |  | 52 | 47.7 | 50.8 | 50.5 | 2.07 [1.90, 2.16] | 1.94 [1.84, 2.32] | fair |
+| antisym* | 2 | 26.9 | 18 | 1.49 [1.10, 1.59] |  |  |  | 40.4 | 29.2 | 36.1 | 33.2 | 2.01 [1.58, 2.43] | 1.62 [1.33, 1.70] | fair |
+| antisym* | 4 | 13.1 | 11.6 | 1.13 [1.04, 1.23] |  |  |  | 18.1 | 16.4 | 20 | 18.1 | 1.56 [1.44, 1.67] | 1.42 [1.31, 1.54] | fair |
+| band* | s | 2.99 | 0.617 | 4.84 [4.35, 7.44] | 5.55 | 0.693 | 8.02 [7.66, 9.01] | 0.946 | 0.829 | 1.47 | 0.946 | 1.53 [1.32, 2.06] | 1.34 [1.22, 1.84] | - |
+| band* | 1 | 2.84 | 0.521 | 5.44 [4.69, 8.70] |  |  |  | 0.894 | 0.834 | 2.47 | 1.82 | 1.71 [1.46, 1.80] | 1.60 [1.38, 1.79] | - |
+| band* | 2 | 2.92 | 0.521 | 5.61 [5.28, 6.44] |  |  |  | 0.802 | 0.694 | 1.92 | 1.71 | 1.54 [1.25, 1.83] | 1.33 [1.15, 1.52] | - |
+| band* | 4 | 1.65 | 0.464 | 3.55 [3.35, 3.83] |  |  |  | 0.586 | 0.53 | 1.7 | 1.54 | 1.26 [1.18, 1.30] | 1.14 [1.07, 1.22] | - |
+| comoment3* | s | 10.1 | 8.42 | 1.20 [1.15, 1.22] | 9.91 | 8.4 | 1.18 [1.15, 1.22] | 14 | 11.7 | 15.3 | 12 | 1.66 [1.60, 1.71] | 1.39 [1.32, 1.46] | - |
+| comoment3* | 1 | 10.1 | 8.32 | 1.21 [1.15, 1.24] |  |  |  | 26.3 | 22.9 | 16.2 | 13.8 | 1.95 [1.86, 1.98] | 1.66 [1.60, 1.73] | - |
+| comoment3* | 2 | 5.49 | 4.74 | 1.16 [0.85, 1.22] |  |  |  | 14.6 | 12.8 | 10.6 | 7.89 | 2.25 [1.63, 3.07] | 1.67 [1.23, 1.71] | - |
+| comoment3* | 4 | 3.69 | 4.28 | 0.86 [0.84, 1.02] |  |  |  | 9.14 | 8.84 | 7.35 | 5.51 | 1.72 [1.45, 2.06] | 1.29 [1.24, 1.49] | - |
+| dot | s | 21.8 | 12.5 | 1.74 [1.69, 1.79] | 19.2 | 13.8 | 1.39 [1.35, 1.42] | 22.8 | 22.1 | 24.5 | 23.2 | 1.82 [1.77, 1.88] | 1.76 [1.72, 1.82] | - |
+| dot | 1 | 33 | 13.2 | 2.50 [2.43, 2.54] |  |  |  | 23.1 | 22.5 | 28.3 | 24.6 | 1.75 [1.70, 1.78] | 1.70 [1.66, 1.75] | - |
+| dot | 2 | 17.2 | 7.18 | 2.40 [2.33, 2.45] |  |  |  | 13.9 | 13.6 | 17.7 | 15.4 | 1.93 [1.87, 1.97] | 1.90 [1.80, 1.94] | - |
+| dot* | 4 | 13 | 5.32 | 2.44 [2.29, 2.57] |  |  |  | 11.3 | 10.7 | 14 | 12.4 | 2.13 [1.81, 2.23] | 2.01 [1.80, 2.11] | - |
+| fusedchain | s | 8.72 | 5.76 | 1.51 [1.48, 1.56] | 8.06 | 6.41 | 1.26 [1.21, 1.29] | 9.53 | 9.15 | 10 | 9.23 | 1.65 [1.61, 1.68] | 1.59 [1.55, 1.61] | - |
+| fusedchain | 1 | 12.4 | 5.8 | 2.13 [2.05, 2.22] |  |  |  | 9.57 | 9.06 | 11.1 | 10.6 | 1.65 [1.59, 1.72] | 1.56 [1.50, 1.62] | - |
+| fusedchain* | 2 | 6.46 | 3.29 | 1.96 [1.61, 2.06] |  |  |  | 5.68 | 5.36 | 8.39 | 6.86 | 1.73 [1.40, 2.24] | 1.63 [1.34, 1.99] | - |
+| fusedchain* | 4 | 4.9 | 2.49 | 1.97 [1.74, 2.04] |  |  |  | 4.77 | 4.38 | 5.92 | 5.41 | 1.92 [1.71, 2.01] | 1.76 [1.57, 2.00] | - |
+| gram | s | 57.5 | 43.1 | 1.33 [1.31, 1.35] | 51.3 | 45.6 | 1.13 [1.09, 1.13] | 102 | 88.9 | 96.5 | 90.5 | 2.24 [2.22, 2.28] | 2.06 [2.05, 2.14] | fair |
+| gram | 1 | 60.8 | 44.6 | 1.36 [1.34, 1.40] |  |  |  | 106 | 93.5 | 105 | 89.9 | 2.35 [2.32, 2.44] | 2.01 [1.99, 2.05] | fair |
+| gram* | 2 | 31.2 | 23.6 | 1.32 [1.29, 1.65] |  |  |  | 53.6 | 46.4 | 53.5 | 46.5 | 2.27 [2.22, 2.32] | 1.97 [1.94, 2.03] | fair |
+| gram* | 4 | 22.8 | 21.8 | 1.04 [0.98, 1.19] |  |  |  | 41 | 34.5 | 40.3 | 36.7 | 1.85 [1.75, 2.10] | 1.59 [1.48, 1.73] | fair |
+| groupagg* | s | 25.7 | 7.98 | 3.22 [3.14, 3.36] | 25.1 | 7.8 | 3.22 [3.10, 3.28] | 10.6 | 10.5 | 10.7 | 10.1 | 1.33 [1.28, 1.39] | 1.27 [1.19, 1.41] | fair (n) |
+| groupagg_dyn* | s | 35.8 | 13 | 2.76 [2.18, 2.86] | 42.9 | 13 | 3.29 [3.08, 3.53] | 24.9 | 24.7 | 27.2 | 27.1 | 1.91 [1.53, 2.02] | 1.90 [1.52, 2.15] | fair (n) |
+| haloadjoint* | s | 70.3 | 18.2 | 3.87 [3.80, 3.93] | 66.1 | 17.8 | 3.71 [3.67, 3.78] | 15.1 | 14.4 | 22.5 | 27.5 | -- | -- | **no** |
+| haloadjoint, STORED* | s | 69.7 | 22.1 | 3.15 [3.05, 3.21] | 66.6 | 21.8 | 3.06 [3.00, 3.22] | 15.1 | 14.4 | 22.5 | 27.5 | 0.68 [0.66, 0.70] | 0.65 [0.63, 0.66] | fair (n) |
+| haloadjoint | 1 | 73 | 18.3 | 3.99 [3.93, 4.07] |  |  |  | 14.7 | 14.2 | 23.6 | 28.6 | -- | -- | **no** |
+| haloadjoint, STORED | 1 | 73.6 | 21.9 | 3.36 [3.30, 3.38] |  |  |  | 14.7 | 14.2 | 23.6 | 28.6 | 0.67 [0.66, 0.69] | 0.65 [0.64, 0.66] | fair (n) |
+| haloadjoint | 2 | 60.2 | 12.6 | 4.77 [4.59, 4.81] |  |  |  | 7.82 | 7.66 | 13 | 15.6 | -- | -- | **no** |
+| haloadjoint, STORED | 2 | 60.3 | 16 | 3.77 [3.65, 3.81] |  |  |  | 7.82 | 7.66 | 13 | 15.6 | 0.49 [0.47, 0.51] | 0.48 [0.46, 0.49] | fair (n) |
+| haloadjoint* | 4 | 54.4 | 10.6 | 5.13 [4.70, 5.47] |  |  |  | 4.18 | 5.34 | 10 | 11.9 | -- | -- | **no** |
+| haloadjoint, STORED* | 4 | 53 | 14.4 | 3.67 [3.54, 4.00] |  |  |  | 4.18 | 5.34 | 10 | 11.9 | 0.29 [0.27, 0.39] | 0.29 [0.27, 0.39] | fair (n) |
+| hashjoin* | s | 0.138 | 0.095 | 1.46 [1.11, 1.63] |  |  |  | 0.0875 | 0.0776 | 0.0961 | 0.0953 | -- | -- | **no** |
+| hashjoin, STORED* | s | 0.112 | 0.121 | 0.93 [0.86, 1.22] |  |  |  | 0.0875 | 0.0776 | 0.0961 | 0.0953 | 0.72 [0.61, 0.86] | 0.64 [0.60, 0.84] | fair (n) |
+| maskagg* | s | 8.94 | 6.83 | 1.31 [0.92, 1.38] | 7.23 | 7.15 | 1.01 [0.95, 1.25] | 7.18 | 6.63 | 7.24 | 6.71 | 1.05 [0.81, 1.22] | 0.97 [0.76, 1.03] | - |
+| onepass* | s | 22.6 | 11.3 | 2.00 [1.94, 2.05] | 19.6 | 14.2 | 1.38 [1.34, 1.42] | 25.2 | 22.3 | 24.9 | 22.4 | 2.21 [2.14, 2.31] | 1.98 [1.93, 2.05] | - |
+| onepass | 1 | 31.6 | 11.8 | 2.68 [2.50, 2.75] |  |  |  | 25.1 | 22.7 | 27.7 | 24.5 | 2.13 [1.98, 2.16] | 1.92 [1.80, 1.96] | - |
+| onepass* | 2 | 19.3 | 8.81 | 2.19 [1.85, 3.03] |  |  |  | 18.5 | 16.2 | 19.2 | 17.9 | 2.10 [1.65, 2.78] | 1.83 [1.45, 2.46] | - |
+| onepass* | 4 | 11.4 | 4.87 | 2.34 [2.27, 2.40] |  |  |  | 11.9 | 10.3 | 12.7 | 11.5 | 2.43 [2.35, 2.49] | 2.12 [2.04, 2.19] | - |
+| pairaction* | s | 49.6 | 27 | 1.84 [1.67, 2.31] | 49.7 | 25.7 | 1.93 [1.79, 2.15] | 26.2 | 26.2 | 39 | 37.3 | 0.97 [0.89, 1.15] | 0.97 [0.92, 1.16] | - |
+| pairaction* | 1 | 93.1 | 45.6 | 2.04 [1.89, 2.48] |  |  |  | 50.7 | 50.2 | 56.8 | 53.8 | 1.11 [1.02, 1.31] | 1.10 [1.06, 1.36] | - |
+| pairaction* | 2 | 74.6 | 38.1 | 1.96 [1.85, 2.11] |  |  |  | 35.6 | 36 | 36.5 | 39.6 | 0.93 [0.83, 1.08] | 0.93 [0.83, 1.08] | - |
+| pairaction* | 4 | 41.7 | 22.3 | 1.87 [1.52, 1.95] |  |  |  | 20.6 | 19.8 | 23.3 | 23.3 | 0.92 [0.82, 0.96] | 0.89 [0.79, 0.94] | - |
+| pairkernel* | s | 38.9 | 17.4 | 2.23 [2.15, 3.08] | 37.2 | 13.6 | 2.73 [2.36, 3.10] | 19.5 | 16.4 | 33.4 | 30.9 | 1.12 [0.90, 1.51] | 0.94 [0.87, 1.26] | - |
+| pairkernel* | 1 | 42 | 13.7 | 3.07 [2.35, 3.28] |  |  |  | 19.2 | 17.4 | 28.4 | 30.5 | 1.40 [1.04, 1.47] | 1.27 [0.97, 1.32] | - |
+| pairkernel* | 2 | 28.3 | 10.5 | 2.70 [2.19, 3.40] |  |  |  | 12.7 | 11.2 | 20.3 | 20.4 | 1.21 [0.99, 1.38] | 1.07 [0.87, 1.22] | - |
+| pairkernel* | 4 | 14.8 | 7.36 | 2.01 [1.93, 2.20] |  |  |  | 6.85 | 6.24 | 10.8 | 10.9 | 0.93 [0.90, 0.99] | 0.85 [0.82, 0.90] | - |
+| pm08_churn* | s | 38.9 | 25.8 | 1.51 [1.19, 1.73] | 30.1 | 28.9 | 1.04 [1.00, 1.10] |  |  |  |  |  |  | - |
+| pm49_copy32* | s | 23.5 | 19 | 1.24 [1.05, 1.35] | 23.3 | 21.8 | 1.07 [0.95, 1.17] |  |  |  |  |  |  | - |
+| pm49_copy64* | s | 39.6 | 33.4 | 1.19 [1.00, 1.33] | 41.1 | 36.5 | 1.13 [1.03, 1.30] |  |  |  |  |  |  | - |
+| pm49_triad32* | s | 28.9 | 25.3 | 1.14 [1.07, 1.26] | 26.4 | 24.8 | 1.06 [1.00, 1.14] |  |  |  |  |  |  | - |
+| pm49_triad64* | s | 51.2 | 41.4 | 1.24 [1.12, 1.36] | 53.8 | 45.4 | 1.18 [0.98, 1.24] |  |  |  |  |  |  | - |
+| pm50_stride* | s | 149 | 112 | 1.33 [1.29, 1.40] | 44.1 | 38.7 | 1.14 [1.04, 1.24] |  |  |  |  |  |  | fair (n) |
+| pm51_gather* | s | 143 | 133 | 1.08 [1.03, 1.27] | 143 | 113 | 1.26 [1.11, 1.62] |  |  |  |  |  |  | - |
+| pm53_triad_omp* | 1 | 55 | 44.6 | 1.23 [1.19, 1.39] |  |  |  |  |  |  |  |  |  | - |
+| pm53_triad_omp* | 2 | 33.8 | 27.2 | 1.24 [1.16, 1.69] |  |  |  |  |  |  |  |  |  | - |
+| pm53_triad_omp* | 4 | 29.5 | 20.3 | 1.45 [1.00, 1.52] |  |  |  |  |  |  |  |  |  | - |
+| pm56_mask* | s | 28.7 | 27.8 | 1.03 [0.99, 1.31] | 39.2 | 19.7 | 1.99 [1.74, 2.09] |  |  |  |  |  |  | - |
+| pm56_member_large* | s | 25.5 | 16.7 | 1.53 [0.97, 1.63] | 27 | 16.6 | 1.63 [1.35, 1.81] |  |  |  |  |  |  | - |
+| pm56_member_small* | s | 2.45 | 2.19 | 1.12 [1.05, 1.27] | 1.44 | 1.08 | 1.34 [1.15, 1.60] |  |  |  |  |  |  | - |
+| recur | s | 4.98 | 3.56 | 1.40 [1.37, 1.44] | 4.85 | 3.2 | 1.52 [1.48, 1.54] | 15.7 | 14.5 | 16.7 | 14.2 | -- | -- | **no** |
+| recur, STORED | s | 16.5 | 11.8 | 1.40 [1.38, 1.45] | 16.3 | 11.4 | 1.43 [1.38, 1.49] | 15.7 | 14.5 | 16.7 | 14.2 | 1.33 [1.31, 1.38] | 1.21 [1.19, 1.25] | fair |
+| recur | 1 | 4.8 | 3.36 | 1.43 [1.38, 1.44] |  |  |  | 15.2 | 14.1 | 17.1 | 14.9 | -- | -- | **no** |
+| recur, STORED | 1 | 16 | 11.5 | 1.40 [1.32, 1.42] |  |  |  | 15.2 | 14.1 | 17.1 | 14.9 | 1.33 [1.24, 1.35] | 1.23 [1.17, 1.25] | fair |
+| recur | 2 | 2.61 | 1.88 | 1.38 [1.36, 1.40] |  |  |  | 9.36 | 8.84 | 10.7 | 9.89 | -- | -- | **no** |
+| recur, STORED | 2 | 10.6 | 8.04 | 1.32 [1.28, 1.36] |  |  |  | 9.36 | 8.84 | 10.7 | 9.89 | 1.16 [1.14, 1.20] | 1.10 [1.07, 1.13] | fair |
+| recur* | 4 | 1.45 | 1.15 | 1.26 [0.83, 2.03] |  |  |  | 5.94 | 5.68 | 7.1 | 6.6 | -- | -- | **no** |
+| recur, STORED* | 4 | 7.63 | 5.47 | 1.40 [1.33, 1.46] |  |  |  | 5.94 | 5.68 | 7.1 | 6.6 | 1.09 [1.05, 1.12] | 1.04 [1.00, 1.06] | fair |
+| saxpy | s | 20.1 | 13.2 | 1.53 [1.42, 1.56] | 18 | 14 | 1.29 [1.26, 1.31] | 18.6 | 18.2 | 21.9 | 20.7 | 1.42 [1.32, 1.43] | 1.38 [1.29, 1.41] | - |
+| saxpy | 1 | 27.6 | 15.3 | 1.81 [1.76, 1.88] |  |  |  | 18.8 | 18.5 | 25.1 | 22.3 | 1.23 [1.19, 1.27] | 1.21 [1.17, 1.26] | - |
+| saxpy* | 2 | 15.7 | 9.7 | 1.62 [1.41, 1.68] |  |  |  | 11.2 | 10.7 | 14.7 | 13.4 | 1.16 [1.01, 1.22] | 1.10 [0.97, 1.16] | - |
+| saxpy* | 4 | 9.4 | 7.05 | 1.33 [1.25, 1.74] |  |  |  | 8.06 | 6.64 | 9.66 | 8.55 | 1.14 [0.93, 1.23] | 0.94 [0.90, 1.13] | - |
+| st05_cheap | s | 22.3 | 12.6 | 1.77 [1.74, 1.80] | 19.9 | 14.7 | 1.36 [1.32, 1.41] |  |  |  |  |  |  | - |
+| st05_costly | s | 74.7 | 23.8 | 3.14 [3.06, 3.19] | 73.3 | 22.7 | 3.23 [3.13, 3.32] |  |  |  |  |  |  | - |
+| stencil | s | 19.6 | 14.8 | 1.33 [1.29, 1.36] | 18.2 | 14.1 | 1.30 [1.25, 1.34] | 19.7 | 18.4 | 18.1 | 16.3 | 1.22 [1.19, 1.27] | 1.10 [1.06, 1.14] | - |
+| stencil | 1 | 24.5 | 14.8 | 1.66 [1.63, 1.74] |  |  |  | 20.1 | 17.5 | 19.2 | 16.8 | 1.30 [1.25, 1.35] | 1.13 [1.11, 1.20] | - |
+| stencil* | 2 | 13 | 8.45 | 1.53 [1.50, 1.65] |  |  |  | 10.8 | 9.39 | 10.7 | 9.61 | 1.27 [1.24, 1.35] | 1.11 [1.08, 1.20] | - |
+| stencil | 4 | | | | | | | | | | | | **no valid number: aborted on drift twice** | |
+| tensorop | s | 184 | 15.9 | 11.60 [11.43, 11.77] | 163 | 51.8 | 3.15 [3.11, 3.21] | 28 | 33.4 | 28.1 | 30.8 | 1.77 [1.73, 1.79] | 1.77 [1.73, 1.79] | - |
+| tensorop | 1 | 189 | 15.7 | 12.03 [11.89, 12.29] |  |  |  | 29 | 34.5 | 28.8 | 32.1 | 1.84 [1.81, 1.87] | 1.84 [1.81, 1.87] | - |
+| tensorop | 2 | 185 | 14.1 | 13.11 [12.89, 13.33] |  |  |  | 15.5 | 17.7 | 15.7 | 17.3 | 1.10 [1.06, 1.12] | 1.10 [1.06, 1.12] | - |
+| tensorop* | 4 | 184 | 14.5 | 12.71 [12.39, 13.36] |  |  |  | 12.5 | 9.8 | 8.83 | 10.2 | 0.61 [0.59, 0.86] | 0.61 [0.59, 0.86] | - |
+| twofir* | s | 20.2 | 13.3 | 1.52 [1.43, 1.56] | 18.1 | 14.6 | 1.24 [1.18, 1.30] | 16.6 | 15.8 | 20.2 | 19.3 | 1.25 [1.19, 1.30] | 1.18 [1.14, 1.25] | - |
+| twofir* | 1 | 22.7 | 13.4 | 1.69 [1.66, 1.78] |  |  |  | 16.6 | 16.3 | 21.2 | 20.9 | 1.24 [1.20, 1.33] | 1.22 [1.17, 1.27] | - |
+| twofir* | 2 | 11.8 | 7.78 | 1.52 [1.47, 1.58] |  |  |  | 9.06 | 8.61 | 12.3 | 11.8 | 1.16 [1.09, 1.20] | 1.11 [1.06, 1.16] | - |
+| twofir* | 4 | 8.68 | 5.32 | 1.63 [1.47, 1.80] |  |  |  | 6.12 | 5.79 | 8.79 | 8.38 | 1.15 [0.88, 1.28] | 1.09 [0.82, 1.23] | - |
+
+- `STORED` switches: haloadjoint `BLADE_GATHER_ELIDE=0`, recur `BLADE_REC_FOLD=0`, hashjoin `BLADE_JOIN_AGG=0`.
+- haloadjoint's default row: part of base/now is the loss tape that the final build no longer stores. Its `STORED` row does not have that.
+- hashjoin's LLVM arms have no number: that lane falls back to C++ there.
+- The kernels without Fortran numbers are Blade's own controls and have no Fortran arm.
+
+**B. The same kernels against C** (one thread, ms; `results/subjects/streams.log`, `stencils-final.log`, `tiles.log`). Written by the review's teams. C is the best of gcc and clang,
+Fortran the best of gfortran and ifx. The last ratio is the best rival over Blade's C++ lane.
+
+| kernel | Blade C++ | Blade LLVM | best C | best Fortran | rival/Blade | from |
+|---|---|---|---|---|---|---|
+| saxpy | 8.83 | 9.73 | 13.4 | 16 | 1.52 | a1 |
+| dot | 9.8 | 10.7 | 15.9 | 20.3 | 1.63 | a1 |
+| twofir | 8.97 | 10.5 | 14 | 14.9 | 1.56 | a1 |
+| fusedchain | 4.33 | 4.59 | 5.16 | 7.76 | 1.19 | a1 |
+| onepass | 10.7 | 12.8 | 16.7 | 23.6 | 1.57 | a1 |
+| haloadjoint, STORED | 19.1 | - | 12.7 | 14.1 | 0.67 | a2 |
+| band | 0.478 | 0.581 | 0.714 | 0.799 | 1.49 | a2 |
+| stencil | 12.9 | 12.1 | 16.9 | 16.2 | 1.26 | a2 |
+| halofold | 3.36 | 3.13 | 3.11 | - | 0.93 | a2; no arm stores the terms |
+| gram | 43.5 | - | 45.5 | 99.7 | 1.05 | a4; the C calls OpenBLAS |
+| antisym | 22.7 | - | 22.5 | 41.9 | 0.99 | a4; the C calls OpenBLAS |
+| comoment3 | 7.49 | - | 10.8 | 13 | 1.44 | a4 |
+| tensorop | 13.6 | - | 15.3 | 24.5 | 1.12 | a4; the C calls OpenBLAS |
+| groupagg | 5.69 | - | 6.06 | 7.05 | 1.06 | a4 |
+| groupagg_dyn | 11.4 | - | 8.86 | 23.2 | 0.78 | a4 |
+| maskagg | 4.47 | - | 3.53 | 4.31 | 0.79 | a4 |
+
+- The rivals in `streams` and the Fortran arms in `tiles` were not given 512-bit vectors; those in `stencils` were. Part A has the wide Fortran arms.
+- `gram`, `antisym` and `tensorop` in C call OpenBLAS on one thread, a library against compiled code. They are level or up to 12% behind.
+- Spreads in a1 and a2 are often 10 to 50%.
+
+**C. Recurrences and small products** (`pairs.log`, `tiles.log`). ms. All arms of a row alternate in one job. A `w` marks a rival
+with 512-bit vectors.
+
+| program | base | C++ | LLVM | best rival | base/now | rival/now |
+|---|---|---|---|---|---|---|
+| pairdist | 16.2 | 9.02 | 8.77 | 11.5 (ifxw) | 1.79 | 1.28 |
+| tree | 261 | 179 | 169 | 164 (clangw) | 1.46 | 0.91 |
+| heat | 35.5 | 24.6 | 22.6 | 20.2 (clang) | 1.44 | 0.82 |
+| recur_ring | 4.79 | 3.25 | 2.96 | 3.62 (gf16w) | 1.47 | 1.11 |
+| edit_wide | 125 | 101 | 101 | 99 (clangw) | 1.23 | 0.98 |
+| gs_long | 291 | 202 | 234 | 190 (clangw) | 1.44 | 0.94 |
+| gs_small | 120 | 105 | 114 | 112 (clang) | 1.14 | 1.06 |
+
+Small matrix products in a recurrence, against gfortran and ifx: 8 x 8: 27 ms against 54.6 and 48; 10 x 10: 31.7 ms against 48.3 and 38.4; 24 x 24: 28 ms against 72 and 66.6.
+Twenty steps of a packed symmetric matrix times a vector: 13.4 ms, written as a decompacted matrix 15.6, dense 37.1, C 17.5.
+
+**D. Maps over math functions and divisions** (`math-final.log`, `math-base.log`). ns a cell, 1003 cells, the result stored in every arm. `mvec` is
+gcc with glibc's vector library, `ifxp` ifx with `-fp-model=precise`. **The two Blade builds were not alternated**: base is another run.
+
+| map | C++ base | C++ now | LLVM now | best rival | rival/now |
+|---|---|---|---|---|---|
+| exp | 5.014 | 0.563 | 0.608 | 0.903 (mvec) | 1.60 |
+| log | 5.272 | 1.078 | 1.138 | 1.508 (gfort) | 1.40 |
+| sin | 7.313 | 1.221 | 1.375 | 0.913 (ifx) | 0.75 |
+| cos | 7.416 | 1.172 | 1.367 | 1.079 (gfort) | 0.92 |
+| pow | 13.237 | 2.689 | 2.742 | 3.826 (ifx) | 1.42 |
+| tanh | 12.139 | 4.115 | 3.577 | 2.757 (mvec) | 0.67 |
+| sinh | 12.758 | 4.073 | 3.595 | 1.771 (mvec) | 0.43 |
+| cosh | 7.663 | 3.258 | 2.732 | 2.012 (gfort) | 0.62 |
+| log10 | 9.219 | 2.259 | 2.027 | 1.593 (ifx) | 0.71 |
+| atan | 6.231 | 2.897 | 2.753 | 1.801 (ifx) | 0.62 |
+| atan2 | 15.299 | 3.551 | 4.055 | 2.149 (gfort) | 0.61 |
+| magnus | 6.357 | 1.420 | 1.399 | 1.406 (gfort) | 0.99 |
+| if_exp | 3.937 | 0.660 | 0.655 | 1.061 (gfort) | 1.61 |
+| f4_exp | 5.607 | 0.873 | 0.739 | 0.358 (ifx) | 0.41 |
+| i_divvar | 3.288 | 0.681 | 1.978 | 1.973 (clang) | 2.90 |
+| i4_divvar | 1.979 | 0.685 | 1.982 | 0.531 (ifxp) | 0.78 |
+| i4_modinv | 1.972 | 0.688 | 1.977 | 0.556 (ifxp) | 0.81 |
+| z_mul | 1.296 | 0.606 | - | 0.505 (gfort) | 0.83 |
+| z_conj | 1.868 | 0.455 | - | 0.337 (mvec) | 0.74 |
+
+Blade's own exp, log, pow, sin and cos are new. exp, log and pow now lead; sin and cos do not, and the other functions keep a slower form
+and lose by more.
+
+**E. Folds** (`folds.log`, 100003 cells or 403 x 251). Of 61 idioms Blade's C++ lane is ahead of the best C and Fortran build in 30, level (within
+5%) in 18 and behind in 13. The LLVM lane has 55 of them: 17, 8 and 30. All that are behind, and all that are slower than on master, are in part G.
+
+**F. Whole programs and irregular data.** ms, the best of C (and Fortran where there is one).
+
+Whole programs (`programs.log`), both builds alternated:
+
+| program | base | now | best rival | base/now | rival/now |
+|---|---|---|---|---|---|
+| l96 | 28.3 | 12.2 | 12 (gcc) | 2.31 | 0.98 |
+| burgers | 28.9 | 14.7 | 14.3 (clang) | 1.96 | 0.97 |
+| lyap | 354 | 129 | 80.7 (gcc) | 2.75 | 0.63 |
+| qg | 273 | 149 | 133 (gcc-packed) | 1.83 | 0.89 |
+| cg50 | 663 | 1.2 | 0.436 (clang) | 554.24 | 0.36 |
+| cg | - | 33 | 10.8 (clang) | - | 0.33 |
+| nbody | 25.6 | 25.4 | 15.1 (gcc) | 1.01 | 0.59 |
+| heat | 5.39 | 3.02 | - | 1.78 | - |
+
+`cg` was not run on master, where it takes minutes; `cg50` is the same program on a 50 x 50 field. `heat` had no C arm.
+
+Structured and irregular data, and the library (`library-final.log`, `library-base.log`). **The two builds were not alternated**, so compare the two ratios
+to the rival, not the two times:
+
+| program | now | best rival | rival/now | base (another run) | rival/base |
+|---|---|---|---|---|---|
+| cmpd2 | 32.4 | 31.5 | 0.97 | 1344 | 0.02 |
+| cmpdkey | 7.87 | 4.33 | 0.55 | 144 | 0.03 |
+| tabdom | 16.6 | 14.9 | 0.90 | 928 | 0.02 |
+| bandmv | 4.17 | 3.44 | 0.82 | 43.4 | 0.07 |
+| band1 | 34.3 | 30.4 | 0.89 | 38.9 | 0.75 |
+| grp2k | 114 | 32.9 | 0.29 | 1458 | 0.02 |
+| grpdyn | 90 | 34.3 | 0.38 | 116 | 0.29 |
+| grpmed | 73.6 | 31.8 | 0.43 | 68.9 | 0.45 |
+| uniq | 108 | 106 | 0.99 | 230 | 0.47 |
+| lu | 17.1 | 49 | 2.86 | 111 | 0.45 |
+| small3 | 12 | 4.67 | 0.39 | 81.8 | 0.06 |
+| smallsolve | 24.9 | 27.6 | 1.11 | 37.7 | 0.73 |
+| gapply | 16.3 | 8.24 | 0.51 | 17.1 | 0.50 |
+| sort1 | 145 | 156 | 1.07 | 172 | 0.89 |
+| selsort | 73.3 | 82.2 | 1.12 | 75.5 | 1.00 |
+| jvplin | 1.3 | 1.48 | 1.14 | 3.59 | 0.16 |
+| adeleq | 24 | 11.5 | 0.48 | 47.5 | 0.24 |
+| adrec | 12 | 6.83 | 0.57 | 13.7 | 0.47 |
+| adsten | 12 | 16.3 | 1.36 | 25.7 | 0.61 |
+| symv | 6.63 | 7.41 | 1.12 | 7.03 | 1.03 |
+
+`lu` runs a native C++ body, against C without a library.
+
+Memory and integers (`vectors.log`, `storage.log`), base and now alternated:
+
+| program | base | now | best rival |
+|---|---|---|---|
+| Int64 `/` over 1003 cells | 13.4 | 2.83 | 10.6 (clang) |
+| the same, dividends past 2^53 | 13.4 | 15.6 | 13.3 (clang) |
+| 100,000 calls whose result is `f(x) \|> compute` | 218 | 6.81 | - |
+| complex maps, three 24 MB arrays | 33.4 | 24.1 | 27.4 (gfortran) |
+| a 3 x 3 returned in a tuple, 2,000,000 calls | 95.6 | 26 | - |
+| a recursion over 150 x 150 arrays | 206 | 29.8 | - |
+| a recursion over 3 x 3 matrices, 400,000 steps | 19.5 | 20.2 | 22.1 (ifx) |
+| two stored maps a call, 203 cells | 133 | 55.2 | 123 |
+| two stored maps a call, 1003 cells | 126 | 42 | 89.7 |
+| two stored maps a call, 5003 cells | 230 | 173 | 177 |
+| two stored maps a call, 20011 cells | 201 | 169 | 559 |
+| two stored maps a call, 700001 cells | 284 | 277 | 522 |
+
+The Fortran of the last five allocates as Blade does. With buffers that the caller keeps, which is less work, the best Fortran arm takes 42.6, 59.2, 174, 165, 285 ms.
+
+**The thread team of the matrix tile** (`tiles-teams.log`): 400 products of 97 x 101 and 101 x 103 as a map under `where omp`, ms:
+
+| threads | base | now |
+|---|---|---|
+| 1 | 282 | 13 |
+| 2 | 148 | 15.6 |
+| 4 | 78.8 | 15.7 |
+
+At 4 threads the final build starts a team of 3: the tile wants 2^18 multiply-adds a thread. **One thread is fastest for the final build, so it starts a team
+too early at this size.** The spread at 4 threads on master is 189% (one slow run).
+
+**G. Where the final build loses.**
+
+Against master:
+
+- fold `rdot` (E): 19.3 to 65.6 us, **3.40 times slower**. This one is a fix: master reordered a `where repro` fold (gap G1250). It is level with C that keeps the order.
+- fold `matvec` (E): 33.3 to 55.5 us, **1.67 times slower**. A regression: the folds team's own build took 10.8 (`notes/perf-review-2026-12-26.md`, section 13), so a later merge lost it. The LLVM lane takes 12.8.
+- fold `rowsum` (E): 22.2 to 31.4 us, **1.42 times slower**. The same: 10.3 in b2's build, 9.1 in the LLVM lane.
+- fold `prod` (E): 21.6 to 23.8 us, **1.10 times slower**.
+- fold `allsum2` (E): 10.5 to 11.1 us, **1.06 times slower**.
+- Int64 division with dividends past 2^53 (c1): 13.4 to 15.6 ms, 1.16 times slower. Every block of cells runs twice there.
+- comoment3, 4 threads (A): base/now 0.86 [0.84, 1.02]. The interval includes 1.
+- hashjoin, STORED, serial (A): base/now 0.93 [0.86, 1.22]. The interval includes 1.
+
+**Note, 2026-12-26, after the measurement: `rowsum` and `matvec` are fixed in bf85a2b8.** A pragma asked for one lane where eight were meant. Lane b2's
+step was run again on that build, with master, C, Fortran and the LLVM lane in one job (`results/subjects/folds-bf85a2b8.log`, 22:07 to 22:13 UTC, 3 runs a program).
+Microseconds a call:
+
+| fold, size | master | 1f34b57b (above) | bf85a2b8 | best rival |
+|---|---|---|---|---|
+| `rowsum`, 403 x 251 | 22.2 | 31.4 | 10.3 | 8.63 (clang) |
+| `matvec`, 403 x 251 | 33.2 | 55.5 | 11.0 | 11.4 (clang) |
+| `rowsum`, 41 x 51 | 0.455 | - | 0.149 | 0.154 (ifx) |
+| `matvec`, 41 x 51 | 0.683 | - | 0.152 | 0.164 (gfortran) |
+| `rowsum`, 2003 x 1009 | 530 | - | 516 | 519 (gfortran) |
+| `matvec`, 2003 x 1009 | 695 | - | 524 | 511 (gcc, 512 bits) |
+
+- The C++ lane is now ahead of the best rival in 30 idioms, level in 20 and behind in 11 (part E: 30, 18 and 13). `rowsum` is still 1.19 times behind.
+- Three of the 61 are still slower than master at this size. `rdot`, by design (66.1 against 13.7, a larger ratio than above because master ran faster). `prod`, 1.11 here and 1.10 in b2's
+  own job: its product passes through denormals. `allsum2`, 1.28 here and 1.06 in b2's own job: OPEN.
+- Eight matrix folds (`allsum`, `allsum2`, `allmax`, `frob`, `frobop`, `quad`, `outerall`, `outerrow`) read 10 to 31% slower here than in part E's
+  run, while master and clang did not move. b2's job alternated 1f34b57b with a build that has the same fold header, 7 rounds, and shows no such
+  difference (`results/subjects/folds-fix-alternated.log`). So this is probably a slow phase in the C++ lane's three runs, not the fix. Settled afterwards by the folds team, two ways: the machine code of the eight folds is the same in the two builds (519 functions compared instruction by instruction; only `rowsum`, `matvec` and one sequence in `maxdiff` differ), and one job of 15 rounds with master, 1f34b57b and bf85a2b8 in rotating order gave bf85a2b8 / 1f34b57b between 0.995 and 1.014 for all eight. That job had a slow phase of its own: both builds took 1.2 to 1.8 times their minimum in the median while master's slower folds hardly moved.
+- **The rest of this section was measured on 1f34b57b.** This one step cannot show whether another row moved. bf85a2b8 differs from it in the
+  compiler by one runtime header, `blade_fold_lanes.hpp`.
+
+Against the best Fortran arm in part A, C++ lane:
+
+| row | best plain/now | best any/now |
+|---|---|---|
+| haloadjoint, STORED, serial | 0.68 [0.66, 0.70] | 0.65 [0.63, 0.66] |
+| haloadjoint, STORED, 1 thread | 0.67 [0.66, 0.69] | 0.65 [0.64, 0.66] |
+| haloadjoint, STORED, 2 threads | 0.49 [0.47, 0.51] | 0.48 [0.46, 0.49] |
+| haloadjoint, STORED, 4 threads | 0.29 [0.27, 0.39] | 0.29 [0.27, 0.39] |
+| hashjoin, STORED, serial | 0.72 [0.61, 0.86] | 0.64 [0.60, 0.84] |
+| pairaction, 4 threads | 0.92 [0.82, 0.96] | 0.89 [0.79, 0.94] |
+| pairkernel, 4 threads | 0.93 [0.90, 0.99] | 0.85 [0.82, 0.90] |
+| tensorop, 4 threads | 0.61 [0.59, 0.86] | 0.61 [0.59, 0.86] |
+| maskagg, serial | 1.05 [0.81, 1.22] | 0.97 [0.76, 1.03] |
+| pairaction, serial | 0.97 [0.89, 1.15] | 0.97 [0.92, 1.16] |
+| pairaction, 2 threads | 0.93 [0.83, 1.08] | 0.93 [0.83, 1.08] |
+| pairkernel, serial | 1.12 [0.90, 1.51] | 0.94 [0.87, 1.26] |
+| saxpy, 4 threads | 1.14 [0.93, 1.23] | 0.94 [0.90, 1.13] |
+
+The first 8 are clear. In the last 5 the interval against all four arms includes 1.
+
+- The LLVM lane, serial, from the medians: tensorop 51.8 against 28 ms (0.54), haloadjoint `STORED` 21.8 against 14.4 ms (0.66), maskagg 7.15 against 6.63 ms (0.93). (haloadjoint and hashjoin have their notes in part A.)
+- **Threads do not help everywhere.** `tensorop` takes 15.7 ms on one thread and 14.5 on four; gfortran goes from 29 to 12.5, ifx from 28.8 to 8.83. `haloadjoint` `STORED` goes from 21.9 to 14.4, gfortran from 14.7 to 4.18. `pairaction`'s threaded build takes 45.6 ms on one thread, its serial build 27.
+
+Against the best rival in parts B to F (rival/now, so 0.5 is twice as slow):
+
+| part | behind by more than 5% |
+|---|---|
+| B, against C | haloadjoint, STORED 0.67, groupagg_dyn 0.78, maskagg 0.79, halofold 0.93 |
+| C, recurrences | heat 0.82, tree 0.91, gs_long 0.94 |
+| D, maps | f4_exp 0.41, sinh 0.43, atan2 0.61, atan 0.62, cosh 0.62, tanh 0.67, log10 0.71, z_conj 0.74, sin 0.75, i4_divvar 0.78, i4_modinv 0.81, z_mul 0.83, cos 0.92 |
+| E, folds, C++ lane | matvec 0.20, norm2c128 0.22, rowsum 0.27, allsum2 0.58, sumf32w 0.75, colsum2 0.76, colsum 0.76, sumc128 0.78, prod 0.81, rrowsum 0.81, maxdiff 0.86, rownorm 0.89, dot 0.91 |
+| E, folds, LLVM lane | outerall 0.22, all 0.23, any 0.23, colsum 0.31, colsum2 0.31, quad 0.36, rrowsum 0.40, sumi32 0.57, rowargmax 0.57, outerrow 0.60, rdot 0.60, sumf32 0.63, sumi64 0.64, rownorm 0.65, allsum2 0.68, prod 0.70, mean 0.71, sum 0.71, maxdiff 0.72, rvariance 0.76, allmax 0.77, rowvar 0.77, argmaxi32 0.79, maxi32 0.88, sumf32w 0.88, matvec 0.88, frobdiff 0.93, maxabs 0.93, covar 0.94, rowsum 0.94 |
+| F, programs | cg 0.33, cg50 0.36, nbody 0.59, lyap 0.63, qg 0.89 |
+| F, structured data | grp2k 0.29, grpdyn 0.38, small3 0.39, grpmed 0.43, adeleq 0.48, gapply 0.51, cmpdkey 0.55, adrec 0.57, bandmv 0.82, band1 0.89, tabdom 0.90 |
+
+**H. What this run does not show.**
+
+- **56 of the 79 kernel and regime blocks are indicative** (`*`): a trend or a drifting control. Do not claim a small difference from them.
+- **Spikes at 4 threads.** Of the 4-thread runs, 3.8% in the final build were more than 10 ms over their arm's median, 2.7% on master, 1.3% in gfortran and 0.0% in ifx. More than three times the median: 2.9%, 0.7%, 0.5% and 0.0% (`results/stalls.txt`, all sessions, the aborted ones too). A fast arm reaches three times its median sooner. The four kernels that needed
+  a second session passed on that second try. The cause is not known from this run.
+- **`stencil` at 4 threads has no valid number**: it aborted on drift twice.
+- **24 of the 32 kernels were not audited for their stores.** The memory check that chose the other eight misses small arrays.
+- **One cell is left out:** the `library` script printed -1.52 ms for master's LLVM lane on `bandmv`. That program subtracts its set-up time, and a negative time
+  is no result.
+- **The two builds of `stencils`, `math` and `library` were not alternated.** Each has its rivals beside it; between the two runs the machine may have changed.
+- The `lanes-short` set is a choice of programs, the ones the review sets against C or Fortran. `llvm` and `threads` have none in it.
+- One machine, one day. A shared host, no hardware counters.
 
 ## 12. Decisions put to the user — BOTH DECIDED (2026-10-18)
 

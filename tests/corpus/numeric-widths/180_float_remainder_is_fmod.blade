@@ -1,0 +1,61 @@
+// TEST: Float % Is fmod
+// G843 (owner's ruling): `%` of two floats is C's fmod in every lane. The
+// remainder of the truncated division, so it has the sign of the left operand;
+// exact at any size of the quotient; NaN, and no panic, for a zero divisor.
+let a: Float64 = 7.5
+let b: Float64 = 2.0
+let pp = a % b
+let np = (-a) % b
+let pn = a % (-b)
+let nn = (-a) % (-b)
+let lit = a % 2.0
+// exact: a - trunc(a / b) * b rounds twice
+let big: Float64 = 1.0e17
+let three: Float64 = 3.0
+let exact = big % three
+let tenth: Float64 = 0.1
+let one: Float64 = 1.0
+let near = one % tenth > 0.09
+// the edges
+let nought: Float64 = 0.0
+let by_zero = a % nought
+let by_neg_zero = a % (-nought)
+let inf = one / nought
+let of_inf = inf % b
+let ends = [inf, -inf]
+let by_inf = a % inf
+let whole: Float64 = -4.0
+let neg_zero = one / (whole % b)
+// Float32 is the float operation
+let fa: Float32 = 7.5
+let fb: Float32 = -2.0
+let f32 = fa % fb
+let f1: Float32 = 1.0
+let ft: Float32 = 0.1
+let fnear = Float64(f1 % ft)
+let fbig: Float32 = 16777216.0
+let f3: Float32 = 3.0
+let fexact = Float64(fbig % f3)
+let fz = fa % Float32(0.0)
+// the integers keep their own rule
+let i: Int64 = -7
+let ir = i % 3
+// EXPECT: pp = 1.5
+// EXPECT: np = -1.5
+// EXPECT: pn = 1.5
+// EXPECT: nn = -1.5
+// EXPECT: lit = 1.5
+// EXPECT: exact = 1.0
+// EXPECT: near = true
+// EXPECT: by_zero = nan
+// EXPECT: by_neg_zero = nan
+// EXPECT: inf = inf
+// EXPECT: of_inf = nan
+// EXPECT: ends = [inf, -inf]
+// EXPECT: by_inf = 7.5
+// EXPECT: neg_zero = -inf
+// EXPECT: f32 = 1.5
+// EXPECT: fnear = 0.0999999865889549
+// EXPECT: fexact = 1.0
+// EXPECT: fz = nan
+// EXPECT: ir = -1

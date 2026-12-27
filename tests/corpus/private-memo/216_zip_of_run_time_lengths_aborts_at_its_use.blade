@@ -1,0 +1,9 @@
+// TEST: private-memo 216: the twin of 215 whose branch is taken (aborts)
+// The first executed use starts the walk, compares the lengths, and fails.
+let n = Int64(floor(4.5))
+let a = Float64(0..n) |> compute
+let b = Float64(0..n - 2) |> compute
+let m = method_for(zip(a, b)) <@> lambda(p, q) -> p - q
+function f(k: Int64) -> Float64 = if k > 100 then m(0) else 1.0
+let r = f(200)
+// ABORT: BL8011

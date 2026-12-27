@@ -1,0 +1,7 @@
+// TEST: a function with a parameter pack is not a value (rejects)
+// Gap G947: BL6001. Each call gives its arity, and a value has one type.
+// ERROR: BL3033
+// ERROR-CONTAINS: lambda(x) -> first(x)
+function first(xs: Poly<T>) = xs[0] * 2.0
+let t = (first, 1)
+let r = t[0](3.0)

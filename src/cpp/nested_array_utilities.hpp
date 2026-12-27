@@ -46,25 +46,21 @@
 //     count is the one allocate<> passed (`total > 0 ? total : 1`), recomputed
 //     by deallocate<> from the same extents, so a hit is never smaller than
 //     the request;
-//   * contents are NOT cleared, exactly as `new T[n]` leaves them
-//     uninitialized for an arithmetic T: every cell the language promises a
+//   * contents are NOT cleared, of a fresh block or a kept one, and neither
+//     are std::complex cells (fresh_block, below; gap G1312): every cell the language promises a
 //     value for is an explicit store in the emitted code (the same contract
 //     the LLVM lane's blade_alloc_cells lives by);
 //   * new[] / delete[] pairing is kept per type: a cached block is a live
 //     `new T[cells]` array, handed out again as that T, and finally released
 //     with that T's delete[] (a typed deleter rides each slot);
 //   * arithmetic element types and std::complex of a floating type only
-//     (`cacheable<T>` below). `new std::complex<F>[n]` runs complex's
-//     default constructor, which zeroes every cell, so a REUSED complex block
-//     is zero-filled before it is handed back -- the same contents a fresh
-//     new[] gives (an arithmetic block is handed back as is, like new T[]);
-//     other class types are never cached. Complex pools are cached because
-//     leaving them to the heap is what made examples/09_qg_atmosphere SLOWER
-//     with the cache: its 64 KB complex temporaries went to the UCRT heap
-//     (~10 us per new/free above 16 KB, 40% of the run without any cache),
-//     and the real blocks the cache pinned between them fragmented that heap
-//     (60% of the run) -- 6.6 s uncached, 9.8 s caching reals only, 3.6 s
-//     caching both;
+//     (`cacheable<T>` below); other class types are never cached. Complex
+//     pools are cached because leaving them to the heap is what made
+//     examples/09_qg_atmosphere SLOWER with the cache: its 64 KB complex
+//     temporaries went to the UCRT heap (~10 us per new/free above 16 KB, 40%
+//     of the run without any cache), and the real blocks the cache pinned
+//     between them fragmented that heap (60% of the run) -- 6.6 s uncached,
+//     9.8 s caching reals only, 3.6 s caching both;
 //   * blocks of 16 KB .. 32 MB; at most 16 slots and 64 MB per THREAD, one
 //     budget across all element types (oldest slot evicted first). Both
 //     numbers are measured policy (review section 4.4), not semantics -- the
@@ -79,6 +75,43 @@
 //
 // BLADE_POOL_CACHE_STATS=1 (test builds only) counts fresh / reused / retained
 // blocks process-wide and prints one `[blade-pool] ...` line on stderr at exit.
+//
+// SMALL BLOCKS (gap G677; opt-in: BLADE_POOL_RETAIN=small or <policy>+small
+// writes `#define BLADE_POOL_SMALL 1`). A 3 x 3 result costs two heap blocks,
+// its cells and its row table, and the band above never holds either. Under
+// this arm a second per-thread cache keeps freed blocks of 2 to 64 elements
+// (512 B at most), pools and row tables alike, eight per length. The contract
+// is the one above: exact length, one cache per element type (`T*` is a type
+// of its own), a block is a live `new T[n]`, no cell is cleared.
+// Lengths 0 and 1 stay out: deallocate<> releases an EMPTY rank-1 array with
+// count 1, so a count of 1 does not prove that the block holds a cell. OFF
+// wherever the cache is off, and under the capacity diagnostics, which count
+// native allocations.
+//
+// WHERE A FRESH BLOCK LIES (gap G1311). glibc's new[] answers an address at 16
+// modulo 64, so every second 32-byte access of a loop over the block crosses a
+// cache line: 1.4x the time in L1, 1.2x in L2. A block of BLADE_POOL_ALIGN_MIN
+// bytes and more therefore starts on a line. (aligned_alloc costs about 17 ns
+// more a call; at 4 KB one pass over the cells has earned it, and from 1 KB on a
+// kept block earns it over its uses, so that is where it starts with the middle
+// band.) A block of
+// BLADE_POOL_HUGE_MIN bytes and more also asks for huge pages: writing a fresh
+// 5 to 12 MB block takes 0.8x the time, below 2 MB it takes longer. The
+// kernel honours that where /sys/kernel/mm/transparent_hugepage/enabled reads
+// `madvise` or `always`; under `never` the call does nothing. Only pages the
+// program touches become resident.
+//
+// HOW. Pools and the raw buffers of emitted code are released by a plain
+// delete[] in many places, some of which do not know the size. So nothing here
+// is special about a pool: a generated program REPLACES the global operator
+// new[] and delete[] (BLADE_POOL_NEW_OPERATORS, which blade_run_record.hpp
+// expands once a program), as the standard lets it, with malloc or
+// aligned_alloc on one side and free on the other. Every array of the program
+// is placed by it. Linux only: on Windows free() does not take an aligned block
+// back, so every array there would have to come from _aligned_malloc. The
+// compiler writes the two numbers when BLADE_POOL_ALIGN / BLADE_POOL_HUGE say
+// other than the default; 0 = off. Off under the capacity diagnostics, and
+// wherever the cache is off: those builds watch new[].
 // ---------------------------------------------------------------------------
 #if defined(__SANITIZE_ADDRESS__)
 #  ifndef BLADE_POOL_CACHE_OFF
@@ -90,6 +123,54 @@
 #      define BLADE_POOL_CACHE_OFF 1
 #    endif
 #  endif
+#endif
+#if defined(BLADE_POOL_SMALL) && BLADE_POOL_SMALL \
+    && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF) \
+    && !(defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS)
+#  define BLADE_POOL_SMALL_ON 1
+#else
+#  define BLADE_POOL_SMALL_ON 0
+#endif
+// THE MIDDLE BAND (gap G1316): freed blocks of 1 KB up to the 16 KB where the band above begins are kept too, in slots of
+// their own, so that small temporaries never push out a large one: at most 16 blocks, 256 KB, a thread. glibc's malloc and
+// free cost 18 to 35 ns a pair there, as much as the loop that fills such a block. The same contract, and off wherever the
+// cache is off, and under the capacity diagnostics. BLADE_POOL_MID=0 writes the define that turns it off.
+#ifndef BLADE_POOL_MID_MIN
+#  define BLADE_POOL_MID_MIN 1024
+#endif
+#if BLADE_POOL_MID_MIN && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF) \
+    && !(defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS)
+#  define BLADE_POOL_MID_ON 1
+#else
+#  define BLADE_POOL_MID_ON 0
+#endif
+// (a kept block earns its alignment over its uses, so the middle band is aligned from its start)
+#ifndef BLADE_POOL_ALIGN_MIN
+#  if BLADE_POOL_MID_ON
+#    define BLADE_POOL_ALIGN_MIN 1024
+#  else
+#    define BLADE_POOL_ALIGN_MIN 4096
+#  endif
+#endif
+#ifndef BLADE_POOL_HUGE_MIN
+#  define BLADE_POOL_HUGE_MIN 4194304
+#endif
+#if defined(__linux__) && !defined(__CUDACC__) && (BLADE_POOL_ALIGN_MIN || BLADE_POOL_HUGE_MIN) \
+    && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF) \
+    && !(defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS)
+#  define BLADE_POOL_PLACED 1
+#include <cstdint>
+#include <cstdlib>
+// madvise under a name of our own: <sys/mman.h> would put its names beside the program's functions.
+extern "C" int blade_sys_madvise(void*, size_t, int) noexcept __asm__("madvise");
+// The sized and the nothrow forms of the library call these.
+#  define BLADE_POOL_NEW_OPERATORS \
+    void* operator new[](std::size_t bytes) { return ::blade_pool::new_block(bytes); } \
+    void operator delete[](void* p) noexcept { std::free(p); } \
+    void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#else
+#  define BLADE_POOL_PLACED 0
+#  define BLADE_POOL_NEW_OPERATORS
 #endif
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 #include <atomic>
@@ -143,10 +224,59 @@ namespace blade_ws {
 #endif
 namespace blade_pool {
 
+    // A request no address space holds: its cell count or its byte count does not fit. Found before the allocator is
+    // asked, and said in the LLVM lane's words (blade_llvm_shim.c, blade_pool_bytes): BL8005.
+    struct size_overflow : std::bad_alloc {
+        const char* what() const noexcept override { return "allocation size overflow"; }
+    };
+    template<class T> inline void require_bytes_fit(size_t cells) {
+        if (cells > ((size_t)-1 / 2) / sizeof(T)) throw size_overflow();
+    }
+
     // Element types the cache may hold (see the CONTRACT above): arithmetic
     // types, and std::complex of a floating type.
     template<class T> struct cacheable : std::is_arithmetic<T> {};
     template<class F> struct cacheable<std::complex<F>> : std::is_floating_point<F> {};
+
+#if BLADE_POOL_PLACED
+    // What the program's operator new[] does (BLADE_POOL_NEW_OPERATORS, below): malloc for a small block; a large one starts
+    // on a cache line, and a very large one asks for huge pages. free() takes each of them back, by the C standard.
+    inline void* new_block(size_t bytes) {
+        const bool huge = BLADE_POOL_HUGE_MIN && bytes >= size_t(BLADE_POOL_HUGE_MIN);
+        void* p;
+        if (huge || (BLADE_POOL_ALIGN_MIN && bytes >= size_t(BLADE_POOL_ALIGN_MIN))) {
+            const size_t whole = (bytes + 63) & ~size_t(63);
+            p = whole < bytes ? nullptr : std::aligned_alloc(64, whole);
+        }
+        else p = std::malloc(bytes ? bytes : 1);
+        if (!p) throw std::bad_alloc();
+        if (huge) {
+            const uintptr_t page = 4096;   // a multiple of a larger page size is refused, and nothing is lost
+            const uintptr_t lo = ((uintptr_t)p + page - 1) & ~(page - 1), hi = ((uintptr_t)p + bytes) & ~(page - 1);
+            (void)blade_sys_madvise((void*)lo, hi - lo, 14 /* MADV_HUGEPAGE */);
+        }
+        return p;
+    }
+#endif
+    // BLADE_POOL_POISON (a test instrument): each block is filled with NaN bytes before it is handed out, fresh or kept, so a
+    // cell that the program reads and never wrote shows in its values.
+#if defined(BLADE_POOL_POISON) && BLADE_POOL_POISON
+    template<class T> inline T* handed_out(T* p, size_t cells) {
+        if constexpr (cacheable<T>::value) {
+            volatile unsigned char* b = reinterpret_cast<volatile unsigned char*>(p);
+            for (size_t i = 0; i < cells * sizeof(T); i++) b[i] = 0xFF;
+        }
+        return p;
+    }
+#else
+    template<class T> inline T* handed_out(T* p, size_t) { return p; }
+#endif
+    // A fresh pool, released by delete[]. No cell is initialized: `new std::complex<F>[n]` would
+    // write zeros over the whole block, a pass the program's own stores repeat (gap G1312).
+    template<class T> inline T* fresh_block(size_t cells) {
+        if constexpr (std::is_arithmetic<T>::value || !cacheable<T>::value) return handed_out(new T[cells], cells);
+        else return handed_out(static_cast<T*>(::operator new[](cells * sizeof(T))), cells);
+    }
 
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
     // Process-wide counters (atomics: OpenMP workers allocate too).
@@ -156,6 +286,14 @@ namespace blade_pool {
     //   evicted  -- cached blocks delete[]d to make room or at thread exit
     struct Stats {
         std::atomic<long long> fresh{0}, reused{0}, retained{0}, evicted{0};
+#if BLADE_POOL_MID_ON
+        // the same four events for the middle band
+        std::atomic<long long> mid_fresh{0}, mid_reused{0}, mid_retained{0}, mid_evicted{0};
+#endif
+#if BLADE_POOL_SMALL_ON
+        // the same four events for the small-block cache, row tables included
+        std::atomic<long long> small_fresh{0}, small_reused{0}, small_retained{0}, small_evicted{0};
+#endif
         ~Stats() {
             std::fprintf(stderr, "[blade-pool] cache=%s fresh=%lld reused=%lld retained=%lld evicted=%lld\n",
 #if defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF
@@ -164,6 +302,14 @@ namespace blade_pool {
                          "on",
 #endif
                          fresh.load(), reused.load(), retained.load(), evicted.load());
+#if BLADE_POOL_MID_ON
+            std::fprintf(stderr, "[blade-pool] mid fresh=%lld reused=%lld retained=%lld evicted=%lld\n",
+                         mid_fresh.load(), mid_reused.load(), mid_retained.load(), mid_evicted.load());
+#endif
+#if BLADE_POOL_SMALL_ON
+            std::fprintf(stderr, "[blade-pool] small fresh=%lld reused=%lld retained=%lld evicted=%lld\n",
+                         small_fresh.load(), small_reused.load(), small_retained.load(), small_evicted.load());
+#endif
         }
     };
     inline Stats g_stats;
@@ -222,8 +368,104 @@ namespace blade_pool {
         return cells >= kMinBytes / sizeof(T) && cells <= kMaxBlock / sizeof(T);
     }
 
+    // The middle band: its first byte count (0 = off), and is a pool of `cells` T's in it?
+    constexpr size_t kMidBytes = BLADE_POOL_MID_ON ? size_t(BLADE_POOL_MID_MIN) : 0;
+    static_assert(kMidBytes < kMinBytes, "blade_pool: the middle band lies below the other");
+    template<class T>
+    constexpr bool mid_eligible(size_t cells) {
+        return kMidBytes != 0 && cells >= (kMidBytes + sizeof(T) - 1) / sizeof(T) && cells < kMinBytes / sizeof(T);
+    }
+
+    // The largest block the small-block cache keeps, 0 when it is off (the run
+    // record reports it).
+    constexpr size_t kSmallBytes = BLADE_POOL_SMALL_ON ? 512 : 0;
+#if BLADE_POOL_SMALL_ON
+    static_assert(kSmallBytes < kMinBytes && (kMidBytes == 0 || kSmallBytes < kMidBytes), "blade_pool: the two retained size bands are disjoint");
+    constexpr size_t kSmallDepth = 8;    // blocks kept per type and length
+    // Elements of the longest block kept: 64, or 32 of a 16-byte type.
+    template<class T> constexpr size_t small_cells() {
+        return kSmallBytes / sizeof(T) < 64 ? kSmallBytes / sizeof(T) : size_t(64);
+    }
+    // One thread's freed blocks of one element type, by length (n[k] of length
+    // k + 2). At most 133 KB for an 8-byte type, if every length is in use.
+    // Trivially destructible and zero-initialized, so it is usable at any point
+    // of the thread's life, like `tl_cache`.
+    template<class T> struct SmallCache {
+        T* block[small_cells<T>() - 1][kSmallDepth];
+        unsigned char n[small_cells<T>() - 1];
+        unsigned char state;             // 0 = no reaper yet, 1 = live, 2 = the thread is ending
+    };
+    template<class T> inline SmallCache<T>& small_cache() {
+        static thread_local SmallCache<T> c{};
+        return c;
+    }
+    // Lengths 2 .. small_cells (a smaller length wraps to a huge number).
+    template<class T> constexpr bool small_eligible(size_t cells) { return cells - 2 < small_cells<T>() - 1; }
+    // Frees the thread's blocks of this type when the thread ends; what is
+    // released after that goes to delete[].
+    template<class T> struct SmallReaper {
+        ~SmallReaper() {
+            SmallCache<T>& c = small_cache<T>();
+            c.state = 2;
+            for (size_t k = 0; k < small_cells<T>() - 1; k++)
+                while (c.n[k] > 0) { delete[] c.block[k][--c.n[k]]; BLADE_POOL_COUNT(small_evicted); }
+        }
+    };
+    template<class T> inline void small_register(SmallCache<T>& c) {
+        static thread_local SmallReaper<T> reaper;       // constructed (and its destructor registered) once per thread
+        (void)reaper;
+        c.state = 1;
+    }
+    // A kept block of exactly `cells` elements, or null. Taking it removes it,
+    // so no block is handed out twice.
+    template<class T> inline T* small_take(size_t cells) {
+        if (!small_eligible<T>(cells)) return nullptr;
+        SmallCache<T>& c = small_cache<T>();
+        const size_t k = cells - 2;
+        if (c.n[k] == 0) { BLADE_POOL_COUNT(small_fresh); return nullptr; }
+        BLADE_POOL_COUNT(small_reused);
+        T* kept = c.block[k][--c.n[k]];
+        BLADE_LIB_UNPARK(kept);
+        return kept;
+    }
+    // Keep a freed block; false = the caller still owns it and deletes it.
+    template<class T> inline bool small_keep(T* p, size_t cells) {
+        if (!p || !small_eligible<T>(cells)) return false;
+        SmallCache<T>& c = small_cache<T>();
+        if (c.state != 1) {
+            if (c.state == 2) return false;
+            small_register(c);
+        }
+        const size_t k = cells - 2;
+        if (c.n[k] == kSmallDepth) return false;
+        BLADE_LIB_PARK(p);
+        c.block[k][c.n[k]++] = p;
+        BLADE_POOL_COUNT(small_retained);
+        return true;
+    }
+#endif
+
+    // The pointer rows of a skeleton (alloc #2), all of them in one block: a
+    // plain new[] / delete[] pair, through the small-block cache when it is on.
+    // `n` is count_rows of the array, recomputed by deallocate<> from the same extents.
+    template<class P> inline P* alloc_rows(size_t n) {
+        require_bytes_fit<P>(n);
+#if BLADE_POOL_SMALL_ON
+        if (P* kept = small_take<P>(n)) return kept;
+#endif
+        return new P[n];
+    }
+    template<class P> inline void release_rows(P* rows, size_t n) {
+#if BLADE_POOL_SMALL_ON
+        if (small_keep<P>(rows, n)) return;
+#endif
+        (void)n;
+        delete[] rows;
+    }
+
 #if defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF
     template<class T> inline T* alloc(size_t cells) {
+        require_bytes_fit<T>(cells);
         BLADE_WS_ALLOC(cells * sizeof(T));
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::Operation operation(capacity_detail::OperationKind::allocate, kCapacityPolicySupported);
@@ -234,7 +476,7 @@ namespace blade_pool {
         operation.success();
         return result;
 #else
-        return new T[cells];
+        return fresh_block<T>(cells);
 #endif
     }
     template<class T> inline void release(T* p, size_t cells) {
@@ -263,6 +505,9 @@ namespace blade_pool {
     // (`dead` then routes every release to delete[]).
     struct Cache { Slot s[kSlots]; size_t n; size_t bytes; bool dead; };
     inline thread_local Cache tl_cache{};
+#if BLADE_POOL_MID_ON
+    inline thread_local Cache tl_mid{};
+#endif
 
     inline void evict_oldest(Cache& c) {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
@@ -280,7 +525,7 @@ namespace blade_pool {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::evict_locked(bytes);
 #endif
-        BLADE_POOL_COUNT(evicted);
+        if (&c == &tl_cache) BLADE_POOL_COUNT(evicted);
     }
     // Free every block this thread retains (out-of-memory retry; thread exit).
     inline void flush() {
@@ -289,25 +534,79 @@ namespace blade_pool {
 #endif
         Cache& c = tl_cache;
         while (c.n > 0) evict_oldest(c);
+#if BLADE_POOL_MID_ON
+        while (tl_mid.n > 0) { evict_oldest(tl_mid); BLADE_POOL_COUNT(mid_evicted); }
+#endif
     }
     // Registered on the first retain of each thread: frees the thread's cache
     // when the thread ends (the main thread's runs at exit, before statics).
-    struct Reaper { ~Reaper() { flush(); tl_cache.dead = true; } };
+    struct Reaper {
+        ~Reaper() {
+            flush();
+            tl_cache.dead = true;
+#if BLADE_POOL_MID_ON
+            tl_mid.dead = true;
+#endif
+        }
+    };
+#if BLADE_POOL_MID_ON
+    // A kept block of the middle band, or null; and keep a freed one (false = the caller deletes it).
+    template<class T> inline T* mid_take(size_t cells) {
+        Cache& c = tl_mid;
+        const char* type = &TypeTag<T>::id;
+        for (size_t k = c.n; k-- > 0; )
+            if (c.s[k].cells == cells && c.s[k].type == type) {
+                T* r = static_cast<T*>(c.s[k].p);
+                c.bytes -= c.s[k].bytes;
+                for (size_t m = k + 1; m < c.n; m++) c.s[m - 1] = c.s[m];
+                c.n--;
+                BLADE_POOL_COUNT(mid_reused);
+                BLADE_LIB_UNPARK(r);
+                return r;
+            }
+        BLADE_POOL_COUNT(mid_fresh);
+        return nullptr;
+    }
+    template<class T> inline bool mid_keep(T* p, size_t cells) {
+        Cache& c = tl_mid;
+        if (!p || c.dead) return false;
+        static thread_local Reaper reaper;       // (a second one a thread is harmless: its flush finds nothing)
+        (void)reaper;
+        if (c.n == kSlots) { evict_oldest(c); BLADE_POOL_COUNT(mid_evicted); }
+        BLADE_LIB_PARK(p);
+        c.s[c.n++] = Slot{ p, cells, cells * sizeof(T), &TypeTag<T>::id, &delete_block<T> };
+        c.bytes += cells * sizeof(T);
+        BLADE_POOL_COUNT(mid_retained);
+        return true;
+    }
+#endif
 
-    template<class T> inline T* alloc(size_t cells) {
+    template<class T> inline T* alloc_any(size_t cells) {
+        require_bytes_fit<T>(cells);
         BLADE_WS_ALLOC(cells * sizeof(T));
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::Operation operation(capacity_detail::OperationKind::allocate, kCapacityPolicySupported);
 #endif
         if constexpr (cacheable<T>::value) {
+#if BLADE_POOL_SMALL_ON
+            if (T* kept = small_take<T>(cells)) return handed_out(kept, cells);
+#endif
+#if BLADE_POOL_MID_ON
+            if (mid_eligible<T>(cells)) {
+                if (T* kept = mid_take<T>(cells)) return handed_out(kept, cells);
+                if (tl_cache.n + tl_mid.n > 0) {
+                    try { return fresh_block<T>(cells); }
+                    catch (const std::bad_alloc&) { flush(); }
+                }
+                return fresh_block<T>(cells);
+            }
+#endif
             if (eligible<T>(cells)) {
                 Cache& c = tl_cache;
                 const char* type = &TypeTag<T>::id;
                 for (size_t k = c.n; k-- > 0; ) {            // newest first: the hottest pages
                     if (c.s[k].type == type && c.s[k].cells == cells) {
                         T* r = static_cast<T*>(c.s[k].p);
-                        // a fresh new std::complex<F>[] is all zeros; so is a reused one
-                        if constexpr (!std::is_arithmetic<T>::value) std::fill(r, r + cells, T());
                         {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                         const size_t bytes = c.s[k].bytes;
@@ -325,7 +624,7 @@ namespace blade_pool {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                         operation.success();
 #endif
-                        return r;
+                        return handed_out(r, cells);
                     }
                 }
                 BLADE_POOL_COUNT(fresh);
@@ -338,7 +637,7 @@ namespace blade_pool {
                         operation.success();
                         return result;
 #else
-                        return new T[cells];
+                        return fresh_block<T>(cells);
 #endif
                     }
                     catch (const std::bad_alloc&) {
@@ -355,8 +654,22 @@ namespace blade_pool {
         operation.success();
         return result;
 #else
-        return new T[cells];
+        return fresh_block<T>(cells);
 #endif
+    }
+
+    // A block of the retained band, by a call the compiler knows to answer storage nothing else names. Inline, it sees
+    // a pointer loaded from the cache, which may alias anything, and reloads across the stores of a loop: twofir's
+    // kernel took 3.9 ms, 3.5 with this. Smaller blocks come from new[], of which it knows as much.
+#if defined(__GNUC__)
+    __attribute__((noinline, malloc))
+#endif
+    inline void* alloc_band_bytes(void* (*make)(size_t), size_t cells) { return make(cells); }
+    template<class T> inline T* alloc(size_t cells) {
+        if constexpr (cacheable<T>::value)
+            if (eligible<T>(cells) || mid_eligible<T>(cells))
+                return static_cast<T*>(alloc_band_bytes([](size_t n) -> void* { return alloc_any<T>(n); }, cells));
+        return alloc_any<T>(cells);
     }
 
     template<class T> inline void release(T* p, size_t cells) {
@@ -365,6 +678,12 @@ namespace blade_pool {
         capacity_detail::Operation operation(capacity_detail::OperationKind::release);
 #endif
         if constexpr (cacheable<T>::value) {
+#if BLADE_POOL_SMALL_ON
+            if (small_keep<T>(p, cells)) return;
+#endif
+#if BLADE_POOL_MID_ON
+            if (mid_eligible<T>(cells) && mid_keep<T>(p, cells)) return;
+#endif
             if (p && eligible<T>(cells)) {
                 Cache& c = tl_cache;
                 if (!c.dead) {
@@ -499,7 +818,9 @@ namespace nested_array_utilities {
     //
     // LAYOUT: a single contiguous data pool (alloc #1) holds every scalar element in depth-first iteration order; a
     // pointer skeleton (alloc #2) is laid over it so the nested `arr[i][j][k]` interface is unchanged. The leaf data
-    // rows point into `pool + offset`; interior rows are small pointer arrays.
+    // rows point into `pool + offset`; interior rows are slices of the ONE block of alloc #2, which holds every pointer of
+    // the array in the same depth-first order, the root row first (gap G1155). An array of rank >= 2 is two heap blocks,
+    // whatever its extents.
     //
     // PER-LEVEL SPAN: the child count at each level is computed by FORMULA from the prefix indices -- `extents[DEPTH]`
     // (free) or `extents[DEPTH]-lastIndex` (in symmetry group). Valid for rectangular, symmetric, and (via the sibling
@@ -508,13 +829,46 @@ namespace nested_array_utilities {
     // through a separate placement path. The pool-and-skeleton substrate itself is universal; only this span
     // computation forks.
     //
-    // TEARDOWN CONTRACT (see deallocate / deallocate_strict below): the pool is ONE `delete[]`; the skeleton is the
-    // interior pointer rows, freed bottom-up. This differs from naive recursive per-leaf frees, which are a
-    // HEAP-CORRUPTION bug here: a leaf row is `pool + offset`, a slice of alloc #1 and not a heap block of its own, so
-    // `delete[]`-ing it is an interior free (and a double free once the pool itself is released). The teardown must
-    // therefore know the same per-level span formula the build used -- hence destroy_skeleton mirrors build_skeleton
-    // branch for branch. Wiring generated code to call deallocate at scope exit is the open CodeGen scope-tracker step,
-    // so generated programs still do not free.
+    // TEARDOWN CONTRACT (see deallocate / deallocate_strict below): the pool is ONE `delete[]` and the pointer rows are
+    // another. No row, leaf or interior, is a heap block of its own, so `delete[]`-ing one is a HEAP-CORRUPTION bug (an
+    // interior free, and a double free once its block is released).
+
+    // A cell count that overflows size_t would allocate a small pool and let every write run off its end (gap G736:
+    // `Idx<4>` beside `Idx<2^62>` is 2^64 cells, a count of 0). Such an array fits no machine: it ends as any
+    // allocation that cannot be satisfied does (BL8005).
+    constexpr size_t mul_cells(size_t a, size_t b) {
+#if defined(__GNUC__) || defined(__clang__)
+        size_t r = 0;
+        if (__builtin_mul_overflow(a, b, &r)) throw blade_pool::size_overflow();
+        return r;
+#else
+        if (a != 0 && b > (size_t)-1 / a) throw blade_pool::size_overflow();
+        return a * b;
+#endif
+    }
+
+    // The same for storage with grouped axes, whose rows have different lengths and are summed: the cells of a group of
+    // r axes over n are C(n+r-1, r), or C(n, r) without the diagonal, here in floating point. Called by the
+    // allocators only, ahead of the count.
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void require_grouped_cells_fit(const size_t extents[]) {
+        constexpr size_t RANK = get_rank<TYPE>();
+        double cells = 1.0;
+        for (size_t d = 0; d < RANK; ) {
+            size_t r = 1;
+            while (d + r < RANK && SYMM[d + r] == SYMM[d]) r++;
+            bool strict = !DIAGONALS;
+            if constexpr (STRICT != nullptr) strict = STRICT[d] != 0;
+            const double n = (double)extents[d];
+            for (size_t j = 0; j < r; j++) {
+                const double f = strict ? n - (double)j : n + (double)j;
+                if (f <= 0.0) return;   // an empty group: no cells
+                cells = cells * f / (double)(j + 1);
+            }
+            d += r;
+        }
+        if (cells >= 9.2e18) throw blade_pool::size_overflow();
+    }
 
     // Phase A -- count_leaves: total SCALAR element count under this subtree. Same recursion shape as the skeleton
     // walk, so the count provably matches the allocation traversal (no formula-vs-traversal drift).
@@ -546,6 +900,9 @@ namespace nested_array_utilities {
 
         if constexpr (!std::is_pointer<DTYPE>::value) {
             return n;  // leaf data row contributes n scalars
+        } else if constexpr (!hasSymm) {
+            // plain axes: every row holds the same count
+            return n == 0 ? 0 : mul_cells(n, count_leaves<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, 0));
         } else {
             size_t total = 0;
             for (size_t i = 0; i < n; i++) {
@@ -562,8 +919,39 @@ namespace nested_array_utilities {
         }
     }
 
-    // Phase C -- build_skeleton: build pointer rows (alloc #2); leaf data rows point into `pool`. `offset` is threaded
-    // by reference so leaf placement order equals the DFS traversal order (the canonical storage coordinate system
+    // Phase B -- count_rows: how many pointers the interior rows under this subtree hold, this row's own included: the
+    // length of alloc #2. Same recursion shape as count_leaves, one level short. It serves both allocation families: a
+    // group drops its diagonal when DIAGONALS is false, or where STRICT[] says so (allocate_strict, below).
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS, const size_t DEPTH = 0>
+    constexpr size_t count_rows(const size_t extents[], const size_t lastIndex = 0) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        if constexpr (!std::is_pointer<DTYPE>::value) {
+            (void)extents; (void)lastIndex;
+            return 0;   // a leaf row is a slice of the pool
+        } else {
+            constexpr bool hasSymm = (SYMM != nullptr);   // MSVC portability: see count_leaves
+            constexpr bool hasStrict = (STRICT != nullptr);
+            size_t strictOff = DIAGONALS ? 0 : 1;
+            if constexpr (hasStrict) strictOff = STRICT[DEPTH] ? 1 : 0;
+            size_t seed = 0;
+            if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) seed = lastIndex;
+            const size_t n = extents[DEPTH] - seed;
+            size_t below = 0;
+            if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
+                for (size_t i = 0; i < n; i++)
+                    below += count_rows<DTYPE, SYMM, STRICT, DIAGONALS, DEPTH + 1>(extents, i + seed + strictOff);
+            } else if (n != 0) {
+                // the next axis starts afresh: every row below holds the same count
+                below = mul_cells(n, count_rows<DTYPE, SYMM, STRICT, DIAGONALS, DEPTH + 1>(extents, 0));
+            }
+            if (below > (size_t)-1 - n) throw blade_pool::size_overflow();
+            return n + below;
+        }
+    }
+
+    // Phase C -- build_skeleton: build pointer rows (alloc #2); leaf data rows point into `pool`. `rows` is the next free
+    // slot of the block of count_rows pointers: a row takes its span there before its children take theirs. `offset` is
+    // threaded by reference so leaf placement order equals the DFS traversal order (the canonical storage coordinate system
     // that linearize/unlinearize will later have to agree with).
     //
     // DIAGONALS: see count_leaves. false = strict (antisym, diagonal dropped); the only change is the child seed (+1
@@ -572,6 +960,7 @@ namespace nested_array_utilities {
     TYPE build_skeleton(const size_t extents[],
                         typename strip_ptr<TYPE>::type* pool,
                         size_t& offset,
+                        void**& rows,
                         const size_t lastIndex = 0) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
 
@@ -591,20 +980,40 @@ namespace nested_array_utilities {
             offset += n;
             return row;
         } else {
-            // Interior pointer row (alloc #2).
-            TYPE row = new DTYPE[n];
+            // Interior pointer row: the next n slots of alloc #2.
+            TYPE row = reinterpret_cast<TYPE>(rows);
+            rows += n;
             for (size_t i = 0; i < n; i++) {
                 if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
                     if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, i + lastIndex + strictOff);
+                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, i + lastIndex + strictOff);
                     else
-                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, i + strictOff);
+                        row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, i + strictOff);
                 } else {
-                    row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, 0);
+                    row[i] = build_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, pool, offset, rows, 0);
                 }
             }
             return row;
         }
+    }
+
+    // Alloc #2 and its release: the block of every pointer row, typed as the root row's `new DTYPE[count_rows]`. The root
+    // row is its head, so the array's own pointer is what is released. Rank 1 has no rows and no block.
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void** alloc_skeleton(const size_t extents[]) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        if constexpr (!std::is_pointer<DTYPE>::value) { (void)extents; return nullptr; }
+        else return reinterpret_cast<void**>(blade_pool::alloc_rows<DTYPE>(count_rows<TYPE, SYMM, STRICT, DIAGONALS>(extents)));
+    }
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void release_skeleton(TYPE skeleton, const size_t extents[]) {
+        typedef typename std::remove_pointer<TYPE>::type DTYPE;
+        size_t n = 0;
+#if BLADE_POOL_SMALL_ON
+        n = count_rows<TYPE, SYMM, STRICT, DIAGONALS>(extents);   // only the small-block cache asks how long the block is
+#endif
+        (void)extents;
+        blade_pool::release_rows<DTYPE>(skeleton, n);
     }
 
     // Top-level entry. Signature compatible with the prior allocate<> (the optional trailing lastIndex is accepted and
@@ -617,12 +1026,16 @@ namespace nested_array_utilities {
     template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true, const size_t DEPTH = 0>
     TYPE allocate(const size_t extents[], const size_t /*lastIndex*/ = 0) {
         using SCALAR = typename strip_ptr<TYPE>::type;
+        constexpr bool hasSymm = (SYMM != nullptr);
+        if constexpr (hasSymm)
+            require_grouped_cells_fit<TYPE, SYMM, nullptr, DIAGONALS>(extents);
         size_t total = count_leaves<TYPE, SYMM, DIAGONALS, 0>(extents, 0);
         // Degenerate total==0 (e.g. strict storage with rank > n): allocate a 1-element pool so a later deref is never on a zero-length buffer.
         // Through the retained-block cache (blade_pool, above); deallocate<> recomputes this same count.
         SCALAR* pool = blade_pool::alloc<SCALAR>(total > 0 ? total : 1);   // alloc #1
         size_t offset = 0;
-        return build_skeleton<TYPE, SYMM, DIAGONALS, 0>(extents, pool, offset, 0);   // alloc #2
+        void** rows = alloc_skeleton<TYPE, SYMM, nullptr, DIAGONALS>(extents);       // alloc #2
+        return build_skeleton<TYPE, SYMM, DIAGONALS, 0>(extents, pool, offset, rows, 0);
     }
 
     // PER-GROUP-STRICT allocation (mixed strictness across groups).
@@ -680,6 +1093,7 @@ namespace nested_array_utilities {
     TYPE build_skeleton_strict(const size_t extents[],
                                typename strip_ptr<TYPE>::type* pool,
                                size_t& offset,
+                               void**& rows,
                                const size_t lastIndex = 0) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
         constexpr bool hasSymm = (SYMM != nullptr);
@@ -695,15 +1109,16 @@ namespace nested_array_utilities {
             offset += n;
             return row;
         } else {
-            TYPE row = new DTYPE[n];
+            TYPE row = reinterpret_cast<TYPE>(rows);
+            rows += n;
             for (size_t i = 0; i < n; i++) {
                 if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
                     if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, i + lastIndex + strictOff);
+                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, i + lastIndex + strictOff);
                     else
-                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, i + strictOff);
+                        row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, i + strictOff);
                 } else {
-                    row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, 0);
+                    row[i] = build_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(extents, pool, offset, rows, 0);
                 }
             }
             return row;
@@ -713,66 +1128,22 @@ namespace nested_array_utilities {
     template<typename TYPE, const size_t SYMM[], const size_t STRICT[]>
     TYPE allocate_strict(const size_t extents[]) {
         using SCALAR = typename strip_ptr<TYPE>::type;
+        constexpr bool hasSymm = (SYMM != nullptr);
+        if constexpr (hasSymm) require_grouped_cells_fit<TYPE, SYMM, STRICT, true>(extents);
         size_t total = count_leaves_strict<TYPE, SYMM, STRICT, 0>(extents, 0);
         SCALAR* pool = blade_pool::alloc<SCALAR>(total > 0 ? total : 1);
         size_t offset = 0;
-        return build_skeleton_strict<TYPE, SYMM, STRICT, 0>(extents, pool, offset, 0);
+        void** rows = alloc_skeleton<TYPE, SYMM, STRICT, true>(extents);
+        return build_skeleton_strict<TYPE, SYMM, STRICT, 0>(extents, pool, offset, rows, 0);
     }
 
     // deallocate<> / deallocate_strict<> -- the teardown of allocate<>.
     //
     // The exact inverse of the two allocation families, and ONLY those two: one `delete[]` for the contiguous scalar
-    // pool (alloc #1), plus a bottom-up `delete[]` of the interior pointer rows (alloc #2). The leaf `T*` rows are NOT
-    // freed -- they are `pool + offset` slices, so freeing them would be an interior free of the pool and then a
-    // double free when the pool goes.
-    //
-    // Because the surviving row set is defined by the per-level span formula (each level's `n` depends on the seed
-    // threaded down from its parent), the teardown cannot walk "the whole rectangle" -- it must replay the SAME
-    // recurrence the build ran. destroy_skeleton is therefore a branch-for-branch mirror of build_skeleton (and
-    // destroy_skeleton_strict of build_skeleton_strict); any divergence frees rows that do not exist or leaks rows
-    // that do. Keep them edited in lockstep.
-    //
-    // ORDER: children first, then the parent row -- the parent still has to be readable to reach its children.
-    // `pool_base` likewise must run BEFORE the skeleton is destroyed, since it recovers the pool by walking the [0] spine.
+    // pool (alloc #1) and one for the block of pointer rows (alloc #2). `pool_base` must run BEFORE the rows are released,
+    // since it recovers the pool by walking the [0] spine.
 
-    // destroy_skeleton: free the interior pointer rows of one subtree, bottom-up. Leaf level is a deliberate no-op
-    // (pool slice). `lastIndex` is the seed threaded by the caller, exactly as in build_skeleton -- it selects this
-    // level's span, hence which children exist.
-    template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true, const size_t DEPTH = 0>
-    void destroy_skeleton(TYPE skeleton, const size_t extents[], const size_t lastIndex = 0) {
-        typedef typename std::remove_pointer<TYPE>::type DTYPE;
-
-        size_t n;
-        // MSVC portability + strict offset: see count_leaves / build_skeleton.
-        constexpr bool hasSymm = (SYMM != nullptr);
-        constexpr size_t strictOff = DIAGONALS ? 0 : 1;
-        if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) {
-            n = extents[DEPTH] - lastIndex;
-        } else {
-            n = extents[DEPTH];
-        }
-
-        if constexpr (!std::is_pointer<DTYPE>::value) {
-            // Leaf data row: a slice of the pool, never a heap block. Nothing to free here; the pool is released once, by deallocate.
-            (void)n;
-            return;
-        } else {
-            // Interior pointer row (alloc #2): recurse into the children that the build created, then free this row.
-            for (size_t i = 0; i < n; i++) {
-                if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
-                    if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, i + lastIndex + strictOff);
-                    else
-                        destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, i + strictOff);
-                } else {
-                    destroy_skeleton<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(skeleton[i], extents, 0);
-                }
-            }
-            delete[] skeleton;
-        }
-    }
-
-    // Top-level teardown. Mirror of allocate<>: same TYPE / SYMM / DIAGONALS, and the same `extents` the allocation was given (passing different extents frees the wrong row set).
+    // Top-level teardown. Mirror of allocate<>: same TYPE / SYMM / DIAGONALS, and the same `extents` the allocation was given (the pool's cell count is recomputed from them).
     template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true>
     void deallocate(TYPE data, const size_t extents[]) {
         typedef typename std::remove_pointer<TYPE>::type DTYPE;
@@ -790,47 +1161,17 @@ namespace nested_array_utilities {
             }
         } else {
             size_t total = count_leaves<TYPE, SYMM, DIAGONALS, 0>(extents, 0);
-            // Recover the pool BEFORE the skeleton is torn down: pool_base walks the [0] spine, which requires the rows
-            // to still be live. The leftmost spine carries the smallest seed and therefore the largest span at every
-            // level, so total > 0 guarantees it is walkable and its leaf sits at pool + 0.
+            // Recover the pool BEFORE the rows are released: pool_base walks the [0] spine. The leftmost spine carries
+            // the smallest seed and therefore the largest span at every level, so total > 0 guarantees it is walkable
+            // and its leaf sits at pool + 0.
             SCALAR* pool = (total > 0) ? pool_base(data) : nullptr;
-            destroy_skeleton<TYPE, SYMM, DIAGONALS, 0>(data, extents, 0);
+            release_skeleton<TYPE, SYMM, nullptr, DIAGONALS>(data, extents);
             if (pool) blade_pool::release(pool, total);   // the count allocate<> passed (total > 0 here)
             // BOUNDED LEAK, total == 0 (e.g. strict storage with rank > extent): allocate still made a 1-element
             // sentinel pool so a stray deref is never on a zero-length buffer, but with no leaves there is no [0]
             // spine to walk (skeleton[0] would be out of bounds) and the sentinel's address is unrecoverable from the
-            // skeleton alone. We free every skeleton row and intentionally leak that one element rather than read out
+            // skeleton alone. We free the pointer rows and intentionally leak that one element rather than read out
             // of bounds to find it. Bound: one sizeof(SCALAR) block per empty array, once.
-        }
-    }
-
-    // Per-group-strict teardown: mirror of build_skeleton_strict (strictness read at the CURRENT depth from STRICT[], so each group is independent).
-    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], const size_t DEPTH = 0>
-    void destroy_skeleton_strict(TYPE skeleton, const size_t extents[], const size_t lastIndex = 0) {
-        typedef typename std::remove_pointer<TYPE>::type DTYPE;
-        constexpr bool hasSymm = (SYMM != nullptr);
-        constexpr size_t strictOff = (STRICT != nullptr && STRICT[DEPTH]) ? 1 : 0;
-        size_t n;
-        if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH]) {
-            n = extents[DEPTH] - lastIndex;
-        } else {
-            n = extents[DEPTH];
-        }
-        if constexpr (!std::is_pointer<DTYPE>::value) {
-            (void)n;   // leaf row is a pool slice -- nothing to free
-            return;
-        } else {
-            for (size_t i = 0; i < n; i++) {
-                if constexpr (hasSymm && SYMM[DEPTH] == SYMM[DEPTH + 1]) {
-                    if constexpr (hasSymm && DEPTH > 0 && SYMM[DEPTH-1] == SYMM[DEPTH])
-                        destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, i + lastIndex + strictOff);
-                    else
-                        destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, i + strictOff);
-                } else {
-                    destroy_skeleton_strict<DTYPE, SYMM, STRICT, DEPTH + 1>(skeleton[i], extents, 0);
-                }
-            }
-            delete[] skeleton;
         }
     }
 
@@ -852,10 +1193,40 @@ namespace nested_array_utilities {
         } else {
             size_t total = count_leaves_strict<TYPE, SYMM, STRICT, 0>(extents, 0);
             SCALAR* pool = (total > 0) ? pool_base(data) : nullptr;
-            destroy_skeleton_strict<TYPE, SYMM, STRICT, 0>(data, extents, 0);
+            release_skeleton<TYPE, SYMM, STRICT, true>(data, extents);
             if (pool) blade_pool::release(pool, total);
         }
     }
+
+    // SMALL STORAGE (BLADE_STACK_CELLS; the compiler's CodeGenSmallStorage.fs): the cells and row tables of one dense
+    // array of fixed shape, as automatic storage. rows() links the tables and returns what allocate<> returns for that
+    // shape: the row table at rank >= 2, the cells at rank 1. The cells are ONE contiguous block in the pool's order, so
+    // pool_base and every flat reader work unchanged. Uninitialized, as a pool is; never passed to deallocate<>.
+    // BLOCKS is how many arrays of shape N x M.. stand side by side at this level (1 for the declared array).
+    template<typename T, size_t BLOCKS, size_t N, size_t... M>
+    struct blade_fixed_level {
+        using below_t = blade_fixed_level<T, BLOCKS * N, M...>;
+        using ptr = typename below_t::ptr*;
+        below_t below;
+        typename below_t::ptr table[BLOCKS * N];
+        ptr block(size_t k) { return table + k * N; }
+        void link() {
+            below.link();
+            for (size_t i = 0; i < BLOCKS * N; i++) table[i] = below.block(i);
+        }
+    };
+    template<typename T, size_t BLOCKS, size_t N>
+    struct blade_fixed_level<T, BLOCKS, N> {
+        using ptr = T*;
+        T cells[BLOCKS * N];
+        ptr block(size_t k) { return cells + k * N; }
+        void link() {}
+    };
+    template<typename T, size_t... N>
+    struct blade_fixed_cells {
+        blade_fixed_level<T, 1, N...> level;
+        typename blade_fixed_level<T, 1, N...>::ptr rows() { level.link(); return level.block(0); }
+    };
 
     // deallocate_ragged* / deallocate_compound* -- teardown for the NON-dense layouts (CSR-ish ragged, masked-product
     // compound). Pointer-level primitives, deliberately NOT one "free this wrapper" entry point: a Ragged<T> or
@@ -877,7 +1248,7 @@ namespace nested_array_utilities {
     // would kill the input's shape metadata while the input is still live.
     //
     // The rows are pool SLICES (`pool + offsets[g]`), so a per-row `delete[]` would be an interior free and then a
-    // double free once the pool goes -- the same hazard destroy_skeleton avoids for dense leaf rows. For the opposite
+    // double free once the pool goes -- the same hazard deallocate<> avoids for dense rows. For the opposite
     // layout (each row its own block) use deallocate_ragged_rows_owned.
     //
     // `pool` is passed EXPLICITLY rather than recovered from `rows[0]`: a zero-row ragged leaves `rows[0]`
@@ -918,7 +1289,7 @@ namespace nested_array_utilities {
     // header; IDXT is deduced at the call site, where it is complete.
     //
     // `delete idx` -- the SINGLE-object form -- is the correct teardown precisely because abstract_idx_t declares a
-    // virtual destructor: the derived compound_index_t's rank_to_tuple / tuple_to_rank / mask are reclaimed by the
+    // virtual destructor: the derived index's own tables are reclaimed by the
     // ordinary member-destructor chain even when the static type here is a base pointer. `delete[] idx` would be UB.
     //
     // ONLY for a compound that owns BOTH. A partial/window view aliases its parent's data (see
@@ -1222,26 +1593,6 @@ namespace nested_array_utilities {
         }
         return val;
     }
-
-    // tuple_hasher: std::hash specialization for std::tuple<...>. The standard library does not provide
-    // std::hash<std::tuple<...>>. This hasher uses the canonical boost-style hash-combine recipe:
-    //   seed ^= hash(elem) + 0x9e3779b9 + (seed << 6) + (seed >> 2)
-    // applied across all tuple elements via C++17 fold expression. Used by compound group_keys (multi-key SQL-style
-    // grouping) where the bucket dispatch is an unordered_map keyed by a tuple of component key values.
-    struct tuple_hasher {
-        template <typename... Ts>
-        std::size_t operator()(const std::tuple<Ts...>& t) const noexcept {
-            return hash_combine_tuple(t, std::index_sequence_for<Ts...>{});
-        }
-    private:
-        template <typename Tuple, std::size_t... I>
-        static std::size_t hash_combine_tuple(const Tuple& t, std::index_sequence<I...>) noexcept {
-            std::size_t seed = 0;
-            ((seed ^= std::hash<std::tuple_element_t<I, Tuple>>{}(std::get<I>(t))
-                       + 0x9e3779b9 + (seed << 6) + (seed >> 2)), ...);
-            return seed;
-        }
-    };
 
 } // namespace nested_array_utilities
 

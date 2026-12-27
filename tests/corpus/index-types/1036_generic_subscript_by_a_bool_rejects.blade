@@ -1,0 +1,6 @@
+// TEST: A Generic Subscript That A Call Makes A Bool (rejects)
+// Gap G785: the class rule of a subscript (formalism 3.10 rule 1), judged at the call.
+// ERROR: BL4003
+let u = [10, 20, 40]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+let a = pick(u, true)

@@ -1,0 +1,9 @@
+// TEST: Two Inner Lengths Walked Together, One Known Only At Run Time (aborts)
+// The run-time twin of functions/129 and loops/1551: nothing static disagrees, and the walk compares the lengths.
+let xs = Float64([1.0, 2.0, 3.0, 4.0])
+let n = reduce(Int64(mask(xs, lambda(v) -> v > 1.5)), (+))
+let wide = method_for(Float64([1.0, 2.0]), Float64(0..n)) <@> lambda(a, b) -> a * b |> compute
+let square: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function f(a: T^2, b: T^2) = a + b
+let r = f(wide, square)
+// ABORT: BL8011

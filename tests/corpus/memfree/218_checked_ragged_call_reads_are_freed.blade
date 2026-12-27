@@ -1,0 +1,20 @@
+// TEST: Memfree Checked Ragged Call Reads
+// Gap G642: the read of a returned ragged array binds the call before it checks
+// the inner coordinate, and the block that binds it frees the pool and the row
+// table, for numbers and for tuple cells, once each trip.
+type Trips = Idx<40>
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function pairs(k: Int64) -> Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>> =
+    [[(k, 1.0)], [(k + 1, 2.0), (k + 2, 3.0)]]
+function next(k: Int64) -> Int64 = k + 1
+function numbers(k: Int64) -> Float64 = make()(next(0), next(0)) + Float64(k)
+function tuples(k: Int64) -> Int64 = pairs(k)(1, next(0))[0]
+let a = reduce(method_for(range<Trips>) <@> lambda(k) -> numbers(k), (+))
+// 40 * 3 + 780
+// EXPECT: a = 900.0
+let b = reduce(method_for(range<Trips>) <@> lambda(k) -> tuples(k), (+))
+// 40 * 2 + 780
+// EXPECT: b = 860
+let c = reduce(method_for(range<Trips>) <@> lambda(k) -> make()(1, next(0)) + Float64(k), (+))
+// 40 * 3 + 780
+// EXPECT: c = 900.0

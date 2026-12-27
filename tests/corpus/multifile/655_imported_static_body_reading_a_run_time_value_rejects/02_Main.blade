@@ -1,0 +1,10 @@
+// TEST: an imported static function whose body names a run-time value, unfolded here (rejects)
+// MODULE: Main
+// ERROR: BL4002
+// ERROR-CONTAINS: a run-time value of its own module
+// Gap G737 (a): `static method_for(pair(A))` carries the body's text here, where
+// Lib's `w` has no name.
+module Main
+from Lib import pair
+let A = [1.0, 2.0]
+let s = static method_for(pair(A)) <@> lambda(x, y) -> x * y |> compute

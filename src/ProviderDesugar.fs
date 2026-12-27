@@ -233,7 +233,7 @@ let private childrenOf (e: Expr) : Expr list =
     | ExprKind.ExprGroupKeys es -> es
     | ExprKind.ExprAlign (es, _) -> es
     | ExprKind.ExprJoin (es, _) -> es
-    | ExprKind.ExprDotDot (a, b) -> [ a; b ]
+    | ExprKind.ExprDotDot (a, b) | ExprKind.ExprSubset (a, _, b) -> [ a; b ]
     | ExprKind.ExprHalo (_, a) -> [ a ]
     | ExprKind.ExprObjectFor a
     | ExprKind.ExprPure a

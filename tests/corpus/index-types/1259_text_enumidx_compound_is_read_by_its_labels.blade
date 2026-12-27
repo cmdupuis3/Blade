@@ -1,0 +1,48 @@
+// TEST: A Compound Array Over A Text EnumIdx Is Read By Its Labels
+// Gap G891: a label was refused as a String subscript, and a range over the
+// compound handed its kernel positions.
+type P = EnumIdx<["a", "b", "c"]>
+type J = Idx<2>
+let v: Array<Int64 like P> = [5, 20, 30]
+let m = mask(v, lambda(x) -> x > 10)
+let mut B = compound(v, m)
+let b = B("b")
+// EXPECT: b = 20
+let col: Array<P like Idx<2>> = ["c", "b"]
+let c = B(col(0))
+// EXPECT: c = 30
+let s = "b"
+let named = B(s)
+// EXPECT: named = 20
+let looked_up = method_for(col) <@> lambda(p) -> B(p) |> compute
+// EXPECT: looked_up = [30, 20]
+let kept = method_for(range<CompoundIdx<m>>) <@> lambda(p) -> v(p) + B(p) |> compute
+// EXPECT: kept = [40, 60]
+let labels = method_for(range<CompoundIdx<m>>) <@> lambda(p) -> p |> compute
+// EXPECT: labels = ["b", "c"]
+let is_c = method_for(range<CompoundIdx<m>>) <@> lambda(p) -> if p == "c" then 1 else 0 |> compute
+// EXPECT: is_c = [0, 1]
+B("c") = 31
+B(col(1)) += 1
+let written = (B("b"), B("c"))
+// EXPECT: written = (21, 31)
+
+let g: Array<Int64 like P, P> = [[5, 20, 30], [1, 2, 3], [40, 50, 1]]
+let gm = mask(g, lambda(x) -> x > 10)
+let G = compound(g, gm)
+let ab = G("a", "b")
+// EXPECT: ab = 20
+let ca = G("c", "a")
+// EXPECT: ca = 40
+let pairs = method_for(range<CompoundIdx<gm>>) <@> lambda(p, q) -> g(p, q) - G(p, q) + (if p == q then Int64(100) else Int64(0)) |> compute
+// EXPECT: pairs = [0, 0, 0, 0]
+let firsts = method_for(range<CompoundIdx<gm>>) <@> lambda(p, q) -> p |> compute
+// EXPECT: firsts = ["a", "a", "c", "c"]
+
+let t: Array<Int64 like P, J> = [[1, 2], [3, 4], [5, 6]]
+let rows: Array<Bool like P> = [true, false, true]
+let T = compound(t, rows)
+let t1 = T("c", 1)
+// EXPECT: t1 = 6
+let trow = T("a")
+// EXPECT: trow = [1, 2]

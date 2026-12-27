@@ -1,0 +1,13 @@
+// TEST: intersect Of Kilometres And Metres (G772)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+// The cells are compared as they are stored; nothing converts a whole array.
+let a: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let b: Array<Float64<meter> like Idx<2>> = [1000.0, 2.0]
+let u = intersect(a, b)
+// ERROR: BL3006

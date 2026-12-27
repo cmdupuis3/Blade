@@ -1,0 +1,43 @@
+// TEST: Memfree Chosen Arrays Are Freed
+// An `if` between calls that make arrays yields the taken arm's, which the name
+// bound to it owns. A returned `if` over the body's names is a copy of the taken
+// one, and the body frees every array it named.
+type Trips = Idx<40>
+type J = Idx<4>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+function raised(u: Array<Float64 like J>, k: Int64) = u + Float64(k) |> compute
+function halved(u: Array<Float64 like J>) = u * 0.5 |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function tail_of(n: Int64) = { let r = counted(n); join(r, w, 0) }
+function of_names(up: Bool, k: Int64) = {
+    let a = raised(w, k)
+    let b = method_for(w) <@> lambda(x) -> x * 2.0 |> compute
+    if up then a else b
+}
+function of_a_bound_choice(up: Bool, k: Int64) = {
+    let a = raised(w, k)
+    let b = halved(w)
+    let r = if up then a else b
+    r
+}
+function name_or_parameter(up: Bool, u: Array<Float64 like J>) = { let b = halved(u); if up then u else b }
+function name_or_call(up: Bool, k: Int64) = { let b = halved(w); if up then b else raised(w, k) }
+function lengths(up: Bool, n: Int64) = { let a = counted(n); let b = counted(n); if up then a else b }
+function three(k: Int64) = { let a = halved(w); let b = raised(w, k); if k < 10 then a else if k < 20 then b else raised(a, k) }
+function trip(k: Int64) -> Float64 = {
+    let up = k % 2 == 0
+    let r = if up then raised(w, k) else halved(w)
+    let s = if up then counted(4) else tail_of(2)
+    let t = if k < 10 then raised(w, 1) else if up then halved(w) else raised(w, 2)
+    let a = of_names(up, k)
+    let b = of_a_bound_choice(up, k)
+    let c = name_or_parameter(up, w)
+    let d = name_or_call(up, k)
+    let e = lengths(up, 3)
+    let f = three(k)
+    let inner = 1.0 + { let z = if up then raised(w, k) else halved(w); z(0) }
+    r(0) + s(1) + t(2) + a(0) + b(1) + c(0) + d(0) + e(2) + f(3) + inner
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 3752.5

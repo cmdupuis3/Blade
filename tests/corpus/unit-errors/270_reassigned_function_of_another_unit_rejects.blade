@@ -1,0 +1,11 @@
+// TEST: A Call Through A Name Whose Functions Differ In Unit (rejects)
+// ERROR: BL3006
+// Gap G1057: `t[0](q)` was a bare number, which the annotation took.
+Unit meters
+Unit seconds
+function dbl(v) = v * 2.0
+function sq(v) = v * v
+let q: Float64<meters> = 3.0
+let t = (dbl, 1)
+t = (sq, 1)
+let r: Float64<seconds> = t[0](q)

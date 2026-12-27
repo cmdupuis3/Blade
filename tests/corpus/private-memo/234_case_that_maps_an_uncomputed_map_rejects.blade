@@ -1,0 +1,9 @@
+// TEST: private-memo 234: a top-level case that maps an uncomputed module array (rejects)
+// As an `if` arm that does (formalism 10.2): no lane's print list follows the branch.
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let n = Int64(floor(3.5))
+let g = method_for(x) <@> lambda(v) -> v * 2.0
+let r = match n with | 3 -> (method_for(g) <@> lambda(v) -> v + 1.0) |> compute | _ -> x
+// ERROR: BL6002
+// ERROR-CONTAINS: a `match` case that computes an array from the deferred computation `g`

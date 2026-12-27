@@ -1,0 +1,11 @@
+// TEST: a block function that reads the kernel's cell adds two units (rejects)
+// ERROR: BL3006
+// ============================================================================
+// The mirror of units/365, where the cell's unit is known at the kernel's use.
+// ============================================================================
+Unit meters
+Unit seconds
+let t: Float64<seconds> = 1.0
+let q: Float64<meters> = 1.0
+let ws: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let e = method_for(ws) <@> lambda(w) -> { let k = lambda(x) -> x * w + t; k(q) } |> compute

@@ -1,0 +1,14 @@
+// TEST: two `T^1` parameters share an element type, not a length or an axis, in a kernel too
+// Since gap G946 a kernel's `b: T^1` took the length of the stored array beside it
+// (BL3016).
+type K = Idx<2>
+type J = Idx<3>
+let x: Array<Float64 like K> = [1.0, 2.0]
+let m: Array<Float64 like Idx<2>, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function both(a: T^1, b: T^1) = reduce(a, (+)) + reduce(b, (+))
+let direct = both(x, m(1))
+let r1 = method_for(m) <@> lambda(b: T^1) -> both(x, b) |> compute
+let r3 = method_for(m) <@> lambda(b: T^1) -> both(b, x) |> compute
+// EXPECT: direct = 18.0
+// EXPECT: r1 = [9.0, 18.0]
+// EXPECT: r3 = [9.0, 18.0]

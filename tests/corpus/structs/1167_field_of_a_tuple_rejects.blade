@@ -1,0 +1,5 @@
+// TEST: A field read of a tuple (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: by position, `t[0]`
+let t = (1, 2.0)
+let r = t.foo

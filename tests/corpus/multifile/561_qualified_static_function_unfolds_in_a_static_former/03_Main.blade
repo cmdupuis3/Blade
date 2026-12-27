@@ -1,0 +1,9 @@
+// TEST: A static former reads statics through a qualified import
+// MODULE: Main
+// Gap G737 (a): `S.rep` and `Lib.n`. The operand is named `x`, as the parameter of `rep` is.
+module Main
+import St as S
+import Lib
+let x = Float64([1.0, 2.0])
+let y = static method_for(S.rep(x, Lib.n - 1)) <@> lambda(p, q) -> p - 2.0 * q |> compute
+// EXPECT: y = [[-1.0, -3.0], [0.0, -2.0]]

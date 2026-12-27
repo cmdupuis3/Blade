@@ -11,6 +11,7 @@
 // 51 interleaved samples per arm, min/median/max reported, because the effect
 // being tested for is at the 1% level and a single median cannot carry it.
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,20 +86,7 @@ MKJAM(3, JD(0) JD(1) JD(2), JA(0) JA(1) JA(2), JS(0) JS(1) JS(2))
 MKJAM(4, JD(0) JD(1) JD(2) JD(3), JA(0) JA(1) JA(2) JA(3), JS(0) JS(1) JS(2) JS(3))
 MKJAM(5, JD(0) JD(1) JD(2) JD(3) JD(4), JA(0) JA(1) JA(2) JA(3) JA(4), JS(0) JS(1) JS(2) JS(3) JS(4))
 
-static double calib_clock() {
-    const long iters = 100000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 4) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 static double HZ;
 static int NS = 51;
 struct Arm { const char* nm; void (*fn)(); std::vector<double> t; };

@@ -120,7 +120,7 @@ let packageHint (dep: string) : string =
               "netcdf",   "pacman -S mingw-w64-ucrt-x86_64-netcdf   (MSYS2 UCRT64 shell)"
               "mpi",      "install MS-MPI (msmpisetup.exe) + pacman -S mingw-w64-ucrt-x86_64-msmpi" ]
         | Platforms.Linux ->
-            [ "openblas", "sudo apt install libopenblas-dev   (or: dnf install openblas-devel)"
+            [ "openblas", "sudo apt install libopenblas-dev liblapacke-dev   (or: dnf install openblas-devel)"
               "make",     "sudo apt install make gfortran git"
               "netcdf",   "sudo apt install libnetcdf-dev"
               "mpi",      "sudo apt install libopenmpi-dev openmpi-bin" ]

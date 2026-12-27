@@ -1,0 +1,33 @@
+// TEST: A Block's Callable With A Bool Result Lifts Over An Array
+// Gap G800: `!`, `&&` or a comparison of an open parameter was typed one Bool
+// inside a block, and an array argument answered `true`.
+let not_block = { let n = lambda(z) -> !z
+    n([true, false]) }
+let not_function = { function n(z) = !z
+    n([true, false]) }
+let above = { let gt = lambda(z) -> z > 1.0
+    gt([0.5, 2.0]) }
+let anded = { let both = lambda(z) -> z && true
+    both([true, false]) }
+let mixed = { let gt = lambda(z, w) -> z > w || z < 0.0
+    gt([0.5, 2.0, -1.0], 1.0) }
+let scalar = { let gt = lambda(z) -> z > 1.0
+    gt(2.0) }
+let two_ranks = { let gt = lambda(z) -> z > 1.0
+    (gt(2.0), gt([0.5, 2.0])) }
+let kernel = { let gt = lambda(z) -> z > 1.0
+    [0.5, 2.0] <@> gt |> compute }
+let chosen = { let pick = lambda(z) -> if z > 1.0 then 1 else 0
+    pick(2.0) }
+let top = lambda(z) -> !z
+let not_top = top([true, false])
+// EXPECT: not_block = [false, true]
+// EXPECT: not_function = [false, true]
+// EXPECT: above = [false, true]
+// EXPECT: anded = [true, false]
+// EXPECT: mixed = [false, true, true]
+// EXPECT: scalar = true
+// EXPECT: two_ranks = (true, [false, true])
+// EXPECT: kernel = [false, true]
+// EXPECT: chosen = 1
+// EXPECT: not_top = [false, true]

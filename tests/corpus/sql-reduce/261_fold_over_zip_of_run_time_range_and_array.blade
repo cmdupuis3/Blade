@@ -1,0 +1,10 @@
+// TEST: A fold over a zip of a run-time range and a stored array
+// Gap G601: the co-iteration is bounded by its first operand and compared with
+// every other one (BL8011) after the operands and before the seed; the lengths
+// agree here. a = 0 * 10 + 1 * 20 + 2 * 30; b = 100 + (10 - 1) + (20 - 2) + (30 - 3).
+let n = Int64(floor(3.5))
+let xs: Array<Int64 like Idx<3>> = [10, 20, 30]
+let a = reduce(method_for(zip(0..n, xs)) <@> lambda(i, x) -> Int64(i) * x, (+))
+let b = reduce(method_for(zip(xs, 1..(n + 1))) <@> lambda(x, i) -> x - Int64(i), (+), 100)
+// EXPECT: a = 80
+// EXPECT: b = 154

@@ -1,0 +1,6 @@
+// TEST: Generic order at complex (rejects)
+// ERROR: BL3001
+// G845: a generic comparison called at a complex number.
+function lt(x: T, y: T) -> Bool = x < y
+let z: Complex128 = complex(1.0, 2.0)
+let r = lt(z, z)

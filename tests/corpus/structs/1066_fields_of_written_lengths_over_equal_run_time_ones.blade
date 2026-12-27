@@ -1,0 +1,17 @@
+// TEST: Fields Of Written Lengths Over Run-Time Lengths That Agree
+// The places of structs/1063 to 1065 with three cells.
+// EXPECT: r = 6.0
+// EXPECT: q = 6.0
+// EXPECT: p = 6.0
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 150.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+struct S { v: Array<Float64 like Idx<3>>, k: Float64 }
+let s = S { v = d, k = 1.0 }
+let r = reduce(s.v, (+))
+let mut t = S { v = [7.0, 8.0, 9.0], k = 1.0 }
+t.v = d
+let q = reduce(t.v, (+))
+struct H { f: Array<Float64 like Idx<3>> -> Float64 }
+let h = H { f = lambda(v) -> reduce(v, (+)) }
+let p = h.f(d)

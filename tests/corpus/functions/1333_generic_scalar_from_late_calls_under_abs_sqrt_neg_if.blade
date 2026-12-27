@@ -10,7 +10,7 @@ function shifted(v: T^1) -> T^1 = v + abs(lmean(v) - lsum(v))
 function spread(v: T^0, w: T^1) -> T^0 = abs(lmean(w)) + abs(v)
 function negpick(v: T^1, c: Bool) -> T^1 = v - (if c then -lmean(v) else abs(lsum(v)))
 function absfold(a: T^1, b: T^1) = reduce(abs(a - b), (+)) + abs(lmean(a))
-// At a complex instance the fold's abs is bound first: the direct spelling's result is typed complex (G493, open).
+// The fold's abs bound first (the direct spelling at a complex instance is intrinsics/2181, G493).
 function absfoldc(a: T^1, b: T^1) = { let d = abs(a - b); reduce(d, (+)) + abs(lmean(a)) }
 let i64 = Int64([1, 2, 3, 4])
 let f32: Array<Float32 like Idx<3>> = [Float32(1.0), Float32(2.0), Float32(6.0)]

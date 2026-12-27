@@ -1,0 +1,10 @@
+// TEST: A row longer than the literal's type states, in a struct field (aborts)
+// The interpreter compared the rows of a literal only where a top-level name held
+// it, and gave this sum over four of the five cells.
+// ABORT: BL8006
+let n = reduce(Int64([2, 3]), (+))
+let row = Float64(0..n) |> compute
+struct S { a: Array<Float64 like Idx<2>, Idx<4>>, k: Int64 }
+
+let s = S { a = [row, row], k = 1 }
+let r = reduce(s.a, (+), axes = 2)

@@ -25,15 +25,12 @@
 #include <string.h>
 #include <stdint.h>
 #include <immintrin.h>
-#include <windows.h>
+#include "mk_port.h"
 
 typedef int idx_t;
 
 /* ------------------------------------------------------------------ util */
-static double now_s(void){
-    LARGE_INTEGER f,c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart/(double)f.QuadPart;
-}
+static double now_s(void){ return mk_now(); }
 #define BARRIER() __asm__ __volatile__("" ::: "memory")
 
 static inline double hsum256(__m256d x){

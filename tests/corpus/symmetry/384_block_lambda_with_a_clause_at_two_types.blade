@@ -1,0 +1,24 @@
+// TEST: a block lambda with a where clause is generic, and still a packed kernel
+// ============================================================================
+// Gap G539, the limit it left: a block lambda with a `where` clause kept one
+// value because a nested function's kernel instance lost the clause, so its
+// second call type was refused (BL3001) where the same lambda at top level is
+// generic (formalism 4.3).
+// ============================================================================
+let A = Float64([1.0, 2.0, 3.0])
+
+let r1 = {
+    let m = lambda(x, y) where comm(x, y) -> x * y
+    let n = m(2, 3)
+    Float64(n) + m(Float64(2.5), Float64(2.0))
+}
+// EXPECT: r1 = 11.0
+
+// A map's kernel, then a call at another type: the map's array stays packed.
+let r2 = {
+    let m = lambda(x, y) where comm(x, y) -> x * y
+    let t = method_for(A, A) <@> m |> compute
+    let n = m(2, 3)
+    t(1, 2) + Float64(n)
+}
+// EXPECT: r2 = 12.0

@@ -579,7 +579,7 @@ let elideJoinProducersModule (programFuncs: IRCallable list) (modul: IRModule) :
                     | Some t -> decline $"__v{fst (stmts[t])} between the producer and the join (or the join) may write or has a provider effect (the snapshot)"
                     | None ->
                     let n = literalRank1.Value
-                    let elemBytes = match outAt with Some at -> (match stripUnits at.ElemType with IRTScalar (ETFloat32 | ETInt32) -> 4L | _ -> 8L) | None -> 8L
+                    let elemBytes = match outAt with Some at -> (match stripUnits at.ElemType with IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4L | _ -> 8L) | None -> 8L
                     let inputsText = inputIds |> List.map (fun a -> "__v" + string a) |> String.concat ", "
                     let ev =
                         [ $"region plan: producer __v{p} = map over {{{inputsText}}} (closed-total, write-free); consumers: {legs} fold legs of the join __v{jid} (synchronized: each advances one cell per step); block: ONE cell (the join's shared leaf, evaluated once per coordinate and fed to every leg); demand: {legs} scalar terminals, nothing else (no capture, keyed read, whole-array or later reader)"

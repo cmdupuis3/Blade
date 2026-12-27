@@ -1,0 +1,46 @@
+// TEST: Stage Written Inline In A Callable Body
+// Gap G590, the positions of 224 inside a function, a lambda and a kernel: a
+// returned tuple, a call argument alone and inside arithmetic, a scalar `if`
+// arm, a whole assignment and a subscript's base.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let xs: Array<Float64 like Idx<2>> = [1.0, -1.0]
+let yes: Bool = true
+let no: Bool = false
+function dbl(z: Float64) -> Float64 = z * 2.0
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function atot(v: Array<Float64 like I>) -> Float64 = reduce(v, (+))
+function paired(x: Array<Float64 like I>, y: Array<Float64 like I>) = (dbl <$> (x <|> y) |> compute, x(0))
+function root(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = atot(dbl <$> (x <|> y) |> compute)
+function inside(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = tot(dbl <$> (x <|> y)) - x(0)
+function pick(p: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 =
+    if p then tot(dbl <$> (x <|> y) |> compute) else x(0)
+function assigned(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let mut w: Array<Float64 like I> = [1.0, 1.0, 1.0]
+    w = dbl <$> (x <|> y) |> compute
+    reduce(w, (+)) + w(1)
+}
+function second(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = (dbl <$> (x <|> y) |> compute)(1)
+let by_name = lambda(p: Bool) -> atot(dbl <$> guard(p, b)) + 1.0
+let r_paired = paired(a, b)
+let of_paired = reduce(r_paired[0], (+)) + r_paired[1]
+let r_root = root(a, b)
+let r_inside = inside(a, b)
+let r_pick_on = pick(yes, a, b)
+let r_pick_off = pick(no, a, b)
+let r_assigned = assigned(a, b)
+let r_second = second(a, b)
+let r_lambda_on = by_name(yes)
+let r_lambda_off = by_name(no)
+let per_cell = method_for(xs) <@> lambda(x) -> x + tot(dbl <$> guard(x > 0.0, b)) |> compute
+// EXPECT: of_paired = 8.5
+// EXPECT: r_root = 7.0
+// EXPECT: r_inside = 5.5
+// EXPECT: r_pick_on = 7.0
+// EXPECT: r_pick_off = 1.5
+// EXPECT: r_assigned = 15.0
+// EXPECT: r_second = 8.0
+// EXPECT: r_lambda_on = 33.0
+// EXPECT: r_lambda_off = 1.0
+// EXPECT: per_cell = [33.0, -1.0]

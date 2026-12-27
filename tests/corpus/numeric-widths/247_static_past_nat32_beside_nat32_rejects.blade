@@ -1,0 +1,6 @@
+// TEST: Static Past Nat32 Beside Nat32 (rejects)
+let static count: Nat32 = 5
+let static step: Int64 = 5000000000
+let static c = count + step
+// ERROR: BL3020
+// ERROR-CONTAINS: Nat32 does not hold it

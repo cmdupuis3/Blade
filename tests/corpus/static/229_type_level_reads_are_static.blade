@@ -1,0 +1,66 @@
+// TEST: `rank`, `extents` and `arity` are statically evaluable
+// Gap G864 (formalism 5.4, the owner's ruling of 2026-12-24). The compile-time evaluator
+// worked on syntax and refused every read of a type (BL4002, BL3028), though `rank` is
+// known at compile time. A static function may be applied to a run-time value when its body
+// reads no more of it than its type.
+static function tri(n: Int64) -> Int64 = n * (n + 1) / 2
+static function g(x: T^2) -> Int64 = rank(x)
+static function any_rank(x: T^k) -> Int64 = rank(x)
+static function cells(x: T^2) -> Int64 = extents(x)[0] * extents(x)[1]
+static function row_rank(x: T^2) -> Int64 = { let y = x(0); rank(y) + 10 * g(x) }
+static function count(a: Poly<T^1>) -> Int64 = arity(a)
+static function pick(x: T^2, k: Int64) -> Int64 = if rank(x) == 2 then k * 10 else 0
+static function again(x: T^2, n: Int64) -> Int64 = if n <= 0 then rank(x) else again(x, n - 1)
+struct S { v: Array<Float64 like Idx<3>>, n: Int64 }
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let ks: Array<Int64 like Idx<1>> = [1]
+let k = ks(0)
+let s = S { v = ys, n = 2 }
+let waiting = method_for(ys) <@> lambda(v) -> v + 1.0
+let static r = rank(xs)
+let static r_call = rank(tri(3))
+let static r_row = rank(xs(k))
+let static r_narrow: Int32 = Int32(rank(xs))
+let static e = extents(xs)
+let static e1 = extents(xs)[1]
+let static e_row = extents(xs(1))
+let static e_field = extents(s.v)
+let static e_map = extents(waiting)
+let static (rows, cols) = extents(xs)
+let static q = g(xs)
+let static q_literal = g([[1.0, 2.0], [3.0, 4.0]])
+let static q_rows = row_rank(xs)
+let static q_cells = cells(xs)
+let static q_count = count(ys, ys, ys)
+let static q_pick = pick(xs, 3)
+let static q_again = again(xs, 5)
+let static q_ranks = any_rank(xs) * 10 + any_rank(ys)
+// statics over such statics, in declaration order
+let static sum = r + tri(e1) + extents(ys)
+let static pair = (4, 5)
+let static second = pair[1]
+// the run-time spelling agrees
+let agree = g(xs) == q && cells(xs) == q_cells && count(ys, ys, ys) == q_count && row_rank(xs) == q_rows
+// EXPECT: r = 2
+// EXPECT: r_call = 0
+// EXPECT: r_row = 1
+// EXPECT: r_narrow = 2
+// EXPECT: e = (2, 3)
+// EXPECT: e1 = 3
+// EXPECT: e_row = 3
+// EXPECT: e_field = 3
+// EXPECT: e_map = 3
+// EXPECT: rows = 2
+// EXPECT: cols = 3
+// EXPECT: q = 2
+// EXPECT: q_literal = 2
+// EXPECT: q_rows = 21
+// EXPECT: q_cells = 6
+// EXPECT: q_count = 3
+// EXPECT: q_pick = 30
+// EXPECT: q_again = 2
+// EXPECT: q_ranks = 21
+// EXPECT: sum = 11
+// EXPECT: second = 5
+// EXPECT: agree = true

@@ -1,0 +1,10 @@
+// TEST: An imported generic that another generic of its module calls keeps every width
+// MODULE: Lib
+module Lib
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+function size(row: T^1) = {
+    let c = row - row(0)
+    abs(reduce(c * conj(c), (+)))
+}
+function spread(row: T^1) = sqrt(size(row))

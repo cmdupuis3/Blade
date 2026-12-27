@@ -1,0 +1,53 @@
+// TEST: Memfree A Block's Array That Outlives The Block Stays
+// Gap G267 controls: the block's array is stored in a module struct, is handed
+// back by the call it is passed to, or is the row the kernel yields; and a view
+// of a module array, which the block never owned.
+type R = Idx<2>
+type C = Idx<3>
+type A = Array<Float64 like C>
+struct Box { a: A }
+let grid: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let mut box = Box { a = [0.0, 0.0, 0.0] }
+function keep(u: A) -> Float64 = {
+    box.a = u
+    u(0)
+}
+function same(u: A) -> A = u
+function stored(k: Int64) -> Float64 = {
+    let a = if k > 0 then {
+        let s: A = [Float64(k), 2.0, 3.0]
+        keep(s)
+    } else 0.0
+    a
+}
+function handed(k: Int64) -> Float64 = {
+    let a = if k > 0 then {
+        let s: A = [Float64(k), 2.0, 3.0]
+        let t = same(s)
+        t(0) + s(1)
+    } else 0.0
+    a
+}
+function borrowed(k: Int64) -> Float64 = {
+    let a = if k > 0 then {
+        let v = grid((1 : R))
+        let w = v
+        w(0) + reduce(v, (+))
+    } else 0.0
+    a
+}
+let one = stored(5)
+// EXPECT: one = 5.0
+let two = handed(5)
+// EXPECT: two = 7.0
+let three = borrowed(5)
+// EXPECT: three = 19.0
+let held = reduce(box.a, (+))
+// EXPECT: held = 10.0
+let rows = method_for(range<R>) <@> lambda(i) -> {
+    let s: A = [Float64(i), 1.0, 2.0]
+    let t = s
+    t
+} |> compute
+// EXPECT: rows = [[0.0, 1.0, 2.0], [1.0, 1.0, 2.0]]
+// EXPECT: grid = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]

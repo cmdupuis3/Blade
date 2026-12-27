@@ -1,0 +1,24 @@
+// TEST: a deferred map over a run-time length read by folds, maps and functions
+// The bounds are evaluated once, where the map is declared.
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let xs: Array<Int64 like Idx<2>> = [3, 5]
+let mut cnt: Array<Int64 like Idx<1>> = [0]
+let m = method_for(0..xs(0)) <@> lambda(i) -> i * 10
+let m2 = method_for(m) <@> lambda(v) -> v + 1
+let first = reduce(m, (+))
+cnt(0) = 5
+let z = m2 |> compute
+function f(k: Int64) -> Int64 = m2(k) + m(k)
+let a = f(1) + f(2)
+let b = method_for(0..xs(1)) <@> lambda(i) -> f(i % 3) |> compute
+let keep = mask(z, lambda(v) -> v > 5)
+let kc = compound(z, keep)
+// EXPECT: xs = [3, 5]
+// EXPECT: cnt = [5]
+// EXPECT: m = [0, 10, 20]
+// EXPECT: first = 30
+// EXPECT: z = [1, 11, 21]
+// EXPECT: a = 62
+// EXPECT: b = [1, 21, 41, 1, 21]
+// EXPECT: keep = [false, true, true]
+// EXPECT: kc = [11, 21]

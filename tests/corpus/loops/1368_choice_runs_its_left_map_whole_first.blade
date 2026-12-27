@@ -1,0 +1,30 @@
+// TEST: Choice Runs Its Left Map Whole First
+// Gap G765: `a <|> b` over two maps computes a whole, then b whole, then chooses
+// (formalism 10.4). The LLVM lane read the two cell by cell, so b saw a's writes
+// half done: c was [10, 2, 30, 4] there, and b's kernel did not run where a's
+// cell was non-zero (m was 2). A stored side is read when the cells are chosen.
+type I = Idx<4>
+let mut n: Int64 = 0
+let mut m: Int64 = 0
+let y: Array<Int64 like I> = [0, 2, 0, 4]
+let c = ((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> { m = m + 1; m * 100 + n })) |> compute
+let n1 = n
+let m1 = m
+function three(x: Array<Int64 like I>) -> Array<Int64 like I> = {
+    let mut k: Int64 = 0
+    ((method_for(x) <@> lambda(v) -> { k = k + 1; 0 * v }) <|> (method_for(x) <@> lambda(v) -> { k = k + 1; if v > 2 then k else Int64(0) }) <|> (method_for(x) <@> lambda(v) -> k * 10)) |> compute
+}
+let t = three(y)
+let mut a: Array<Int64 like I> = [0, 2, 0, 4]
+let z: Array<Int64 like I> = [5, 6, 7, 8]
+let r = (a <|> (method_for(z) <@> lambda(v) -> { a(1) = 0; a(3) = a(3) + v; v })) |> compute
+// EXPECT: n = 4
+// EXPECT: m = 4
+// EXPECT: y = [0, 2, 0, 4]
+// EXPECT: c = [104, 2, 304, 4]
+// EXPECT: n1 = 4
+// EXPECT: m1 = 4
+// EXPECT: t = [80, 80, 80, 8]
+// EXPECT: a = [0, 0, 0, 30]
+// EXPECT: z = [5, 6, 7, 8]
+// EXPECT: r = [5, 6, 7, 30]

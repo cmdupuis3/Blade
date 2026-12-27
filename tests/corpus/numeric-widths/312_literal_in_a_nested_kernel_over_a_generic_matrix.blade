@@ -1,0 +1,7 @@
+// TEST: a float literal in a kernel nested in a kernel over a generic matrix (G807)
+function nest(m: T^2) = method_for(m) <@> lambda(r) -> method_for(r) <@> lambda(x) -> x * 0.1 + x |> compute
+let M: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 5.0]]
+let n32 = nest(M)
+let n64 = nest(Float64(M))
+// EXPECT: n32 = [[1.1, 2.2], [3.3, 5.5]]
+// EXPECT: n64 = [[1.1, 2.2], [3.3, 5.5]]

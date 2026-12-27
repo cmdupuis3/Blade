@@ -1,0 +1,79 @@
+// TEST: Memfree Rebound Block Arrays Are Freed
+// Gaps G710 and G711: an array a block binds and assigns whole, where a second name,
+// a form (`sort`), the buffer of a select or cells of a sum type stand beside it.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+type R = Idx<2>
+type Sh = Ci : Float64 | Sq : Float64
+function area(s: Sh) -> Float64 = match s with | Ci(r) -> r * 3.0 | Sq(r) -> r * r
+// a form for a literal, and a literal for a form
+function sorted(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        a = sort(xs, lambda(x) -> x)
+        let mut b: A = sort(xs, lambda(x) -> -x)
+        b = [1.0, Float64(k), 0.0]
+        a(0) * 100.0 + sum_of(b)
+    } else 0.0
+}
+// a second name keeps the first array
+function viewed(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        let v = a
+        a = sort(v, lambda(x) -> -x)
+        let b = a
+        a = sort(b, lambda(x) -> x)
+        a(0) = 9.0
+        sum_of(a) + v(2) * 10.0 + b(0) * 100.0
+    } else 0.0
+}
+// the buffer of a select
+function selected(k: Int64) -> Float64 = {
+    let c = k % 2 == 0
+    if k > 1 then {
+        let mut a: A = if c then [1.0, 2.0, 3.0] else [3.0, 4.0, 5.0]
+        let v = a
+        a = xs
+        sum_of(a) + v(1)
+    } else 0.0
+}
+// cells of a sum type
+function shapes(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let a: Array<Sh like C> = [Ci(1.0), Sq(Float64(k)), Ci(3.0)]
+        let mut b: Array<Sh like C> = [Ci(0.0), Ci(0.0), Ci(0.0)]
+        b(0) = a(1)
+        area(b(0)) + area(a(2))
+    } else 0.0
+}
+// in a kernel, a row of the first array
+function rows(k: Int64) -> Float64 = {
+    let r = method_for(range<R>) <@> lambda(i) -> {
+        let mut a: Array<Float64 like R, C> = [[1.0, 2.0, Float64(k)], [1.0, 2.0, 3.0]]
+        let v = a((1 : R))
+        a = [[3.0, 2.0, Float64(k)], [1.0, 1.0, 3.0]]
+        sum_of(a((0 : R))) + sum_of(v)
+    } |> compute
+    reduce(r, (+))
+}
+let sorted_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> sorted(k), (+))
+let viewed_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> viewed(k), (+))
+let selected_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> selected(k), (+))
+let shapes_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> shapes(k), (+))
+let rows_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> rows(k), (+))
+let total = sorted_sum + viewed_sum + selected_sum + shapes_sum + rows_sum
+// EXPECT: sorted_sum = 4617.0
+// EXPECT: viewed_sum = 86887.0
+// EXPECT: selected_sum = 342.0
+// EXPECT: shapes_sum = 20881.0
+// EXPECT: rows_sum = 2440.0
+// EXPECT: total = 115167.0

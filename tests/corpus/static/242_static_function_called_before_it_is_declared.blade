@@ -1,0 +1,18 @@
+// TEST: a generic static function called above its declaration takes its instance there
+// ============================================================================
+// Found with G538: a call above the declaration was typed with the parameter
+// still a placeholder, which became a Float64, so `b` was 102.0. The functions
+// a line calls are read before it now.
+// ============================================================================
+let b = f(2)
+let c = f(2.5)
+static function g(n) = n + n
+static function f(n) = g(n) + n
+function late(x) = h(x)
+static function h(n) = n + n
+let d = late(3)
+let static s = f(1)
+// EXPECT: b = 6
+// EXPECT: c = 7.5
+// EXPECT: d = 6
+// EXPECT: s = 3

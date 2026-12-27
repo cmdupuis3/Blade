@@ -1,0 +1,18 @@
+// TEST: A Unit-Carrying Stage Over A Guard And A Choice
+// Gap G651: the same result type over the two operands no map is fused from; the
+// cells are read and folded, which needs the stage typed as an array.
+Unit meters
+Unit area = meters^2
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 0.0]
+let e: Array<Float64<meters> like Idx<2>> = [1.0, 3.0]
+function square(x: Float64<meters>) -> Float64<area> = x * x
+let on = square <$> guard(true, d) |> compute
+let off = square <$> guard(false, d) |> compute
+let flipped = (lambda(x: Float64<meters>) -> -x) <$> (d <|> e) |> compute
+let a0: Float64<area> = on(0)
+let sum_m: Float64<meters> = reduce(flipped, (+))
+// EXPECT: on = [16.0, 0.0]
+// EXPECT: off = [0.0, 0.0]
+// EXPECT: flipped = [-4.0, -3.0]
+// EXPECT: a0 = 16.0
+// EXPECT: sum_m = -7.0

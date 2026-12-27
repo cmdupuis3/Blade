@@ -1,0 +1,15 @@
+// TEST: A Static Read Off A Type Is Exported With Its Value
+// MODULE: Main
+// Gap G864: an importer reads it by either import, in a static of its own (which folds
+// ahead of the check, as any over imported statics), in a type and in a count.
+module Main
+import Lib as lib
+from Lib import cols
+let static n = lib.axes + cols
+type Axis = Idx<cols>
+let row: Array<Float64 like Axis> = [1.0, 2.0, 3.0]
+let copies = replicate(lib.axes, 7.0) |> compute
+let static again = rank(lib.table)
+// EXPECT: n = 5
+// EXPECT: copies = [7.0, 7.0]
+// EXPECT: again = 2

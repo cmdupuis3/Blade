@@ -1,0 +1,5 @@
+// TEST: A static function folds when it is called through a qualified import
+// MODULE: Lib
+module Lib
+let static step: Int64 = 3
+static function after(k: Int64) -> Int64 = k + step

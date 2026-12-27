@@ -20,6 +20,20 @@ let out = sort(hot, lambda(t) -> -t)
 // EXPECT: out = [30.5, 28.0, 26.0]
 ```
 
+A selection keeps the names of its axes. Over an axis of an `EnumIdx` it is still read by label, and a
+range over the kept cells hands out labels:
+
+```blade
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let big = mask(v, lambda(x) -> x > 10)
+let kept = compound(v, big)
+let one = kept(1)
+let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
+// EXPECT: one = 40
+// EXPECT: labels = [0, 1]
+```
+
 | SQL | Blade |
 |-----|-------|
 | `WHERE p` | `compound(A, mask(A, p))` |
@@ -43,7 +57,8 @@ let out = sort(hot, lambda(t) -> -t)
 mask : Array<T like I> × (T -> Bool) -> Array<Bool like I>
 ```
 
-One pass; `m(i) = pred(A(i))`. The result keeps **A's own index space** — no
+One pass; `m(i) = pred(A(i))`. The predicate answers one Bool per cell: a number or
+an array (`a > ys` over an array `ys`) is refused (BL3001). The result keeps **A's own index space** — no
 values are copied and no compaction happens here. Compaction is deferred to
 `compound`, so a mask composes with companion columns over the same index space
 (the coordinates still mean the same thing).
@@ -93,7 +108,9 @@ present cells return their dense value; cardinality is the pass count.
 
 Canonical application form: FLAT positional subscripts like SymIdx — `B(lat, lon)`,
 with trailing regular dims appended (`B(lat, lon, t)`; omitting the trailing
-index yields the contiguous trailing-row sub-view). The historical tuple
+index yields the contiguous trailing row, a view). With several trailing dims,
+give each a subscript, or all but the last; leaving two free is refused
+(BL7001). The historical tuple
 spelling `B((lat, lon))` and every wildcard form are rejected with a steering
 diagnostic pointing at SparseIdx.
 
@@ -280,9 +297,14 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
+- Both arrays hold one element type and one unit, scale included, as for
+  `contains` and `join`. `Int32` with `Int64`, or numbers with Bools, is BL3001,
+  km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
+  literal array takes the other's width.
 
-Result extent is dynamic (runtime cardinality). Implementation: two-pass
-`unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
+Result extent is dynamic (runtime cardinality). Implementation: one
+pass over a first-occurrence key index (`src/cpp/blade_first_index.hpp`), which `unique` and
+`group_keys` use too. VALUE EQUALITY is the class of §9's key order, in every lane:
 every NaN is ONE value, `-0.0` and `+0.0` are one value, other values by `==`;
 each class keeps its FIRST occurrence (a `-0.0` before a `0.0` stays `-0.0`).
 The same holds for `unique` (§4). `contains` (§5) stays the scalar `==`: a NaN
@@ -298,7 +320,7 @@ Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 unique : Array<T> -> Array<T>   // rank-1, dynamic extent ≤ input
 ```
 
-First-occurrence dedup; two-pass set for exact allocation. Works for integer and
+First-occurrence dedup in one pass. Works for integer and
 float element types. Tests: `sql-unique-contains/001–003`.
 
 ## 5. `contains(A, x)` — membership
@@ -432,6 +454,8 @@ array's annotation:
 Multi-key form requires rank-1 key arrays over the same outer extent; the
 compound key is always dynamic (tuple-keyed hash).
 
+A key array may be written in place: `let g = group_keys(Int64([0, 1, 0, 1]))`.
+
 ### A `group_keys` result is name-keyed, not a value
 
 `group_keys` and `group_by` are joined by a **binding name**. Codegen stores the
@@ -454,6 +478,9 @@ let s   = per_group(v, gk)          // BL3017: function argument
 let gv  = group_by(v, group_keys(region))   // BL3017: inline, no name to bind
 function mk(k) = group_keys(k)      // BL3017: returned
 ```
+
+The key array is not a grouping either: `group_by(v, region)` is `BL3007`, which
+names the binding to write (`let gk = group_keys(region)`).
 
 To move the **partition itself** around as ordinary data — past a function
 boundary, or into an AD transform — use `group_bucket(gk)` (§7a): the row →
@@ -838,13 +865,11 @@ in ascending source order, from its own seed (or its first value), with its own
 kernel — the pass only interleaves independent chains — and the failures are
 where they were (a bad positional / EnumIdx key aborts at the grouping, row by
 row; an unseeded fold's empty group raises BL8003 at that fold, with the same
-location and frames as before). In the default build a LICENSED float fold (a
-builtin `+` over Float64, a Float64 prodsum) keeps today's form in both lanes --
-the C++ lane's per-group lane tree, the LLVM lane's flagged recurrence --
-because the one pass's ascending chain is a different association;
-`BLADE_FP_REPRO=1` takes the pass, and the experimental
-`BLADE_GROUP_AGG=licensed` opts into the association change. Integer folds,
-counts and kernels with no reorder licence take it in every build. Every
+location and frames as before). Every build takes the pass, for floats too: each group is summed in the written
+order, first row to last, so the value is the one that `BLADE_FP_REPRO=1` and
+the interpreter give (only the rounding of `a * b + c` may still differ, see
+[fast folds](fast-folds.md)). `BLADE_GROUP_AGG=0` gives the old form, in which a
+float sum may run in lanes per group. Every
 grouped value source -- count-only and unused ones included -- must be proved
 stored with a write-free producer (a parameter through every call site's
 argument), and each fold's state, kernel parameters, kernel result, element and
@@ -862,7 +887,8 @@ sort : Array<T like I> × (T -> K) -> Array<T>   // fresh anonymous rank-1 index
 ```
 
 Takes a **key extractor**, not a comparator; ascending by key
-(`lambda(t) -> -t` for descending). Stable. The key order is a **total
+(`lambda(t) -> -t` for descending); a function of two parameters is refused
+(BL3002), as it is for a `mask`. Stable. The key order is a **total
 preorder**, the same in every lane: every NaN key orders before every other
 key and all NaNs tie (they keep their input order), `-0.0` and `+0.0` tie,
 other keys compare by `<`; String keys compare by Unicode CODE POINT (the
@@ -886,6 +912,9 @@ let sk = method_for(perm) <@> lambda(i) -> k(i) |> compute
 // EXPECT: perm = [4, 1, 3, 2, 0]
 // EXPECT: sk = [0.5, 1.0, 1.0, 2.0, 3.0]
 ```
+
+The key may be a function the caller passes (`function by(k, v: T^1) = sort(v, k)`,
+`sql-sort/123`), and so may the predicate of a `mask` (`sql-masks/992`).
 
 On a compound operand, sorts the
 compact buffer; the result is honestly **dense** — sorting discards coordinate
@@ -933,6 +962,10 @@ argument is already the seed — a bare `reduce(A, op, 2)` would be ambiguous
 between "seed 2" and "fold 2 axes". `n` must be an integer literal: the result
 rank is `rank(A) − n`, part of the type, so a symbolic count has no static
 result type (deferred, and refused explicitly).
+
+The lengths of the folded axes may be literals, known at run time only, or the
+caller's (`function whole(x: T^2) -> T^0 = reduce(x, (+), axes = 2)`), and the
+cells may carry a unit.
 
 The row-wise `<@>` spelling remains exactly equivalent to the default, and is
 still the form to reach for when the row kernel does more than fold:
@@ -1030,8 +1063,8 @@ extents : Array<T like I>          -> Int64          // rank-1
 extents : Array<T like I₁,...,Iₖ>  -> (Int64, ...)   // dense rank-k, outermost first
 ```
 
-Static-first: emits a compile-time literal when statically evaluable, else a
-runtime read. On a rank-1 compound it returns the **cardinality** — the
+Static-first: emits a compile-time literal when the type states the length, else a
+runtime read. `let static n = extents(xs)` is accepted when it does (formalism 5.4). On a rank-1 compound it returns the **cardinality** — the
 `COUNT(*) ... WHERE` idiom. Rejected (with guidance to use `extents(row)`) on
 ragged/grouped/multi-rank-compound arrays, where a scalar answer per dimension
 does not exist.

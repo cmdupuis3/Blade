@@ -1,0 +1,56 @@
+// TEST: Sign Free Division
+// ============================================================================
+// An integer `/` or `%` by a positive literal divides unsigned in the compiled
+// lanes where the dividend is proved non-negative (rule `sign-free-division`,
+// `blade plan`), and stays signed everywhere else. The values are those of
+// truncated division (formalism 2.4) either way.
+//
+//   up    the index of a threaded map, a captured integer and a chain of `let`s:
+//         every dividend proved
+//   down  the same expression shifted below zero: no dividend proved, so
+//         -1 % 4 = -1 and -5 / 4 = -1
+//   both  ONE function called with values of both signs: nothing may be assumed
+//         of its parameter
+//   wrap  the product may leave Int64, so its remainder may be negative:
+//         2^62 * 2 wraps to -2^63, and -2^63 % 1000 = -808
+//   side  proved only in the branch whose condition says so
+//   thin  Int32, whose literal divisor carries its width; thin_down below zero
+//   flat  a row-major position, whose row length is asked of the index set
+// ============================================================================
+type I = Idx<9>
+
+function hash(k: Int64, seed: Int64) -> Int64 = {
+    let h = ((k + seed) * 1103515245 + 12345) % 2147483648
+    (h / 65536) % 1000
+}
+
+function fill(seed: Int64) -> Array<Int64 like I> =
+    method_for(range<I>) <@> lambda(i) where omp -> hash(Int64(i), seed) |> compute
+
+let up = fill(42) + fill(7)
+// EXPECT: up = [645, 785, 1461, 602, 1279, 1419, 1096, 1237, 913]
+
+let down = method_for(range<I>) <@> lambda(i) -> (Int64(i) - 5) % 4 * 10 + (Int64(i) - 5) / 4 |> compute
+// EXPECT: down = [-11, -1, -30, -20, -10, 0, 10, 20, 30]
+
+function quarter(n: Int64) -> Int64 = n / 4 + n % 4
+let both = method_for(range<I>) <@> lambda(i) -> quarter(Int64(i)) + quarter(0 - Int64(i) * 3) |> compute
+// EXPECT: both = [0, -2, -1, 0, -2, -4, -3, -2, -4]
+
+let big: Int64 = 4611686018427387904
+let wrap = method_for(range<I>) <@> lambda(i) -> (big * Int64(i)) % 1000 |> compute
+// EXPECT: wrap = [0, 904, -808, -904, 0, 904, -808, -904, 0]
+
+let side = method_for(range<I>) <@> lambda(i) -> { let d = Int64(i) - 4; if d >= 0 then d % 3 else d % 3 - 100 } |> compute
+// EXPECT: side = [-101, -100, -102, -101, 0, 1, 2, 0, 1]
+
+let thin = method_for(range<I>) <@> lambda(i) where omp -> Int32(Int64(i)) * 7 % 5 |> compute
+// EXPECT: thin = [0, 2, 4, 1, 3, 0, 2, 4, 1]
+let thin_down = method_for(range<I>) <@> lambda(i) -> Int32(Int64(i) - 5) * 7 % 5 * 100 + Int32(Int64(i) - 5) * 7 / 5 |> compute
+// EXPECT: thin_down = [-7, -305, -104, -402, -201, 0, 201, 402, 104]
+
+type J = Idx<4>
+let row_length = Int64(extents(range<J>))
+let flat = method_for(range<I, J>) <@> lambda(i, j) where omp(i: 1) -> (Int64(i) * row_length + Int64(j)) % 7 |> compute
+let flat_sum = reduce(flat, (+), axes = 2)
+// EXPECT: flat_sum = 105

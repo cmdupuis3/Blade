@@ -1,0 +1,60 @@
+// TEST: Guarded Calls Run Only Where The Condition Holds
+// Gap G790: the body of a guard runs only where its condition holds (formalism
+// 10.4) also when it is not one map: a call, a choice, a map over a call. Each of
+// these ran its body and dropped the cells, so n moved for g0, g2 and g4.
+type I = Idx<4>
+let xs: Array<Int64 like I> = [1, 0, 3, 4]
+let mut n: Int64 = 0
+function f(x: Array<Int64 like I>) -> Array<Int64 like I> = { n = n + 1; x * 2 }
+let k = n
+let g0 = guard(k > 0, f(xs)) |> compute
+let n0 = n
+let g1 = guard(k == 0, f(xs)) |> compute
+let n1 = n
+let g2 = guard(k > 0, (method_for(xs) <@> lambda(v) -> { n = n + 10; v }) <|> xs) |> compute
+let n2 = n
+let g3 = guard(k == 0, (method_for(xs) <@> lambda(v) -> { n = n + 10; v }) <|> xs) |> compute
+let n3 = n
+let g4 = guard(k > 0, method_for(f(xs)) <@> lambda(v) -> v) |> compute
+let n4 = n
+let g5 = guard(k == 0, method_for(f(xs)) <@> lambda(v) -> v) |> compute
+let n5 = n
+let g6 = guard(k == 0, guard(k > 0, f(xs))) |> compute
+let n6 = n
+// a deferred name the body reads is computed either way, and printed
+let ee = method_for(xs) <@> lambda(v) -> v * 5
+let g7 = guard(k > 0, f(ee)) |> compute
+let n7 = n
+function in_body(k: Int64) -> Int64 = {
+    let c1 = guard(k > 0, f(xs))
+    let c2 = guard(k > 0, f(xs) <|> xs) |> compute
+    reduce(c1, (+)) + 100 * reduce(c2, (+))
+}
+let r0 = in_body(0)
+let n8 = n
+let r1 = in_body(1)
+let n9 = n
+// EXPECT: xs = [1, 0, 3, 4]
+// EXPECT: n = 44
+// EXPECT: k = 0
+// EXPECT: g0 = [0, 0, 0, 0]
+// EXPECT: n0 = 0
+// EXPECT: g1 = [2, 0, 6, 8]
+// EXPECT: n1 = 1
+// EXPECT: g2 = [0, 0, 0, 0]
+// EXPECT: n2 = 1
+// EXPECT: g3 = [1, 0, 3, 4]
+// EXPECT: n3 = 41
+// EXPECT: g4 = [0, 0, 0, 0]
+// EXPECT: n4 = 41
+// EXPECT: g5 = [2, 0, 6, 8]
+// EXPECT: n5 = 42
+// EXPECT: g6 = [0, 0, 0, 0]
+// EXPECT: n6 = 42
+// EXPECT: ee = [5, 0, 15, 20]
+// EXPECT: g7 = [0, 0, 0, 0]
+// EXPECT: n7 = 42
+// EXPECT: r0 = 0
+// EXPECT: n8 = 42
+// EXPECT: r1 = 1616
+// EXPECT: n9 = 44

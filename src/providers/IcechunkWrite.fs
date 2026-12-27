@@ -4,8 +4,8 @@
 // This is the ZarrWrite discipline (ZarrProvider.fs, module ZarrWrite) applied
 // to a versioned store: pure .NET file writes, no external tool, no committed
 // binary fixture, and every byte reproducible from a seed. What ZarrWrite is
-// to `tests/fixtures/zarr_stores/`, this module is to
-// `tests/fixtures/icechunk_repos/` -- see that directory's README.
+// to the stores of `blade test zarr`, this module is to
+// the repos of `blade test icechunk` -- see tests/fixtures/icechunk_repos/README.md.
 //
 // WHAT IT WRITES (plan section 2, docs/plans/plan-icechunk-provider.md):
 //

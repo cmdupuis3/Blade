@@ -1261,7 +1261,8 @@ let runCublasSwapTests () : Blade.Tests.TestHarness.BlockResult =
           FailedNames = ["cublas_swap_tests.cu missing"] }
     else
         let exeExt = if onWindows then ".exe" else ".out"
-        let exePath = Blade.Nullness.changeExtension testSrc exeExt
+        use bin = new BinaryDir()
+        let exePath = bin.File("cublas_swap_tests" + exeExt)
         // Compiled IN cppDir so `#include "blade_linalg_cuda.hpp"` (and the
         // views header it pulls in) resolve to the SHIPPED headers the codegen
         // path deploys — testing a stale copy would defeat the point. nvcc stays

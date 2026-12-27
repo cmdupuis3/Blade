@@ -16,13 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "mk_port.h"
 
 #define BARRIER() asm volatile("" ::: "memory")
-static double now_s(void){
-    LARGE_INTEGER f,c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart/(double)f.QuadPart;
-}
+static double now_s(void){ return mk_now(); }
 static unsigned long long rs=0x243F6A8885A308D3ull;
 static double rnd(void){ rs^=rs<<13; rs^=rs>>7; rs^=rs<<17;
     return ((double)(rs>>11)*(1.0/9007199254740992.0))*2.0-1.0; }

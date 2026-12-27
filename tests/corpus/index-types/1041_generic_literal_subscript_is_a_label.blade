@@ -1,0 +1,35 @@
+// TEST: A Literal Subscript In A Generic Body Is A Label
+// Gap G756 (the owner's ruling, 2026-12-24): over an integer EnumIdx axis `x(0)` is the label 0
+// in every spelling. In a generic body it named the first cell.
+type R = EnumIdx<[2, 0, 1]>
+let w: Array<Int64 like R> = [10, 20, 40]
+let m: Array<Int64 like R, R> = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+let u: Array<Int64 like Idx<3>> = [10, 20, 40]
+function lit(x: T^1) -> T^0 = x(0)
+function by_value(x: T^1, i: Int64) -> T^0 = x(i)
+function untyped(x) = x(0)
+function deep(x: T^1) -> T^0 = lit(x)
+function cell(x: T^2) -> T^0 = x(1, 2)
+function curried(x: T^2) -> T^0 = x(1)(2)
+function viewed(x: T^2) -> T^0 = { let r = x(1)
+  r(2) }
+function made(x: T^1, k: Int64) = { let y = x + 1 |> compute
+  y(k) }
+function rows(x: T^2, k: Int64) = method_for(x) <@> lambda(r: T^1) -> r(k) |> compute
+let named = lambda(x: T^1) -> x(0)
+let direct = (w(0), lit(w), by_value(w, 0), untyped(w), deep(w), named(w))
+let plain = (lit(u), untyped(u), deep(u))
+let cells = (m(1, 2), cell(m), curried(m), viewed(m))
+let derived = made(w, 0)
+let by_row = rows(m, 0)
+let as_kernel = method_for(m) <@> lit |> compute
+let in_lambda = method_for(m) <@> lambda(z) -> lit(z) |> compute
+let lambda_literal = method_for(m) <@> lambda(z: T^1) -> z(0) |> compute
+// EXPECT: direct = (20, 20, 20, 20, 20, 20)
+// EXPECT: plain = (10, 10, 10)
+// EXPECT: cells = (7, 7, 7, 7)
+// EXPECT: derived = 21
+// EXPECT: by_row = [2, 5, 8]
+// EXPECT: as_kernel = [2, 5, 8]
+// EXPECT: in_lambda = [2, 5, 8]
+// EXPECT: lambda_literal = [2, 5, 8]

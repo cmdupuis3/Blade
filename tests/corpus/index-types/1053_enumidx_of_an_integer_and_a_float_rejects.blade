@@ -1,0 +1,4 @@
+// TEST: An EnumIdx Of An Integer And A Float (rejects)
+// Gap G1001: all values are of one type. The float was dropped, so M had one member.
+// ERROR: BL3007
+type M = EnumIdx<[1, 2.5]>

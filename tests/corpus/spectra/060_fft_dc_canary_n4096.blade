@@ -2,7 +2,8 @@
 // A toolchain canary. g++ 15.2.0 (GCC PR 124802, fixed in 15.3 / 16.1) took
 // the interleaved radix-2 butterfly's lane permute for a multiply under an
 // FMA -march with -ffp-contract=fast and emitted FMADDSUB(prod, prod, addend),
-// squaring the product: this DC bin came out ~2000 off. Any compiler that
+// squaring the product: this DC bin came out ~2000 off. Blade passes
+// -ffp-contract=on to those versions (gap G1066). Any compiler that
 // miscompiles the butterfly again trips this pin. Bin 0 is the plain sum of
 // the input, so the residual is rounding noise (~3e-13); the pin is the
 // boolean, robust to any ulp drift. The draw is a top-level let (BL6002).

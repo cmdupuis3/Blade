@@ -1,0 +1,6 @@
+// TEST: a tuple variable among a lone pack's arrays is refused (G805) (rejects)
+let y = [1.0, 2.0, 3.0]
+let t = (y, y)
+function second(args: Poly<T^1>) -> T^0 = args[1](0)
+let a = second(y, t)
+// ERROR: BL3002 @ 4:19

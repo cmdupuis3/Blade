@@ -1,0 +1,6 @@
+// TEST: Nat32 Over An Index Type (rejects)
+// an index value has one width, and it is signed: `Nat<I>`
+type I = Idx<4>
+function f(i: Nat32<I>) -> Int64 = 1
+// ERROR: BL4003
+// ERROR-CONTAINS: `Nat<I>`

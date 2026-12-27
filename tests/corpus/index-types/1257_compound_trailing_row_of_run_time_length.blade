@@ -1,0 +1,13 @@
+// TEST: The Trailing Row Of A Compound Array Whose Length Only The Run Knows
+// Gap G890's row, its length read off the array and not off its type.
+let data: Array<Int64 like Idx<5>> = [4, 9, 2, 7, 1]
+let kept = unique([3, 3, 1])
+let n = extents(kept)
+type R = Idx<3>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R>, 0..n) <@> lambda(a, b) -> Int64(a) * 10 + Int64(b) |> compute
+let B = compound(v, g)
+let row = B(2)
+// EXPECT: row = [20, 21]
+let total = reduce(row, (+))
+// EXPECT: total = 41

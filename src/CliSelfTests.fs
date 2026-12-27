@@ -85,16 +85,17 @@ let internal suiteClearedKnobs =
       "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
       "BLADE_LAPACK_LINK"; "BLADE_LAPACK_INCLUDE"
       "BLADE_PRINT"; "BLADE_PRINT_BITS"; "BLADE_MEMBER_VERBOSE"; "BLADE_JOIN_REPORT"
-      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"
+      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_MATH"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_VECTOR_WIDTH"; "BLADE_GCC_PERM_GUARD"
       "BLADE_OMP_THREADS"
       "BLADE_REC_BAND_ROWS"; "BLADE_REC_BAND_FRONTS"
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
-      "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
-      "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
+      "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
+      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_NATIVE_BODIES"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
-      "BLADE_POOL_RETAIN"; "BLADE_OWNED_MOVE"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING" ]
+      "BLADE_POOL_RETAIN"; "BLADE_POOL_HUGE"; "BLADE_POOL_ALIGN"; "BLADE_POOL_MID"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
+      "BLADE_SESSION_INTERP_STEPS" ]
     @ Blade.Optimize.optimizerGates
 
 /// Knobs `blade test` SETS (after the clear above) rather than leaves unset,
@@ -632,7 +633,7 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
     (let dir = Path.Combine(Path.GetTempPath(), "blade_ice_" + Guid.NewGuid().ToString("N"))
      Directory.CreateDirectory dir |> ignore
      try
-         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false
+         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false |> _.Text
          recordCase "ICE: rendered as BL9002, naming the first error, the source and the kept log"
              (r.Contains "BL9002" && r.Contains "redeclaration of 'double scale'" && r.Contains cppPath
               && r.Contains "not in your program" && File.Exists(Path.Combine(dir, "backend-errors.log"))) (if r.Contains "BL9002" then "" else r)
@@ -688,7 +689,7 @@ let private cliVerbsUsageLaterCases : CliCase list =
           Args = [ "plan"; "cov.blade" ]
           Expect =
             [ ExitIs 0; OutHas "[symmetric-storage v1] r"; OutHas "[triangular-iteration v1] r"
-              OutLacks "0 optimization decision(s)" ] }
+              OutLacks "-- 0 optimization decision(s)" ] }
       { cliCase with
           Name = "cli: `plan --json` carries them in the unchanged decision schema"
           Args = [ "plan"; "cov.blade"; "--json" ]
@@ -860,6 +861,22 @@ let private cliVerbsPoolCases (poolEnv: string -> (string | null) -> (string * (
             [ ExitIs 0
               OutHas "\"build\":{\"pool_retain\":{\"arm\":\"pair\",\"setting\":\"16:48\""
               OutHas "\"max_block\":16777216,\"budget\":50331648,\"budget_scope\":\"per-thread\",\"runtime\":\"cpp-blade_pool\"" ] }
+      { cliCase with
+          Name = "cli: `plan` build line names the small-block cache of BLADE_POOL_RETAIN=small (gap G677)"
+          Args = [ "plan"; "cov.blade" ]
+          Env = poolEnv emptyToolchain "small"
+          Expect =
+            [ ExitIs 0
+              LineStarts ("build: ", "build: pool retention: BLADE_POOL_RETAIN=small (env BLADE_POOL_RETAIN) -> 32 MB / 64 MB per thread (the default limits); small-block cache on (opt-in): ") ]
+          Detail = LineErr "build: " }
+      { cliCase with
+          Name = "cli: `plan --json` carries small_block beside the limits of 1+small"
+          Args = [ "plan"; "cov.blade"; "--json" ]
+          Env = poolEnv emptyToolchain "1+small"
+          Expect =
+            [ ExitIs 0
+              OutHas "\"arm\":\"retain\",\"setting\":\"1+small\""
+              OutHas "\"small_block\":512," ] }
       { cliCase with
           Name = "cli: `plan` reads a malformed retention pair (max > budget) as the default, with a warning"
           Args = [ "plan"; "cov.blade" ]
@@ -1150,6 +1167,27 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
           Name = "cli: `--omp-min-length` takes a whole number of cells"
           Args = [ "run"; "minlen.blade"; "--omp-min-length"; "-5" ]
           Expect = [ ExitIs 1; ErrHas "--omp-min-length requires a whole number of cells, 0 or more (default 500000" ] }
+      // `--blas-prefer`: both sides of the switch, over an environment that says the opposite.
+      { cliCase with
+          Name = "cli: `emit --blas-prefer library` sends an eligible gram(A, A) to ?syrk"
+          Files = [ ("prefer.blade", "let A: Array<Float32 like Idx<24>, Idx<40>> = method_for(range<Idx<24>>, range<Idx<40>>) <@> lambda(i, s) -> Float32(i + s) |> compute\nlet G = gram(A, A)\n") ]
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "library" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "1"); ("BLADE_BLAS_PREFER", "native") ]
+          Expect = [ ExitIs 0; OutHas "blade_linalg::blade_gram_same_s("; OutLacks "blade_pgemm::ssyrk_tri(" ] }
+      { cliCase with
+          Name = "cli: `emit --blas-prefer native` keeps it on Blade's tile"
+          Args = [ "emit"; "--blas-prefer"; "native"; "prefer.blade" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "1"); ("BLADE_BLAS_PREFER", "library") ]
+          Expect = [ ExitIs 0; OutHas "blade_pgemm::ssyrk_tri("; OutLacks "blade_linalg::blade_gram_same_s(" ] }
+      { cliCase with
+          Name = "cli: `--blas-prefer library` with no BLAS library on says that it has no effect"
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "library" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "0") ]
+          Expect = [ ExitIs 0; OutHas "blade_pgemm::ssyrk_tri("; ErrHas "--blas-prefer library has no effect" ] }
+      { cliCase with
+          Name = "cli: `--blas-prefer` refuses a stray value"
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "fastest" ]
+          Expect = [ ExitIs 1; ErrHas "--blas-prefer requires auto, native or library" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a write through a returned module array (G364): the same values"
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
@@ -1361,7 +1399,7 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
           Env = tileEnv null
           Expect =
             [ ExitIs 0
-              OutHas "fold form: syrk tile (shared C core) 6x8, KC=31"
+              OutHas "fold form: syrk tile (shared C core), KC=31"
               OutHas "[microkernel v1] g @ "
               OutHas ": applied [packed syrk tile (shared C core" ] }
       { cliCase with
@@ -1383,7 +1421,7 @@ let private cliVerbsRowTileCases (rowEnv: string -> (string | null) -> (string |
                   Env = rowEnv "BLADE_ANTISYM_TILE" null repro
                   Expect =
                     [ ExitIs 0
-                      OutHas "fold form: antisym tile (shared C core) sequential 6x8"
+                      OutHas "fold form: antisym tile (shared C core) sequential"
                       // the LLVM lane is the serial regime: anti_g's default is 1 there
                       OutHas ("whole chain per tile, " + Blade.CodeGenExprSupport.antisymSerialDefaultNote Blade.CodeGenExprSupport.antisymNoTeamRequested)
                       OutHas "[microkernel v1] l @ "
@@ -1395,7 +1433,7 @@ let private cliVerbsRowTileCases (rowEnv: string -> (string | null) -> (string |
                   Env = rowEnv "BLADE_SIMPLEX_TILE" null repro
                   Expect =
                     [ ExitIs 0
-                      OutHas "fold form: simplex tile (shared C core) 6x8 with W panel, KC=67, live-accumulator edges, then / d per cell"
+                      OutHas "fold form: simplex tile (shared C core) with W panel, KC=67, live-accumulator edges, then / d per cell"
                       OutHas "[microkernel v1] t @ "
                       OutHas ": applied [simplex tile (shared C core" ] }
       yield
@@ -1418,7 +1456,7 @@ let private cliVerbsSimplexDeclineCases (rowEnv: string -> (string | null) -> (s
               OutHas "declined -- BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest"
               OutLacks "fold form: simplex tile (shared C core)" ] } ]
 
-let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (hashedLine: string) : CliCase list =
+let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (rankedLine: string) : CliCase list =
     [ for llvm in ([ null; "1" ]: (string | null) list) do
           let lane = if isNull llvm then "C++ lane" else "BLADE_LLVM=1"
           yield
@@ -1434,10 +1472,10 @@ let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (st
           // which is the executable that will run).
           yield
               { cliCase with
-                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as the hashed index"
+                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as mask bits"
                   Args = [ "plan"; "compound2.blade" ]
                   Env = compoundEnv llvm
-                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas hashedLine; OutLacks compactionLine ] } ]
+                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas rankedLine; OutLacks compactionLine ] } ]
 
 let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
     let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
@@ -1572,7 +1610,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // THE COMPOUND REPRESENTATION (G9): a rank-1 `compound(dense,
                 // mask)` is the compaction in both lanes (the plan line passes
                 // through unchanged under BLADE_LLVM=1, which emits exactly
-                // these compounds); a rank-2 mask keeps the hashed index.
+                // these compounds); a rank-2 mask is indexed by its bits.
                 File.WriteAllText(Path.Combine(dir, "compound1.blade"),
                     "type I = Idx<9>\n"
                     + "let a: Array<Int64 like I> = [5, -1, 4, -2, 3, -3, 2, -4, 1]\n"
@@ -1591,9 +1629,9 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // positions elided (v2, T4b's demand census).
                 let compactionLine =
                     ": applied [representation: rank-1 compaction (counted in the mask pass, gathered in one pass -- compaction fusion; no hash table; positions elided: the demand census found no consumer that reads them)"
-                let hashedLine =
-                    "declined -- hashed SparseIdx: a rank-2 mask has no closed-form rank, so compound_index_t<2> keeps one tuple->rank hash entry per present cell"
-                runCases (cliVerbsCompoundCases compoundEnv compactionLine hashedLine)
+                let rankedLine =
+                    "applied [representation: mask bits with a kept-cell count per word (compound_index_t<2>; a keyed read is two loads and a popcount; no hash table;"
+                runCases (cliVerbsCompoundCases compoundEnv compactionLine rankedLine)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 
@@ -2517,6 +2555,8 @@ let private guardLocCases : GuardLocCase list =
       guardLocCase "let_lambda" "let k = lambda(i: Int64) -> match i with\n    | 5 -> Int64(1)\nlet base = Int64([10, 20, 30])\nlet a = k(base(0) - 6)\n" bl8002 (Some 1) [ "k" ]
       guardLocCase "block_tuple" (blockFn true) bl8002 None [ "cap" ]
       guardLocCase "block_plain" (blockFn false) bl8002 None [ "cap" ]
+      // an anonymous kernel inside the block-local function has no place either (gap G983)
+      guardLocCase "block_kernel" "type R = Idx<3>\nlet base = Int64([10, 20, 30])\nlet r = {\n    let k: Int64 = base(0) - 10\n    function cap(i: Int64) -> Int64 = {\n        let v = method_for(range<R>) <@> lambda(j) -> match Int64(j) + i + k with\n            | 5 -> Int64(1)\n        |> compute\n        reduce(v, (+))\n    }\n    cap(5)\n}\n" bl8002 None [ "cap" ]
       guardLocCase "a7c_default" a7cSource bl8002 (Some 5) [ "kernel" ]
       { guardLocCase "a7c_kept_inline" a7cSource bl8002 (Some 5) [ "kernel" ] with Extra = [ ("BLADE_EPILOGUE_LEGS", "1") ] }
       // W4B-D (the second Codex look of W4-3, NEW 4): a PROGRAM-WRITTEN
@@ -2674,14 +2714,16 @@ type private CancelArm =
 // gives 2 for the first group (5.0 in all); today's C++ K-lane
 // form gives 0 (1.0); the LLVM lane's flagged recurrence gives 2.
 let private cancelFive = "checksum = 5.0 #4014000000000000"
-let private cancelOne = "checksum = 1.0 #3ff0000000000000"
+/// The C++ lane's value with the gate off in a default build: the CSR form reorders the
+/// licensed sum, so this is the value of ONE reordering, not a contract. It was 1.0 until
+/// the fold took 32 chains (perf review, lane b2, 6e910f4a) and is 2.0 since.
+let private cancelTwo = "checksum = 2.0 #4000000000000000"
 
 let private cancelArms : CancelArm list =
     [ { Arm = "strict, gate on"; Gate = null; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
       { Arm = "strict, gate off"; Gate = "0"; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "disabled" }
-      { Arm = "default build, gate on (declined)"; Gate = null; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "licensed arm"; Gate = "licensed"; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" } ]
+      { Arm = "default build, gate on"; Gate = null; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
+      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelTwo; WantLlvm = cancelFive; Plan = "disabled" } ]
 
 /// THE CANCELLATION FIXTURE, every arm (review finding 6): exit 0,
 /// the route, and the exact expected value with its bits.
@@ -2709,7 +2751,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
     // 3a+b fold, an empty group, the three failure orders (066 / 073 / 074),
     // the review's failing count-only / unused producers and its mixed-type
     // fold; and every arm of the CANCELLATION fixture with its exact expected
-    // value (the licensed arm's chain changes today's C++ K-lane result).
+    // value (the pass keeps the written order in every build: gap G71).
     if not capabilities.Value.HasGpp || selfExe.IsNone then
         record "group aggregate: the C core and the knob at run time" TH.Skip "requires g++ and the Blade executable"
     else
@@ -3306,7 +3348,7 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
                 use p = Blade.Nullness.startProcess psi
                 let o = Blade.Runtime.readToEndOffPool p.StandardOutput
                 let e = Blade.Runtime.readToEndOffPool p.StandardError
-                if p.WaitForExit 120000 then (p.ExitCode, o.Result, e.Result) else ((try p.Kill() with _ -> ()); (-1, o.Result, "timed out"))
+                if p.WaitForExit 120000 then (p.ExitCode, o.Result, e.Result) else ((try p.Kill true with _ -> ()); (-1, o.Result, "timed out"))
             let quiet : (string * (string | null)) list = [ ("BLADE_JOIN_REPORT", null); ("BLADE_MEMBER_VERBOSE", null) ]
             let loud = [ ("BLADE_JOIN_REPORT", "1"); ("BLADE_MEMBER_VERBOSE", "1") ]
             for (nm, lines, wantForm) in progs do
@@ -3667,9 +3709,28 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
            + "let g = divide(4)\n"
            + "let r = g(0)\n",
            [ "  at divide"; "  at g" ]) ]
+    // Frames pushed at the failure site (gap G1157). `pick` can fail only at
+    // its own checked subscript, so the C++ lane opens no frame for it on the
+    // way in: the site pushes it, under the frames its callers keep. `down`
+    // has the same one site and calls itself, so each level keeps its frame.
+    let siteFrameAborts =
+        [ ("site-frame",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function pick(i: Int64) -> Float64 = A(i)\n"
+           + "function twice(i: Int64) -> Float64 = pick(i) + pick(i + 1)\n"
+           + "function top(i: Int64) -> Float64 = twice(i) * 2.0\n"
+           + "let v = top(7)\n",
+           [ "  at pick"; "  at twice"; "  at top" ])
+          ("site-frame-recursion",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function down(n: Int64, k: Int64) -> Float64 = if n == 0 then A(k) else down(n - 1, k) + 1.0\n"
+           + "let v = down(2, 7)\n",
+           [ "  at down"; "  at down"; "  at down" ]) ]
     let expectedFrames =
         [ ("arrow", arrowAbort, [ "  at walk"; "  at outer" ]); ("hm", hmAbort, [ "  at divide" ]) ]
-        @ lambdaAborts
+        @ lambdaAborts @ siteFrameAborts
     for (tag, src, frames) in expectedFrames do
         let shown = frames |> List.map _.Trim() |> String.concat "; "
         let label = $"names: the interpreter's {tag} panic frames name the declaration ({shown})"
@@ -3691,6 +3752,16 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 expectCase $"names: the compiled {tag} panic frames name the declaration ({shown})"
                     // `run` relays the program's stderr on its own stdout.
                     (code <> 0 && frameLines (out + err) = frames && not (internalName (out + err))) (out + err)
+            // The emission those two traces come from: `pick` has no BLADE_FRAME
+            // and its site carries the frame; its callers and the recursion keep
+            // the statement.
+            let (code, out, err) = spawn dir [ "emit"; "site-frame.blade" ]
+            expectCase "frames: a body that fails only at its own sites pushes its frame there, its callers on the way in"
+                (code = 0 && out.Contains "blade_rt::panic_in(\"pick\", \"BL8006\"" && not (out.Contains "BLADE_FRAME(\"pick\"")
+                 && out.Contains "BLADE_FRAME(\"twice\"" && out.Contains "BLADE_FRAME(\"top\"") (out + err)
+            let (code, out, err) = spawn dir [ "emit"; "site-frame-recursion.blade" ]
+            expectCase "frames: a body that calls itself keeps its frame on the way in"
+                (code = 0 && out.Contains "BLADE_FRAME(\"down\"" && not (out.Contains "panic_in(")) (out + err)
         finally
             try Directory.Delete(dir, true) with _ -> ()
     // `blade plan`: a decision made inside an array instance is the origin's.
@@ -3870,7 +3941,7 @@ let internal runCliSmokeTestsWith (resolveTest: string list -> TestInvocation) (
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit 180000 then (p.ExitCode, o.Result, e.Result)
             else
-                (try p.Kill() with _ -> ())
+                (try p.Kill true with _ -> ())
                 (-1, o.Result, "timed out")
     let beside (dir: string) =
         Directory.GetFiles dir |> Array.map Blade.Nullness.fileName |> Array.sort |> List.ofArray
@@ -3997,8 +4068,10 @@ let private runStrictPinTests () : TH.BlockResult =
 /// The IR validator's USER-error backstops report their own code at the
 /// command line. The cast-obligation sweep (IRValidate check 1c) finds a
 /// generic function's float-to-integer cast at an instance only
-/// monomorphization produced -- `outer` forwards its own open variable, so no
-/// seam before it sees the Float64. The compile lane used to stamp every
+/// monomorphization produced -- `outer` maps the function over cells of its
+/// own open variable, so no seam before it sees the Float64 (a function
+/// forwarded as a value is instantiated at the use since G538, and the type
+/// checker refuses that one itself). The compile lane used to stamp every
 /// validation message BL6001 ("IR validation error") with "BL3019:" buried in
 /// the text; it now maps them through IRValidate.diagnosticOfValidationMessage.
 /// (The corpus harness matches a pinned code anywhere in the refusal text, so
@@ -4012,9 +4085,8 @@ let private runValidationCodeTests () : TH.BlockResult =
         results.Add((name, outcome))
     let src =
         "function toint(x: T^0) -> Int64 = Int64(x)\n\
-         function applyG(g: (T) -> Int64, x: T) -> Int64 = g(x)\n\
-         function outer(x: T^0) -> Int64 = applyG(toint, x)\n\
-         let r = outer(Float64(2.5))\n"
+         function outer(xs: T^1) = method_for(xs) <@> toint |> compute\n\
+         let r = outer(Float64([2.5, 1.5]))\n"
     let tmpDir = Path.Combine(Path.GetTempPath(), "blade_validation_codes_" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory(tmpDir) |> ignore
     let quietly (f: unit -> 'a) : 'a =
@@ -5011,8 +5083,8 @@ let private runSurfaceTests () : TH.BlockResult =
             yield sprintf "ternary intrinsics = %A" (mathIntrinsic "ternary")
           if mathIntrinsic "unary" |> List.isEmpty then yield "unary intrinsics empty"
           if mathIntrinsic "complex" |> List.isEmpty then yield "complex intrinsics empty"
-          if scalarTypes.Length <> 13 then yield $"{scalarTypes.Length} scalar types (expected 13)"
-          for t in [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ] do
+          if scalarTypes.Length <> 15 then yield $"{scalarTypes.Length} scalar types (expected 15)"
+          for t in [ "Int32"; "Int64"; "Nat"; "Nat32"; "Nat64"; "Float32"; "Float64"; "Complex64"; "Complex128" ] do
               if not (List.contains t scalarTypes) then yield $"scalarTypes lacks {t}"
           for t in [ "Int"; "Float"; "Double" ] do
               if List.contains t scalarTypes then yield $"scalarTypes still lists removed spelling {t}"
@@ -5238,6 +5310,37 @@ let private runIdeEvalTests () : TH.BlockResult =
         let name = "a stored array's `|> compute` is a copy in a session"
         match responses with
         | [_; probe] when code = 0 && probe.Contains "\"value\":\"19" -> record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 2c. A caller that arrives in a LATER cell. Cell 1 alone proves g's read in range (rule
+        // `range-proof`, src/OptimizeRanges.fs, THE CLOSED WORLD), so g has no check there. The session
+        // lowers every cell again, the later call counts, and the read stops. A session that kept g's
+        // code, or a value holding it (the waiting map, the lambda), would read past A here.
+        let axis = "type L = Idx<3>\nlet A: Array<Float64 like L> = [1.0, 2.0, 3.0]\nfunction g(m: T^1, k: Int64) = m(k)\n"
+        let laterCalls =
+            [ "a function", "let s = g(A, 1)", "g(A, 2)", "let z = g(A, 7)"
+              "a forwarding function", "function h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)", "h(A, 2)", "let z = h(A, 7)"
+              "a waiting map", "let r = method_for(range<L>) <@> lambda(i) -> g(A, Int64(i))", "r(2)", "let q: Int64 = 7\nlet z = r(q)"
+              "a lambda", "let f = lambda(k: Int64) -> g(A, k)\nlet s = f(1)", "f(2)", "let z = f(7)"
+              "a function that nothing called", "function never() = g(A, 7)\nlet s = g(A, 1)", "g(A, 2)", "let z = never()" ]
+        for (what, first, inRange, outOfRange) in laterCalls do
+            let (code, responses, _) =
+                drive [ evalReq 1 "late" (axis + first); evalReq 2 "late" inRange; evalReq 3 "late" outOfRange
+                        evalReq 4 "late" "z"; evalReq 5 "late" inRange; shutdownReq ]
+            let name = $"{what} from an earlier cell, called out of range later, stops with BL8006"
+            match responses with
+            | [ defined; inside; outside; unbound; again ]
+                when code = 0 && defined.Contains "\"kept\":true" && inside.Contains "\"value\":\"3.0\""
+                     && outside.Contains "\"kept\":false" && outside.Contains "BL8006"
+                     && unbound.Contains "\"kept\":false" && again.Contains "\"value\":\"3.0\"" -> record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+        // ... and one whose argument a later cell assigns
+        let (code, responses, _) =
+            drive [ evalReq 1 "late2" (axis + "let mut k: Int64 = 1\nlet s = g(A, k)"); evalReq 2 "late2" "k = 7\nlet z = g(A, k)"; shutdownReq ]
+        let name = "a position that a later cell assigns is checked again"
+        match responses with
+        | [ first; later ] when code = 0 && first.Contains "\"kept\":true" && later.Contains "\"kept\":false" && later.Contains "BL8006" ->
+            record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
         // 3. THE session test. Rebinding `x` replaces the earlier snippet IN
@@ -5852,8 +5955,10 @@ let (a, b) = pair(7.0)
         match responses with
         | [_; _; ml] when code = 0 && ml.Contains "\"kept\":true" && ml.Contains "\"exitCode\":0"
                           // base_a adopted (initializer skipped); the ml cell's
-                          // own two bindings are the only ones evaluated.
-                          && adopted = 1 && evaluated = 2 ->
+                          // `lout` is the only one evaluated: its spec `s2` is
+                          // read by the compiler alone, and is not lowered
+                          // (Lowering.withoutUnreadTables).
+                          && adopted = 1 && evaluated = 1 ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %A"
                                         code adopted evaluated responses)
@@ -6015,24 +6120,87 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
 
-        // ...and the line it must not cross: a mid-cell expression that WRITES
-        // through a `mut` parameter may have changed what a later binding
-        // read, so its run is not reusable and the memo goes, exactly as for
-        // any other dropped snippet that is not provably mutation-free.
+        // ...and a mid-cell expression that WRITES is a statement of the cell
+        // (formalism 10.2, "In a session"): it stays in the session, so its run
+        // is reusable like any other's.
         let pokeCell =
             "let mut buf = Float64([0.0, 0.0, 0.0])\n"
             + "function fill(out: mut Array<Float64 like Idx<3>>) = {\n"
             + "    out(0) += 1.5\n}\nfill(buf)\nlet after = buf(0)"
         let (code, responses, _) =
             drive [ evalReq 1 "nb" pokeCell
-                    evalReq 2 "nb" "let d = after + 1.0"
+                    evalReq 2 "nb" "let d = after + 1.0\nd"
+                    evalReq 3 "nb" "buf"
                     shutdownReq ]
-        let adopted = Blade.Interp.Run.lastMemoAdopted
-        let name = "a mid-cell expression that writes through mut still drops the memo"
+        let name = "a mid-cell expression that writes through mut stays in the session"
         match responses with
-        | [_; last] when code = 0 && last.Contains "\"kept\":true" && adopted = 0 ->
+        | [_; d; buf] when code = 0 && d.Contains "\"value\":\"2.5\"" && buf.Contains "\"value\":\"[1.5, 0.0, 0.0]\"" ->
             record name TH.Pass ""
-        | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, responses: %A" code adopted responses)
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 31d. WHAT A SESSION KEEPS (gaps G850, G870, G892; the owner's rule of
+        // 2026-12-24): a write to a session variable stays written for every
+        // later cell, however it is spelled and whatever the variable's
+        // storage, in the interpreter's lane and in the compiled one; a call
+        // runs once; and an expression that only computes is not kept.
+        // `expected`: per cell, the value the cell shows ("" = not judged).
+        let keeps (name: string) (lane: string) (cells: (string * string) list) =
+            let (code, responses, _) =
+                drive ((cells |> List.mapi (fun i (source, _) -> evalReq (i + 1) "nb" source)) @ [ shutdownReq ])
+            let right =
+                code = 0 && responses.Length = cells.Length
+                && List.forall2 (fun (r: string) (_, value: string) ->
+                    r.Contains "\"exitCode\":0" && r.Contains $"\"lane\":\"{lane}\""
+                    && (value = "" || r.Contains $"\"value\":\"{value}\"")) responses cells
+            if right then record name TH.Pass ""
+            else record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat "\n" responses))
+        let dense = "let mut a: Array<Int64 like Idx<3>> = [1, 2, 3]"
+        let poke = "function poke() -> Int64 = { a(0) = a(0) + 10; a(0) }"
+        let compoundCell =
+            "type R = Idx<3>\nlet g: Array<Bool like R> = [true, false, true]\n"
+            + "let v: Array<Int64 like R> = [1, 2, 3]\nlet mut c = compound(v, g)"
+        let sparseCell =
+            "let vals: Array<Int64 like Idx<3>> = [1, 2, 3]\n"
+            + "let keys: Array<(Int64, Int64) like Idx<3>> = [(0, 0), (0, 1), (2, 1)]\nlet mut s = sparse(vals, keys)"
+        keeps "session: an element of a compound array stays written" "interp"
+            [ compoundCell, ""; "c(2) = 100", ""; "c", "[1, 100]"; "reduce(c, (+))", "101" ]
+        keeps "session: an element of a sparse array stays written" "interp"
+            [ sparseCell, ""; "s((0, 1)) = 5", ""; "s((0, 1))", "5"; "reduce(s, (+))", "9" ]
+        keeps "session: a cell's last call runs once" "interp"
+            [ dense + "\nfunction snap(x: mut Array<Int64 like Idx<3>>) -> Array<Int64 like Idx<3>> = { x(0) = x(0) + 1; x }", ""
+              "let r = snap(a)", ""; "a", "[2, 2, 3]"; "r", "[2, 2, 3]"; "a", "[2, 2, 3]" ]
+        keeps "session: a call that writes is a statement" "interp"
+            [ dense + "\n" + poke, ""; "poke()", "11"; "a", "[11, 2, 3]" ]
+        keeps "session: a call that writes its mut argument is a statement" "interp"
+            [ dense + "\nfunction bump(x: mut Array<Int64 like Idx<3>>) -> Int64 = { x(0) = x(0) + 10; x(0) }", ""
+              "bump(a)", "11"; "a", "[11, 2, 3]" ]
+        keeps "session: a block that writes is a statement" "interp"
+            [ dense, ""; "{ a(0) = 7\n  a(0) }", "7"; "a", "[7, 2, 3]" ]
+        keeps "session: a call that writes a compound array is a statement" "interp"
+            [ compoundCell + "\nfunction put(k: Int64) -> Int64 = { c(2) = k; c(2) }", ""; "put(100)", "100"; "c", "[1, 100]" ]
+        keeps "session: running a writing cell twice writes twice" "interp"
+            [ dense + "\n" + poke, ""; "poke()", "11"; "poke()", "21"; "a", "[21, 2, 3]" ]
+        keeps "session: a write by a call survives an earlier cell's new definition" "interp"
+            [ dense, ""; poke, ""; "poke()", "11"; "let mut a: Array<Int64 like Idx<3>> = [5, 6, 7]", ""; "a", "[15, 6, 7]" ]
+        keeps "session: a user's `it` does not replace a kept write" "interp"
+            [ dense + "\n" + poke, ""; "poke()", "11"; "let it = 5", ""; "a", "[11, 2, 3]"; "it", "5" ]
+        keeps "session: a new definition of a binding whose call wrote takes the write along" "interp"
+            [ dense + "\n" + poke, ""; "let r = poke()", ""; "a", "[11, 2, 3]"; "let r = 7", ""; "a", "[1, 2, 3]" ]
+        keeps "session: an expression that only computes is not kept" "interp"
+            [ "function sq(x: Int64) -> Int64 = { let mut t = x; t = t * x; t }", ""; "sq(3)", "9"; "let it = 5", ""; "sq(4)", "16"; "it", "5" ]
+        keeps "session: a subscript that is a call is still an assignment" "interp"
+            [ dense + "\nfunction at(i: Int64) -> Int64 = i + 1", ""; "a(at(0)) = 5", ""; "a", "[1, 5, 3]" ]
+        // (the interpreter has no `s * 2` over a sparse array: the compiled lane runs the session)
+        keeps "session, compiled lane: writes stay, an assignment's and a call's" "gpp"
+            [ sparseCell + "\nlet d = s * 2\n" + dense + "\nfunction put(k: Int64) -> Int64 = { s((0, 1)) = k; s((0, 1)) }", ""
+              "s((0, 1)) = 5", ""; "s((0, 1))", "5"; "put(50)", "50"; "s((0, 1))", "50"; "a", "[1, 2, 3]" ]
+        // An array of more cells than the interpreter holds is refused, so the session
+        // runs it compiled: its length was cut to 32 bits instead (gap G736).
+        let refused =
+            try Blade.Interp.ArrayOps.allocDense (Blade.Types.IRTScalar Blade.Types.ETInt64) [] [| 65536L; 65537L |] |> ignore; false
+            with Blade.Interp.ArrayOps.ArrayOpUnsupported _ -> true
+        if refused then record "interpreter: an array past Int32 cells is refused" TH.Pass ""
+        else record "interpreter: an array past Int32 cells is refused" TH.Fail "it was allocated at a cut length"
 
         // 32. THE BORROW IN A SESSION (D14, gap G311; formalism 10.2 "In a
         // session"). A session is judged as one program -- the file's rule,
@@ -6086,7 +6254,7 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             // the write's line in the assembled session (snippets joined by a blank line)
             let writeLine = 1 + (cand |> Seq.take idx |> Seq.sumBy (fun s -> s.Split('\n').Length + 1))
             match probe.EvalCandidate(cand, None, None, ignore, [ placed ]) with
-            | Blade.ReplSession.CandidateRejected ([ d ], _)
+            | Blade.ReplSession.CandidateRejected (_, [ d ], _)
                 when ok && d.Code = "BL4005"
                      && d.Message.Contains $"a write to `x` in this input while `g`, bound uncomputed in an earlier input (line 1: `{bg}`)"
                      && d.Message.Contains "in that input; run it again, then this one"
@@ -6207,6 +6375,189 @@ let shown = d.emit(\"image/png\", \"AA==\")"
         | [_; _; _; _; s] when code = 0 && s.Contains "{\"name\":\"\",\"type\":\"Float64\",\"value\":\"1.0\"}" ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 34. THE STEP BUDGET. An input that uses up the session's interpreter
+        // budget (BLADE_SESSION_INTERP_STEPS) is compiled instead, where it
+        // used to stop with BL8005. The compiled lane here is a stand-in that
+        // answers 777 for every name it is asked about, a value the
+        // interpreter cannot produce, so each response says which lane wrote
+        // it without this block needing g++.
+        let counter = "function count(k: Int64, acc: Int64) -> Int64 = if k == 0 then acc else count(k - 1, acc + 1)"
+        let compiledCalls = ref 0
+        let standIn (answer: Result<unit, string>) : Blade.ReplSession.CompiledLane =
+            fun srcPath _ ->
+                compiledCalls.Value <- compiledCalls.Value + 1
+                match answer with
+                | Error e -> Error (Blade.Diagnostics.DriverFailure.ofText e)
+                | Ok () ->
+                    let names = Blade.ReplSession.topLevelBindingNames (File.ReadAllText srcPath)
+                    Ok (0, (names |> List.map (fun n -> $"{n} = 777\n") |> String.concat ""), "")
+        /// Run `f` with the budget knob at `steps` (None = unset) and the
+        /// stand-in compiled lane, restoring both.
+        let underBudget (steps: string option) (lane: Blade.ReplSession.CompiledLane) (f: unit -> unit) =
+            let knob = Blade.Knobs.sessionInterpSteps.Name
+            let saved = Environment.GetEnvironmentVariable knob
+            let wanted : string | null = match steps with Some s -> s | None -> null
+            Environment.SetEnvironmentVariable(knob, wanted)
+            Blade.ReplSession.installCompiledLane lane
+            compiledCalls.Value <- 0
+            try f ()
+            finally
+                Environment.SetEnvironmentVariable(knob, saved)
+                Blade.ReplSession.installCompiledLane compiledReplLane
+
+        underBudget (Some "3000") (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"
+                        evalReq 4 "nb" "let big = count(3, 0)"; evalReq 5 "nb" "big"; shutdownReq ]
+            let name = "step budget: a cell over the budget is compiled, and so is the session after it, until that cell is redefined"
+            match responses with
+            | [decl; heavy; read; lighter; again]
+                when code = 0
+                     && decl.Contains "\"lane\":\"interp\""
+                     && heavy.Contains "\"lane\":\"gpp\"" && heavy.Contains "\"kept\":true" && heavy.Contains "\"exitCode\":0"
+                     && not (heavy.Contains "BL8005")
+                     // no second interpreter attempt: straight to the compiled lane
+                     && read.Contains "\"lane\":\"gpp\"" && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"777\"}"
+                     && lighter.Contains "\"lane\":\"interp\"" && lighter.Contains "\"kept\":true"
+                     && again.Contains "\"lane\":\"interp\"" && again.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"3\"}"
+                     && compiledCalls.Value = 2 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        underBudget (Some "3000") (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "count(2000, 0)"
+                        evalReq 3 "nb" "let m: Int64 = 4"; evalReq 4 "nb" "m"; shutdownReq ]
+            let name = "step budget: a heavy bare expression is compiled alone; the cells after it are the interpreter's"
+            match responses with
+            | [_; heavy; light; read]
+                when code = 0
+                     && heavy.Contains "\"lane\":\"gpp\"" && heavy.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"777\"}"
+                     && light.Contains "\"lane\":\"interp\""
+                     && read.Contains "\"lane\":\"interp\"" && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"4\"}"
+                     && compiledCalls.Value = 1 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        underBudget (Some "3000") (standIn (Error "no compiler here")) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"; shutdownReq ]
+            let name = "step budget: with no compiled lane to take it, the interpreter finishes the cell itself"
+            match responses with
+            | [_; heavy; read]
+                when code = 0
+                     && heavy.Contains "\"lane\":\"interp\"" && heavy.Contains "\"kept\":true"
+                     && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"2000\"}" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
+
+        underBudget None (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"; shutdownReq ]
+            let name = "step budget: unset, the budget is the interpreter's own ceiling and an ordinary cell never leaves it"
+            match responses with
+            | [_; heavy; read]
+                when code = 0 && heavy.Contains "\"lane\":\"interp\""
+                     && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"2000\"}"
+                     && compiledCalls.Value = 0 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        // 35. WHOSE FRAMES. A session runs every earlier cell again, so an
+        // eval's `display` carries the earlier cells' plots too; `displayOwn`
+        // says which entries this submission's own statements drew. The id
+        // cannot: two bare plotting cells take the same ordinal, since neither
+        // joins the session.
+        let png (b64: string) = $"d.emit(\"image/png\", \"{b64}\")"
+        let idsOf (resp: string) =
+            use doc = System.Text.Json.JsonDocument.Parse resp
+            let mutable arr = Unchecked.defaultof<System.Text.Json.JsonElement>
+            if doc.RootElement.TryGetProperty("display", &arr) then
+                [ for f in arr.EnumerateArray() -> f.GetProperty("meta").GetProperty("id").GetString() ]
+            else []
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "import display as d"
+                    evalReq 2 "nb" ("let a = " + png "AA=="); evalReq 3 "nb" ("let b = " + png "AQ==")
+                    evalReq 4 "nb" (png "Ag=="); evalReq 5 "nb" (png "Aw==")
+                    evalReq 6 "nb" ("let a = " + png "BA=="); evalReq 7 "nb" "let n: Int64 = 1"; shutdownReq ]
+        let name = "displayOwn marks the frames the submission drew, among the earlier cells' it ran again"
+        match responses with
+        | [imp; a; b; bare1; bare2; rebind; quiet]
+            when code = 0
+                 && not (imp.Contains "display")
+                 && a.Contains "\"displayOwn\":[true]"
+                 && b.Contains "\"displayOwn\":[false,true]"
+                 && bare1.Contains "\"displayOwn\":[false,false,true]"
+                 && bare2.Contains "\"displayOwn\":[false,false,true]"
+                 // the two bare cells' frames share an id: only `displayOwn`
+                 // tells the second cell that the frame is its own
+                 && List.tryLast (idsOf bare1) = List.tryLast (idsOf bare2)
+                 && (idsOf bare1).Length = 3
+                 // a redefinition runs in its old place
+                 && rebind.Contains "\"displayOwn\":[true,false]"
+                 && quiet.Contains "\"displayOwn\":[false,false]" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 36. A REFUSAL OF THE COMPILED LANE (gap G994). The interpreter declines
+        // a group_by result passed as an argument, and the C++ generator
+        // refuses it by exception (sql-group-by/054): the cell gets the
+        // diagnostic `blade run` prints, at the declaration, and the session
+        // goes on. It used to answer an uncoded request error.
+        let grouped =
+            "function rowsums(g: T^2) = method_for(g) <@> lambda(r: T^1) -> reduce(r, (+)) |> compute\n"
+            + "let region = Int64([0, 1, 0, 1])\nlet a = Float64([1.0, 2.0, 3.0, 4.0])\n"
+            + "let gk = group_keys(region)\nlet ga = group_by(a, gk)"
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" grouped; evalReq 2 "nb" "// the call\nlet s = rowsums(ga)"; evalReq 3 "nb" "region(1)"; shutdownReq ]
+        let name = "a refusal of the C++ generator is a diagnostic of the cell: its code, its lane, its line"
+        match responses with
+        | [decl; call; after]
+            when code = 0
+                 && decl.Contains "\"kept\":true"
+                 && call.Contains "\"kept\":false" && call.Contains "\"lane\":\"gpp\""
+                 && call.Contains "\"code\":\"BL7004\"" && call.Contains "\"severity\":\"error\",\"line\":2,"
+                 && call.Contains "cannot be passed as a function argument"
+                 && after.Contains "\"value\":\"1\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 37. ...and an INTERNAL failure of that lane is shown, never taken for
+        // "no compiled lane": alone it rejects the cell, and beside an answer
+        // of the interpreter it is a warning.
+        let contradiction : Blade.Diagnostics.Diagnostic =
+            Blade.Diagnostics.Codes.internalFailure { Component = "test"; Message = "a contradiction"; Subject = None; Span = Blade.Ast.noSpan }
+        let failing : Blade.ReplSession.CompiledLane =
+            fun _ _ -> Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false None [ contradiction ])
+        underBudget (Some "3000") failing (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "short" grouped; evalReq 2 "short" "let s = rowsums(ga)"
+                        evalReq 3 "nb" counter; evalReq 4 "nb" "count(2000, 0)"; shutdownReq ]
+            let name = "an internal failure of the compiled lane is reported: the cell's error, or a warning beside the interpreter's answer"
+            match responses with
+            | [_; short; _; heavy]
+                when code = 0
+                     && short.Contains "\"kept\":false" && short.Contains "\"code\":\"BL9001\"" && short.Contains "\"severity\":\"error\""
+                     && heavy.Contains "\"lane\":\"interp\"" && heavy.Contains "\"value\":\"2000\""
+                     && heavy.Contains "\"severity\":\"warning\"" && heavy.Contains "\"code\":\"BL9001\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
+
+        // 38. An exception out of any phase of an eval is that eval's
+        // diagnostic, and the session outlives it.
+        let raising : Blade.ReplSession.CompiledLane = fun _ _ -> Blade.Failure.internalError "test" "a contradiction"
+        underBudget (Some "3000") raising (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "count(2000, 0)"; evalReq 3 "nb" "count(3, 0)"; shutdownReq ]
+            let name = "an internal failure raised during an eval is BL9001 on the cell, and the next cell runs"
+            match responses with
+            | [_; heavy; after]
+                when code = 0
+                     && heavy.Contains "\"id\":2,\"kept\":false" && heavy.Contains "\"code\":\"BL9001\""
+                     && after.Contains "\"value\":\"3\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
 
         try Directory.Delete(tmpDir, true) with _ -> ()
     finally
@@ -7188,6 +7539,8 @@ let internal testKeyTable : TestKeyRow list =
       // the scalar model of the lane tree in both contraction modes, the
       // Path B partition threaded vs serial-within-chunk, vfmadd census.
       { Keys = [ "fold-lanes"; "foldlanes" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runFoldLanesTests ] }
+      // The vector bodies of exp, log, pow, sin and cos: raw bits vs the scalar libm, and the includes.
+      { Keys = [ "vector-math" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runVectorMathTests ] }
       // Structural pins for the doctor's rows and JSON shape; the probes
       // run for real but machine-dependent statuses are not asserted.
       { Keys = [ "doctor" ]; Run = Blocks [ Blade.Tests.DoctorTests.runDoctorTests ] }
@@ -7380,7 +7733,7 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "pgoracle"; "pg-oracle" ]; Run = Blocks [ Blade.Tests.PgOracleReview.runPgOracleTests ] }
       // Standalone C++ runtime-layout tests for the contiguous-backing
       // allocate<>: contiguity/cardinality invariants value-checking Blade tests cannot catch.
-      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests ] }
+      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests; Blade.Tests.AllocTests.runInterpLengthTests ] }
       // Standalone C++ wreath-class storage tests: segment-peeled traversal
       // order, cardinality fold, rank/unrank bijection, canon signs, overflow walls.
       { Keys = [ "orbwreath"; "orb-wreath" ]; Run = Blocks [ Blade.Tests.OrbWreathTests.runOrbWreathTests ] }
@@ -7442,7 +7795,7 @@ let internal testKeyTable : TestKeyRow list =
           WithResolver (fun resolve ->
               match resolveClang () with
               | None ->
-                  eprintfn "test --llvm-backend: no clang found (set BLADE_LLVM_CLANG, or install C:\\msys64\\clang64)."
+                  eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
                   eprintfn "      An error, not a skip: without clang EVERY corpus test would skip and the run would look green."
                   1
               | Some clang ->
@@ -7470,6 +7823,8 @@ let internal testKeyTable : TestKeyRow list =
       // Zarr provider tests. Hermetic (fixtures generated on the fly); only
       // the e2e compile+run blocks need g++ and skip without it.
       { Keys = [ "zarr" ]; Run = Exits Blade.Tests.ZarrTests.runZarrTests }
+      // Four small Zarr programs: what the integration run holds of the block above.
+      { Keys = [ "zarr-sample" ]; Run = Blocks [ Blade.Tests.ZarrTests.runZarrStreamSample ] }
       // CSV provider tests. Fully hermetic; only the e2e compile+run blocks
       // need g++ and skip without it.
       { Keys = [ "csv" ]; Run = Exits Blade.Tests.CsvTests.runCsvTests }
@@ -7516,9 +7871,9 @@ let internal runTierWiringTests () : TH.BlockResult =
         TH.resultLine (if problems.IsEmpty then TH.Pass else TH.Fail) name (String.concat "; " problems)
         results.Add((name, problems.IsEmpty))
     let rows = Blade.Tests.TestMap.rows
-    // borrow-oracle / borrow-gen take arguments and are arms of the resolver,
+    // borrow-oracle / borrow-gen / program-gen take arguments and are arms of the resolver,
     // not rows of the key table.
-    let keys = (testKeyTable |> List.map (fun row -> List.head row.Keys)) @ [ "borrow-oracle"; "borrow-gen" ]
+    let keys = (testKeyTable |> List.map (fun row -> List.head row.Keys)) @ [ "borrow-oracle"; "borrow-gen"; "program-gen" ]
     let named = rows |> List.map _.Key
     check "every test key has a row" [ for k in keys do if not (List.contains k named) then yield $"'{k}' has no row in tests/TestMap.fs" ]
     check "every row names a test key" [ for k in named do if not (List.contains k keys) then yield $"'{k}' is no `blade test` key" ]
@@ -7526,6 +7881,14 @@ let internal runTierWiringTests () : TH.BlockResult =
     check "no corpus directory is spelled like a verb"
         [ for d in Blade.Tests.Corpus.singleFileCategories () @ Blade.Tests.Corpus.multiFileCategories () do
             if d = "integration" || d = "affected" then yield $"tests/corpus/{d} is hidden by `blade test {d}`" ]
+    // what a run may leave in the checkout (tests/CheckoutGuard.fs)
+    check "a file a test leaves in the checkout counts, one a person writes does not"
+        [ for (status, path, wanted) in
+            [ ("!!", "tests/corpus/loops/blade_runtime.hpp", true); ("??", "tests/fixtures/csv_files/new.csv", true)
+              (" M", "tests/fixtures/llvm/pool.ll", true); ("??", "out.nc", true); ("!!", "generated_omp_reduce/", true)
+              ("??", "tests/corpus/loops/900_new.blade", false); (" M", "docs/testing.md", false); ("!!", "bin/", false)
+              ("!!", "generated_cpp_tests/", false); ("!!", "proofs/BladeOptimal.vo", false) ] do
+            if Blade.Tests.CheckoutGuard.counts status path <> wanted then yield $"{status} {path}: expected {wanted}" ]
     match Blade.Tests.TestMap.repoRoot () with
     | None -> printfn "  (source prefixes not checked: not inside a checkout)"
     | Some root ->
@@ -7589,6 +7952,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     | [ key ] when (testKeyRow key).IsSome -> Key (testKeyRow key).Value
     | "knobs" :: kargs -> Knobs kargs
     | [ ("ir-traversal" | "irtraversal"); "--write" ] -> Key { Keys = [ "ir-traversal" ]; Run = Blocks [ Blade.Tests.IRWalkerCensus.runIrWalkerCensusWrite ] }
+    | "program-gen" :: gargs -> Key { Keys = [ "program-gen" ]; Run = Exits (fun () -> Blade.Tests.ProgramGen.dispatchProgramGen gargs) }
     | (("borrow-oracle" | "borrow-gen") as bkey) :: bargs -> Key { Keys = [ bkey ]; Run = Exits (fun () -> if bkey = "borrow-gen" then Blade.Tests.BorrowGen.dispatchBorrowGen bargs else Blade.Tests.BorrowOracle.dispatchBorrowOracle bargs) }
     // Only the pages whose repo-relative path contains `page`.
     | [ "docs"; page ] -> DocsPage page
@@ -7654,7 +8018,12 @@ let rec internal dispatchTest (rest: string list) : int =
             (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
         | Some i -> (None, rest |> List.take i)
         | None -> (None, rest)
-    let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+    let code =
+        TH.InternalLines.watching (fun () ->
+            let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
+            // (a full run's total has them already)
+            TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
+            if TH.InternalLines.reportedStrays () then 1 else code)
     TH.Timings.report timingsPath
     code
 
@@ -7719,7 +8088,7 @@ and internal dispatchTestClean (rest: string list) : int =
         // since a scoped lane fails fast and names what it covered.
         match resolveClang () with
         | None ->
-            eprintfn "test --llvm-backend: no clang found (set BLADE_LLVM_CLANG, or install C:\\msys64\\clang64)."
+            eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
             1
         | Some clang ->
             printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat

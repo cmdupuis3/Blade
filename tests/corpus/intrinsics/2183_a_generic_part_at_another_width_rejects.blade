@@ -1,0 +1,7 @@
+// TEST: A Generic Function's Real Part Returned At Another Width (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: whose parts are Float32
+// Gap G1115: `re` gives the part as a Float64, and this argument's is a Float32.
+let c: Complex64 = complex(3.0, 4.0)
+function re(z) -> Float64 = real(z)
+let a = re(c)

@@ -17,7 +17,8 @@ let private source () =
 let private withDefaults (gate: string) (body: unit -> 'a) : 'a =
     let pins =
         (Optimize.optimizerGates |> List.map (fun key -> key, None)) @
-        [ "BLADE_POOL_EARLY_RELEASE", Some gate; "BLADE_FP_REASSOC", None
+        [ "BLADE_STACK_CELLS", Some "0"   // the released pool is what is asked about, so it stays a pool
+          "BLADE_POOL_EARLY_RELEASE", Some gate; "BLADE_FP_REASSOC", None
           "BLADE_FP_REPRO", Some "1"; "BLADE_FP_CONTRACT", Some "off"; "BLADE_BLAS", Some "off"
           "BLADE_OMP_THREADS", Some "1"; "BLADE_PRINT", None; "BLADE_TILE_CACHE", None
           "BLADE_LLVM_FACTS", None; "BLADE_LLVM_BRICKS", None; "BLADE_SYRK_TILE", None ]

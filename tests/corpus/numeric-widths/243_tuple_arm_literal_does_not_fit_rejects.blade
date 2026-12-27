@@ -1,0 +1,7 @@
+// TEST: A tuple literal that does not fit the other arm's widths is refused (rejects)
+// Gap G647: the tuple in the first arm fixes Int32.
+let n: Int64 = 1
+let t: (Int32, Float64) = (7, 0.5)
+let a = if n > 1 then t else (5000000000, 0.1)
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

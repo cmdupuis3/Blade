@@ -1,0 +1,10 @@
+// TEST: a generic function held in a tuple is one value (rejects)
+// ERROR: BL3020 @ 9:14
+// ============================================================================
+// Gap G538 (formalism 4.3): the member is one instance, its first use decides
+// the type it is an instance at, and a later use at another type is refused.
+// ============================================================================
+function f(v) = v + v
+let t = (f, 1)
+let a = t[0](2.5)
+let b = t[0](2)

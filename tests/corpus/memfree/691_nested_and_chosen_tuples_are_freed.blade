@@ -1,0 +1,68 @@
+// TEST: Memfree Nested And Chosen Tuples Are Freed
+// Gaps G712, G715, G963: the arrays in a tuple inside a tuple, in the tuple an `if` or a
+// match picks, beside a member that was assigned another array later, and in a tuple whose
+// members a kernel reads or a function hands on one of, are each freed by their caller.
+type Trips = Idx<40>
+type J = Idx<4>
+type A = Array<Float64 like J>
+struct Pair { left: A, right: A }
+type Mark = | On: Float64 | Off
+let w: A = [4.0, 1.0, 3.0, 2.0]
+function dbl(x: A) -> A = x * 2.0
+function table(k: Int64) = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function pair(x: A) = (x * 2.0, x + 1.0)
+function weight(s: Mark) -> Float64 = match s with | On(v) -> v | Off -> 0.5
+function nested(x: A) = ((x * 2.0, x + 1.0), x * 3.0)
+function deep(x: A, k: Int64) = (x * 2.0, (x + 1.0, (x + 2.0, Float64(k))))
+function nested_names(x: A) = { let t = (x * 2.0, x + 1.0); let u = (t, Float64(1)); u }
+function nested_call(x: A) = (pair(x), x * 3.0)
+function nested_struct(x: A) = (Pair{left = x * 2.0 |> compute, right = x + 1.0 |> compute}, Float64(1))
+function inner_only(x: A, k: Int64) = { let (a, (b, (c, d))) = deep(x, k); (c, d) }
+function chosen(x: A, k: Int64) = if k > 9 then pair(x) else pair(dbl(x))
+function chosen_names(x: A, k: Int64) = { let a = x * 2.0 |> compute; let b = x + 1.0 |> compute; if k > 9 then (a, b) else (b, a) }
+function chosen_lengths(n: Int64, k: Int64) = { let a = counted(n); let b = counted(n + 1); if k > 9 then (a, b) else (b, a) }
+function chosen_struct(x: A, k: Int64) = { let a = x * 2.0 |> compute; let b = x + 1.0 |> compute; if k > 9 then Pair{left = a, right = b} else Pair{left = b, right = a} }
+function matched(x: A, k: Int64) = { let t = match k with | 0 -> pair(x) | _ -> pair(dbl(x))
+    t }
+function assigned_later(x: A) = { let mut a = x * 2.0 |> compute; let t = (a, x + 1.0); a = x * 5.0; t }
+function both_arrays(x: A) = { let mut a = x * 2.0 |> compute; let t = (a, x + 1.0); a = x * 5.0; (t[0], a) }
+function one_of_two(x: A) -> A = { let (a, b) = pair(x); let z = a(0); if z > 1000.0 then { let e = z } else { let e = z }
+    b }
+function marks(k: Int64) = { let a = method_for(range<J>) <@> lambda(i) -> if i > k then On(Float64(i)) else Off |> compute
+    (a, Float64(k)) }
+function trip(k: Int64) -> Float64 = {
+    let ((a, b), c) = nested(w)
+    let t = deep(w, k)
+    let (u, one) = nested_names(w)
+    let ((d, e), f) = nested_call(w)
+    let (p, two) = nested_struct(w)
+    let (g, h) = inner_only(w, k)
+    let (i, j) = chosen(w, k)
+    let (l, m) = chosen_names(w, k)
+    let (n, o) = chosen_lengths(4, k)
+    let q = chosen_struct(w, k)
+    let (r, s) = matched(w, k)
+    let (v, x) = assigned_later(w)
+    let (y, z) = both_arrays(w)
+    let only = one_of_two(w)
+    let (mk, km) = marks(k)
+    let (cl, cr) = if k > 9 then pair(w) else pair(dbl(w))
+    let (ka, kb) = pair(w)
+    let read = method_for(range<J>) <@> lambda(i) -> ka(i) + kb(i) |> compute
+    let whole = pair(w)
+    let mapped = whole[0] + whole[1] |> compute
+    let drawn = dbl(pair(w)[0])
+    let (tb, side) = (table(k), Float64(k))
+    let first = a(0) + b(0) + c(0) + t[1][1][0](2) + t[0](1) + u[0](0) + u[1](1) + one + d(0) + e(0) + f(0)
+    let second = p.left(0) + p.right(0) + two + g(0) + h + i(0) + j(0) + l(0) + m(1) + n(3) + o(1) + q.left(0) + q.right(1)
+    let third = r(0) + s(0) + v(0) + x(0) + y(0) + z(0) + only(0) + weight(mk(3)) + km + cl(0) + cr(0)
+    first + second + third + read(0) + read(1) + mapped(2) + drawn(0) + tb(1, 1) + side
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = trip(0)
+let last = trip(39)
+let total = reduce(cells, (+))
+// EXPECT: first = 266.0
+// EXPECT: last = 413.5
+// EXPECT: total = 13595.5

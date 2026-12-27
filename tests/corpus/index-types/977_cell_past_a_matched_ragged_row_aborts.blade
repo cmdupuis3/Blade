@@ -1,0 +1,6 @@
+// TEST: A cell past the end of the ragged row a match picks aborts (aborts)
+// Gap G656: the read came back as whatever lay past the pool.
+// ABORT: BL8006
+let u: Array<Float64 like Idx<3>, RaggedIdx<_>> = [[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]]
+function pick(q: Int64) -> Float64 = (match q with | 0 -> u(0) | 1 -> u(1) | _ -> u(2))(q)
+let bad = pick(3)

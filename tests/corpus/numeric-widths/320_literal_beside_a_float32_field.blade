@@ -1,0 +1,11 @@
+// TEST: a float literal beside a Float32 struct field takes the field's width in an unannotated kernel
+struct Rec { n: Int64, f: Float32 }
+let rs = [Rec { n = 7, f = 1.5 }, Rec { n = 9, f = 2.5 }]
+let half = method_for(rs) <@> lambda(r) -> r.f * 0.1 |> compute
+let arm = method_for(rs) <@> lambda(r) -> (if r.f * 2.0 > 4.0 then r.f * 2.0 else 0.1) |> compute
+let k: Float32 = half(0) + arm(1)
+let a = Float64(half)
+let b = Float64(arm)
+// EXPECT: k = 5.15
+// EXPECT: a = [0.150000005960464, 0.25]
+// EXPECT: b = [0.100000001490116, 5.0]

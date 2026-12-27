@@ -1,0 +1,49 @@
+// TEST: Intrinsics Read Pure Numbers
+// G773: a dimensionless value that carries a magnitude (km / meter, a percentage, an angle in degrees)
+// is converted to magnitude 1 where an intrinsic or an exponent reads it.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+Unit percent = 1 / 100
+Unit degree = pi / 180
+Unit one = 1
+let d: Float64<km> = 5.0
+let l: Float64<meter> = 5000.0
+let p: Float64<percent> = 50.0
+let a: Float64<degree> = 90.0
+let ratio = exp(d / l)
+let e = exp(p)
+let s = sin(a)
+let g = log(p)
+let th = tanh(p)
+let fl = floor(p)
+let up = 2.0 ^ p
+let root = p ^ 0.5
+let square: Float64<one> = p ^ 2
+let half = sqrt(p) * sqrt(p)
+let plain: Float64<one> = d / l
+let ps: Array<Float64<percent> like Idx<2>> = [50.0, 100.0]
+let mapped = exp(ps)
+let kernel = ps <@> lambda(x) -> exp(x) |> compute
+let bare = ps <@> exp |> compute
+let narrow: Float32<percent> = 50.0
+let ne = exp(narrow)
+// the bare number adopts the unit beside it
+let adopts = d / l > 0.5
+let left = 1.0 - p
+// EXPECT: ratio = 2.71828182845905
+// EXPECT: e = 1.64872127070013
+// EXPECT: s = 1.0
+// EXPECT: g = -0.693147180559945
+// EXPECT: th = 0.46211715726001
+// EXPECT: fl = 0.0
+// EXPECT: up = 1.4142135623731
+// EXPECT: root = 0.707106781186548
+// EXPECT: square = 0.25
+// EXPECT: plain = 1.0
+// EXPECT: mapped = [1.64872127070013, 2.71828182845905]
+// EXPECT: kernel = [1.64872127070013, 2.71828182845905]
+// EXPECT: bare = [1.64872127070013, 2.71828182845905]
+// EXPECT: ne = 1.64872
+// EXPECT: adopts = false
+// EXPECT: left = -49.0

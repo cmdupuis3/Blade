@@ -7,10 +7,9 @@
 // BL9002.)
 //   total : a pure deferred map, rank 1 (sum_i sum_j g(j) * i = 3)
 //   tsym  : a pure deferred map over a symmetric (comm) array, read through
-//           both orientations (1 + 2 + 2 + 3). The walk reads gs one cell
-//           at a time through the kernel's private read; it is not regrouped
-//           as an orbit-class fold, which needs a stored pool (decided: the
-//           form over a deferred source is not recovered, ledger G373). The
+//           both orientations (1 + 2 + 2 + 3). gs is computed once into its
+//           private-memo slot, and the walk is regrouped as an orbit-class
+//           fold over that slot's pool (gap G1021). The
 //           pins hold the values and the print set; the fold form is the
 //           plan's to record.
 //   tw    : the Codex probe -- a WRITING map over the symmetric array; named,

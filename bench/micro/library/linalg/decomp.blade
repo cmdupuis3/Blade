@@ -1,0 +1,7 @@
+// KERNEL: d
+// PRINT: chk
+type I = Idx<4001>
+let a = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+let s = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y + x + y |> compute
+let d = decompact(s, 0)
+let chk = d(3000, 17) + d(17, 3000) + d(5, 5)

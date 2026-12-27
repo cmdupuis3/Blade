@@ -76,11 +76,12 @@ let blasFlavor () : BlasFlavor =
 /// BLADE_BLAS_PREFER: who serves a contraction that BOTH a native Blade
 /// kernel and the configured BLAS library can serve, when the BLAS gate is
 /// on. Today that is the same-array `comm` row contraction and the
-/// `gram(A, A)` node at shapes the packed syrk tile takes (real f64, literal
+/// `gram(A, A)` node at shapes the packed syrk tile takes (real, literal
 /// extents above `packedTriWorth`) -- no other native kernel preempts a
 /// library route. Read through `Toolchain.getWithOrigin`, so the env var wins
 /// and `blade.toolchain.json` (key spelled the same) is the per-machine
-/// setting `blade setup` persists:
+/// setting `blade setup` persists; `--blas-prefer` sets the variable for one
+/// command:
 ///
 ///   unset / `auto`  -> `native`, unless the library is IDENTIFIED as MKL
 ///                      (BLADE_BLAS_FLAVOR=mkl -- the setting an MKL build
@@ -88,8 +89,10 @@ let blasFlavor () : BlasFlavor =
 ///                      reliable), then `library`. No other library is
 ///                      identified: OPENBLAS_DIR / BLADE_BLAS_LINK name a
 ///                      path, not a vendor, and guessing from it would not be
-///                      honest. Not a measured rule -- the bench measured
-///                      OpenBLAS only (the tile beat it, bench gap G28).
+///                      honest. The side is the owner's choice (2026-12-24),
+///                      not a measured rule: against OpenBLAS on one thread the
+///                      tile won at 1601 x 1001 on Zen 3 (bench gap G28) and lost
+///                      by up to 1.2x at 401 x 1001 on an AVX-512 Xeon.
 ///   `native`        -> the native kernel where it is eligible (the default).
 ///   `library`       -> the library for every shape it serves, even where a
 ///                      native kernel exists (`blas` is accepted as a spelling).
@@ -217,6 +220,15 @@ let lapackAvailable () : bool =
     | TierExplicit -> (Toolchain.get Knobs.lapackLink.Name).IsSome
     | TierOpenBlasDir | TierSystem -> true
 
+/// LAPACKE where the distribution ships it apart from OpenBLAS (Debian and
+/// Ubuntu: `liblapacke-dev`); empty where the linker finds no such library, as
+/// when OpenBLAS bundles it. `--as-needed` leaves it out when OpenBLAS has
+/// already answered every call.
+let private lapackeOnLinkerPath : Lazy<bool> =
+    lazy (Platforms.os = Platforms.Linux && Platforms.linkerFinds "liblapacke.so")
+let private separateLapacke (wantsLapack: bool) : string =
+    if wantsLapack && lapackeOnLinkerPath.Value then " -Wl,--as-needed -llapacke" else ""
+
 /// The compile-half / link-half flag strings for a g++ line that must reach
 /// BLAS and/or LAPACK -- the EXPANSION of the resolved tier, separated from
 /// the cheap gates above because this half touches the filesystem
@@ -271,10 +283,10 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
         let incFlag = sprintf " -I\"%s\"" (System.IO.Path.Combine(dir, "include"))
         let linkFlags =
             match Platforms.findSharedLib dir "openblas" with
-            | Some lib -> $" \"{lib}\""
+            | Some lib -> $" \"{lib}\"" + Platforms.runtimePathArg lib
             | None -> sprintf " -L\"%s\" -lopenblas" (System.IO.Path.Combine(dir, "lib"))
-        (defines + incFlag, linkFlags)
-    | TierSystem -> (defines, " -lopenblas")
+        (defines + incFlag, linkFlags + separateLapacke wantsLapack)
+    | TierSystem -> (defines, " -lopenblas" + separateLapacke wantsLapack)
 
 /// The cuBLAS availability gate -- the device sibling of `blasAvailable`, with
 /// its own environment variable:
@@ -879,7 +891,7 @@ let recordRoute (span: Blade.Ast.Span) (subject: string) (call: LinAlgCall) (res
               Subject = subject; Outcome = outcome; Evidence = evidence }
 
 /// A route the library COULD take that Blade's own packed tile preempts
-/// (`CodeGenExprSupport.syrkTilePreferredOverBlas`, under the native
+/// (`CodeGenExprSupport.syrkTileEligibleShape`, under the native
 /// `blasPreference`): recorded as a declined route naming the entry point it
 /// passed over and the preference with its source, so `blade plan` shows the
 /// choice and the two ways back (BLADE_BLAS_PREFER=library keeps the tile
@@ -888,7 +900,7 @@ let recordTilePreferred (span: Blade.Ast.Span) (subject: string) (call: LinAlgCa
     if Blade.Effects.Decisions.active () then
         Blade.Effects.Decisions.record
             { Rule = "blas-routing"; Version = 1; Span = span; Subject = subject
-              Outcome = Blade.Effects.Declined "Blade's packed syrk tile preferred over host ?syrk (no dense staging; BLADE_BLAS_PREFER=library or BLADE_SYRK_TILE=0 routes it to the library)"
+              Outcome = Blade.Effects.Declined "Blade's packed syrk tile preferred over host ?syrk (no dense staging; --blas-prefer library, BLADE_BLAS_PREFER=library or BLADE_SYRK_TILE=0 routes it to the library)"
               Evidence = [ $"{call.Routine} ({call.Level}, {precisionLetter call.Precision})"; $"passed over: {entry}"; shape
                            describeBlasPreference pref ] }
 
@@ -1228,13 +1240,15 @@ let private denseBlasArrayOfRank (rank: int) (t: IRArrayType) : Precision option
     elif not (t.IndexTypes |> List.forall isPlainDenseAxis) then None
     else precisionOf t.ElemType
 
-/// A real f64 operand of exactly two ordinary dense axes (non-virtual): the
-/// row skeleton `blade_pgemm::dsyrk_tri` reads (`X.data[i]` = row i, n
-/// contiguous samples). The gram NODE's BLAS-off arm asks this before
-/// handing its operand to the packed-triangle tile; units erase at codegen, so
-/// a `Float64<u>` element answers yes.
-let isDenseRealF64Rank2 (t: IRArrayType) : bool =
-    denseBlasArrayOfRank 2 t = Some PrecD
+/// Two real operands of ONE precision, each of exactly two ordinary dense axes
+/// (non-virtual): the row skeletons the packed register tiles read (`X.data[i]`
+/// = row i, n contiguous samples). The gram NODE's BLAS-off arms ask this
+/// before handing their operands to a tile; units erase at codegen, so a
+/// `Float64<u>` element answers yes.
+let areDenseRealRank2 (a: IRArrayType) (b: IRArrayType) : bool =
+    match denseBlasArrayOfRank 2 a, denseBlasArrayOfRank 2 b with
+    | Some pa, Some pb -> pa = pb && not (isComplexPrecision pa)
+    | _ -> false
 
 /// A rank-1 f64 operand that is only ever READ elementwise -- never iterated
 /// as a loop level and never peeled. `IxKIrreps` is admitted HERE and nowhere
@@ -1526,12 +1540,12 @@ let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) voption =
 ///     SAME axis (`BoundDependencies = [0]`, `StrictOffset = 0` -- the
 ///     INCLUSIVE triangle syrk writes, never the strict one an antisymmetric
 ///     nest iterates), neither level fused;
-///   * exactly TWO input array slots naming the SAME array, real f64, of TWO
-///     ordinary dense axes;
+///   * exactly TWO input array slots naming the SAME array, real (f32 or f64),
+///     of TWO ordinary dense axes;
 ///   * one element binding per level, each a real peel of dim 0 of that array
 ///     (`ArrayRank (2) > depth (1)` at its level makes it a FIBER, not a
 ///     scalar leaf);
-///   * the output is a real f64 array of ONE rank-2 `SymSymmetric` group --
+///   * the output is an array of the same element in ONE rank-2 `SymSymmetric` group --
 ///     Blade's PACKED upper triangle, which is byte-for-byte the layout
 ///     `blade_gram_same_*` already writes (proven in `blade_linalg.hpp`, so
 ///     the route needs zero staging on C);
@@ -1559,11 +1573,8 @@ let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) voption =
 /// matrix. A conjugating surface form would be a DIFFERENT match, not a
 /// precision widening.
 ///
-/// F64 ONLY, deliberately, in this increment. `blade_gram_same_s` exists and
-/// is layout-identical, and the NODE route already reaches it -- so widening
-/// is the single conjunct below plus its emission test, and is left as that
-/// rather than landed unexercised. Every other precision declines to the
-/// existing nest, which costs the optimisation and changes no value.
+/// F32 and F64 alike: `blade_gram_same_s` is layout-identical to `_d`, and the
+/// packed tile has both widths.
 let (|BlasL3|_|) ((streamedCount, ompRequested, operandTypes, cg): int * bool * IRArrayType list * LoopNestCodeGen)
         : LinAlgCall option =
     if cg.FoldWrapper.IsSome || cg.FoldChunk.IsSome then None
@@ -1584,10 +1595,8 @@ let (|BlasL3|_|) ((streamedCount, ompRequested, operandTypes, cg): int * bool * 
              && l0.ExtentDimRef = l1.ExtentDimRef
              && extentsAgree l0.Extent l1.Extent ->
         match denseBlasArrayOfRank 2 aTy, denseBlasArrayOfRank 2 bTy with
-        // `PrecD` and nothing else (see the two notes above): complex is a
-        // DIFFERENT operation here, and f32 is an unexercised widening.
-        // Relaxing to `not (isComplexPrecision pa)` is what admits `ssyrk`.
-        | Some pa, Some pb when pa = pb && pa = PrecD ->
+        // Real only (see COMPLEX DECLINES above): complex is a DIFFERENT operation here.
+        | Some pa, Some pb when pa = pb && not (isComplexPrecision pa) ->
             let prec = pa
             // Output: ONE rank-2 SymSymmetric group -- Blade's packed upper
             // triangle -- of the SAME precision. A dense rank-2 output, an
@@ -1845,3 +1854,247 @@ let (|RowContraction|_|) ((streamedCount, operandTypes, cg): int * IRArrayType l
 // dimensions"), and `reduce`/`prodsum` over compact storage is refused as
 // well. `decompact` first, and the operand is dense -- the gemv route above.
 // The entry point is the route waiting for a surface.
+
+// Dense contractions of two operands, recognised by their INDEX STRUCTURE
+//
+//     C(o0, .., on) = sum_t A(..) * B(..)
+//
+// Every output level and the summed index t is a bare subscript of A, of B or
+// of both. `m.mode_product`, a matrix product written as a map over two ranges,
+// `prodsum(a(i), b(j))` over a range or over the rows of two arrays, and their
+// batched and higher-rank forms are one shape here; the C++ lane runs them on
+// the register tile of `matmul` (CodeGenLoopNest.tryGenContraction).
+
+/// What a subscript of a contraction operand is.
+type ContractionSub =
+    /// The output level (0 = outermost) that runs this axis.
+    | OutLevel of int
+    /// The summed index.
+    | Summed
+
+/// One operand: how the site names the array, its literal extents, its subscripts.
+type ContractionOperand =
+    { Source: NestOperandSource
+      Extents: int64 list
+      Subs: ContractionSub list }
+
+/// The matched nest.
+type DenseContraction =
+    { /// The operands in the order the product writes them.
+      Left: ContractionOperand
+      Right: ContractionOperand
+      /// The literal extent of each output level, outermost first.
+      Levels: int64 list
+      /// The literal extent of the summed index.
+      Terms: int64
+      /// The fold starts from +0.0 (a seed, or `prodsum`); otherwise from its first
+      /// term, which is the fold from -0.0.
+      SeedZero: bool
+      /// The kernel's own scalar, once on each finished cell.
+      Scale: NestScale option
+      Precision: Precision
+      /// The product of a PACKED symmetric matrix (one SymIdx<2, n> group) and a
+      /// vector: Left is the matrix, Right the vector, one output level.
+      PackedMatvec: bool
+      OutputName: string }
+
+let private literalExtent (e: IRExpr) : int64 option =
+    match e with
+    | IRLit (IRLitInt n) when n > 0L -> Some n
+    | _ -> None
+
+/// THE MATCH. `kernelBody` is the kernel's own body (the nest may hold a call of
+/// it). Ok = the contraction; Error (Some why) = a sum of two reads that this
+/// route does not take, with the reason for `blade plan`; Error None = another
+/// shape altogether, which no plan line names.
+let classifyContraction (streamedCount: int) (operandTypes: IRArrayType list) (cg: LoopNestCodeGen) (kernelBody: IRExpr)
+        : Result<DenseContraction, string option> =
+    let other = Error None
+    let because why = Error (Some why)
+    if cg.FoldWrapper.IsSome || cg.FoldChunk.IsSome || cg.ShareDecl.IsSome || cg.RowEpilogue.IsSome
+       || cg.FlatEpilogue.IsSome || cg.CompactRowEpilogue.IsSome || not (nestModeOk streamedCount cg) then other
+    else
+    // ---- the levels: whole literal ranges, one element each ----
+    let realPrec (t: IRType) = precisionOf t |> Option.filter (fun p -> not (isComplexPrecision p))
+    let denseArray (at: IRArrayType) =
+        let exts = at.IndexTypes |> List.map (fun ix -> literalExtent ix.Extent)
+        match realPrec at.ElemType with
+        | Some p when not at.IsVirtual && at.IndexTypes |> List.forall isPlainDenseAxis && exts |> List.forall Option.isSome ->
+            Some (p, exts |> List.map Option.get)
+        | _ -> None
+    let denseOperand (t: IRType) =
+        match t with
+        | ArrayElem at -> denseArray at
+        | _ -> None
+    // A stored symmetric matrix: one SymIdx<2, n> group, read as n x n.
+    let packedOperand (t: IRType) =
+        match t with
+        | ArrayElem at when not at.IsVirtual ->
+            (match at.IndexTypes, realPrec at.ElemType with
+             | [ ix ], Some p when ix.Rank = 2 && ix.Symmetry = SymSymmetric && ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty
+                                   && (match ix.Tag with Some t -> not (isKindSentinelTag t) | None -> true) ->
+                literalExtent ix.Extent |> Option.map (fun n -> (p, [ n; n ]))
+             | _ -> None)
+        | _ -> None
+    // param id -> what it stands for
+    let levelBinding (l: LoopIndexBinding) =
+        match l.Elements, literalExtent l.Extent with
+        | [ e ], Some n
+            when l.BoundDependencies.IsEmpty && l.StrictOffset = 0 && l.FusedRank.IsNone
+                 && (match e.SlotTag with Some t -> not (t.StartsWith "__") | None -> true) ->
+            (match e.Virtual with
+             | VirtualRange None -> Some (n, e.ParamVarId, None)
+             | RealArray when e.ArrayRank = 2 && e.DimIndex = 0 ->
+                (match operandTypes |> List.tryItem e.ArrayPosition |> Option.bind denseArray with
+                 | Some (p, exts) when exts.Length = 2 && exts.Head = n -> Some (n, e.ParamVarId, Some (FromNestArray e.ArrayName, p, exts))
+                 | _ -> None)
+             | _ -> None)
+        | _ -> None
+    let levels = cg.Bindings |> List.map levelBinding
+    if levels.IsEmpty || levels |> List.exists Option.isNone then other
+    else
+    let levels = levels |> List.map Option.get
+    let extents = levels |> List.map (fun (n, _, _) -> n)
+    let coordinate = levels |> List.mapi (fun k (_, id, row) -> (id, k, row)) |> List.choose (fun (id, k, row) -> if row.IsNone then Some (id, k) else None) |> Map.ofList
+    let fiber = levels |> List.mapi (fun k (_, id, row) -> row |> Option.map (fun r -> (id, (k, r)))) |> List.choose id |> Map.ofList
+    let isParam id = cg.KernelParams |> List.exists (fun (p: IRParam) -> p.VarId = id)
+    // ---- one read: the array, its precision and extents, and its subscripts ----
+    // WALKER: evaluator -- the subscripts of an array read, through partial applications and `let` rows; default None = "not a bare read", and the contraction declines
+    let rec read (lets: Map<IRId, IRExpr>) (summed: IRId option) (e: IRExpr)
+            : (NestOperandSource * Precision * int64 list * ContractionSub list) option =
+        let sub (ix: IRExpr) =
+            match ix with
+            | IRVar (id, _) when Some id = summed -> Some Summed
+            | IRVar (id, _) -> Map.tryFind id coordinate |> Option.map OutLevel
+            | _ -> None
+        let push (inner, idxs: IRExpr list) =
+            match read lets summed inner, idxs |> List.map sub with
+            | Some (src, p, exts, subs), more when more |> List.forall Option.isSome ->
+                Some (src, p, exts, subs @ (more |> List.map Option.get))
+            | _ -> None
+        match e with
+        | IRVar (id, _) when Map.containsKey id lets -> read lets summed lets[id]
+        | IRVar (id, _) when Map.containsKey id fiber ->
+            let (k, (src, p, exts)) = fiber[id]
+            Some (src, p, exts, [ OutLevel k ])
+        | IRVar (id, ty) when not (isParam id) ->
+            denseOperand ty |> Option.orElse (packedOperand ty) |> Option.map (fun (p, exts) -> (FromKernelRef e, p, exts, []))
+        | IRIndex (inner, idxs, _) -> push (inner, idxs)
+        | IRCurry (inner, ix, _) -> push (inner, [ ix ])
+        | _ -> None
+    // WALKER: evaluator -- is a fold's seed a zero literal, through casts; default false = "not zero", safe because the contraction then declines
+    let rec zeroSeed (e: IRExpr) =
+        match e with
+        | IRUnaryOp (IRCast _, x) -> zeroSeed x
+        | IRLit (IRLitFloat 0.0) | IRLit (IRLitFloat32 0.0f) -> true
+        | _ -> false
+    // WALKER: evaluator -- the sign of a zero literal, through casts, asked only of a seed zeroSeed admitted; default false = "+0.0"
+    let rec negative (e: IRExpr) =
+        match e with
+        | IRUnaryOp (IRCast _, x) -> negative x
+        | IRLit (IRLitFloat v) -> v = 0.0 && System.Double.IsNegative v
+        | IRLit (IRLitFloat32 v) -> v = 0.0f && System.Single.IsNegative v
+        | _ -> false
+    let isPlus (k: IRExpr) =
+        match resolveKernel k with
+        | Some rk when not rk.Reynolds.HasReynolds ->
+            (match rk.Callable.Params, rk.Callable.Body with
+             | [ a; b ], IRBinOp (_, IRAdd, IRVar (x, _), IRVar (y, _), _) -> x = a.VarId && y = b.VarId
+             | _ -> false)
+        | _ -> false
+    // The fold's seed: Some true = +0.0, Some false = the first term (or -0.0), None = another seed.
+    let seedOf (init: IRExpr option) =
+        match init with
+        | None -> Some false
+        | Some (IRNonEmptySeed s) | Some s when zeroSeed s -> Some (not (negative s))
+        | _ -> None
+    // Two rows under one fold, or two cells under a summed range.
+    let rows (lets: Map<IRId, IRExpr>) a b seed =
+        match read lets None a, read lets None b with
+        | Some (sa, pa, ea, ia), Some (sb, pb, eb, ib) when ea.Length = ia.Length + 1 && eb.Length = ib.Length + 1 ->
+            Some ((sa, pa, ea, ia @ [ Summed ]), (sb, pb, eb, ib @ [ Summed ]), List.last ea, seed)
+        | _ -> None
+    // The products a fold adds up: a map over one range, or over two rows side by side.
+    // WALKER: evaluator -- looks through the `let` rows and the `compute` around a fold's map; default None = "not a sum of products", and the contraction declines
+    let rec products (lets: Map<IRId, IRExpr>) (e: IRExpr) seed =
+        match e with
+        | IRCompute x -> products lets x seed
+        | IRLet (id, v, body) when (read lets None v).IsSome -> products (Map.add id v lets) body seed
+        | IRBinOp (_, IRMul, a, b, _) -> rows lets a b seed
+        | IRApplyCombinator info ->
+            (match resolveKernel info.Kernel with
+             | Some rk when not rk.Reynolds.HasReynolds ->
+                (match info.Arrays, rk.Callable.Params, rk.Callable.Body with
+                 | [ IRRange ([ ix ], None) ], [ p ], IRBinOp (_, IRMul, a, b, _) when isPlainDenseAxis ix ->
+                    (match read lets (Some p.VarId) a, read lets (Some p.VarId) b, literalExtent ix.Extent with
+                     | Some x, Some y, Some n -> Some (x, y, n, seed)
+                     | _ -> None)
+                 | [ x; y ], [ p; q ], IRBinOp (_, IRMul, IRVar (a, _), IRVar (b, _), _)
+                     when not info.SharedIndexTypes.IsEmpty && a = p.VarId && b = q.VarId -> rows lets x y seed
+                 | _ -> None)
+             | _ -> None)
+        | _ -> None
+    let term (lets: Map<IRId, IRExpr>) (e: IRExpr) =
+        match e with
+        | IRProdSum [ a; b ] -> rows lets a b (Some true)
+        | IRReduce (m, k, init) when isPlus k -> products lets m (seedOf init)
+        | IRReduceCompute (m, k, init) when isPlus k -> products lets m (seedOf (Some init))
+        | _ -> None
+    // A named row, or the named sum itself.
+    // WALKER: evaluator -- takes the leading `let`s of a kernel that name a row or the sum; default = the body as it stands, safe because any other body matches no sum and the contraction declines
+    let rec peelLets (lets: Map<IRId, IRExpr>) (e: IRExpr) =
+        match e with
+        | IRLet (id, v, body) when (read lets None v).IsSome || (term lets v).IsSome -> peelLets (Map.add id v lets) body
+        | _ -> (lets, e)
+    let (lets, body) = peelLets Map.empty kernelBody
+    let sumOf (e: IRExpr) =
+        match e with
+        | IRVar (id, _) when Map.containsKey id lets -> term lets lets[id]
+        | _ -> term lets e
+    let (summation, scale) =
+        match sumOf body with
+        | Some t -> (Some t, None)
+        | None ->
+            let (ScaledBody (b, s)) = body
+            (sumOf b, s)
+    match summation with
+    | None -> other
+    | Some (_, _, _, None) -> because "the sum starts from a seed other than zero"
+    | Some ((sa, pa, ea, ia), (sb, pb, eb, ib), n, Some seedZero) ->
+        let scaleReadsParam =
+            match scale with
+            | Some (ScaleDiv s) | Some (ScaleMul s) ->
+                (match s with
+                 | IRVar (id, _) | IRUnaryOp (_, IRVar (id, _)) -> isParam id || Map.containsKey id lets
+                 | _ -> false)
+            | None -> false
+        let extentOf (s: ContractionSub) = match s with Summed -> n | OutLevel k -> extents[k]
+        let subsOk (exts: int64 list) (subs: ContractionSub list) =
+            exts.Length = subs.Length
+            && List.forall2 (fun e s -> e = extentOf s) exts subs
+            && (List.distinct subs).Length = subs.Length
+            && List.contains Summed subs
+        let inA k = List.contains (OutLevel k) ia
+        let inB k = List.contains (OutLevel k) ib
+        let isPacked (s: NestOperandSource) =
+            match s with
+            | FromKernelRef e -> (packedOperand (typeOf e)).IsSome
+            | _ -> false
+        let outOk =
+            match denseOperand cg.OutputType with
+            | Some (p, exts) -> p = pa && exts = extents
+            | None -> false
+        if not (subsOk ea ia && subsOk eb ib) then because "an axis is read twice, only in part, or not by its own index"
+        elif pa <> pb || not outOk then because "the operands and the result are not dense arrays of one real element type"
+        elif [ 0 .. extents.Length - 1 ] |> List.exists (fun k -> not (inA k) && not (inB k)) then because "an output axis that neither operand has"
+        elif scaleReadsParam then because "the factor behind the sum changes from cell to cell"
+        elif (isPacked sa || isPacked sb) && not (extents.Length = 1 && isPacked sa <> isPacked sb && ea.Length + eb.Length = 3) then
+            because "a packed symmetric operand beside anything but one vector"
+        else
+            let left = { Source = sa; Extents = ea; Subs = ia }
+            let right = { Source = sb; Extents = eb; Subs = ib }
+            Ok { Left = (if isPacked sb then right else left)
+                 Right = (if isPacked sb then left else right)
+                 PackedMatvec = isPacked sa || isPacked sb
+                 Levels = extents; Terms = n; SeedZero = seedZero; Scale = scale
+                 Precision = pa; OutputName = cg.OutputName }

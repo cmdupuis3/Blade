@@ -1,0 +1,12 @@
+// TEST: A Trailing Position Past Its Axis In A Compound Read (aborts)
+// Beside 1258: position 5 of an axis of 4 would be a cell of the next row.
+type R = Idx<3>
+type J = Idx<2>
+type K = Idx<4>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let B = compound(v, g)
+let ps: Array<Int64 like Idx<1>> = [5]
+let p = ps(0)
+let y = B(0, 0, (p : K))
+// ABORT: BL8006

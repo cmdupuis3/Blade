@@ -1,0 +1,26 @@
+// TEST: Tuple And Struct Cells Made From Numbers By A Stage
+// Gap G651, the rest of the class: the cells the stage reads are numbers, so the
+// result's storage cannot be the operand's; a struct cell, a stage over the
+// tuple-valued stage, the `object_for(<$>)` spelling, and a stage a function
+// returns.
+struct Point { x: Float64, y: Float64 }
+let raw: Array<Float64 like Idx<2>> = [2.5, 1.5]
+let xs = sort(raw, lambda(x: Float64) -> x)
+function pair(x: Float64) -> (Float64, Int64) = (x + 1.0, Int64(floor(x)))
+function point(x: Float64) -> Point = Point { x = x, y = x + 1.0 }
+function left(p: (Float64, Int64)) -> Float64 = p[0]
+let pairs = pair <$> xs |> compute
+let points = point <$> xs |> compute
+let y1 = points(1).y
+let lefts = left <$> (pair <$> xs) |> compute
+let folded = object_for(<$>) <@> (pair, xs) |> compute
+function inside(a: Array<Float64 like Idx<2>>) = {
+    let s = sort(a, lambda(x: Float64) -> x)
+    pair <$> s |> compute
+}
+let returned = inside(raw)
+// EXPECT: pairs = [(2.5, 1), (3.5, 2)]
+// EXPECT: y1 = 3.5
+// EXPECT: lefts = [2.5, 3.5]
+// EXPECT: folded = [(2.5, 1), (3.5, 2)]
+// EXPECT: returned = [(2.5, 1), (3.5, 2)]

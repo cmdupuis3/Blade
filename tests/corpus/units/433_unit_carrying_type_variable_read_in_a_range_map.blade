@@ -1,0 +1,24 @@
+// TEST: a map over a range keeps the element of `a: T<meters>^1`
+// Gap G948 (c): the cells were typed as the range's index, BL3020 "the map's cells are Int64".
+Unit meters
+Unit seconds
+type I = Idx<2>
+let u: Array<Float64<meters> like I> = [1.0, 2.0]
+let w: Array<Float64<seconds> like I> = [5.0, 6.0]
+let v: Array<Float64 like I> = [3.0, 4.0]
+let m: Array<Float64<meters> like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function read(a: T<meters>^1) = method_for(range<I>) <@> lambda(i) -> a(i) |> compute
+function by(a: T<meters>^1, b: U^1) = method_for(range<I>) <@> lambda(i) -> a(i) * b(i) |> compute
+function pair(a: T<meters>^1, b: U<seconds>^1) = method_for(range<I>) <@> lambda(i) -> a(i) * b(i) |> compute
+function rows(a: T<meters>^2) = method_for(range<I>) <@> lambda(i) -> a(i, 0) + a(i, 1) |> compute
+let r1: Array<Float64<meters> like I> = read(u)
+let r2: Array<Float64<meters> like I> = by(u, v)
+let r3: Array<Float64<meters * seconds> like I> = pair(u, w)
+let r4: Array<Float64<meters> like I> = rows(m)
+let u32: Array<Float32<meters> like I> = [1.0, 2.0]
+let r5 = read(u32)
+// EXPECT: r1 = [1.0, 2.0]
+// EXPECT: r2 = [3.0, 8.0]
+// EXPECT: r3 = [5.0, 12.0]
+// EXPECT: r4 = [3.0, 7.0]
+// EXPECT: r5 = [1.0, 2.0]

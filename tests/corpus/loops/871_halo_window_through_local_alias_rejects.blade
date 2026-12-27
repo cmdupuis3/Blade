@@ -1,9 +1,9 @@
 // TEST: A Halo Window Forwarded Through A Local Alias To A Lambda That Applies It Is Refused (rejects)
-// ERROR: BL3001 @ 11:71
+// ERROR: BL3001 @ 11:73
 // ERROR-CONTAINS: a halo window is passed to a function whose body applies it
 // ============================================================================
 // R11: loops/225 with the window renamed by `let v = w` first; it died in
-// g++ (BL9002).
+// g++ (BL9002). Refused at the argument, as for a `function`.
 // ============================================================================
 type I = Idx<5>
 let a: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]

@@ -1,6 +1,7 @@
 // TEST: Math lu: a singular matrix aborts at factor time (aborts)
 // ABORT: error[BL8007]
 // ABORT: lu(A): the matrix is SINGULAR
+// ABORT: .blade:11
 // The singularity test is `m.solve`'s: an EXACT `== 0.0` on the chosen
 // pivot, never an epsilon, so both lanes decide it identically. It fires
 // when the factor is taken, not when it is applied -- a factorization that

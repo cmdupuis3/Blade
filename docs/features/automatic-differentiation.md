@@ -56,14 +56,16 @@ Forward mode takes more, because its derivatives run in program order.
 | Construct | Forward | Reverse |
 |---|---|---|
 | Elementwise and outer-product maps, `zip`, `halo` | yes | yes, bound to a `let` and computed |
-| `transpose`, `stack`, `sequence`, `replicate`, `join`, `guard`, `sort`, `gram`, `gram_apply` | yes | yes |
+| Arrays written as arithmetic: `2.0 * x`, `-x`, `x ^ 2`, `exp(x)`, `x [*] y` | yes | yes |
+| `transpose`, `stack`, `sequence`, `replicate`, `join`, `subset`, `split`, `guard`, `sort`, `gram`, `gram_apply` | yes | yes |
 | LU solves, `m.lu_solve` | yes | yes |
 | Pipelines, `>>@`, `@>>`, `<$>` | yes | yes |
 | Sums and means over the groups of `group_by` | yes | yes |
 | A map whose kernel has a `where` clause; `reynolds(...)` | yes | no |
 | Kernels that take whole rows, or a pack `Poly<T^k>` | yes | no |
 | `if` / `else` | yes | no |
-| Overwriting a variable; `reduce(..., (*))` | yes | no |
+| Overwriting a number, a cell or a whole array: `s = s * x`, `a(0) *= x`, `y = 3.0 * y` | yes | yes, in straight-line code |
+| `reduce(..., (*))` | yes | no |
 | `compound`, `<\|:>` | yes, except a fold over the compacted array | no |
 | Joins `<&>`, `<&!>`; `>>=`; `match`; a `while`-guarded recursive array | no | no |
 | `<\|>` | never | never |
@@ -77,6 +79,38 @@ At the boundary of an `if`, forward mode returns the derivative of the branch ta
 `<|>` is refused for good. It picks the first non-zero value, so its result jumps where the left side
 reaches zero, and the arrays it is used on are meant to reach zero. Use `guard`, whose condition you
 write yourself.
+
+### Arrays written as arithmetic
+
+```blade
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function loss(x: S, a: Float64) -> Float64 = {
+    let y = a * x + a
+    let z = y * y - x
+    reduce(z, (+))
+}
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let (value, da) = ad.grad(loss)(x0, Float64(2.0), dx)
+// EXPECT: value = 110.0
+// EXPECT: da = 116.0
+// EXPECT: dx = [15.0, 23.0, 31.0]
+```
+
+An array may be written with operators and intrinsics instead of a map. It may be read by element, by row,
+by a map or by a fold, and it may be the result of a helper function. The derivative is the one of the
+cell, `a * x(i) + a`, taken once per cell. A number beside an array meets every cell, so in reverse mode its
+derivative is the sum over the cells.
+
+The transform needs the extents of such an array. It reads them from the operands, from the annotation of
+the `let`, or from the body of the helper. Without them it refuses and asks for the annotation. A read of
+an array it cannot follow is refused in both modes; it is never treated as a constant.
+
+Not built: assigning a whole array (`y = 2.0 * y`) in reverse mode. Adding to one (`y = y + x`) works.
+
+Tests: `tests/corpus/ad/320-323`, `tests/corpus/ad/327`, `tests/corpus/ad-jvp-comb/219-221`.
 
 ### Symmetric results keep their storage
 
@@ -152,6 +186,10 @@ every iteration owns the cell it writes. The alternative, each output cell scatt
 gives the same bits; `BLADE_AD_HALO_GATHER=0` selects it, and it is also what a computed offset
 such as `w(0 - i)` uses.
 
+The collecting is one pass over the input. Between the edges it has no condition and reads each value it
+needs once. An array that is only summed, like `d` here, costs nothing in reverse: its derivative is the
+same number in every cell, so there is no buffer for it, and the forward sum runs inside the stencil.
+
 Both directions read one record of the window, `HaloAccess` in `src/Types.fs`: which inputs an output
 range needs, and which outputs read an input. The extent checks and the stencil's rolling buffer use
 the same record. An access it cannot describe is "unknown", which every user of it must decline; it is
@@ -176,6 +214,11 @@ it too. The cost of this choice is that a rule exists only where Blade can alrea
   storage, which is why a `where` clause is refused there.
 - **`grad` and `jvp` check each other.** For any direction, the gradient's product with it must equal
   the directional derivative. The tests of each rule pin that difference at zero.
+
+- **Reverse mode evaluates forward expressions again**, after the whole body has run. So before a
+  statement that overwrites a number, a cell or a whole array which was read, it keeps the old value in
+  a `let` (`GradNormalize.saveOverwritten`). It cannot do that for a row (`let r = a(0)`, then a store
+  into `a`) or for a read inside a loop, a kernel or a condition: those are refused, BL5500.
 
 ## Not built
 

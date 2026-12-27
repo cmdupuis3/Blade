@@ -1,0 +1,35 @@
+// TEST: Memfree Arrays In Returned Tuples Are Freed
+// The arrays of a returned tuple or struct are the caller's when each is made for
+// it: one member may be computed from another, be written in place, or be chosen.
+// A function that returns a tuple frees the arrays it only read.
+type Trips = Idx<40>
+type J = Idx<4>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+struct Pair { left: Array<Float64 like J>, right: Array<Float64 like J> }
+function raised(u: Array<Float64 like J>, k: Int64) = u + Float64(k) |> compute
+function doubled(u: Array<Float64 like J>) = u * 2.0 |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function with_double(k: Int64) = { let r = raised(w, k); (r, doubled(r)) }
+function named_double(k: Int64) = { let r = raised(w, k); let d = doubled(r); let s = reduce(d, (+)); (r, d, s) }
+function in_place(k: Int64) = (raised(w, k), sort(w, lambda(x) -> x), Float64(k))
+function chosen(up: Bool, k: Int64) = { let a = raised(w, k); let b = doubled(w); (if up then a else b, Float64(k)) }
+function paired(k: Int64) = { let r = raised(w, k); Pair{left = r, right = doubled(r)} }
+function of_lengths(n: Int64) = { let a = counted(n); (a, Float64(n)) }
+function sums(k: Int64) = {
+    let (r, d) = with_double(k)
+    let t = raised(r, 1)
+    (reduce(t, (+)), d(0))
+}
+function trip(k: Int64) -> Float64 = {
+    let (r, d) = with_double(k)
+    let (r2, d2, s2) = named_double(k)
+    let (a, b, c) = in_place(k)
+    let (e, f) = chosen(k % 2 == 0, k)
+    let p = paired(k)
+    let (g, h) = of_lengths(3)
+    let (x, y) = sums(k)
+    r(0) + d(1) + r2(0) + d2(1) + s2 + a(0) + b(0) + c + e(0) + f + p.left(0) + p.right(1) + g(2) + h + x + y
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 23700.0

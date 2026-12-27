@@ -1,0 +1,12 @@
+// TEST: A Kernel Binds Kilometres As Seconds (G769, G771)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let b = method_for(xs) <@> lambda(x) -> { let r: Float64<second> = x
+    r } |> compute
+// ERROR: BL3006

@@ -1,0 +1,16 @@
+// TEST: A Parameter's Cell In One Array With A Length (rejects)
+// ERROR: BL3006
+// Gap G949: [x, y] is one quantity.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+type I = Idx<2>
+let a: Array<Float64<meter> like I> = [1.0, 2.0]
+let s: Array<Float64<second> like I> = [3.0, 4.0]
+let d: Array<Float64<km> like I> = [3.0, 4.0]
+function td(x, y) = x * y
+function add(x, y) = x + y
+function f(b) = method_for(zip(a, b)) <@> lambda(x, y) -> { let p = td(x, y)
+    let q = [x, y]
+    q(0) } |> compute
+let c = f(s)

@@ -1,0 +1,7 @@
+// TEST: a call that would convert a nested function's operand is refused, as at top level (rejects)
+// `{ let h = lambda(c) -> c * k; h(y) }` answered 20.0, converting the Float32 `y`
+// to Float64 in silence; `function h(c) = c * k` is refused (formalism 2.4, 4.3).
+let k: Float64 = 10.0
+let y: Float32 = 2.0
+let r = { let h = lambda(c) -> c * k; h(y) }
+// ERROR: BL3019 @ 5:41

@@ -1,0 +1,22 @@
+// TEST: NOT of a mask is the mask of the cells it leaves out
+// Gap G768: `!` over an array of Bools applies to each cell, as `&&` and `||`
+// do. It was typed one Bool and answered `false`, so NOT of a mask selected
+// nothing.
+type I = Idx<4>
+let x: Array<Int64 like I> = [5, -3, 8, 1]
+let big = mask(x, lambda(v) -> v > 1)
+// EXPECT: big = [true, false, true, false]
+let small = !big
+// EXPECT: small = [false, true, false, true]
+let rest = compound(x, small)
+// EXPECT: rest = [-3, 1]
+let even = mask(x, lambda(v) -> v % 2 == 0)
+// EXPECT: even = [false, false, true, false]
+// WHERE v > 1 AND NOT v even: 5
+let picked = compound(x, big && !even)
+// EXPECT: picked = [5]
+// De Morgan: the complement of the above, with NOT over an elementwise operator
+let other = compound(x, !(big && !even))
+// EXPECT: other = [-3, 8, 1]
+let low = !(x > 3)
+// EXPECT: low = [false, true, false, true]

@@ -1,0 +1,28 @@
+// TEST: A Stored Alias Read Beside A Call Of A Local Function Value
+// Gap G611, the other members of the disagreement: a function that reads the
+// aliased array and calls a lambda bound in its own body, one bound inside a
+// kernel's enclosing body and captured, and one that applies a sum type's
+// constructor. None writes anything. The optimizer's half counted each such
+// call as one that may write, the checker's did not: BL9001.
+type Option = Some : Float64 | None
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let B = A
+function squared(i: Int64) -> Float64 = {
+    let sq = lambda(v: Float64) -> v * v
+    sq(A(i))
+}
+function shifted() -> Float64 = {
+    let up = lambda(v: Float64) -> v + 1.0
+    reduce(method_for(B) <@> lambda(x) -> up(x), (+))
+}
+function first() -> Option = Some(A(0))
+let r1 = squared(2)
+let r2 = shifted()
+let r3 = match first() with
+    | Some(v) -> v
+    | None -> 0.0
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: r1 = 9.0
+// EXPECT: r2 = 9.0
+// EXPECT: r3 = 1.0
+// EXPECT: P = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]

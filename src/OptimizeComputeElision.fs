@@ -49,6 +49,9 @@ let elidedFoldSeed (strictRegion: bool) (outType: IRType) (fk: IRCallable option
             let n = match at.IndexTypes.Head.Extent with IRLit (IRLitInt n) -> Some n | _ -> None
             let et = match at.ElemType with IRTScalar et -> Some et | _ -> None
             match builtinOp fkc, et, n with
+            | None, Some et, Some n when n >= 1L && (sfSelectIdentitySeed fkc et).IsSome ->
+                let (seed, txt, family) = (sfSelectIdentitySeed fkc et).Value
+                Ok (seed, $"unseeded running {family} over a literal extent {n} >= 1: seed {txt}, a left identity of the kernel for every cell, NaN and signed zeros included (gap G107)")
             | None, _, _ -> Error "an unseeded fold whose kernel is not a builtin `+` / `*` (no identity seed)"
             | _, None, _ -> Error "an unseeded fold over a unit-carrying or non-scalar element (no identity seed is spelled)"
             | _, _, None -> Error "an unseeded fold over an extent not known at compile time to be >= 1 (the fused terminal would return the identity where the stored fold panics BL8003 on an empty input)"
@@ -109,7 +112,7 @@ let gatherTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred
         match (try IRTotality.scalarElem (typeOf site) with _ -> None) with
         | Some ETFloat32 -> Some (IRLit (IRLitFloat32 0.0f))
         | Some ETFloat64 -> Some (IRLit (IRLitFloat 0.0))
-        | Some (ETInt64 | ETInt32) -> Some (IRLit (IRLitInt 0L))
+        | Some (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (IRLit (IRLitInt 0L))
         | Some ETBool -> Some (IRLit (IRLitBool false))
         | _ -> None
     let checkedDense (aty: IRType) (nIdx: int) =
@@ -157,6 +160,52 @@ let gatherTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred
         Ok [ $"gather-terminal v1: the producer's one possibly failing operation is a checked subscript into a stored array over {ixNames} (BL8006); every failing cell raises the same panic text in the stored and the fused form, so the failing cell's position is unobservable"
              "the gathered array is not an operand of the gather (no alias overlap)" ]
     | _ -> Error "more than one subscript could each be the producer's only failure (ambiguous)"
+
+/// THE HALO TERMINAL CERTIFICATE (`halo-terminal v1`, under the gather terminal's rule and its gate): a stencil
+/// `method_for(halo<I, [..]>) <@> lambda(w) -> .. A(w(k)) ..` read only by the fold behind it. Its window reads
+/// are not on the totality whitelist, but only the arrays' lengths can make them fail, and those are compared
+/// once, in front of the walk (BL8009). So:
+///   * every use of the window is a read `A(w(k))`, k a literal in the declared reach, of a stored rank-1
+///     array whose declared extent is the halo's inner extent;
+///   * with those reads as unknown scalars the kernel passes the totality whitelist.
+/// The caller asks for the rest: the fold is the next statement (the length test stays in its place) and is
+/// itself total.
+let private haloTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred: IRId -> bool)
+                                    (p: ApplyInfo) (pkc: IRCallable) : Result<string list, string> option =
+    match p.Arrays, pkc.Params with
+    | [ IRRange ([ ix ], None) ], [ w ] ->
+        match ix.Tag |> Option.bind Blade.Types.haloAccessOfTag, ix.Extent with
+        | Some h, IRLit (IRLitInt m) when not h.IsCompound ->
+            let isWin (e: IRExpr) = match e with IRVar (id, _) -> id = w.VarId | _ -> false
+            let inner = m + h.Shrink
+            let heldBy (aty: IRType) =
+                match stripUnits aty with
+                | ArrayElem { IndexTypes = [ ax ]; IsVirtual = false } ->
+                    ax.Rank = 1 && ax.Symmetry = SymNone && ax.IxKind = IxKPlain && Blade.IRTotality.evalInt ax.Extent = Some inner
+                | _ -> false
+            let isRead (e: IRExpr) =
+                match e with
+                | IndexOfNamed (a, aty, [ _ ], _) when not (isDeferred a) && heldBy aty ->
+                    (match Blade.IRAccess.windowReadsOf isWin e with
+                     | r :: _ when obj.ReferenceEquals (r.Node, e) -> r.Offset |> Option.exists (Blade.Types.haloOffsetInReach h)
+                     | _ -> false)
+                | _ -> false
+            // a certified read is an unknown scalar of the element's type: proved safe, its value unknown
+            let mutable reads = 0
+            let body =
+                rewriteTopDown (fun e ->
+                    if not (isRead e) then ValueNone else
+                    reads <- reads + 1
+                    ValueSome (IRVar (-2000000 - reads, typeOf e))) pkc.Body
+            if existsIRExpr isWin body then Some (Error "the window is used outside reads of stored arrays at literal offsets in its reach")
+            elif reads = 0 then None
+            else
+                match Blade.IRTotality.auditCallable resolve (fun _ -> None) isDeferred { pkc with Body = body } [] with
+                | Error why -> Some (Error $"the stencil's kernel is not proved total beside its window reads ({why})")
+                | Ok () ->
+                    Some (Ok [ $"halo-terminal v1: the stencil's {reads} window read(s) lie in arrays of extent {inner}, which the length test in front of the walk holds them to (BL8009); the rest of its kernel is total" ])
+        | _ -> None
+    | _ -> None
 
 /// THE PROGRAM-WIDE VALUE-REFERENCE CENSUS (wave 3 B, P4 remainder (b): a
 /// callee in ANOTHER module). `elideCallsModule` sees one module's bindings,
@@ -221,7 +270,11 @@ let private ceProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: I
         let notTotal = $"the producer kernel is not proved total ({why})"
         match kind with
         | Choice1Of3 _ when why.Contains "BL8006" ->
-            (match gatherTerminalCertificate resolve deferredW p pkc with
+            (match haloTerminalCertificate resolve deferredW p pkc with
+             | Some (Ok ev) -> gatherEv.Value <- Some ev; Ok ()
+             | Some (Error h) -> Error $"{notTotal}; halo terminal: {h}"
+             | None ->
+             match gatherTerminalCertificate resolve deferredW p pkc with
              | Ok ev -> gatherEv.Value <- Some ev; Ok ()
              | Error g -> Error $"{notTotal}; gather terminal: {g}")
         | _ -> Error notTotal
@@ -524,7 +577,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
     let streamedIds = streamedProviderIds modul
     let innerProducerOk (q: ApplyInfo) =
         q.Arrays |> List.forall (function IRVar (id, _) -> not (deferredIds.Contains id) && not (streamedIds.Contains id) | IRRange _ -> true | _ -> false)
-        && tilePlainInfo q
+        && tilePlainInfoAnyRank q
         && (match resolve q.Kernel with
             | Some qk -> tilePlainKernel qk q.Arrays.Length
             | None -> false)
@@ -632,7 +685,10 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     | None -> Some "the producer kernel does not resolve to a callable"
                     | Some pkc ->
                         admission {
-                            do! require (tilePlainInfo p) "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
+                            // a map consumer is realized by elementwise fusion, at any rank; the
+                            // fold routes read one axis
+                            let plain = match kind with Choice2Of3 _ -> tilePlainInfoAnyRank p | _ -> tilePlainInfo p
+                            do! require plain "the producer is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)"
                             do! require (tilePlainKernel pkc p.Arrays.Length) "the producer kernel declares symmetry, a parallel strategy or arity polymorphism"
                             do! require (not (p.Arrays |> List.exists (function IRVar (id, _) -> streamedIds.Contains id | _ -> false))) streamedOperandWhy
                             do! require (p.Arrays |> List.forall operandOk) "an operand of the producer is not a stored array, a range, or an elided map that itself passes the producer admission (a deferred operand, or a deeper chain, declines)"
@@ -666,6 +722,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 let common =
                     [ (match gatherEv.Value with
                        | None -> "producer total (IRTotality whitelist) and write-free"
+                       | Some (first :: _) when first.StartsWith "halo-terminal" -> "producer write-free; total beside its certified window reads"
                        | Some _ -> "producer write-free; total but for the one checked subscript the gather certificate names")
                       $"inputs unwritten between ({between.Length} intervening statement(s) and the consumer write-free, the shared write analysis)" ]
                     @ (if p.Arrays |> List.exists (function IRCompute _ -> true | _ -> false) then
@@ -720,7 +777,8 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         | None -> Some "the consumer's kernel is not a resolvable callable"
                         | Some hk ->
                             admission {
-                                do! require (tilePlainInfo h) "the consumer is not a plain dense map or co-iteration"
+                                do! require (tilePlainInfoAnyRank h) "the consumer is not a plain dense map or co-iteration"
+                                do! require (h.SDimsPerArray.Head = p.SDimsPerArray.Head) "the producer and the consumer walk different numbers of axes"
                                 do! require (tilePlainKernel hk h.Arrays.Length) "the consumer kernel declares symmetry, a parallel strategy or arity polymorphism"
                                 do! require (tilePureBody resolver Set.empty hk.Body) "the consumer kernel is not repeatable"
                                 do! require (not (match pk with Some pkc -> not (tilePureBody resolver Set.empty pkc.Body) | None -> true)) "the producer kernel is not repeatable"

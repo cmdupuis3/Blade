@@ -259,11 +259,18 @@ def test_units_of_a_function_with_types_of_its_own(ulib):
     assert ulib.lag(a, t).attrs == {"units": "meters / seconds"}
 
 
-def test_a_result_whose_unit_blade_does_not_know(ulib):
+def test_a_unit_through_a_generic_function(ulib):
     a = with_unit(x[0], "meters")
-    with pytest.warns(UserWarning, match="dot: Blade does not say what unit") as seen:
-        got = ulib.dot(a, a)
-    assert isinstance(got, np.float64) and seen[0].filename == __file__
+    got = ulib.dot(a, a)
+    assert got.attrs == {"units": "meters^2"} and got.dims == ()
+    np.testing.assert_allclose(got.values, a.values @ a.values, rtol=1e-13)
+
+
+def test_a_result_blade_gives_no_unit(ulib):
+    a = with_unit(x[0], "meters")
+    with pytest.warns(UserWarning, match="cells: Blade does not say what unit") as seen:
+        got = ulib.cells(a)
+    assert isinstance(got, np.float64) and got == a.size and seen[0].filename == __file__
 
 
 # ---- datasets

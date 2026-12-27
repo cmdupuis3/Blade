@@ -1,0 +1,5 @@
+// TEST: Complex kernel remainder (rejects)
+// ERROR: BL3001
+// G843: judged after the kernel met its cells.
+let zs: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 1.0)]
+let r = method_for(zs) <@> lambda(z) -> z % z |> compute

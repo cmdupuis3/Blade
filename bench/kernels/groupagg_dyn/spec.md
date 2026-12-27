@@ -27,7 +27,7 @@ overflow.
 - **repro**: the aggregate-only one pass with ONE find-or-insert per row in the C core's key
   → group map (`blade_member.h`, both lanes), instead of the CSR's discovery, count and
   scatter passes (three hash operations per row in the C++ lane).
-- **licensed**: declined as in groupagg (licensed float folds): the CSR runs. In the LLVM
+- **licensed** (default): the same pass, as in groupagg. With `BLADE_GROUP_AGG=0`, in the LLVM
   lane the ordinary dynamic CSR discovers its groups through the same C-core map (the separate
   LLVM dynamic-discovery change of round 3 W3-1 retired its O(n Â· G) linear scan; gap G71).
 

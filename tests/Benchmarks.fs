@@ -110,7 +110,7 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
             // Dense baselines emit large C++ whose -O2 compile can be slow, so
             // allow generous headroom and fail gracefully on a genuine overrun.
             if not (cproc.WaitForExit(300000)) then
-                (try cproc.Kill() with _ -> ())
+                (try cproc.Kill true with _ -> ())
                 Error "compile timed out (>300s)"
             elif cproc.ExitCode <> 0 then
                 Error ($"compile failed: {cerr.Result}")
@@ -132,7 +132,7 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
                     // line and then aborted.
                     let rExited = rproc.WaitForExit(180000)
                     if not rExited then
-                        (try rproc.Kill() with _ -> ())
+                        (try rproc.Kill true with _ -> ())
                         rproc.WaitForExit(5000) |> ignore
                     let m = System.Text.RegularExpressions.Regex.Match(rout.Result, @"completed in\s+([0-9.eE+-]+)s")
                     if not rExited then Error "run timed out (>180s)"

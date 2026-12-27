@@ -1,0 +1,7 @@
+// TEST: A Tuple-Valued Stage Over An Uncomputed Guard (rejects)
+// ERROR: BL4022
+// Gap G651 types the stage as an array of tuples; the law of an uncomputed guard
+// is unchanged: a pair is no zero, so the stage is written inside the guard or
+// over the computed value.
+let a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let bad = (lambda(x: Float64) -> (x, x)) <$> guard(true, a) |> compute

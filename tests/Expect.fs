@@ -29,10 +29,19 @@ open System.Globalization
 /// The explicit Trim is redundant with AllowLeadingWhite/AllowTrailingWhite but
 /// kept so every former call site (each of which trimmed first) is visibly
 /// unchanged rather than relying on the NumberStyles flags to be equivalent.
+///
+/// An infinity is spelled `inf` / `-inf`, as every lane prints it. .NET reads
+/// `nan` in any case but knows an infinity only as `Infinity`, so a pin
+/// `x = -inf` was reported as malformed although the program prints exactly that
+/// (isFloatSpelled and floatEquals had always allowed for it).
 let internal tryParseInvariant (s: string) : float option =
-    match Double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture) with
-    | true, v -> Some v
-    | false, _ -> None
+    match s.Trim() with
+    | "inf" | "+inf" -> Some Double.PositiveInfinity
+    | "-inf" -> Some Double.NegativeInfinity
+    | t ->
+        match Double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture) with
+        | true, v -> Some v
+        | false, _ -> None
 
 /// Where a "(rejects)" probe is required to be rejected.
 ///

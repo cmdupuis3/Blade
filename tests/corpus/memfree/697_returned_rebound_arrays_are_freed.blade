@@ -1,0 +1,141 @@
+// TEST: arrays rebound and then returned are freed by the caller
+// Gap G981: whichever value the returned name holds, the call made it; the others die with the call. Literal lengths and
+// lengths only the run knows; a copy of the caller's array. The owned-move test counts the blocks at 40 and at 4 trips.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+type M = Array<Float64 like Idx<2>, C>
+struct Pt { x: Float64, y: Float64 }
+let glob: A = [1.0, 2.0, 3.0]
+let ks = Float64(0..100) |> compute
+let n = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let rt = Float64(0..n) |> compute
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function mat(c: Float64) -> M = method_for(range<Idx<2>>, range<C>) <@> lambda(j, i) -> c + Float64(i) * Float64(j) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function halfg(u: T^1) -> T^1 = u * 0.5
+function scaled(k: Float64) -> Float64^1 = rt * k |> compute
+// a second name of an earlier value
+function r_retf(k: Float64) -> A = {
+    let mut a = make(k)
+    let r = a
+    a = half(a)
+    let s = reduce(r, (+))
+    a = a + s
+    a
+}
+function r_ret(k: Float64) -> Float64 = reduce(r_retf(k), (+))
+// a view of one
+function r_retvf(k: Float64) -> M = {
+    let mut a = mat(k)
+    let r = a(0)
+    a = mat(k + r(0))
+    a
+}
+function r_retv(k: Float64) -> Float64 = r_retvf(k)(1, 1)
+// the value named again
+function r_retnf(k: Float64) -> A = {
+    let mut a = make(k)
+    let b = make(k + 1.0)
+    a = b
+    let s = b(0)
+    a
+}
+function r_retn(k: Float64) -> Float64 = reduce(r_retnf(k), (+))
+// assigned in an arm
+function r_retaf(k: Float64) -> A = {
+    let mut a = make(k)
+    if k > 2.0 then { a = make(k + 1.0) } else { a(0) = 1.0 }
+    a
+}
+function r_reta(k: Float64) -> Float64 = reduce(r_retaf(k), (+))
+// a literal, then a call
+function x_litf(k: Float64) -> A = {
+    let mut w: A = [k, 2.0, 3.0]
+    w = halfg(w)
+    w
+}
+function x_lit(k: Float64) -> Float64 = reduce(x_litf(k), (+))
+// a copy of the caller's array
+function x_copyf(u: A, k: Float64) -> A = {
+    let mut w: A = [k, 2.0, 3.0]
+    w = u
+    w
+}
+function x_copy(k: Float64) -> Float64 = reduce(x_copyf(glob, k), (+))
+// a length only the run knows
+function x_rtf(u: Float64^1, k: Float64) -> Float64^1 = {
+    let mut w = method_for(u) <@> lambda(x) -> x + k |> compute
+    w = halfg(w)
+    w
+}
+function x_rt(k: Float64) -> Float64 = {
+    let u = scaled(k)
+    reduce(x_rtf(u, k), (+))
+}
+// ... with a second name
+function x_rt2f(u: Float64^1, k: Float64) -> Float64^1 = {
+    let mut w = method_for(u) <@> lambda(x) -> x + k |> compute
+    let r = w
+    w = halfg(w)
+    let s = reduce(r, (+))
+    w = w + s
+    w
+}
+function x_rt2(k: Float64) -> Float64 = {
+    let u = scaled(k)
+    let v = x_rt2f(u, k)
+    reduce(v, (+)) + v(1)
+}
+// ... never returned
+function x_rt3(k: Float64) -> Float64 = {
+    let u = scaled(k)
+    let mut w = u * k
+    w = halfg(w)
+    w = sort(w, lambda(x) -> -x)
+    reduce(w, (+))
+}
+// one array of a call's tuple
+function n_two(k: Float64) -> (A, A) = (make(k), make(k + 1.0))
+function n_partf(k: Float64) -> A = {
+    let p = n_two(k)
+    p[1]
+}
+function n_part(k: Float64) -> Float64 = reduce(n_partf(k), (+))
+// a rebound array and a struct of numbers
+function x_tupf(k: Float64) -> (A, Pt) = {
+    let mut a = make(k)
+    let r = a
+    a = halfg(a)
+    let w = make(2.0)
+    (a, Pt { x = r(0), y = w(1) })
+}
+function x_tup(k: Float64) -> Float64 = { 
+  let p = x_tupf(k)
+  let q = p[1]
+  let b = p[0]
+  b(1) + q.x + q.y }
+let r_ret_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_ret(Float64(t)), (+))
+let r_retv_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_retv(Float64(t)), (+))
+let r_retn_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_retn(Float64(t)), (+))
+let r_reta_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> r_reta(Float64(t)), (+))
+let x_lit_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_lit(Float64(t)), (+))
+let x_copy_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_copy(Float64(t)), (+))
+let x_rt_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_rt(Float64(t)), (+))
+let x_rt2_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_rt2(Float64(t)), (+))
+let x_rt3_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_rt3(Float64(t)), (+))
+let n_part_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_part(Float64(t)), (+))
+let x_tup_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_tup(Float64(t)), (+))
+let total = r_ret_sum + r_retv_sum + r_retn_sum + r_reta_sum + x_lit_sum + x_copy_sum + x_rt_sum + x_rt2_sum + x_rt3_sum + n_part_sum + x_tup_sum
+// EXPECT: r_ret_sum = 8610.0
+// EXPECT: r_retv_sum = 1600.0
+// EXPECT: r_retn_sum = 2580.0
+// EXPECT: r_reta_sum = 2571.0
+// EXPECT: x_lit_sum = 490.0
+// EXPECT: x_copy_sum = 240.0
+// EXPECT: x_rt_sum = 3900.0
+// EXPECT: x_rt2_sum = 43680.0
+// EXPECT: x_rt3_sum = 61620.0
+// EXPECT: n_part_sum = 2580.0
+// EXPECT: x_tup_sum = 1310.0
+// EXPECT: total = 129181.0

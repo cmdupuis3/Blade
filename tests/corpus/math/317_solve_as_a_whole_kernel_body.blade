@@ -1,0 +1,30 @@
+// TEST: A linear-algebra result as the whole body of a kernel
+// Gap G836: BL7001 "no rule for IRLuSolve in expression position", where the
+// block that names the result compiled. The same held for every form that is
+// built by statements.
+import math as m
+type I = Idx<2>
+type R = Array<Float64 like I>
+let A: Array<Float64 like I, I> = [[4.0, 1.0], [2.0, 3.0]]
+let B: Array<Float64 like Idx<3>, I> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let f = m.lu(A)
+let solved = method_for(B) <@> lambda(d: R) -> m.lu_solve(f, d) |> compute
+let direct = method_for(B) <@> lambda(d: R) -> m.solve(A, d) |> compute
+// EXPECT: solved = [[0.1, 0.6], [0.5, 1.0], [0.9, 1.4]]
+// EXPECT: direct = [[0.1, 0.6], [0.5, 1.0], [0.9, 1.4]]
+let blocked = method_for(B) <@> lambda(d: R) -> {
+    let e = 2.0 * d
+    m.lu_solve(f, e)
+} |> compute
+// EXPECT: blocked = [[0.2, 1.2], [1.0, 2.0], [1.8, 2.8]]
+let negated = method_for(B) <@> lambda(d: R) -> -d |> compute
+// EXPECT: negated = [[-1.0, -2.0], [-3.0, -4.0], [-5.0, -6.0]]
+let applied = method_for(B) <@> lambda(d: R) -> gram_apply(A, A, d) |> compute
+// A^T A d, A^T A = [[17, 11], [11, 13]] as gram(A, A) = [[17, 11], [11, 13]]
+// EXPECT: applied = [[39.0, 37.0], [95.0, 85.0], [151.0, 133.0]]
+let stacked = method_for(B) <@> lambda(d: R) -> stack(d, d) |> compute
+let s00 = reduce(stacked, (+), axes = 3)
+// EXPECT: s00 = 42.0
+let turned = method_for(range<Idx<2>>) <@> lambda(k) -> transpose(A, [0, 1]) |> compute
+let t01 = turned(1, 0, 1)
+// EXPECT: t01 = 2.0

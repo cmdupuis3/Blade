@@ -1,0 +1,47 @@
+// TEST: Memfree Returned Stages And Pipelines That Stay
+// Gap G628's controls: the array of a stage or a pipeline is stored in a module
+// binding or captured by a returned closure, and the operand it was shaped from is
+// read afterwards. A dense pipeline's result keeps its operand's shape table, so
+// its caller does not free it.
+type I = Idx<3>
+type A = Array<Float64 like I>
+function bump(x: Float64) -> Float64 = {
+    let y = x + 1.0
+    y
+}
+function twice(x: Float64) -> Float64 = {
+    let y = x * 2.0
+    y
+}
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function staged(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = bump <$> (method_for(a) <@> lambda(e) -> e * 2.0) |> compute
+function piped(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = (object_for(bump) >>@ object_for(twice)) <@> a |> compute
+function dense_piped(u: A) -> A = (object_for(bump) >>@ object_for(twice)) <@> u |> compute
+let mut kept: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[0.0], [0.0, 0.0]]
+function keep() -> Int64 = {
+    let s = piped(make())
+    kept = s
+    1
+}
+function mk() -> (Int64 -> Float64) = {
+    let s = staged(make())
+    lambda(j: Int64) -> s(1, j)
+}
+function dense(u: A) -> Float64 = {
+    let d = dense_piped(u)
+    d(0) + u(2)
+}
+let v: A = [1.0, 2.0, 3.0]
+let base: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+let n = keep()
+// EXPECT: n = 1
+let u = kept(0, 0) + kept(1, 1)
+// EXPECT: u = 12.0
+let f = mk()
+let g = f(0) + f(1)
+// EXPECT: g = 12.0
+let d = dense(v) + dense(v)
+// EXPECT: d = 14.0
+let p = piped(base)
+let left = p(1, 0) + base(1, 0)
+// EXPECT: left = 8.0

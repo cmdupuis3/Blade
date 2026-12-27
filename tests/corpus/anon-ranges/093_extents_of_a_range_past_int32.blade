@@ -1,0 +1,16 @@
+// TEST: The extent of a range is read from its bounds, whatever its length (G1011)
+// No cell of these ranges is ever made: the interpreter used to build them to count them.
+let static n: Int64 = 4294967298
+type I = Idx<n>
+let named = extents(range<I>)
+let written = extents(0..n)
+let later: Int64 = 5000000000
+let run_time = extents(1..later)
+let grid = extents(range<I, Idx<7>>)
+function cells(k: Int64) -> Int64 = extents(0..k)
+let called = cells(5000000000)
+// EXPECT: named = 4294967298
+// EXPECT: written = 4294967298
+// EXPECT: run_time = 4999999999
+// EXPECT: grid = (4294967298, 7)
+// EXPECT: called = 5000000000

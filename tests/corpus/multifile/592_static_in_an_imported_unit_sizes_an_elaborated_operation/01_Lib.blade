@@ -1,0 +1,6 @@
+// TEST: A Static In An Imported Unit Sizes An Elaborated Operation
+// MODULE: Lib
+module Lib
+Unit meter
+Unit km = 1000 * meter
+let static k: Int64<km> = 1

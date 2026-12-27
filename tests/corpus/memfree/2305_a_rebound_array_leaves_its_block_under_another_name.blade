@@ -1,0 +1,21 @@
+// TEST: an array of run time length rebound in a block and handed out of it
+// Gap G1180: `let y = { let mut x = ..; x = x * 0.5; x }` in a function, x of a length only the run knows, was refused
+// by the C++ compiler (BL9002: the runtime had no function for a table of lengths kept until the body ends).
+let nn = reduce(Int64([1, 2]), (+))
+let rt = Float64(0..nn) |> compute
+function whole(k: Float64) -> Float64 = {
+    let y = { let mut x = rt * k |> compute; x = x * 0.5; x }
+    y(1)
+}
+function other_name(k: Float64) -> Float64 = {
+    let mut x = rt * k |> compute
+    let r = x
+    x = Float64(0..nn + 1) * k |> compute
+    let t = x
+    x = x * 0.5
+    r(1) + t(3) + x(3) + Float64(extents(x))
+}
+let a = whole(3.0)
+let b = other_name(2.0)
+// EXPECT: a = 1.5
+// EXPECT: b = 15.0

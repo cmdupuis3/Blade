@@ -44,7 +44,10 @@
 //   spelling at top level: corpus functions/168, Float32 n = 3).
 //   For n < W there is no vector at all and the result IS the serial chain
 //   from +0 of rounded products -- for n >= 1 the plain left fold
-//   ((p0 + p1) + p2) ..., bit for bit.
+//   ((p0 + p1) + p2) ..., bit for bit. The same holds for W <= n < 2W: the one
+//   vector goes to accumulator 0, whose lanes then fold ascending (`chain`,
+//   below, says why no bit differs), so a fold of a KNOWN length n < 2W is
+//   emitted as `chain<T, n>`, that serial chain inline (BLADE_SHORT_FOLDS).
 //
 // The scalar model of that tree is `blade_fold::model::` (B scalar chains, the
 // same combine order, the same step rule); the vector forms are
@@ -70,15 +73,38 @@
 #include <cstddef>
 #include <cstring>
 #include <cmath>
+#include "blade_select_fold.h"
 
 // BLADE_FOLD_ROUND(v): force `v` (a scalar or a 32-byte vector) to be a
 // finished, rounded value, so no FMA can absorb the multiply that produced it.
-// Only needed where the target HAS fused multiply-add (`__FMA__`, which also
-// implies the AVX registers the "x" constraint names for a 32-byte vector);
-// without FMA nothing can fuse and the barrier is a no-op. GCC and clang only
-// (MSVC does not contract by default).
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__FMA__) && (defined(__x86_64__) || defined(__i386__))
+// GCC and clang only (MSVC does not contract by default), by target:
+//   x86      only with `__FMA__` (which also implies the AVX registers the "x"
+//            constraint names for a 32-byte vector); without it nothing can
+//            fuse and the barrier is a no-op.
+//   AArch64  always: fused multiply-add is in the base instruction set, and no
+//            macro says so. Its registers hold 16 bytes, so `v` is a scalar or
+//            one half of a vector (detail::halves).
+//   others   through memory ("m"): slower, but right on a target nobody has
+//            listed here, where a no-op would silently let products fuse.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__FMA__)
 #define BLADE_FOLD_ROUND(v) __asm__("" : "+x"(v))
+#else
+#define BLADE_FOLD_ROUND(v) ((void)0)
+#endif
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+namespace blade_fold {
+struct rounded {
+    template <typename V>
+    __attribute__((always_inline)) static inline void in_place(V& v) {
+        static_assert(sizeof(V) <= 16, "BLADE_FOLD_ROUND: one register");
+        __asm__("" : "+w"(v));
+    }
+};
+} // namespace blade_fold
+#define BLADE_FOLD_ROUND(v) (::blade_fold::rounded::in_place(v))
+#elif defined(__GNUC__) || defined(__clang__)
+#define BLADE_FOLD_ROUND(v) __asm__("" : "+m"(v))
 #else
 #define BLADE_FOLD_ROUND(v) ((void)0)
 #endif
@@ -259,6 +285,40 @@ template <typename T, int K> struct lane_block { static constexpr size_t value =
 
 namespace detail {
 
+#if defined(__aarch64__)
+// The 32-byte vector as two 16-byte registers, spelled out: g++ keeps a
+// 32-byte vector_size value in memory on a 16-byte target, so every step of
+// every accumulator would go through the stack. Same lanes, same arithmetic.
+template <typename T>
+struct halves {
+    typedef T half __attribute__((vector_size(16)));
+    half lo, hi;
+    __attribute__((always_inline)) friend inline halves operator+(halves x, halves y) { return { x.lo + y.lo, x.hi + y.hi }; }
+    __attribute__((always_inline)) friend inline halves operator*(halves x, halves y) { return { x.lo * y.lo, x.hi * y.hi }; }
+};
+template <typename T> struct vec { typedef halves<T> type; };
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> load(const T* p) {
+    halves<T> v;
+    std::memcpy(&v.lo, p, 16);
+    std::memcpy(&v.hi, p + 16 / sizeof(T), 16);
+    return v;
+}
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> zero() {
+    return { typename halves<T>::half{}, typename halves<T>::half{} };
+}
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> madd(halves<T> x, halves<T> y, halves<T> acc) {
+    halves<T> p = x * y;
+    BLADE_FOLD_ROUND(p.lo);
+    BLADE_FOLD_ROUND(p.hi);
+    return acc + p;
+}
+#else
 template <typename T> struct vec;
 template <> struct vec<double> { typedef double type __attribute__((vector_size(32))); };
 template <> struct vec<float>  { typedef float  type __attribute__((vector_size(32))); };
@@ -286,6 +346,7 @@ __attribute__((always_inline)) inline V madd(V x, V y, V acc) {
     BLADE_FOLD_ROUND(p);
     return acc + p;
 }
+#endif
 
 /// The lane-tree skeleton. `vstep(acc, i)` is one vector step (acc + e(i ..
 /// i + W - 1) as the build contracts it), `sstep(acc, i)` the scalar step for
@@ -513,6 +574,466 @@ template <typename T, int K> inline void feed_sum(lane_state<T, K>& s, const T* 
 template <typename T, int K> inline T finish_sum(const lane_state<T, K>& s, const T* t, size_t rem) { return model::finish_sum<T, K>(s, t, rem); }
 
 #endif
+
+// ---------------------------------------------------------------------------
+// THE SHORT FORM (ledger G678): the fold of a length N known at compile time,
+// 1 <= N < 2W (8 cells of double, 16 of float), as the ascending chain from +0,
+// inlined at the call site: no call, no vector accumulator to clear or merge.
+//
+// SAME BITS as `sum` / `dot` / `sq` / `dot3` <T, K>(.., N), for K = 4 and 8:
+//   * N < W: the routine runs its scalar tail alone, r = +0 then r = r + e(i),
+//     which is this loop.
+//   * W <= N < 2W: no whole block of B = K * W remains, and exactly ONE vector:
+//     v0[w] = +0 + e(w); accumulators 1..K-1 are +0. Adding those +0 changes
+//     no bit, because +0 + e(w) is never -0. The lane fold is then
+//     r = v0[0]; r = r + (+0 + e(w)), and the tail r = r + e(i). This chain adds
+//     e(w) where the tree adds +0 + e(w): they differ only when e(w) is -0, and
+//     r (never -0, having started at +0) plus either zero is r.
+//   * From 2W cells a lane holds two terms (e(0) + e(W)): another association.
+//   * Every product is rounded before its add by the same BLADE_FOLD_ROUND.
+//
+// THE PLAIN SUM IS ROUNDED TOO, which the routine does not need: its cells come
+// from memory. Inlined, g++ can forward a cell the caller has just stored as
+// `u * v` into this add and fuse the two under -ffp-contract=fast.
+//
+// `exact` says that argument holds on the target: arithmetic in the type itself
+// (no excess precision) whose only fused multiply-add is the one
+// BLADE_FOLD_ROUND stops -- x86-64 (SSE) and AArch64. Elsewhere the form calls
+// the routine.
+//
+// Members of a struct, not functions of the namespace: src/CppReservedNames.txt
+// lists the functions of every namespace, and this adds none.
+// ---------------------------------------------------------------------------
+template <typename T, int N>
+struct chain {
+    static_assert(N >= 1 && N < (int)(2 * (32 / sizeof(T))), "blade_fold::chain: 1 <= N < 2W");
+#if ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA4__)) || defined(__aarch64__)
+    static constexpr bool exact = true;
+#else
+    static constexpr bool exact = false;
+#endif
+
+    /// sum_t a[t]
+    __attribute__((always_inline)) static inline T sum(const T* a) {
+        if constexpr (!exact) return ::blade_fold::sum<T, 8>(a, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) { T x = a[i]; BLADE_FOLD_ROUND(x); r = r + x; }
+            return r;
+        }
+    }
+    /// sum_t a[t] * b[t]
+    __attribute__((always_inline)) static inline T dot(const T* a, const T* b) {
+        if constexpr (!exact) return ::blade_fold::dot<T, 8>(a, b, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i], b[i], r);
+            return r;
+        }
+    }
+    /// sum_t a[t] * a[t]
+    __attribute__((always_inline)) static inline T sq(const T* a) {
+        if constexpr (!exact) return ::blade_fold::sq<T, 8>(a, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) { const T x = a[i]; r = BLADE_FOLD_MADD(x, x, r); }
+            return r;
+        }
+    }
+    /// sum_t (a[t] * b[t]) * c[t]
+    __attribute__((always_inline)) static inline T dot3(const T* a, const T* b, const T* c) {
+        if constexpr (!exact) return ::blade_fold::dot3<T, 8>(a, b, c, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i] * b[i], c[i], r);
+            return r;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// FOLDS OVER TERMS THAT ARE NOT STORED. `e(i)` is the i-th term as the emitter
+// writes it (the map kernel's body over its peeled operands); a functor, so the
+// same text serves every form.
+//
+// `terms<OP, B>::fold(n, e)`: a licensed `+` or `*` fold in B interleaved chains
+// (chain c owns the terms c, c + B, ...), where `omp simd reduction` gives g++
+// one vector accumulator and so one vector of terms per add latency. The value
+// is a function of the terms, B and n alone: whole blocks of B, then groups of 8
+// into the first 8 chains, the chains folded pairwise by halves, the last < 8
+// terms one by one. (As in the simd form, a product inside a term may fuse with
+// the chain's add under -ffp-contract=fast.) B is a multiple of 8.
+//
+// `pick<KIND>`: a fold whose kernel picks one of its arguments by a comparison
+// (blade_select_fold.h, the serial chain's bits in every build). `cells` folds
+// stored cells; `fold` evaluates the terms, which write nothing, each once into a
+// block of 512 on the stack, and folds the block.
+//
+// Structs with static members, for the reason given at `chain`.
+// ---------------------------------------------------------------------------
+// a loop over terms of T, one 64-byte vector at a time where there are such; SHORT: 32 bytes (`terms::BYTES`)
+#if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
+#define BLADE_FOLD_JOIN_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd simdlen(64 / sizeof(T)))
+#define BLADE_FOLD_SHORT_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd simdlen(32 / sizeof(T)))
+#else
+#define BLADE_FOLD_JOIN_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd)
+#define BLADE_FOLD_SHORT_SIMD(T) BLADE_FOLD_JOIN_PRAGMA(omp simd)
+#endif
+#define BLADE_FOLD_JOIN_PRAGMA(x) _Pragma(#x)
+
+// TERMS THAT MAY THROW. In a library build a failure is a C++ exception (blade_library.hpp), and no exception may
+// leave an `omp simd` loop. The emitter of a library wraps a term functor that may fail in `throwing(...)`
+// (CodeGenLibrary.captureWorkerFailures), and the folds below give such terms their loops without the pragma. The
+// chains are written out, so the value is the same. A program wraps nothing.
+template <typename F> struct throwing_terms {
+    F f;
+    template <typename... A> __attribute__((always_inline)) inline auto operator()(A... a) const -> decltype(f(a...)) { return f(a...); }
+};
+template <typename F> inline throwing_terms<F> throwing(F f) { return throwing_terms<F>{ f }; }
+template <typename E> struct terms_throw { static constexpr bool value = false; };
+template <typename F> struct terms_throw<throwing_terms<F>> { static constexpr bool value = true; };
+
+template <char OP, int B>
+struct terms {
+    static_assert(B >= 8 && B % 8 == 0 && (OP == '+' || OP == '*'), "blade_fold::terms");
+    template <typename T>
+    __attribute__((always_inline)) static inline T step(T a, T b) {
+        if constexpr (OP == '+') return a + b; else return a * b;
+    }
+    // Bytes of a vector. A long fold takes 64 whatever the compiler would prefer. A short one (16 chains and fewer) takes
+    // 32: it often reads cells written just before it by a short map, which stores 32 bytes at a time, and a load that
+    // spans two stores still under way waits for both to reach the cache (45 cells: 24 ns, 6 with 32 bytes).
+    static constexpr int BYTES = B > 16 ? 64 : 32;
+#if defined(__AVX512F__) && defined(__GNUC__) && !defined(__clang__)
+#define BLADE_FOLD_WIDTH_SIMD(bytes, N) BLADE_FOLD_JOIN_PRAGMA(omp simd simdlen((bytes) / sizeof(N)))
+#else
+#define BLADE_FOLD_WIDTH_SIMD(bytes, N) BLADE_FOLD_JOIN_PRAGMA(omp simd)
+#endif
+    template <typename T, typename N = T, typename E>
+    __attribute__((always_inline)) static inline T fold(size_t n, const E& e) {
+        // a short fold of a length the compiler does not know: the ends of 32 chains would cost more than they gain
+        if constexpr (B == 32)
+            if (n < 128) return terms<OP, 16>::template fold<T, N>(n, e);
+        alignas(64) T acc[B];
+        // -0 is the sum's identity: a fold of nothing but -0 stays -0, as the serial chain's
+        for (int c = 0; c < B; c++) acc[c] = OP == '+' ? -T(0) : T(1);
+        size_t i = 0;
+        if constexpr (terms_throw<E>::value) {
+            for (; n - i >= (size_t)B; i += B)
+                for (int c = 0; c < B; c++) acc[c] = step<T>(acc[c], e(i + c));
+            if constexpr (B > 8)
+                for (; n - i >= 8; i += 8)
+                    for (int c = 0; c < 8; c++) acc[c] = step<T>(acc[c], e(i + c));
+            if constexpr (BYTES == 32)
+                for (; n - i >= 4; i += 4)
+                    for (int c = 0; c < 4; c++) acc[c] = step<T>(acc[c], e(i + c));
+        } else {
+            for (; n - i >= (size_t)B; i += B) {
+                BLADE_FOLD_WIDTH_SIMD(BYTES, N)
+                for (int c = 0; c < B; c++) acc[c] = step<T>(acc[c], e(i + c));
+            }
+            if constexpr (B > 8)
+                for (; n - i >= 8; i += 8) {
+                    _Pragma("omp simd")
+                    for (int c = 0; c < 8; c++) acc[c] = step<T>(acc[c], e(i + c));
+                }
+            if constexpr (BYTES == 32)
+                for (; n - i >= 4; i += 4) {
+                    _Pragma("omp simd")
+                    for (int c = 0; c < 4; c++) acc[c] = step<T>(acc[c], e(i + c));
+                }
+        }
+        _Pragma("GCC unroll 8")
+        for (int h = B / 2; h > 0; h /= 2)
+            for (int c = 0; c < h; c++) acc[c] = step<T>(acc[c], acc[c + h]);
+        T r = acc[0];
+        for (; i < n; i++) r = step<T>(r, e(i));
+        return r;
+    }
+};
+
+/// A licensed + or * fold of every row of a matrix, R rows at once, each in one vector's worth of chains: the R
+/// accumulators keep both add units busy where one row's fold waits for its own adds, and a vector the rows share (the x
+/// of A x) is read once for all. Each row's value is `terms<OP, W>`'s, whatever R.
+template <char OP, typename T>
+struct rows {
+#if defined(__AVX512F__)
+    static constexpr int W = 64 / (int)sizeof(T), R = 8;
+#else
+    static constexpr int W = 32 / (int)sizeof(T) < 8 ? 8 : 32 / (int)sizeof(T), R = 32 / (int)sizeof(T) < 8 ? 4 : 8;
+#endif
+    /// `e(r, j)`: term j of row r.
+    template <int M, typename E>
+    __attribute__((always_inline)) static inline void fold(T (&out)[M], size_t n, const E& e) {
+        T acc[M][W];
+        for (int r = 0; r < M; r++)
+            for (int c = 0; c < W; c++) acc[r][c] = OP == '+' ? -T(0) : T(1);
+        size_t j = 0;
+        for (; n - j >= (size_t)W; j += W) {
+            _Pragma("GCC unroll 8")
+            for (int r = 0; r < M; r++) {
+                if constexpr (terms_throw<E>::value) {
+                    for (int c = 0; c < W; c++) acc[r][c] = terms<OP, 8>::template step<T>(acc[r][c], e(r, j + c));
+                } else {
+                    BLADE_FOLD_JOIN_SIMD(T)
+                    for (int c = 0; c < W; c++) acc[r][c] = terms<OP, 8>::template step<T>(acc[r][c], e(r, j + c));
+                }
+            }
+        }
+        _Pragma("GCC unroll 8")
+        for (int r = 0; r < M; r++) {
+            for (int h = W / 2; h > 0; h /= 2)
+                for (int c = 0; c < h; c++) acc[r][c] = terms<OP, 8>::template step<T>(acc[r][c], acc[r][c + h]);
+            out[r] = acc[r][0];
+        }
+        for (; j < n; j++)
+            for (int r = 0; r < M; r++) out[r] = terms<OP, 8>::template step<T>(out[r], e(r, j));
+    }
+};
+
+template <int KIND>
+struct pick {
+    template <typename T>
+    __attribute__((always_inline)) static inline T step(T a, T x) {
+        if constexpr (KIND == 0) return a > x ? a : x;
+        else if constexpr (KIND == 1) return a >= x ? a : x;
+        else if constexpr (KIND == 2) return x > a ? x : a;
+        else if constexpr (KIND == 3) return x >= a ? x : a;
+        else if constexpr (KIND == 4) return a < x ? a : x;
+        else if constexpr (KIND == 5) return a <= x ? a : x;
+        else if constexpr (KIND == 6) return x < a ? x : a;
+        else return x <= a ? x : a;
+    }
+#if defined(BLADE_FOLD_LANES_VECTOR)
+    static inline double cells(double s, const double* p, size_t n) {
+        if constexpr (KIND == 0) return bsf_fold_f64_0(s, p, n);
+        else if constexpr (KIND == 1) return bsf_fold_f64_1(s, p, n);
+        else if constexpr (KIND == 2) return bsf_fold_f64_2(s, p, n);
+        else if constexpr (KIND == 3) return bsf_fold_f64_3(s, p, n);
+        else if constexpr (KIND == 4) return bsf_fold_f64_4(s, p, n);
+        else if constexpr (KIND == 5) return bsf_fold_f64_5(s, p, n);
+        else if constexpr (KIND == 6) return bsf_fold_f64_6(s, p, n);
+        else return bsf_fold_f64_7(s, p, n);
+    }
+    static inline float cells(float s, const float* p, size_t n) {
+        if constexpr (KIND == 0) return bsf_fold_f32_0(s, p, n);
+        else if constexpr (KIND == 1) return bsf_fold_f32_1(s, p, n);
+        else if constexpr (KIND == 2) return bsf_fold_f32_2(s, p, n);
+        else if constexpr (KIND == 3) return bsf_fold_f32_3(s, p, n);
+        else if constexpr (KIND == 4) return bsf_fold_f32_4(s, p, n);
+        else if constexpr (KIND == 5) return bsf_fold_f32_5(s, p, n);
+        else if constexpr (KIND == 6) return bsf_fold_f32_6(s, p, n);
+        else return bsf_fold_f32_7(s, p, n);
+    }
+    // an integer has no NaN and one zero: which of two equal cells is taken cannot be seen
+    static inline int64_t cells(int64_t s, const int64_t* p, size_t n) {
+        if constexpr (KIND < 4) return bsf_fold_i64_0(s, p, n); else return bsf_fold_i64_4(s, p, n);
+    }
+    static inline int32_t cells(int32_t s, const int32_t* p, size_t n) {
+        if constexpr (KIND < 4) return bsf_fold_i32_0(s, p, n); else return bsf_fold_i32_4(s, p, n);
+    }
+#else
+    template <typename T>
+    static inline T cells(T s, const T* p, size_t n) {
+        for (size_t i = 0; i < n; i++) s = step<T>(s, p[i]);
+        return s;
+    }
+#endif
+    template <typename T, typename E>
+    __attribute__((always_inline)) static inline T fold(T s, size_t n, const E& e) {
+        constexpr size_t L = 512;
+        if (n < 16) {
+            for (size_t i = 0; i < n; i++) s = step<T>(s, e(i));
+            return s;
+        }
+        alignas(64) T b[L];
+        size_t i = 0;
+        for (; n - i >= L; i += L) {
+            if constexpr (terms_throw<E>::value) {
+                for (size_t c = 0; c < L; c++) b[c] = e(i + c);
+            } else {
+                BLADE_FOLD_JOIN_SIMD(T)
+                for (size_t c = 0; c < L; c++) b[c] = e(i + c);
+            }
+            s = cells(s, b, L);
+        }
+        const size_t m = n - i;
+        if constexpr (terms_throw<E>::value) {
+            for (size_t c = 0; c < m; c++) b[c] = e(i + c);
+        } else {
+            BLADE_FOLD_JOIN_SIMD(T)
+            for (size_t c = 0; c < m; c++) b[c] = e(i + c);
+        }
+        return i < n ? cells(s, b, n - i) : s;
+    }
+};
+
+/// Folds with `||` and `&&` over truth values, stopped at the block that decides them (the terms write nothing, so
+/// what is not evaluated is not missed). `cells`: stored; `fold`: terms, 1024 at a time.
+template <bool SEEK>
+struct seek {
+    /// Is some cell SEEK?
+    static inline bool cells(const bool* p, size_t n) { return n > 0 && std::memchr(p, SEEK ? 1 : 0, n) != nullptr; }
+    /// F: a flag as wide as the narrowest cells the terms read, so a comparison and its flag share a vector.
+    template <typename F, typename E>
+    __attribute__((always_inline)) static inline bool fold(size_t n, const E& e) {
+        for (size_t i = 0; i < n; i += 1024) {
+            const size_t m = n - i < 1024 ? n - i : 1024;
+            F hit[32] = {};
+            F any = 0;
+            size_t c = 0;
+            for (; m - c >= 32; c += 32) {
+                if constexpr (terms_throw<E>::value) {
+                    for (int k = 0; k < 32; k++) hit[k] |= (F)(e(i + c + k) == SEEK);
+                } else {
+                    BLADE_FOLD_JOIN_SIMD(F)
+                    for (int k = 0; k < 32; k++) hit[k] |= (F)(e(i + c + k) == SEEK);
+                }
+            }
+            for (; c < m; c++) any |= (F)(e(i + c) == SEEK);
+            for (int k = 0; k < 32; k++) any |= hit[k];
+            if (any) return true;
+        }
+        return false;
+    }
+};
+
+/// `pick_at<KIND, NAN_FIRST>`: the place of the cell a picking fold over tuples ends with (blade_select_fold.h's
+/// bsf_arg), -1 for the seed. `cells` searches stored keys, `terms` keys given by a functor, evaluated in order, each
+/// once, a block at a time.
+template <int KIND, bool NAN_FIRST>
+struct pick_at {
+#if defined(BLADE_FOLD_LANES_VECTOR)
+    static inline int64_t cells(double s, const double* p, size_t n) { return bsf_arg_f64(KIND, NAN_FIRST, s, p, n); }
+    static inline int64_t cells(float s, const float* p, size_t n) { return bsf_arg_f32(KIND, NAN_FIRST, s, p, n); }
+    static inline int64_t cells(int64_t s, const int64_t* p, size_t n) { return bsf_arg_i64(KIND, NAN_FIRST, s, p, n); }
+    static inline int64_t cells(int32_t s, const int32_t* p, size_t n) { return bsf_arg_i32(KIND, NAN_FIRST, s, p, n); }
+#else
+    template <typename T>
+    static inline int64_t cells(T s, const T* p, size_t n) {
+        int64_t at = -1;
+        for (size_t i = 0; i < n; i++) {
+            const T x = p[i];
+            const bool take = KIND == 0 ? !(s > x) : KIND == 1 ? !(s >= x) : KIND == 3 ? x >= s
+                            : KIND == 4 ? !(s < x) : KIND == 5 ? !(s <= x) : KIND == 7 ? x <= s
+                            : (KIND == 2 ? x > s : x < s) || (NAN_FIRST && x != x && s == s);
+            if (take) { s = x; at = (int64_t)i; }
+        }
+        return at;
+    }
+#endif
+    template <typename T, typename E>
+    static inline int64_t terms(T s, size_t n, const E& e) {
+        constexpr size_t L = 1024;
+        alignas(64) T b[L];
+        int64_t at = -1;
+        for (size_t i = 0; i < n; i += L) {
+            const size_t m = n - i < L ? n - i : L;
+            for (size_t c = 0; c < m; c++) b[c] = e(i + c);
+            const int64_t j = cells(s, b, m);
+            if (j >= 0) { at = (int64_t)i + j; s = b[j]; }
+        }
+        return at;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// SEVERAL FOLDS IN ONE PASS (a reduction join): every leg keeps B interleaved chains and the emitted loop computes the
+// legs' terms once per index and puts them. `sum_leg` is a licensed + or * (terms' rule); `pick_leg` a maximum or
+// minimum with the serial chain's bits: it notes a NaN, where the kind forgets what precedes one, and `finish` then
+// folds the leg again on its own, exactly; a zero is looked up for its sign.
+// ---------------------------------------------------------------------------
+
+template <char OP, int B, typename T>
+struct sum_leg {
+    alignas(64) T c[B];
+    __attribute__((always_inline)) sum_leg() { for (int k = 0; k < B; k++) c[k] = OP == '+' ? -T(0) : T(1); }
+    __attribute__((always_inline)) void put(int k, T v) { c[k] = terms<OP, B>::template step<T>(c[k], v); }
+    __attribute__((always_inline)) T total() {
+        for (int h = B / 2; h > 0; h /= 2)
+            for (int k = 0; k < h; k++) c[k] = terms<OP, B>::template step<T>(c[k], c[k + h]);
+        return c[0];
+    }
+};
+
+template <int KIND, int B, typename T>
+struct pick_leg {
+    static constexpr bool real = T(0.5) != T(0);
+    static constexpr bool forgets = real && KIND % 4 < 2;
+    T seed;
+    alignas(64) T c[B];
+    alignas(64) T nan[B];
+    bool met = false;
+    __attribute__((always_inline)) explicit pick_leg(T s) : seed(s) { for (int k = 0; k < B; k++) { c[k] = s; nan[k] = T(0); } }
+    __attribute__((always_inline)) void put(int k, T v) {
+        c[k] = pick<KIND>::template step<T>(c[k], v);
+        // v * 0 is a zero for every number and a NaN for a NaN (and an infinity, which then only costs a second fold):
+        // one fused step, where a comparison and a choice take two
+        if constexpr (forgets) nan[k] = nan[k] + v * T(0);
+    }
+    /// One more cell after the chains: r is their total, or a later value.
+    __attribute__((always_inline)) T step(T r, T v) {
+        if constexpr (forgets) met |= v != v;
+        return pick<KIND>::template step<T>(r, v);
+    }
+    __attribute__((always_inline)) T total() {
+        for (int h = B / 2; h > 0; h /= 2)
+            for (int k = 0; k < h; k++) {
+                c[k] = pick<KIND>::template step<T>(c[k], c[k + h]);
+                if constexpr (forgets) nan[k] = nan[k] + nan[k + h];
+            }
+        if constexpr (forgets) met = nan[0] != nan[0];
+        return c[0];
+    }
+    template <typename E>
+    __attribute__((always_inline)) T finish(T r, size_t n, const E& e) {
+        if constexpr (real) {
+            if (!forgets && seed != seed) return seed;
+            if (met) return again(seed, n, e);
+            if (r == T(0)) return zero(seed, n, e);
+        }
+        return r;
+    }
+    // static: a call that took `this` would keep the chains in memory
+    template <typename E> __attribute__((noinline)) static T again(T seed, size_t n, const E& e) { return pick<KIND>::template fold<T>(seed, n, e); }
+    template <typename E> __attribute__((noinline)) static T zero(T seed, size_t n, const E& e) {
+        if constexpr (KIND == 0 || KIND == 3 || KIND == 4 || KIND == 7) {
+            while (n > 0) { const T x = e(--n); if (x == T(0)) return x; }
+            return seed;
+        } else {
+            if (seed == T(0)) return seed;
+            for (size_t i = 0; i < n; i++) { const T x = e(i); if (x == T(0)) return x; }
+            return seed;
+        }
+    }
+};
+
+/// The same fold alone, of a length known to be short: 16 chains in 32-byte vectors, which read cells written just before
+/// without a wait (`terms::BYTES`); bsf_fold's 64-byte vectors begin to gain at about 128 cells.
+template <int KIND, typename T, typename E>
+__attribute__((always_inline)) static inline T pick_short(T seed, size_t n, const E& e) {
+    pick_leg<KIND, 16, T> leg(seed);
+    size_t i = 0;
+    for (; n - i >= 16; i += 16) {
+        if constexpr (terms_throw<E>::value) {
+            for (int k = 0; k < 16; k++) leg.put(k, e(i + k));
+        } else {
+            BLADE_FOLD_SHORT_SIMD(T)
+            for (int k = 0; k < 16; k++) leg.put(k, e(i + k));
+        }
+    }
+    for (; n - i >= 4; i += 4) {
+        if constexpr (terms_throw<E>::value) {
+            for (int k = 0; k < 4; k++) leg.put(k, e(i + k));
+        } else {
+            BLADE_FOLD_SHORT_SIMD(T)
+            for (int k = 0; k < 4; k++) leg.put(k, e(i + k));
+        }
+    }
+    T r = leg.total();
+    for (; i < n; i++) r = leg.step(r, e(i));
+    return leg.finish(r, n, e);
+}
 
 } // namespace blade_fold
 

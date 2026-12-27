@@ -1,0 +1,6 @@
+// TEST: A product factor that a static makes zero is refused in an annotation (rejects)
+// Gap G618: a product written in place, its zero read through a `let static`.
+let static gone = 4 % 4
+type Row = Idx<2>
+let a: Array<Float64 like <Row, Idx<gone>>> = [[1.0], [2.0]]
+// ERROR: BL3039 @ 4:37-4:41

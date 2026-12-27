@@ -1,0 +1,23 @@
+// TEST: Dependent and annotated ragged arrays at a generic parameter, and calls inside bodies
+// Gap G1080, beside a ragged literal: a DepIdx array, an array declared over RaggedIdx, a
+// call in a function body and in a kernel, and a ragged result read again.
+type D = DepIdx<Idx<3>, lambda(i) -> Idx<i + 1>>
+let d: Array<Float64 like D> = [[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]]
+let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0, 2.0, 3.0], [4.0]]
+function sums(r: T^2) = reduce(r, (+))
+function twice(r: T^2) = r * 2.0
+let r_dep = sums(d)
+// EXPECT: r_dep = [1.0, 5.0, 15.0]
+let r_dep2 = twice(d)
+// EXPECT: r_dep2 = [[2.0], [4.0, 6.0], [8.0, 10.0, 12.0]]
+let r_ann = sums(a)
+// EXPECT: r_ann = [6.0, 4.0]
+function body(k: Float64) -> Float64 = reduce(sums(a), (+)) * k
+let r_body = body(2.0)
+// EXPECT: r_body = 20.0
+let r_kern = method_for(Float64([1.0, 2.0])) <@> lambda(z) -> z * reduce(sums(a), (+)) |> compute
+// EXPECT: r_kern = [10.0, 20.0]
+let r_again = sums(twice(a))
+// EXPECT: r_again = [12.0, 8.0]
+let r_cell = twice(a)(0, 2)
+// EXPECT: r_cell = 6.0

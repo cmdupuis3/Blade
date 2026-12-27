@@ -1,0 +1,10 @@
+// TEST: A Row Stage That Is No Named Function (rejects)
+// ERROR: BL3007
+// ERROR-CONTAINS: method_for(c) <@> f
+// Gap G671: the stage that returns an array for a cell is the row map, whose
+// kernel is a lambda or a named function; a member of a tuple is neither.
+let raw: Array<Float64 like Idx<2>> = [2.5, 1.5]
+let s = sort(raw, lambda(x: Float64) -> x)
+function pair(x: Float64) -> Array<Float64 like Idx<2>> = [x, x + 1.0]
+let held = (pair, 1)
+let bad = held[0] <$> s |> compute

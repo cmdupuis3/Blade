@@ -1,0 +1,6 @@
+// TEST: Tuple brackets on a number (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: this is a value of type Int64
+// The check accepted it and code generation had no rule for it (BL7001).
+let v: Int64 = 3
+let w = v[0]

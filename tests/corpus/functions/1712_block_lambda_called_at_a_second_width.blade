@@ -1,0 +1,13 @@
+// TEST: a block lambda held in a tuple and called at two widths takes an instance at each
+// A named lambda is instantiated where it is used (G538): `total(y)` is the Float32
+// instance, whatever `total(w)` was called with before it. Until the squash of
+// 2026-12-25 the first call decided the parameter and this program was refused (BL3001).
+let r = {
+    let total = lambda(x: T^1) -> reduce(x, (+))
+    let t = (total, 1)
+    let w: Array<Float64 like Idx<2>> = [0.1, 0.2]
+    let y: Array<Float32 like Idx<2>> = [0.1, 0.2]
+    let a = total(w)
+    total(y)
+}
+// EXPECT: r = 0.3

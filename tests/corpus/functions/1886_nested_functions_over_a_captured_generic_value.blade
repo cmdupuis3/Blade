@@ -1,0 +1,22 @@
+// TEST: nested functions that reach a generic parameter get one body per instance (G934)
+// `m` names `n`, and `n` reads the parameter `q` of the function around both. An
+// instance of the outer function copied only what captures `q` itself, so the
+// second instance called the first one's `n`; and a nested function generic in a
+// variable of its own could not be used at two types beside a captured `q`.
+function same(q) = { let n = lambda(z) -> z + q; let m = lambda(z) -> n(z); m(q) }
+function own(q) = { let n = lambda(z) -> Float64(z) + Float64(q); let m = lambda(z) -> n(z) * 2.0; m(1) + m(2.5) }
+function local(q) = { let w = q + q; function n(z) = Float64(z) + Float64(w); Float64(n(1)) + n(2.5) }
+function folds(q: T^1) = { let n = lambda(z) -> z + reduce(q, (+)); let m = lambda(z) -> n(z); q <@> m |> compute }
+function rows(q: T^1) = { let n = lambda(z) -> z + reduce(q, (+)); let m = lambda(z) -> n(z); q <@> lambda(u) -> m(u) |> compute }
+let a: Array<Float32 like Idx<2>> = [1.0, 2.0]
+let b: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let r1 = (same(1.0), same(2))
+let r2 = (own(1.0), own(2))
+let r3 = (local(1.0), local(2))
+let r4 = (folds(a), folds(b))
+let r5 = (rows(a), rows(b))
+// EXPECT: r1 = (2.0, 4)
+// EXPECT: r2 = (11.0, 15.0)
+// EXPECT: r3 = (7.5, 11.5)
+// EXPECT: r4 = ([4.0, 5.0], [4.0, 5.0])
+// EXPECT: r5 = ([4.0, 5.0], [4.0, 5.0])

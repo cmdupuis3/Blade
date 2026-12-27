@@ -1,0 +1,6 @@
+// TEST: A cell past its row of a returned ragged array aborts (aborts)
+// Gap G642: the array is a call's result, so the check of the inner coordinate
+// had no name to read the row's length from and was left out.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+let bad = make()(1, 5)

@@ -1,0 +1,14 @@
+// TEST: a library's pack function is called at any arity
+// MODULE: Lib
+// Gap G1102: packs were expanded one module at a time, so an importer's call named
+// a function no instance of which exists (BL6001).
+module Lib
+function sum(xs: Poly<T^0>) -> T^0 = {
+    match arity(xs) with
+    | 1 -> xs[0]
+    | _ -> {
+        let head :: rest = xs
+        head + sum(rest)
+      }
+}
+let own = sum(1, 2)

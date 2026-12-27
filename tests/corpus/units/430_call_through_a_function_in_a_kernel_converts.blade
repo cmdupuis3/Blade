@@ -1,0 +1,54 @@
+// TEST: a kernel that calls through a function value converts what it adds
+// ============================================================================
+// Gap G1064: `ap(dbl, x) + h` over cells in km added a raw number of meters, since
+// the pass that converts claimed no unit for the call. `dbl(x) + h` was right.
+// ============================================================================
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 5.0
+let far: Float64<meter> = 3000.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function dbl(v) = v * 2.0
+function ap(f, x) = f(x)
+let twice = lambda(f, x) -> f(f(x))
+let pair = (dbl, 1)
+let r1 = method_for(xs) <@> lambda(x) -> ap(dbl, x) + h |> compute
+let r2 = method_for(xs) <@> lambda(x) -> h + ap(dbl, x) |> compute
+let r3 = method_for(xs) <@> lambda(x) -> twice(dbl, x) + h |> compute
+let r4 = method_for(xs) <@> lambda(x) -> ap(lambda(v) -> v * 3.0, x) + h |> compute
+let r5 = method_for(xs) <@> lambda(x) -> pair[0](x) + h |> compute
+let r6 = method_for(xs) <@> lambda(x) -> (dbl >> dbl)(x) + h |> compute
+// the function, and what it gives, named in the kernel's block
+let r7 = method_for(xs) <@> lambda(x) -> { let g = dbl
+  let y = ap(g, x)
+  y + h } |> compute
+let r8 = method_for(xs) <@> lambda(x) -> { let t = (dbl, 1)
+  t[0](x) + h } |> compute
+let r9 = method_for(xs) <@> lambda(x) -> {
+  function it(n: Int64, z) = if n <= 0 then z else it(n - 1, z * 2.0)
+  it(2, x) + h } |> compute
+let m = mask(xs, lambda(x) -> ap(dbl, x) > far)
+// inside a function, its own parameters
+function shift(a: Array<Float64<km> like Idx<2>>, by: Float64<meter>) =
+    method_for(a) <@> lambda(x) -> ap(dbl, x) + by |> compute
+let s = shift(xs, h)
+let ys: Array<Float32<km> like Idx<2>> = [1.0, 2.0]
+let h32: Float32<meter> = 500.0
+function same(v) = v
+let r10 = method_for(ys) <@> lambda(x) -> ap(same, x) + h32 |> compute
+// a lambda applied where it is written, handed a function
+let one: Float64<km> = 1.0
+let r11 = (lambda(f, x) -> f(x))(dbl, one) + h
+// EXPECT: r1 = [2.005, 4.005]
+// EXPECT: r2 = [2005.0, 4005.0]
+// EXPECT: r3 = [4.005, 8.005]
+// EXPECT: r4 = [3.005, 6.005]
+// EXPECT: r5 = [2.005, 4.005]
+// EXPECT: r6 = [4.005, 8.005]
+// EXPECT: r7 = [2.005, 4.005]
+// EXPECT: r8 = [2.005, 4.005]
+// EXPECT: r9 = [4.005, 8.005]
+// EXPECT: m = [false, true]
+// EXPECT: s = [2.005, 4.005]
+// EXPECT: r10 = [1.5, 2.5]
+// EXPECT: r11 = 2.005

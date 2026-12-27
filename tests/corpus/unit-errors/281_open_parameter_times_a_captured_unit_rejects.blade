@@ -1,0 +1,12 @@
+// TEST: A Call Of x * h Has The Product's Unit (rejects)
+// ERROR: BL3006
+// Gap G838: the call had the captured unit alone.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let ms: Array<Float64<meter> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [3.0, 4.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 2.0
+let f = lambda(x) -> x * h
+let c: Float64<second> = f(t)

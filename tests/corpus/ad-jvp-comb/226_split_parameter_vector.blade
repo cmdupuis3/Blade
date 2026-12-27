@@ -1,0 +1,29 @@
+// TEST: A Parameter Vector Taken Apart Under Grad And JVP
+// The pattern the two forms are for: one flat vector, named offsets, a layer's pieces cut out in the function and in a
+// function it calls. The directional derivative is the gradient's dot product with the seed.
+import ad
+type P = Idx<6>
+type W = Idx<4>
+type X = Idx<2>
+let static CUT = 4
+let x: Array<Float64 like X> = [0.5, -1.0]
+function bias(p: Array<Float64 like P>) -> Array<Float64 like X> = {
+    let (_, b) = split(p, 0, CUT)
+    b
+}
+function loss(p: Array<Float64 like P>) -> Float64 = {
+    let w = subset(p, 0, 0..CUT)
+    let b = bias(p)
+    let y0 = w(0) * x(0) + w(1) * x(1) + b(0)
+    let y1 = w(2) * x(0) + w(3) * x(1) + b(1)
+    y0 * y0 + 3.0 * y1 * y1
+}
+let p: Array<Float64 like P> = [1.0, 2.0, 3.0, 4.0, 0.25, 0.5]
+let mut g: Array<Float64 like P> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+let l = ad.grad(loss)(p, g)
+let seed: Array<Float64 like P> = [1.0, -1.0, 0.5, 2.0, 1.0, -3.0]
+let (_, t) = ad.jvp(loss)(p, seed)
+let same = reduce(g * seed, (+)) - t
+// EXPECT: l = 13.5625
+// EXPECT: g = [-1.25, 2.5, -6.0, 12.0, -2.5, -12.0]
+// EXPECT: same = 0.0

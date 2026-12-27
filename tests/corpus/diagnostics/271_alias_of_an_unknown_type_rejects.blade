@@ -1,0 +1,6 @@
+// TEST: An alias of an unknown type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: unknown type name `Nope`
+// (G923) The alias reached g++, which found no such type (BL9002).
+type S = Nope
+let x = 1

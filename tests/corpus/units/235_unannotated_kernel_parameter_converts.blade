@@ -1,0 +1,35 @@
+// TEST: Two Scales Of One Unit Meet In A Lambda With No Annotation (G769)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+// The right operand is converted into the left one's scale, as at scalar position.
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let hs: Array<Float64<meter> like Idx<2>> = [500.0, 100.0]
+let rows: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let right = method_for(xs) <@> lambda(x) -> x + h |> compute
+let left = method_for(xs) <@> lambda(x) -> h + x |> compute
+let zipped = method_for(zip(xs, hs)) <@> lambda(x, y) -> x + y |> compute
+let outer = method_for(xs, hs) <@> lambda(x, y) -> x - y |> compute
+let row = method_for(rows) <@> lambda(q) -> reduce(q, (+)) + h |> compute
+let stage = (lambda(x) -> x + h) <$> (method_for(xs) <@> lambda(x) -> x) |> compute
+let nested = method_for(xs) <@> lambda(x) -> reduce(method_for(hs) <@> lambda(y) -> x + y, (+)) |> compute
+let block = method_for(xs) <@> lambda(x) -> { let y = 0.0 - x
+    y + h } |> compute
+let applied = (lambda(x) -> x + h)(d)
+let annotated = method_for(xs) <@> lambda(x: Float64<km>) -> x + h |> compute
+let total: Float64<meter> = reduce(method_for(xs) <@> lambda(x) -> x + h, (+))
+// EXPECT: right = [1.5, 2.5]
+// EXPECT: left = [1500.0, 2500.0]
+// EXPECT: zipped = [1.5, 2.1]
+// EXPECT: outer = [[0.5, 0.9], [1.5, 1.9]]
+// EXPECT: row = [3.5, 7.5]
+// EXPECT: stage = [1.5, 2.5]
+// EXPECT: nested = [2.6, 4.6]
+// EXPECT: block = [-0.5, -1.5]
+// EXPECT: applied = 2.5
+// EXPECT: annotated = [1.5, 2.5]
+// EXPECT: total = 4000.0

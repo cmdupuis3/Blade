@@ -1,0 +1,11 @@
+// TEST: A Trailing Position Past A Length Only The Run Knows (aborts)
+// Beside 1327: the guard asked the wrapper for an extents table it has not
+// (BL9002), the interpreter took the count of kept cells for the axis's length.
+type R = Idx<5>
+let g: Array<Bool like R> = [true, true, true, true, true]
+let ns: Array<Int64 like Idx<2>> = [2, 3]
+let k = ns(1)
+let v = method_for(range<R>, 0..k) <@> lambda(a, b) -> Int64(a) * 100 + b |> compute
+let B = compound(v, g)
+let z = B(2, 2 * ns(0))
+// ABORT: BL8006

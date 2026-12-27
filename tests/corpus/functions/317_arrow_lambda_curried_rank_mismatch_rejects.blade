@@ -1,8 +1,8 @@
 // TEST: A lambda used as a value, applying its parameter twice, handed a vector (rejects)
 // ERROR: BL3001 @ 7:11
 // ============================================================================
-// One body: its first use binds the parameter, and the whole chain is typed
-// against it.
+// The array instance of `k` reads two indices, whatever else `k` is used for
+// (here an alias).
 let k = lambda(c) -> c(0)(Int64(1))
 let v = Float64([1.0, 2.0])
 let r = k(v)

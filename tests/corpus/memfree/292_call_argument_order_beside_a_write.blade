@@ -1,0 +1,75 @@
+// TEST: A call argument that makes an array keeps its place beside one that writes
+// Gap G682. `mix(bump(c), inner(c))`: the array `inner` makes is bound before
+// the statement, so that it can be freed, and ran before `bump` had written
+// `c`: a call nested in another, and a recursion's step, read the old cells.
+type T = Idx<6>
+type I = Idx<4>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function bump(u: mut A) -> Float64 = {
+    u(0) = u(0) + 1.0
+    u(0)
+}
+function bumparr(u: mut A) -> A = {
+    u(0) = u(0) + 1.0
+    method_for(range<I>) <@> lambda(i) -> u(i) * 2.0 |> compute
+}
+function mix(s: Float64, v: A) -> A = method_for(range<I>) <@> lambda(i) -> v(i) + s * 0.25 |> compute
+function mix3(v: A, w: A) -> A = method_for(range<I>) <@> lambda(i) -> v(i) + w(i) * 10.0 |> compute
+function id2(v: A) -> A = method_for(range<I>) <@> lambda(i) -> v(i) * 1.0 |> compute
+function rd(s: Float64, v: A) -> Float64 = v(0) + 100.0 * s
+// nested in a function body's return
+function nest_body(u: A) -> A = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    id2(mix(bump(c), inner(c)))
+}
+// hoistable read first, writer second
+function first_reads(u: A) -> A = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    id2(mix3(inner(c), bumparr(c)))
+}
+function name_then_write(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    let q = id2(mix3(inner(id2(c)), inner(bumparr(c))))
+    q(0)
+}
+function nest_step(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: id2(mix(bump(c), inner(c)))
+    x((5 : T), (0 : I))
+}
+function first_reads_step(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: mix3(inner(c), bumparr(c))
+    x((5 : T), (0 : I))
+}
+function scalar_step(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) + 0.5 |> compute
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: 1.0
+        | prefix :: t -> prefix :: rd(bump(c), inner(c))
+    x((5 : T))
+}
+let r1 = nest_body(a)
+let r2 = first_reads(a)
+let r3 = name_then_write(a)
+let r4 = nest_step(a)
+let r5 = first_reads_step(a)
+let r6 = scalar_step(a)
+// EXPECT: r1 = [1.875, 1.875, 2.375, 2.875]
+// EXPECT: r2 = [50.75, 51.25, 71.75, 92.25]
+// EXPECT: r3 = 25.75
+// EXPECT: r4 = 4.875
+// EXPECT: r5 = 132.75
+// EXPECT: r6 = 653.25

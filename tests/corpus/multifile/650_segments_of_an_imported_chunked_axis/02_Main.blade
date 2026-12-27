@@ -1,0 +1,21 @@
+// TEST: Segments of an imported chunked axis
+// MODULE: Main
+// Found with G931: `segments(Lib.Ch)` was BL3029, the chunk grid stayed home.
+module Main
+import Lib
+type Ch = Chunked<Lib.I, 5>
+let s = segments(Lib.Ch)
+let g = group_by(Lib.xs, s)
+let a = method_for(g) <@> lambda(r) -> reduce(r, (+)) |> compute
+let back = ungroup(g, Lib.Ch)
+let mine = segments(Ch)
+let own = method_for(group_by(Lib.xs, mine)) <@> lambda(r) -> reduce(r, (+)) |> compute
+let c = method_for(halo<Lib.Ch, [-1, 0]>) <@> lambda(w) -> Lib.xs(w(0)) - Lib.xs(w(-1)) |> compute
+let ys: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let d = method_for(ys) <@> Lib.steps |> compute
+// EXPECT: Lib.own = [3.0, 7.0, 5.0]
+// EXPECT: a = [3.0, 7.0, 5.0]
+// EXPECT: back = [1.0, 2.0, 3.0, 4.0, 5.0]
+// EXPECT: own = [15.0]
+// EXPECT: c = [1.0, 1.0, 1.0, 1.0]
+// EXPECT: d = [14.0, 24.0]

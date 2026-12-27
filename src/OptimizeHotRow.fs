@@ -387,7 +387,9 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                            && (outerLicensed pinfo pk
                                || (IRTotality.auditApply resolveF (fun _ -> None) isDeferredId pinfo |> Result.isError)
                                || not (totalCallable fk)
-                               || not (totalExpr seed)) then
+                               // (a guarded seed's own failure, BL8003, is of a fold over
+                               // no rows, where no row kernel ran: G602)
+                               || not (totalExpr (match seed with IRNonEmptySeed s -> s | s -> s))) then
                             declined "the row kernel may fail (it is neither the self-prodsum nor closed-total) and the producer runs a thread team (another row's failure could arrive first) or the producer, the outer fold kernel or the seed is not proved closed-total: running the row kernel behind each produced row could move its failure ahead of theirs (G265)"
                         else
                         let accTy =
@@ -406,7 +408,9 @@ let planHotRowFolds (builder: IRBuilder) (programFuncs: IRCallable list) (modul:
                             else ""
                         let evidence =
                             [ $"`{cName}` = fold of the row map over `{pName}` ({rowsTxt}): each row's value is computed right after that row is produced and stored into a rank-1 row-sum array; the outer combine folds the row sums in the same order from the same seed{team}"
-                              "strict-legal: no reorder licence used (the per-row fold keeps its operation order; the outer chain is the same values in the same order)" ]
+                              "strict-legal: no reorder licence used (the per-row fold keeps its operation order; the outer chain is the same values in the same order)"
+                              if isGuardedFoldSeed seed then
+                                  "no row is the fold's own failure (BL8003), tested where the fold is written" ]
                         if not (hotRowEnabled ()) then
                             decide cName (Blade.Effects.Declined "disabled by BLADE_HOT_ROW") evidence
                         else

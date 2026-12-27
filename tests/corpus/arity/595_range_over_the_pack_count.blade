@@ -1,0 +1,28 @@
+// TEST: a range whose bound is the number of arrays given
+// `0..arity(xs)` in a function over a pack: the count is a number in each
+// instance, in the range and in the lengths read off it. The generated C++ named
+// the pack `xs`, which an instance does not have (BL9002).
+function upto(xs: Poly<T^0>) = {
+    let q = method_for(0..arity(xs)) <@> lambda(a) -> Float64(a) |> compute
+    q
+}
+function below(xs: Poly<T^0>) = {
+    let q = method_for(0..arity(xs) - 1) <@> lambda(a) -> Float64(a) |> compute
+    q
+}
+function firsts(xs: Poly<T^1>) = {
+    let x0 = xs[0]
+    let r = method_for(0..extents(x0)) <@> lambda(a) -> 2.0 * x0(a) |> compute
+    let q = method_for(0..arity(xs)) <@> lambda(a) -> x0(a) |> compute
+    (reduce(r, (+)), reduce(q, (+)))
+}
+let r1 = upto(1.0, 2.0)
+let r2 = below(1.0, 2.0, 3.0)
+let r3 = below(1.0)
+let r4 = firsts([1.0, 2.0], [3.0, 4.0])
+let r5 = firsts([1.0, 2.0, 3.0])
+// EXPECT: r1 = [0.0, 1.0]
+// EXPECT: r2 = [0.0, 1.0]
+// EXPECT: r3 = []
+// EXPECT: r4 = (6.0, 3.0)
+// EXPECT: r5 = (12.0, 1.0)

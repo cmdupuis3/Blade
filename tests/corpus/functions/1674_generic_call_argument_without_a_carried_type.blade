@@ -1,0 +1,27 @@
+// TEST: a generic function called with a field, a prodsum, extents, a gram or a fused fold
+// ============================================================================
+// Found with G538: the instance is read off the argument, and these nodes say
+// nothing about their type, so each call ended in BL6001 ("unresolved type
+// variable") unless the argument was bound to a name first.
+// ============================================================================
+struct P { a: Float32 }
+let p = P { a = 1.5 }
+let m: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let M: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function h(z) = z + z
+let a = h(p.a)
+let b = h((p.a, 1)[0])
+let c = h(prodsum(m, m))
+let d = h(extents(m))
+let e = h(gram(M, M))(0, 1)
+let f = h(reduce(method_for(m) <@> lambda(x) -> x * x, (+)))
+let g = method_for(M) <@> lambda(row) -> h(prodsum(row, row)) |> compute
+let i = h(replicate(3, Float32(1.0)) |> compute)
+// EXPECT: a = 3.0
+// EXPECT: b = 3.0
+// EXPECT: c = 28.0
+// EXPECT: d = 6
+// EXPECT: e = 22.0
+// EXPECT: f = 28.0
+// EXPECT: g = [10.0, 50.0]
+// EXPECT: i = [2.0, 2.0, 2.0]

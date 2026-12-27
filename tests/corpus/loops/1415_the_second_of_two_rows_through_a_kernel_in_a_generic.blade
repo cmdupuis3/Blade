@@ -1,0 +1,22 @@
+// TEST: The Second Of Two Rows, Handed Back Through A Kernel In A Generic Function
+// Gap G1052: `a` and the result carry one length record, and the row handed back is another one, of
+// another length. The body says which.
+// EXPECT: rows = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]
+// EXPECT: longer = [[0.0, 4.0, 8.0, 12.0], [0.0, 4.0, 8.0, 12.0]]
+// EXPECT: shorter = [[2.0, 4.0, 6.0], [2.0, 4.0, 6.0]]
+// EXPECT: scaled = [6.0, 12.0, 18.0, 6.0, 12.0, 18.0, 12.0, 24.0, 36.0, 12.0, 24.0, 36.0, 24.0, 30.0, 36.0, 24.0, 30.0, 36.0, 48.0, 60.0, 72.0, 48.0, 60.0, 72.0]
+// EXPECT: picked = [2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 5.0, 6.0, 7.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 5.0, 6.0, 7.0]
+type I = Idx<2>
+let m = Float64([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+let ks = Float64(0..100) |> compute
+let n = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let d = Float64(0..n) |> compute
+let e = method_for(Float64([1.0, 2.0]), d) <@> lambda(a, b) -> a * b |> compute
+function pick(v: T^1, w: T^1) -> T^1 = w
+function each(a: T^1, q: T^2) = method_for(q) <@> lambda(r: T^1) -> pick(a, r) * 2.0 |> compute
+function twice(a: T^1, b: T^1) = method_for(range<I>) <@> lambda(i) -> pick(a, b) * 2.0 |> compute
+let rows = each(d, m)
+let longer = twice(m(0), e(1))
+let shorter = twice(e(1), m(0))
+let scaled = method_for(m, e) <@> lambda(a: T^1, b: T^1) -> (method_for(range<I>) <@> lambda(i) -> a * reduce(b, (+))) |> compute
+let picked = method_for(e, m) <@> lambda(a: T^1, b: T^1) -> (method_for(range<I>) <@> lambda(i) -> pick(a, b) + 1.0 |> compute) |> compute

@@ -1,0 +1,18 @@
+// TEST: `extents` Of A Call Runs The Call Once
+// Gap G763. The compiled lanes answered a length the type states and dropped the call, so
+// `row(10)` wrote nothing (k = 1); a rank-2 answer named the call once per axis.
+let mut n: Int64 = 0
+function row(q: Int64) -> Array<Float64 like Idx<3>> = { n = n + q; [1.0, 2.0, 3.0] }
+let m = reduce(row(1), (+)) / Float64(extents(row(10)))
+let k = n
+let computed = extents(row(100) |> compute)
+let k1 = n
+function grid(q: Int64) -> Array<Int64 like Idx<2>, Idx<3>> = { n = n + q; [[q, 1, 2], [3, 4, 5]] }
+let shape = extents(grid(1000))
+let k2 = n
+// EXPECT: m = 2.0
+// EXPECT: k = 11
+// EXPECT: computed = 3
+// EXPECT: k1 = 111
+// EXPECT: shape = (2, 3)
+// EXPECT: k2 = 1111

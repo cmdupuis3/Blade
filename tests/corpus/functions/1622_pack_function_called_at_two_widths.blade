@@ -1,0 +1,30 @@
+// TEST: A Poly function called at two widths
+// A pack call's result was the declaration's own variable, so the second width was refused (BL3020) or a fold of the
+// result left it open (BL6001) (ledger G454).
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+function first(args: Poly<T^1>) = args[0]
+function last(args: Poly<T^1>) -> T^1 = args[1]
+let a: Array<Float64 like Idx<2>> = last(y64, y64)
+let b: Array<Float32 like Idx<3>> = last(x32, x32)
+let c = reduce(first(x32, x32), (+))
+let d = reduce(first(y64, y64, y64), (+))
+// Two lengths in one pack.
+let e = last(x32, Float32([1.0, 2.0, 3.0, 4.0]))
+let f = reduce(e, (+))
+// In another generic, and as an ordinary generic's argument.
+function twice(row: T^1) = ve(first(row, row)) * 2.0
+let g = twice(x32)
+let h = twice(y64)
+let i = sd(first(x32, x32))
+// EXPECT: a = [7.0, 9.0]
+// EXPECT: b = [1.0, 2.0, 6.0]
+// EXPECT: c = 9.0
+// EXPECT: d = 16.0
+// EXPECT: e = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: f = 10.0
+// EXPECT: g = 18.0
+// EXPECT: h = 32.0
+// EXPECT: i = 3.0

@@ -1,0 +1,9 @@
+// TEST: An index of another axis is refused at a wreath read (rejects)
+// Gap G787: the class did not know the name of its base axis.
+// ERROR: BL4003
+type I = Idx<3>
+type J = Idx<3>
+let A: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let r = method_for(range<J>) <@> lambda(j) -> W(j, j, j, j) |> compute

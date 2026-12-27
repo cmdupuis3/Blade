@@ -1,0 +1,6 @@
+// TEST: reynolds of a function of any number of parameters is no value (rejects)
+// ERROR: BL3003
+// Gap G1056: the sum runs over the permutations of the parameters, whose number a
+// parameter pack leaves open.
+function total(xs: Poly<T^0>) = reduce(xs, (+))
+let g = reynolds(total)

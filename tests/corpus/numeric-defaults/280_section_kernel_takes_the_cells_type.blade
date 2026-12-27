@@ -1,0 +1,15 @@
+// TEST: An operator section as a kernel takes its cells' type
+// (G1042) Its operands were Float64 whatever the arrays held, so an Int64 array was refused
+// (BL3001) and a comparison answered 1.0 and 0.0. `a [op] b` is the same map.
+let a: Array<Int64 like Idx<2>> = [9007199254740993, 2]
+let b: Array<Int64 like Idx<2>> = [1, 2]
+let x: Array<Float64 like Idx<2>> = [1.0, 3.0]
+let y: Array<Float64 like Idx<2>> = [2.0, 0.5]
+let s = method_for(a, b) <@> (-) |> compute
+let m = method_for(a, b) <@> (%) |> compute
+let l = method_for(x, y) <@> (<) |> compute
+let o = x [<] y
+// EXPECT: s = [[9007199254740992, 9007199254740991], [1, 0]]
+// EXPECT: m = [[0, 1], [0, 0]]
+// EXPECT: l = [[true, false], [false, false]]
+// EXPECT: o = [[true, false], [false, false]]

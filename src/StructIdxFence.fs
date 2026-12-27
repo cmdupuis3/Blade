@@ -89,9 +89,9 @@ let rec typeExprLabel (ty: TypeExpr) : string =
 let rec private isIntFieldType (ty: TypeExpr) : bool =
     match ty with
     | TyInt32 | TyInt64 -> true
-    // `Nat` is an integer field whose box must not go negative (the fence
+    // `Nat` (Nat32, Nat64) is an integer field whose box must not go negative (the fence
     // checks the folded lower bound); the enumeration reading is the same.
-    | TyNamed (("Int" | "Int32" | "Int64" | "Nat"), _) -> true
+    | TyNamed (("Int" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), _) -> true
     | TyBounded (b, _, _) -> isIntFieldType b
     | TyConstrained (inner, _) -> isIntFieldType inner
     | _ -> false
@@ -125,13 +125,13 @@ let private fieldBox (env: StaticEnv) (sname: string) (f: FieldDecl) : Result<Fi
         // `Ast.fieldBoxBounds` hands back a HALF-OPEN pair whichever
         // spelling was written (`max=b` becomes `b + 1`); subtracting one
         // from the folded exclusive endpoint is the inclusive normalization.
-        let isNat = (match f.Type with TyNamed ("Nat", _) -> true | _ -> false)
+        let isNat = (match f.Type with TyNamed (("Nat" | "Nat32" | "Nat64"), _) -> true | _ -> false)
         match fieldBoxBounds f with
         | Some loE, Some hiExclE ->
             foldBound env sname f.Name "min" loE |> Result.bind (fun lo ->
             foldBound env sname f.Name "max" hiExclE |> Result.bind (fun hiExcl ->
                 if isNat && lo < 0L then
-                    Error $"struct {sname}, field '{f.Name}': a Nat field's box cannot start below 0 (min folded to {lo})"
+                    Error $"struct {sname}, field '{f.Name}': the box of an unsigned field cannot start below 0 (min folded to {lo})"
                 else Ok { Field = f.Name; Lo = lo; Hi = hiExcl - 1L }))
         | _ ->
             Error ($"struct {sname}, field '{f.Name}': unbounded field -- an index-eligible struct needs a static min and max")
@@ -389,19 +389,25 @@ let domainBox (p: DomainPlan) =
     p.Levels |> List.map (fun l ->
         { Field = l.Field; Lo = endpoint List.max l.Lo; Hi = endpoint List.min l.Hi })
 
+/// The coordinate a front does not walk: it follows from the front's number and the others, so its weight is one. The
+/// last one where it can be; else the first, whose front is then the row itself (weights 1, 0, .., 0).
+let frontSolvedAxis (tau: int64 list) : int =
+    if List.last tau = 1L then tau.Length - 1 else List.findIndex ((=) 1L) tau
+
 /// Change coordinates to (s, x0, ..., x[r-2]), eliminating the unit last
 /// coefficient of s = tau.x. Undo rounded bounds to exact inequalities
 /// before substitution. No key enumeration, key sorting or scan of the box.
 let frontPlan (p: DomainPlan) (tau: int64 list) =
     let box = domainBox p
-    let kept = List.take (box.Length - 1) box
+    let solved = frontSolvedAxis tau
+    let kept = List.removeAt solved box
     let bound pick = (tau, box) ||> List.map2 (fun a b -> a * pick b) |> List.sum
     let time = { Field = "__front"; Lo = bound _.Lo; Hi = bound _.Hi }
     let unit i = { K = 0L; Vars = Map.ofList [(i, 1L)] }
     let last =
-        tau |> List.take kept.Length |> List.mapi (fun i a -> linScale -a (unit (i+1)))
+        tau |> List.removeAt solved |> List.mapi (fun i a -> linScale -a (unit (i+1)))
         |> List.fold linAdd (unit 0)
-    let coord i = if i = kept.Length then last else unit (i+1)
+    let coord i = if i = solved then last elif i < solved then unit (i+1) else unit i
     let constrain i lower (b: DomainAffine) =
         let rhs = b.Coefs |> List.fold (fun acc (j, a) -> linAdd acc (linScale a (coord j))) { K = b.Const; Vars = Map.empty }
         let diff = linAdd (linScale (abs b.Divisor) (coord i)) (linNeg rhs)

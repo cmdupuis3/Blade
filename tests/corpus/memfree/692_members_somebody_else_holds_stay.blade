@@ -1,0 +1,44 @@
+// TEST: Memfree Members Somebody Else Holds Stay
+// The controls of memfree/691: a member that is stored outside, returned, read through a
+// view of it, put in a struct or changed by a call outlives the tuple it came in.
+type J = Idx<4>
+type A = Array<Float64 like J>
+struct Q { v: A, n: Float64 }
+let w: A = [4.0, 1.0, 3.0, 2.0]
+let mut saved: A = [0.0, 0.0, 0.0, 0.0]
+function table(k: Int64) = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+function pair(x: A, k: Int64) = (x * Float64(k), x + 1.0)
+function beside_table(x: A, k: Int64) = (table(k), x + 1.0)
+function bump(u: mut Array<Float64 like J>) -> Float64 = { u(0) = u(0) + 1.0; u(0) }
+function stored(k: Int64) -> Float64 = { let (a, b) = pair(w, k); saved = a; b(0) }
+function in_a_struct(k: Int64) -> Q = { let (a, b) = pair(w, k); Q{v = b, n = a(0)} }
+function row_of_member(k: Int64) -> A = { let (t, b) = beside_table(w, k); t(2) }
+function through_a_view(k: Int64) -> Float64 = {
+    let (t, b) = beside_table(w, k)
+    let r = t(2)
+    let m = method_for(range<J>) <@> lambda(i) -> r(i) * b(i) |> compute
+    m(0) + reduce(r, (+))
+}
+function changed(k: Int64) -> Float64 = { let (a, b) = pair(w, k); let mut c = a; let z = bump(c); z + a(0) + b(0) }
+function written_after(x: A) = { let mut a = x * 2.0 |> compute; let t = (a, x + 1.0); a(0) = 9.0; t }
+function swapped(k: Int64) -> (A, A) = { let t = pair(w, k); if k > 2 then t else (t[1], t[0]) }
+let b0 = stored(3)
+let from_saved = saved(0) + b0
+let q = in_a_struct(2)
+let from_struct = q.v(0) + q.n
+let row = row_of_member(1)
+let view = through_a_view(1)
+let c = changed(2)
+let (d, e) = written_after(w)
+let after = d(0) + e(0)
+let (f, g) = swapped(1)
+let (h, i) = swapped(3)
+let picked = f(0) + 10.0 * g(0) + 100.0 * h(0) + 1000.0 * i(0)
+// EXPECT: b0 = 5.0
+// EXPECT: from_saved = 17.0
+// EXPECT: from_struct = 13.0
+// EXPECT: row = [9.0, 10.0, 11.0, 12.0]
+// EXPECT: view = 87.0
+// EXPECT: c = 22.0
+// EXPECT: after = 14.0
+// EXPECT: picked = 6245.0

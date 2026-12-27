@@ -1,0 +1,14 @@
+// TEST: An Integer EnumIdx Axis Beside A Packed Group
+// Gap G752: the literal 0 of the group's second coordinate was taken for a label
+// of R, so the read by `range<R>` answered [10010, 20020, 40040].
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let w: Array<Int64 like Idx<3>> = [1, 1000, 5]
+let T = method_for(w, w, v) <@> lambda(x, y, z) where comm(x, y) -> (x + y) * z |> compute
+let a = T(0, 0, 2)
+// EXPECT: a = 20
+let f = method_for(range<R>) <@> lambda(r) -> T(0, 0, r) |> compute
+// EXPECT: f = [20, 40, 80]
+let ks: Array<Int64 like Idx<2>> = [2, 1]
+let b = T(0, 2, ks(1))
+// EXPECT: b = 240

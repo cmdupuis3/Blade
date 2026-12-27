@@ -1,0 +1,8 @@
+// TEST: A struct declared with a type parameter is refused at the parameter (rejects)
+// ERROR: BL1004 @ 6:12-6:15
+// ERROR-CONTAINS: generic `struct` declarations are not built
+// ============================================================================
+// Deep review 2, card L7. `T` used to be read as a type named T, and the report
+// came from the literal: a Float64 is no T (BL3008).
+struct Pair<T> { a: T, b: T }
+let p = Pair { a = 1.0, b = 2.0 }

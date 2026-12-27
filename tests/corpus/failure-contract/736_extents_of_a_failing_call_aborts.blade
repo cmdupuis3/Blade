@@ -1,0 +1,7 @@
+// TEST: `extents` Of A Failing Call Fails At Its Statement (aborts)
+// Gap G763. The compiled lanes dropped the call and printed n = 3; the statement fails in
+// every lane (formalism 2.4, point (b)).
+let z: Int64 = 0
+function bad(k: Int64) -> Array<Int64 like Idx<3>> = { let q = k / z; [q, q, q] }
+let n = extents(bad(7))
+// ABORT: BL8013

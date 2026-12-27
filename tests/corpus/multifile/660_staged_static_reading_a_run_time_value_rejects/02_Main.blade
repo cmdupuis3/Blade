@@ -1,0 +1,8 @@
+// TEST: An imported static tuple of functions that reads a run-time value of its module (rejects)
+// MODULE: Main
+// ERROR: BL4002
+// ERROR-CONTAINS: reads 'k' of its own module 'Lib' at run time
+module Main
+from Lib import kernels
+let A = [1.0, 2.0]
+let r = static method_for(A) <@> kernels[1] |> compute

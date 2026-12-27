@@ -1,0 +1,27 @@
+// TEST: Float % In let static
+// G843: the fold was BL4002 ("cannot apply OpMod"); it is the run-time fmod.
+Unit meter
+Unit km = 1000 * meter
+let static a: Float64 = -7.5
+let static r = a % 2.0
+let static big: Float64 = 1.0e17
+let static exact = big % 3.0
+let static lit: Float64 = 1.0e17 % 3.0
+let static z = a % 0.0
+let static f: Float32 = 1.0
+let static ft: Float32 = 0.1
+let static n = f % ft
+let run = Float64(f) % Float64(ft)
+let shown = Float64(n)
+let static d: Float64<km> = 7.5
+let static h: Float64<meter> = 2000.0
+let static u: Float64<meter> = d % h
+static function wrap(x: Float64) -> Float64 = x % 360.0
+let static w = wrap(725.5)
+// EXPECT: r = -1.5
+// EXPECT: exact = 1.0
+// EXPECT: lit = 1.0
+// EXPECT: z = nan
+// EXPECT: shown = 0.0999999865889549
+// EXPECT: u = 1500.0
+// EXPECT: w = 5.5

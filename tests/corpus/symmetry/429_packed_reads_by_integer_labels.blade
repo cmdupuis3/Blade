@@ -1,0 +1,21 @@
+// TEST: A Packed Array Over An Integer EnumIdx Is Read By Its Labels
+// Gap G752: only a literal's FIRST coordinate was turned from label to position
+// and a variable's none, so `S(2, 2)` answered 50. v(2) is 10, v(0) 20, v(1) 40.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let s22 = S(2, 2)
+// EXPECT: s22 = 20
+let s00 = S(0, 0)
+// EXPECT: s00 = 40
+let s10 = S(1, 0)
+// EXPECT: s10 = 60
+let ks: Array<Int64 like Idx<2>> = [2, 1]
+let k = ks(0)
+let kk = S(k, k)
+// EXPECT: kk = 20
+let mixed = S(ks(1), 2)
+// EXPECT: mixed = 50
+let U = method_for(v, v, v) <@> lambda(x, y, z) where comm(x, y, z) -> x + y + z |> compute
+let u = U(1, 2, 2)
+// EXPECT: u = 60

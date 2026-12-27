@@ -1,0 +1,5 @@
+// TEST: A static function folds through a chain of imports
+// MODULE: Lib
+module Lib
+let static step: Int64 = 1
+static function after(k: Int64) -> Int64 = k + step

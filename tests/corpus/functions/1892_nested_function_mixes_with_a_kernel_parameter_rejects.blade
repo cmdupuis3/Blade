@@ -1,0 +1,6 @@
+// TEST: a nested function's argument beside a kernel's parameter of another type is refused (rejects)
+// The kernel's cells type `u` after the call of `m`: judged in the instance.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ok = xs <@> lambda(u) -> { let m = lambda(z) -> z + u; m(u) + m(Float64(1)) } |> compute
+let r = xs <@> lambda(u) -> { let m = lambda(z) -> z > u; m(1) } |> compute
+// ERROR: BL3020 @ 4:52

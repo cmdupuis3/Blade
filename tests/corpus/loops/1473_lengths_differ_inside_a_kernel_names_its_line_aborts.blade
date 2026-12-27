@@ -1,0 +1,8 @@
+// TEST: run-time lengths that differ inside a kernel name the line they stand on (aborts)
+// Gap G983: as 1471, for the test of two lengths; the LLVM lane compiles the program now that C++ has the line too.
+let n = Int64(floor(3.5))
+let b = Float64(0..n + 1) |> compute
+
+let total = reduce(method_for(0..2) <@> lambda(k) -> reduce(method_for(zip(0..n, b)) <@> lambda(p, q) -> q + Float64(k), (+)), (+))
+// ABORT: BL8011
+// ABORT: .blade:5

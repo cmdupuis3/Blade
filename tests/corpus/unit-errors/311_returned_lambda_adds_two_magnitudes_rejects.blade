@@ -1,0 +1,11 @@
+// TEST: A Returned Lambda Adds What It Captured (rejects)
+// ERROR: BL3006
+// Gap G1112: `mk(h)` is `lambda(x) -> x + h`; 2 km plus 500 meters gave 502.0.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function mk(b) = lambda(x) -> x + b
+let s = mk(h)(q)

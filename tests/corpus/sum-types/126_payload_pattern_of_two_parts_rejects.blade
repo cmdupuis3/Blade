@@ -1,0 +1,11 @@
+// TEST: A constructor pattern of two parts says how a tuple payload is matched (rejects)
+// ERROR: BL1001 @ 8:13-8:14
+// ERROR-CONTAINS: a constructor carries one payload
+// ERROR-CONTAINS: `Rect((a, b))`
+// ============================================================================
+// Deep review 2, card L7. The report was `Expected ')' but got ','`.
+type Shape = Rect : (Float64, Float64) | Dot
+function area(s: Shape) -> Float64 = match s with
+    | Rect(w, h) -> w * h
+    | Dot -> 0.0
+let a = area(Rect((Float64(2.0), Float64(3.0))))

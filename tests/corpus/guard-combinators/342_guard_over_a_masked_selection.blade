@@ -1,0 +1,17 @@
+// TEST: Guard Over A Masked Selection
+// Gap G822: `guard(p, y)` over a `compound` array was a g++ error (BL9002), and the
+// interpreter gave y's own cells where p is false.
+let xs: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let k = reduce(xs, (+))
+let m = mask(xs, lambda(v) -> v > 2)
+let y = compound(xs, m)
+let r1 = guard(k > 0, y) |> compute
+let r2 = guard(k > 10, y) |> compute
+let y2 = y
+// EXPECT: xs = [1, 2, 3, 4]
+// EXPECT: k = 10
+// EXPECT: m = [false, false, true, true]
+// EXPECT: y = [3, 4]
+// EXPECT: r1 = [3, 4]
+// EXPECT: r2 = [0, 0]
+// EXPECT: y2 = [3, 4]

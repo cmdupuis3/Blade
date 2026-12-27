@@ -60,7 +60,7 @@ in git: `git show 2a5d2f36:docs/plans/design-findings/<file>`.
 |---|---|---|---|
 | 1 | `range<SymIdx>` and `range<AntisymIdx>` hand the kernel a canonical index tuple, not storage coordinates. The unmerged branch `feat/lie-stdlib-p0`, written against the old coordinates, was migrated when master was merged into it (a1cab37e) | formalism 7.3 | `01-symidx-range-parameters.md` |
 | 2 | A second name of a stored array is a copy in every lane, ragged and dependent-index arrays included. Grouped cell writes stay BL7004 in C++ | formalism 2.7 | `02-second-name-storage.md` |
-| 5 | A written `T^0` declares a scalar. A bare `T` keeps any rank, so it may stand for a whole array | formalism 5.1, `arity/511`-`523` | `05-caret-zero.md` |
+| 5 | A written `T^0` declares a scalar. A bare `T` keeps any rank, so it may stand for a whole array. **SUPERSEDED IN PART by the owner's ruling of 2026-12-25 (gap G1092):** the note read a bare `T` beside a written `T^0` as the same variable, a scalar; it is rank-free there too, and `T`, `T^0` and `T^k` share one element type. The note's reading "was written before it was clear they'd need to be distinguished" | formalism 5.1, `arity/511`-`523` | `05-caret-zero.md` |
 | 6 | A named integer literal stays Int32: the Int, Float and Complex defaults move together or not at all, so Int64 for integers alone is out. The BL3020 message names the binding instead | formalism 2.4, `numeric-defaults/179`-`181` | `06-integer-literal-width.md` |
 | 10 | `<\|>` keeps taking the first non-zero cell. No action, and not to be raised again without new evidence: programs use zero as the fallback signal on purpose, the laws of formalism 10.4 are stated for it, and data with real missing values has `compound` and `<\|:>` | formalism 10.4 | `10-choice-zero.md` |
 
@@ -74,7 +74,7 @@ Four lanes built the rulings from one base (fe93a923) and were merged in the ord
 | 2 | A second name of a ragged, dependent-index or ragged-row array copies its rows into a fresh pool (the length tables are shared); the interpreter and C++ now agree with LLVM | none | ad/075 (its refusal rested on the shared reading; it now runs) |
 | 3 | `let NAME = lambda(...) -> ...` is typed, generalized and instantiated as `function NAME(...)` in the same place, at top level and in a block; the block retry (D5) is gone | 24 refusals became accepts (renamed tests) | functions, basic, numeric-widths, numeric-defaults, index-types/653 |
 | 4 | BL3039 for a dimension with no content written in the source (`0..0`, `3..1`, `Idx<0>`, a `[]` value); an unseeded fold not proved to have a cell carries `IRNonEmptySeed` and fails BL8003 over no cells, stored or deferred, per join leg; a seeded fold gives its seed | BL3039 | about 40 programs: the empty dimension moved to run time, or a seed added |
-| 5 | A written `T^0` / `T<u>^0` is rank 0: an array argument, an array result, and arity lifting around the position are BL3001; a bare `T` is any rank | BL3001 (existing code, new message) | arity/034-042, 050; functions/405, 521, 523; numeric-defaults/055, 065; zero-combinators/009; quickstart-1 `add` |
+| 5 | A written `T^0` / `T<u>^0` is rank 0: an array argument, an array result, and arity lifting around the position are BL3001; a bare `T` is any rank (the call-site lift itself was retired on 2026-12-25, gap G1143) | BL3001 (existing code, new message) | arity/034-042, 050; functions/405, 521, 523; numeric-defaults/055, 065; zero-combinators/009; quickstart-1 `add` |
 | 6 | The BL3020 message for a named Int32 literal beside an Int64 names the binding and both fixes | none | none |
 | 7 | Every leaf of a nested let-pattern has the type of the component it names; a pattern matches the value's width at every depth; BL3035 (array read with `[]`), BL3036 (tuple or pack read with `()`); `Tuple<N>` is a partial type instantiated per call at the argument's own component types; the regroup at `<@>` is a BL3002 arity error, the splice is kept | BL3035, BL3036, BL3004 for pattern shape, BL3002 for the regroup | 31 programs: 20 wrong brackets, 5 flat patterns, 4 regroups, 2 others; basic/040 had pinned the leaf-typing bug |
 | 8 | An `EnumIdx` array handed to a generic callee that observes its values calls the callee's array instance and keeps its type; a negated literal that is a written value of the enum is one literal of that enum | none | index-types/646, 647, 649, 650, 667 |
@@ -104,16 +104,14 @@ owned the notes (L, S, T), merged in that order.
 
 Each of these is a row of the gap ledger (`bench/notes/gap-register.md`, G533 and after).
 
-- **Note 3, exclusions.** A named lambda stays ONE value where the `function` spelling itself fails
-  today: the name passed as an argument, held in a tuple, or used in a fold, `reynolds`, `mask`,
-  `sort` or `object_for` slot; a body that applies a parameter, reads a field or tuple component of
-  one, or hands one to a binary math intrinsic; in a block, a lambda with a `where` clause or one
-  another let-bound lambda names. Closing them means instantiating generic declarations as values.
-- **Note 8, lambda values and static callees** still receive an `Int64` copy of an `EnumIdx` array.
+- **Note 3, exclusions.** CLOSED 2026-12-24 (G538, G540): a generic declaration is instantiated at
+  each use as a value. What stays one value is stated in formalism 4.3.
+- **Note 8, lambda values and static callees.** CLOSED 2026-12-24 (G533): both keep the `EnumIdx` type.
 - **Note 3, block against top level.** The owner's principle of 2026-12-20 is wider than field
   reads: six more differences between a block-bound lambda and the same lambda at top level are
-  listed in G547 and are not ruled. G546 (a block-bound lambda annotated with a type variable
-  reaches BL6001) is one of them and is older than this work.
+  listed in G547 and are not ruled. Since 2026-12-24 all six pairs give the same answer; one other
+  difference (a literal against the instance's width) is noted there. G546 (a block-bound lambda
+  annotated with a type variable reaches BL6001) is one of them and is older than this work.
 - **Note 7, direct calls.** CLOSED 2026-12-20: the regroup is retired (see above).
 - **Note 7, join chains.** CLOSED 2026-12-20: a join is the flat tuple of its legs (see above). Not
   probed: an INFIX join one of whose legs has a bare tuple as its own type (a tuple-seeded fold);

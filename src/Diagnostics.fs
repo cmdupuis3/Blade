@@ -313,6 +313,9 @@ module Codes =
             // store on disk is the problem. At the load site itself the same
             // failure is still BL2008.
             "BL2011", "a store or file the program names cannot be read"
+            // BL2012: a type name no declaration, import or type variable
+            // answers, wherever a type is written.
+            "BL2012", "unknown type name"
             // BL3xxx: types
             "BL3001", "type mismatch"
             "BL3002", "arity mismatch"
@@ -934,3 +937,14 @@ module Render =
 
     let renderAll (useColor: bool) (sm: SourceMap option) (ds: Diagnostic list) : string =
         ds |> List.map (render useColor sm) |> String.concat "\n\n"
+
+/// Why a driver produced nothing: the text it prints, and the diagnostics that text renders -- none when the
+/// failure is not about the program (no g++, a time-out), and the text says all there is.
+type DriverFailure =
+    { Text: string
+      Diagnostics: Diagnostic list }
+
+module DriverFailure =
+    let ofText (text: string) : DriverFailure = { Text = text; Diagnostics = [] }
+    let ofDiagnostics (useColor: bool) (sm: SourceMap option) (ds: Diagnostic list) : DriverFailure =
+        { Text = Render.renderAll useColor sm ds; Diagnostics = ds }

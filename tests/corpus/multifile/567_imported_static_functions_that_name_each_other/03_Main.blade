@@ -1,0 +1,10 @@
+// TEST: Imported static functions unfold through each other
+// MODULE: Main
+// Gap G737 (a), one import further: `rep` is named only by `pairof`, and neither
+// is a function once unfolded. `twice` reads the static its own module imports.
+module Main
+from Mid import pairof, twice
+let a = Float64(0..twice)
+let y = static method_for(pairof(a)) <@> lambda(p, q) -> p * (q + 1.0) |> compute
+let total = reduce(y, (+), axes = 2)
+// EXPECT: total = 315.0

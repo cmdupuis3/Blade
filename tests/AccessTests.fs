@@ -32,6 +32,13 @@ let private withGate (value: string option) (f: unit -> 'a) : 'a =
     System.Environment.SetEnvironmentVariable(gateVar, (Option.toObj value))
     try f () finally System.Environment.SetEnvironmentVariable(gateVar, prev)
 
+/// The cases that read the pools of an emission: small arrays stay on the heap
+/// (BLADE_STACK_CELLS=0), or a small extent would leave none to read.
+let private onHeap (f: unit -> 'a) : 'a =
+    let prev = System.Environment.GetEnvironmentVariable "BLADE_STACK_CELLS"
+    System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", "0")
+    try f () finally System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", prev)
+
 let private cppOf (name: string) (gate: string option) (src: string) : Result<string, string> =
     withGate gate (fun () ->
         try
@@ -281,13 +288,14 @@ let private twoArrayProgram =
 // `method_for(range<Idx<d1>, ..>) <@> lambda(..) -> 0.0 |> compute`
 // (GradExpand.zeroFillOfDims). The value differentials cannot see the
 // difference (both forms are +0 everywhere), so these pins read the FORM, at
-// two non-power-of-two extents per program: the lowered `__grad` function
+// several non-power-of-two extents per program: the lowered `__grad` function
 // holds a materializing zero map over an `IRRange` of the cotangent's
 // extents and no `IRArrayLit`; the C++ has a counted fill loop and no
 // `__init[` image; the LLVM lane ACCEPTS the program (a refusal fails the
 // pin -- it must not fall back silently) and emits a counted loop storing
-// +0.0; and both lanes' text is the same size at both extents (an n-cell
-// form grows with n). The programs read only a few cells of the local, so
+// +0.0; and both lanes' text is the same size at three LARGE extents (an
+// n-cell form grows with n; ZeroFillCase.Large says why large). The
+// programs read only a few cells of the local, so
 // most of its cotangent is never written after the fill: the value pins
 // (C++ always when g++ is present, LLVM when clang is) see those untouched
 // cells through the gradient's exact zeros. No timing is asserted.
@@ -333,17 +341,24 @@ let private zeroFillGramProgram (n: int) =
 
 type private ZeroFillCase =
     { Label: string
+      /// the extents whose values are pinned
       Extents: int list
+      /// Two extents whose texts must have the same size, as must the first one doubled. The generators choose
+      /// some forms by the extent: a 512-bit loop, and the halo adjoint written twice behind its run-time
+      /// aliasing test, from 64 cells on; a fold by its length, at 24, 32 and 128 terms; a small array's place
+      /// in the frame. A text that crosses such a threshold grows once, by a fixed amount, with no code per
+      /// cell. So all three extents lie above every threshold: raise them when a new one is added.
+      Large: int * int
       Program: int -> string
       /// the cotangent's extents at program size n
       CotDims: int -> int list
       Expected: (string * string) list }
 
 let private zeroFillCases =
-    [ { Label = "halo_rank1"; Extents = [ 37; 1013 ]; Program = zeroFillHaloProgram
+    [ { Label = "halo_rank1"; Extents = [ 37; 1013 ]; Large = (1013, 1409); Program = zeroFillHaloProgram
         CotDims = (fun n -> [ n - 2 ])
         Expected = [ "fv", "10.5625"; "gsum", "11.0"; "gsq", "31.125"; "gzero", "0.0" ] }
-      { Label = "gram_rank2"; Extents = [ 7; 23 ]; Program = zeroFillGramProgram
+      { Label = "gram_rank2"; Extents = [ 7; 23 ]; Large = (101, 139); Program = zeroFillGramProgram
         CotDims = (fun n -> [ n; n ])
         Expected = [ "gv", "17.25"; "dasum", "7.5"; "dbsum", "16.5"; "gzero", "0.0" ] } ]
 
@@ -410,13 +425,15 @@ let private checkValues (lane: string) (expected: (string * string) list) (lines
     | None -> Ok ()
     | Some ((nm, want), (_, g)) -> Error $"""{lane}: {nm} = {defaultArg g "<not printed>"}, expected {want}"""
 
-/// One case: the form pins at both extents (no toolchain), then the value
+/// One case: the form pins at every extent (no toolchain), then the value
 /// pins in the C++ lane (g++) and the LLVM lane (clang). Some pass/fail per
 /// executed check; None = skipped for a missing toolchain.
 let private zeroFillCase (c: ZeroFillCase) : bool option list =
     let name = $"g68_zero_fill_{c.Label}"
+    let (near, next) = c.Large
+    let large = [ near; next; 2 * near ]
     let forms =
-        c.Extents |> List.map (fun n ->
+        c.Extents @ large |> List.distinct |> List.map (fun n ->
             let src = c.Program n
             let dims = c.CotDims n
             match (try lower src with ex -> Error ex.Message) with
@@ -425,13 +442,13 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
             match zeroFillIrFacts ir dims with
             | Error e -> Error $"n = {n}: IR: {e}"
             | Ok () ->
-            match (try Ok (fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}")) with ex -> Error ex.Message) with
+            match (try Ok (onHeap (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}"))) with ex -> Error ex.Message) with
             | Error e -> Error $"n = {n}: codegen: {e}"
             | Ok cpp ->
             match zeroFillCppFacts cpp dims with
             | Error e -> Error $"n = {n}: C++: {e}"
             | Ok () ->
-            match (try EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir with ex -> Error ("raised: " + ex.Message)) with
+            match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir) with ex -> Error ("raised: " + ex.Message)) with
             | Error why -> Error $"n = {n}: the LLVM lane refused the program (it must take it): {why}"
             | Ok ll ->
             match zeroFillLlvmFacts ll dims with
@@ -441,25 +458,26 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
     | Some e -> resultLine Fail (name + "_form") e; [ Some false ]
     | None ->
     let ok = forms |> List.choose (function Ok x -> Some x | Error _ -> None)
-    let (n1, _, cpp1, ll1), (n2, _, cpp2, ll2) = ok[0], ok[1]
     let llLines (s: string) = s.Split('\n').Length
-    // the extents change only numerals (and a small extent may unroll a
-    // little differently), so the growth is a few digits per occurrence,
-    // never the cotangent's cell count
-    let bounded =
-        cpp2.Length - cpp1.Length < 400
-        && llLines ll1 = llLines ll2
-        && zeroStoreCount ll1 = zeroStoreCount ll2
+    let sizes =
+        ok |> List.choose (fun (n, _, cpp, ll) ->
+            if List.contains n large then Some (n, cpp.Length, llLines ll, zeroStoreCount ll) else None)
+    let (_, cppChars, lines, stores) = List.head sizes
+    // Above the thresholds an extent changes numerals only, a digit here and there. Code per cell or per row
+    // adds more than that: the closest two extents are 396 cells, or 38 rows, apart.
+    let bounded = sizes |> List.forall (fun (_, c, l, z) -> abs (c - cppChars) < 64 && l = lines && z = stores)
+    let sizeText =
+        sizes |> List.map (fun (n, c, l, z) -> $"n = {n}: C++ {c} chars, LLVM {l} lines, {z} +0.0 stores") |> String.concat "; "
     let formResult =
         if bounded then
             resultLine Pass (name + "_form")
-                $"n = {n1}, {n2}: zero map over IRRange{c.CotDims n2}, no IRArrayLit; C++ counted fill, no __init image ({cpp1.Length} vs {cpp2.Length} chars); LLVM taken, counted +0.0 fill ({llLines ll2} lines at both extents)"
+                $"zero map over an IRRange, no IRArrayLit; C++ counted fill, no __init image; LLVM taken, counted +0.0 fill; one size at large extents ({sizeText})"
             Some true
         else
-            resultLine Fail (name + "_form") $"emitted size grows with the extent: C++ {cpp1.Length} -> {cpp2.Length} chars, LLVM {llLines ll1} -> {llLines ll2} lines, +0.0 stores {zeroStoreCount ll1} -> {zeroStoreCount ll2}"
+            resultLine Fail (name + "_form") $"emitted size grows with the extent: {sizeText}"
             Some false
     let valueRuns =
-        ok |> List.collect (fun (n, src, _, ll) ->
+        ok |> List.filter (fun (n, _, _, _) -> List.contains n c.Extents) |> List.collect (fun (n, src, _, ll) ->
             let cppRun =
                 if not Build.capabilities.Value.HasGpp then
                     resultLine Skip $"{name}_values_cpp_{n}" "g++ not available"; None
@@ -565,7 +583,7 @@ let private g78Case (name: string) (src: Result<string, string>) (fns: string li
     match (try lower src with ex -> Error ex.Message) with
     | Error e -> resultLine Fail name $"lower: {e}"; false
     | Ok ir ->
-    match (try EmitLlvm.tryEmitProgramNamed name ir with ex -> Error ("raised: " + ex.Message)) with
+    match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed name ir) with ex -> Error ("raised: " + ex.Message)) with
     | Error why -> resultLine Fail name $"the LLVM lane refused the program (it must take it): {why}"; false
     | Ok ll ->
         let results =
@@ -656,10 +674,17 @@ let private g78Pins () : bool list =
     // block from the repo root, or from a directory that links `bench`
     let benchFile = Path.Combine("bench", "kernels", "haloadjoint", "haloadjoint.blade")
     let bench = if File.Exists benchFile then Ok (File.ReadAllText benchFile) else Error $"missing {benchFile} (run from the repo root)"
-    [ g78Case "g78_llvm_frees_halo_grad_linear" (corpusSource "030_halo_stencil_grad_linear.blade") [ "bl_f__grad" ]
-      g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ]
+    // The gradients whose arrays are only summed allocate nothing since `ad-fold` (BLADE_AD_FOLD): these three
+    // witnesses watch the frees, so they are built with the tape and the cotangent buffer.
+    let withTape (f: unit -> bool) : bool =
+        let var = "BLADE_AD_FOLD"
+        let previous = System.Environment.GetEnvironmentVariable var
+        System.Environment.SetEnvironmentVariable(var, "0")
+        try f () finally System.Environment.SetEnvironmentVariable(var, previous)
+    [ withTape (fun () -> g78Case "g78_llvm_frees_halo_grad_linear" (corpusSource "030_halo_stencil_grad_linear.blade") [ "bl_f__grad" ])
+      withTape (fun () -> g78Case "g78_llvm_frees_grad_and_let_rec_reader" (corpusSource "044_grad_combinator_local_read_by_loop_scope.blade") [ "bl_f__grad"; "bl_g_" ])
       // the saved full-size shape (n = 1,000,003): the tape d and its cotangent
-      g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ]
+      withTape (fun () -> g78Case "g78_llvm_frees_haloadjoint_full_size" bench [ "bl_loss__grad" ])
       g78HandoffOwned 1 true false
       g78HandoffOwned 2 true false
       g78HandoffOwned 5 true false
@@ -1010,11 +1035,10 @@ let private replayPrunePins () : bool list =
                     && not (System.Text.RegularExpressions.Regex.IsMatch(targets, @"_unused\b"))
                 if ok then resultLine Pass name seen else resultLine Fail name $"saw {seen}"
                 yield ok ]
-    // ad/120 (round 4 wave 9, A1): the fresh-buffer twin of ad/046 -- the
-    // gather fuse declines a primal-reading stencil statically, whatever
-    // the buffer (ad/046 itself is the G190 (c) refusal witness)
-    @ [ let name = "ad_gather_fuse_declines: ad/120 a primal-reading tap keeps the per-tap passes"
-        match corpusSource "120_gather_fuse_declines_primal_read_fresh_buffer.blade" with
+    // ad/120: taps that read the primal are one pass too since v2 -- a buffer
+    // that shares the primal's storage is refused at lowering (ad/046)
+    @ [ let name = "ad_gather_fuse_primal: ad/120 primal-reading taps are one pass"
+        match corpusSource "120_gather_fuse_primal_read_fresh_buffer.blade" with
         | Error e -> resultLine Fail name e; false
         | Ok src ->
             Blade.Effects.Decisions.start ()
@@ -1031,9 +1055,8 @@ let private replayPrunePins () : bool list =
                 let seen = ds |> List.map Blade.Effects.Decisions.render |> String.concat " | "
                 let ok =
                     ds.Length = 1
-                    && (match ds.Head.Outcome with
-                        | Blade.Effects.Declined why -> why.Contains "a tap reads storage or may fail"
-                        | _ -> false)
+                    && ds.Head.Outcome = Blade.Effects.Applied
+                    && ds.Head.Evidence |> List.exists (_.Contains("2 taps"))
                 if ok then resultLine Pass name seen else resultLine Fail name $"saw {seen}"
                 ok ]
 

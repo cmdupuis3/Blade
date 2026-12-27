@@ -1,0 +1,9 @@
+// TEST: A Map Of A Function Has The Unit The Function Returns (rejects)
+// ERROR: BL3001
+// Found with G1054: a kernel that calls a function of concrete types dropped the
+// unit of its result, and the map's cells took any annotation.
+Unit meters
+Unit seconds
+function area(v: Float64<meters>) = v * v
+let far: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let r: Array<Float64<seconds> like Idx<2>> = method_for(far) <@> area |> compute

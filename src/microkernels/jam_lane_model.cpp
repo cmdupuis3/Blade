@@ -36,6 +36,7 @@
 //   ./jlm.exe <rounds> <reps>
 //   -DMM=301 -DNN=257 -DPP=303 to change the shape.
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -202,24 +203,7 @@ MAKEJAMT(12,3)
 MAKEJAMT(16,4)
 
 // ---------------------------------------------------------------- clock
-static double calib_clock() {
-    const long iters = 200000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 8) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 
 struct K { const char* name; void (*fn)(); };
 static K kernels[] = {
@@ -268,8 +252,8 @@ int main(int argc, char** argv) {
     double chk = 0.0;
     for (size_t z = 0; z < (size_t)MM*PP; z += 9973) chk += Cpool[z];
     double macs = (double)MM * NN * PP;
-    printf("# m=%d n=%d p=%d  clock=%.3f GHz  macs=%.4g  samples=%d  chk=%.10g\n",
-           MM, NN, PP, hz/1e9, macs, rounds*reps, chk);
+    printf("# m=%d n=%d p=%d  clock=%.3f GHz  macs=%.4g  samples=%d  chk=%.10g  cc=%s\n",
+           MM, NN, PP, hz/1e9, macs, rounds*reps, chk, __VERSION__);
     printf("%-9s %11s %9s %9s %9s %9s\n", "kernel","median_s","cyc/MAC","GMAC/s","vs_base","bitwise");
     double base = 0;
     for (int i = 0; i < NK; i++) {

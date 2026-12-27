@@ -1,0 +1,17 @@
+// TEST: A math operation over axes sized by reads of a type
+// Gap G864.
+import math as m
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]
+let static n = rank(xs)
+type T = Idx<n>
+let a: Array<Float64 like T, T> = [[2.0, 0.0], [0.0, 4.0]]
+let b: Array<Float64 like T> = [1.0, 2.0]
+let s = m.solve(a, b)
+let static k = [1.0, 2.0]
+let static nk = extents(k)
+type K = Idx<nk>
+let am: Array<Float64 like K, K> = [[2.0, 0.0], [0.0, 4.0]]
+let bk: Array<Float64 like K> = [2.0, 2.0]
+let sk = m.solve(am, bk)
+// EXPECT: s = [0.5, 0.5]
+// EXPECT: sk = [1.0, 0.5]

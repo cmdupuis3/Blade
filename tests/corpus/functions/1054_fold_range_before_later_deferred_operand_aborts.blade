@@ -1,8 +1,9 @@
 // TEST: A Fold Evaluates A Range Operand Before A Later Deferred Operand (aborts)
 // Gap G209 (round 4 wave 10 lane d; Codex diff review): a fold over a range operand that divides by
 // zero (operand 1) and a deferred map p whose modulo by zero fails (operand 2). Which failure the
-// statement reports is unspecified (decision 6, 2026-12-08, R2); both are BL8013, which is pinned.
-// ABORT: BL8013
+// statement reports is unspecified (decision 6, 2026-12-08, R2): the C++ lane reports the division, the
+// LLVM lane, which takes the program since G601, the modulo.
+// ABORT: BL8013]: integer division by zero || BL8013]: integer modulo by zero
 type I = Idx<5>
 let xs: Array<Int64 like I> = [1, 2, 3, 4, 5]
 let z: Int64 = 0

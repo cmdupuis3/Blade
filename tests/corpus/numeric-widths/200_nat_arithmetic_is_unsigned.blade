@@ -1,0 +1,44 @@
+// TEST: Nat Arithmetic Is Unsigned
+// Gap G824: `Nat` is the unsigned 64-bit integer (formalism 2.4). The C++ lane
+// computed it unsigned, the interpreter signed (big was -2, gt false), the LLVM lane
+// one or the other, and `a ^ 3` was a g++ error (BL9002).
+let a: Nat = 5
+let big = a - 7
+let half = big / 2
+let last = big % 10
+let gt = big > a
+let lt = big < a
+let pick = if big > a then big else a
+let up = big + 3
+let neg = -a
+let cube = a ^ 3
+let tower = 2 ^ a
+let root = 2.5 ^ a
+let as_float = Float64(big)
+let as_int = Int64(big)
+let as_int32 = Int32(big)
+let mag = abs(big)
+let mut t: Nat = 3
+t *= 2
+t -= 7
+let mt = match a with
+    | 5 if big > 2 -> 1
+    | _ -> 0
+// EXPECT: a = 5
+// EXPECT: big = 18446744073709551614
+// EXPECT: half = 9223372036854775807
+// EXPECT: last = 4
+// EXPECT: gt = true
+// EXPECT: lt = false
+// EXPECT: pick = 18446744073709551614
+// EXPECT: up = 1
+// EXPECT: neg = 18446744073709551611
+// EXPECT: cube = 125
+// EXPECT: tower = 32
+// EXPECT: root = 97.6562
+// EXPECT: as_float = 1.84467440737096e+19
+// EXPECT: as_int = -2
+// EXPECT: as_int32 = -2
+// EXPECT: mag = 18446744073709551614
+// EXPECT: t = 18446744073709551615
+// EXPECT: mt = 1

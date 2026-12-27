@@ -1,0 +1,59 @@
+// TEST: a call through a function value has the unit its function computes
+// ============================================================================
+// Gap G1054: a call whose callee is a value (a member of a tuple, an element of an
+// array, a composition) or that is passed a function lost the unit, and its bare
+// result took any annotation. Each annotation below is the unit the call has.
+// ============================================================================
+Unit meters
+Unit seconds
+let q: Float64<meters> = 3.0
+let t: Float64<seconds> = 2.0
+let far: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let one: Float64 = 1.0
+function dbl(v) = v * 2.0
+function sq(v) = v * v
+function area(v: Float64<meters>) = v * v
+let pair = (dbl, sq)
+let a1: Float64<meters> = pair[0](q)
+let a2: Float64<meters^2> = pair[1](q)
+let a3: Array<Float64<meters> like Idx<2>> = (dbl, 1)[0](far)
+let fs = [dbl, lambda(v) -> v * 3.0]
+let a4: Float64<seconds> = fs(1)(t)
+let a5: Float64<meters^2> = (dbl >> sq)(q)
+let a6: Float64<meters> = (if one > 0.5 then dbl else lambda(v) -> v)(q)
+// passed to a function, whose parameter is written or not
+function ap(f: (T) -> T, x: T) = f(x)
+function on(f, x) = f(x)
+function both(g, x) = { let h = g; on(h, x) * on(lambda(u) -> g(g(u)), x) }
+let b1: Float64<meters> = ap(dbl, q)
+let b2: Float64<seconds^2> = on(sq, t)
+let b3: Float64<meters^2> = both(dbl, q)
+let b4: Float64<meters^2> = on(area, q)
+function scale(k) = lambda(v) -> v * k
+let b5: Float64<meters * seconds> = scale(q)(t)
+function iter(f, n: Int64, x) = if n <= 0 then x else f(iter(f, n - 1, x))
+let b6: Float64<meters> = iter(dbl, 2, q)
+// written arrows, and calls inside a map
+function wr(f: (Float64<meters>) -> Float64<meters^2>, x: Float64<meters>) = f(x)
+let c1: Float64<meters^2> = wr(sq, q)
+let c2: Array<Float64<meters^2> like Idx<2>> = method_for(far) <@> lambda(v) -> on(sq, v) |> compute
+let c3: Array<Float64<meters^2> like Idx<2>> = method_for(far) <@> lambda(v) -> area(v) |> compute
+// a parameter written without a unit makes no claim, as in a direct call
+function plain(v: Float64) = v * 2.0
+let d1: Float64<seconds> = (plain, 1)[0](q)
+// EXPECT: a1 = 6.0
+// EXPECT: a2 = 9.0
+// EXPECT: a3 = [8.0, 4.0]
+// EXPECT: a4 = 6.0
+// EXPECT: a5 = 36.0
+// EXPECT: a6 = 6.0
+// EXPECT: b1 = 6.0
+// EXPECT: b2 = 4.0
+// EXPECT: b3 = 72.0
+// EXPECT: b4 = 9.0
+// EXPECT: b5 = 6.0
+// EXPECT: b6 = 12.0
+// EXPECT: c1 = 9.0
+// EXPECT: c2 = [16.0, 4.0]
+// EXPECT: c3 = [16.0, 4.0]
+// EXPECT: d1 = 6.0

@@ -293,7 +293,7 @@ let private runExeCapture (exeFile: string) : Result<int * string * string, stri
         let errTask = Blade.Runtime.readToEndOffPool proc.StandardError
         if proc.WaitForExit 60000 then Ok (proc.ExitCode, outTask.Result, errTask.Result)
         else
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "execution timed out after 60s"
     with ex -> Error ($"execution exception: {ex.Message}")
 
@@ -322,7 +322,7 @@ let private goldenNames = [ "scalar_arith"; "function_branch"; "array_reduce" ]
 
 /// Env gate, read per call (never a module-level `let`, per the repo's
 /// environment discipline): rewrite the goldens instead of asserting them.
-let private goldenUpdateEnabled () : bool =
+let internal goldenUpdateEnabled () : bool =
     match Blade.Knobs.raw Blade.Knobs.llvmGoldenUpdate with
     | "1" | "on" -> true
     | _ -> false
@@ -352,7 +352,7 @@ let private withEnv (pins: (string * string option) list) (body: unit -> 'a) : '
 /// The knobs that change emitted text. Pinned OFF around any assertion about
 /// default emission; listed once so a knob added later is added in one place.
 let private numericKnobs =
-    [ "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_LLVM_FACTS"; "BLADE_LLVM_BRICKS"; "BLADE_SYRK_TILE"; "BLADE_POOL_EARLY_RELEASE" ]
+    [ "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_LLVM_FACTS"; "BLADE_LLVM_BRICKS"; "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_POOL_EARLY_RELEASE" ]
 
 let private defaultEmissionEnv = numericKnobs |> List.map (fun k -> k, None)
 
@@ -412,11 +412,14 @@ let runLlvmGoldenTests () : BlockResult =
                                 if expected = actual then
                                     pass name ($"{(actual.Split('\n').Length)} lines pinned")
                                 else
-                                    // Park the actual beside the pin so the
-                                    // reader can diff two files instead of
+                                    // Park the actual in the scratch folder so
+                                    // the reader can diff two files instead of
                                     // reading a truncated message.
-                                    let actualPath = pinPath + ".actual"
-                                    (try File.WriteAllText(actualPath, ll) with _ -> ())
+                                    let actualPath = Path.Combine("generated_cpp_tests", "llvm_drift", Blade.Nullness.fileName pinPath)
+                                    (try
+                                        Blade.Nullness.directoryOf actualPath |> Option.iter (Directory.CreateDirectory >> ignore)
+                                        File.WriteAllText(actualPath, ll)
+                                     with _ -> ())
                                     let el = expected.Split('\n')
                                     let al = actual.Split('\n')
                                     let firstDiff =
@@ -526,6 +529,52 @@ let b = x ^ 2.5
 let i = n ^ n
 """
 
+/// Literal integer exponents: written out as products.
+let private literalPowSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> x ^ 5 + x ^ -3 |> compute
+"""
+
+/// sqrt at both widths and one libm call with no intrinsic form here.
+let private mathCallsSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let ys: Array<Float32 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> sqrt(x) + exp(x) |> compute
+let b = method_for(ys) <@> lambda(y) -> sqrt(y) |> compute
+"""
+
+/// The two guarded operations a loop meets most: a conversion and a division.
+let private arithBodiesSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let k = method_for(xs) <@> lambda(x) -> Int64(floor(x)) |> compute
+let q = method_for(k) <@> lambda(d) -> 100 / d |> compute
+"""
+
+/// A checked conversion behind a function call.
+let private noteTwinSource = """
+function bin(v: Float64) -> Int64 = Int64(floor(v / 10.0))
+let xs: Array<Float64 like Idx<40>> = method_for(range<Idx<40>>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute
+let k = method_for(xs) <@> lambda(x) -> bin(x) |> compute
+"""
+
+/// A recurrence reads the array it fills, and converts: replaying is unsafe.
+let private selfReadSource = """
+type Step = Idx<40>
+let rec q: Array<Int64 like Step> =
+    match q with
+    | zero -> zero
+    | zero :: s -> zero :: 3
+    | prefix :: n -> prefix :: Int64(floor(Float64(prefix(n - 1)) * 1.5)) % 1000
+"""
+
+/// The sum of each row of 45 cells.
+let private longRowSumSource = """
+type M = Idx<7>
+type N = Idx<45>
+let b: Array<Float64 like M, N> = method_for(range<M>, range<N>) <@> lambda(i, j) -> Float64(Int64(i) * Int64(j)) |> compute
+let a = method_for(range<M>) <@> lambda(i) -> prodsum(b(i), b(i)) |> compute
+"""
+
 /// A band over a static struct (structural/06): the fold streams the nest.
 let private domainBandFoldSource = """
 let static n: Int64 = 23
@@ -575,7 +624,7 @@ type MemberHoistRoute =
 /// EQUAL (`memberHoistRouteCoverage`), so a new unlisted file fails too.
 let memberHoistRoutes : MemberHoistRoute list =
     let row cat test hosts compound refusal = { Category = cat; Test = test; Hosts = hosts; CompoundBuilds = compound; LlvmRefusal = refusal }
-    let compoundParam = Some "parameter 'a' of 'own_hit' has type Array<Int64 like Idx<?>> -- the llvm lane handles Int64/Int32/Float64/Float32/Bool/String scalars only"
+    let compoundParam = Some "parameter 'a' of 'own_hit' has type Array<Int64 like Idx<?>> -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only"
     // G185 (b), round 4 wave 6: a LITERAL set of at most 16 keys keeps the
     // as-written scan (no build): the rows whose sets are that small list no host
     [ row "sql-unique-contains" "Contains Present" [] 0 None
@@ -618,7 +667,9 @@ let memberHoistRoutes : MemberHoistRoute list =
       // the reviewer's third pass on lane i2 (T3): the searched array is a
       // snapshot of a name the value rebinds; a function rebinding a module
       // array is outside the LLVM lane
-      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array") ]
+      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array")
+      // G824: one bare top-level probe, no host; the lane has the unsigned types (G825) and no sort
+      row "numeric-widths" "Nat Arrays Kernels And Folds" [] 0 (Some "the IR node IRSort in array position -- no arm in the llvm lane") ]
 
 /// The table covers EXACTLY the corpus's contains programs: every non-reject
 /// file of every single-file corpus directory whose source calls `contains(`
@@ -1015,6 +1066,21 @@ let runLlvmFactTests () : BlockResult =
     check "a band fold streams the affine nest (no pool, no table)" [] domainBandFoldSource
         [ "icmp sgt i64"; "select i1"; "fadd reassoc nsz contract double" ]
         [ "@.blade.roff"; "@blade_alloc_cells" ]
+    // Without a seed the FIRST cell seeds: the slot's "holds a value" bit picks
+    // the step, not the seed. Swapped arms still validate and print a wrong number.
+    (let src = domainBandFoldSource.Replace("reduce(method_for", "reduce((method_for").Replace("* 0.5, (+))", "* 0.5 |> compute), lambda(a, b) -> a - b)")
+     match emitUnder [] "facts" src with
+     | Error e -> fail "an unseeded band fold seeds from its first cell" e
+     | Ok raw ->
+         if System.Text.RegularExpressions.Regex.IsMatch(raw, @"br i1 %\w+, label %dfold\.step\d+, label %dfold\.seed\d+") then
+             pass "an unseeded band fold seeds from its first cell" "have -> step, else seed"
+         else fail "an unseeded band fold seeds from its first cell" "no branch have -> step, else seed")
+    // Two reads of one row of a deferred map, the first inside a loop: the loop's
+    // view of the row ends with the loop. Kept, it is an array rebound in a loop
+    // body, which the lane refuses: a quiet fall back to C++ everywhere else.
+    check "a deferred map's row read in a loop leaves the map's own slot" []
+        "let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]\nlet n: Int64 = 1\nlet d = method_for(m) <@> lambda(x) -> x / n\nfunction f(k: Int64) -> Int64 = {\n    let i: Int64 = k % 2\n    let a = reduce(method_for(0..3) <@> lambda(j) -> d(i)(j), (+))\n    a + d(1)(2)\n}\nlet u = f(2)\nlet v = f(3)\n"
+        [ "define internal i64 @bl_f" ] []
     // A KEYED read of a materialized domain array addresses it by lex rank
     // through a prefix table of the OUTER field only (one entry per row,
     // never per cell), behind the C++ key index's BL8006 membership abort.
@@ -1051,7 +1117,7 @@ let smoothed = (method_for(range<I>) <@> lambda(i) -> {
     u / z
 }) |> compute
 """
-    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @exp(" 1
+    shareCount "a per-row join evaluates its named producer once per cell" pairwiseSource "call double @blade_own_exp(" 1
     let slotShareSource = """
 type I = Idx<6>
 let ph: Array<Float64 like I> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
@@ -1060,8 +1126,8 @@ let ct = cos <@> ph
 let st = sin <@> ph
 let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(ct, ct), prodsum(ct, st))
 """
-    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @cos(" 1
-    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @sin(" 1
+    shareCount "operand-slot shares: one cos per iteration" slotShareSource "call double @blade_own_cos(" 1
+    shareCount "operand-slot shares: one sin per iteration" slotShareSource "call double @blade_own_sin(" 1
 
     printSubHeader "function and parameter attributes"
     check "a non-recursive module claims termination" [] licensedFoldSource
@@ -1131,16 +1197,60 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
 
     printSubHeader "the arithmetic contract: `^` by exponent kind"
     // docs/formalism.md 2.4: the exponent of `^` is polymorphic. Float ^ Int
-    // is the shim's repeated squaring (blade_fpowi, the twin of
-    // blade_arith::fpowi) -- NEVER llvm.powi, whose multiply order LangRef
+    // is repeated squaring (blade_fpowi, the twin of blade_arith::fpowi; the
+    // same products written out for a literal exponent) -- NEVER llvm.powi, whose multiply order LangRef
     // leaves unspecified, whose exponent is i32, and which clang lowers to a
     // libm pow call on x86_64-w64-mingw32 (it differed from the squaring loop
-    // in most of a 300k-case sweep). Float ^ Float stays libm (blade_fpow);
+    // in most of a 300k-case sweep). Float ^ Float is Blade's own pow;
     // Int ^ Int stays the exact blade_ipow. The VALUES are pinned bit for bit
     // by corpus basic/501, which the differential below sweeps.
-    check "float ^ int squares in the shim, float ^ float is libm" [] powKindsSource
-        [ "call double @blade_fpowi("; "call double @blade_fpow("; "call i64 @blade_ipow(" ]
-        [ "llvm.powi"; "@pow(" ]
+    check "float ^ int squares in the shim, float ^ float is Blade's own pow" [] powKindsSource
+        [ "call double @blade_fpowi("; "call double @blade_own_pow("; "call i64 @blade_ipow(" ]
+        [ "llvm.powi" ]
+    check "a literal integer exponent is its products, in the shim's order" [] literalPowSource
+        [ "fmul contract double" ] [ "@blade_fpowi("; "_pow("; "llvm.powi" ]
+    check "arith:off calls the shim again" [ ("BLADE_LLVM_FACTS", Some "arith:off") ] literalPowSource
+        [ "call double @blade_fpowi(" ] [ "@pow("; "llvm.powi" ]
+
+    printSubHeader "library math without side effects"
+    check "sqrt is the intrinsic at its own width, exp has no side effects" [] mathCallsSource
+        [ "call double @llvm.sqrt.f64("; "call float @llvm.sqrt.f32("; "call double @blade_own_exp("; "willreturn memory(none)"
+          "_ZGV_LLVM_N8v_blade_own_exp(_ZGVeN8v_blade_own_exp)" ]
+        [ "@sqrt(" ]
+    check "BLADE_MATH=libm: the platform's exp under its vector names" [ ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @blade_libm_exp("; "_ZGV_LLVM_N8v_blade_libm_exp(_ZGVeN8v_exp)" ] [ "blade_own" ]
+    check "libm:off calls libm as before" [ ("BLADE_LLVM_FACTS", Some "libm:off"); ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @sqrt("; "call double @exp(" ] [ "llvm.sqrt"; "memory(none)" ]
+    // A vector symbol that is declared but not defined would be taken from
+    // glibc's libmvec, whose bits are others: only what the target has is named.
+    (let name = "the vector forms declared are those of the target"
+     let four = Build.vecmathDeclarations [ 4 ] [ "exp"; "atan2" ]
+     let both = Build.vecmathDeclarations [ 4; 8 ] [ "exp" ]
+     if four.Contains "@_ZGVdN4v_exp(<4 x double>)" && four.Contains "@_ZGVdN4vv_atan2(<4 x double>, <4 x double>)"
+        && not (four.Contains "_ZGVe") && both.Contains "@_ZGVeN8v_exp(<8 x double>)" && Build.vecmathDeclarations [] [ "exp" ] = ""
+     then pass name "4 lanes, 4 and 8 lanes, none"
+     else fail name (four + both))
+    check "BLADE_VECTOR_MATH=off calls libm's exp" [ ("BLADE_VECTOR_MATH", Some "off"); ("BLADE_MATH", Some "libm") ] mathCallsSource
+        [ "call double @exp("; ") nobuiltin" ] [ "_ZGV"; "@blade_libm_exp(" ]
+    check "BLADE_VECTOR_MATH=off keeps Blade's own exp, without vector names" [ ("BLADE_VECTOR_MATH", Some "off") ] mathCallsSource
+        [ "call double @blade_own_exp(" ] [ "_ZGV"; "@exp(" ]
+    check "a checked conversion and a run-time divisor are bodies in the module" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64("; "define internal i64 @blade_idiv("
+          "error[BL8013]: integer division by zero"; "error[BL8014]: float-to-integer" ]
+        [ "declare i64 @blade_f2i64("; "declare i64 @blade_idiv(" ]
+
+    printSubHeader "loops: checks that leave the loop"
+    // LlvmLoops: a loop whose cells can stop the program runs first as a copy
+    // that notes the failure, then (only on a failure) as it was.
+    check "a conversion in a map runs without the loop's exit first" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64_note("; "note1.replay:"; "call i64 @blade_f2i64(" ] []
+    check "a function that converts gets a twin that notes" [] noteTwinSource
+        [ "define internal i64 @bl_bin_"; "_note(double noundef %a0, ptr %flag)"; "note1.step:" ] []
+    check "a loop that reads the storage it writes keeps its exits" [] selfReadSource
+        [ "call i64 @blade_f2i64(" ] [ "note1.replay:" ]
+    check "BLADE_CHECK_REPLAY=off leaves every loop as it was" [ ("BLADE_CHECK_REPLAY", Some "off") ] arithBodiesSource
+        [ "call i64 @blade_f2i64(" ] [ "_note("; "note1." ]
+    check "no sum is noted: unrolling stays LLVM's choice" [] longRowSumSource [ "fadd reassoc" ] [ "llvm.loop" ]
 
     printSubHeader "shadow frames: kept where a panic is reachable, dropped elsewhere"
     // The twin of the C++ lane's BLADE_FRAME elision (EmitLlvm.resolveFrames):
@@ -1368,10 +1478,11 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i) * 1.5, (+))
 
     // ---- G41 (Codex re-review, finding 11): EVERY fold entry, not only the
     // fused terminal. An ordinary `reduce` over a CHOICE whose left map writes
-    // (lowered as IRReduce; the choice stays a virtual producer), and a fold
-    // KERNEL whose inner `reduce` reads a named writing map: neither
-    // accumulator may carry fold fast-math; the pure twins keep it. The
-    // accumulator's instruction is pinned exactly.
+    // (lowered as IRReduce), and a fold KERNEL whose inner `reduce` reads a
+    // named writing map: both operands are stored before the fold (gaps G667,
+    // G45), so the writes run once a cell in their own loop and the fold over
+    // the stored cells may reassociate. The accumulator's instruction is pinned
+    // exactly.
     (let choice (body: string) = $"""
 type Ix = Idx<9>
 let mut G = Float64([0.0])
@@ -1393,9 +1504,7 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
      // Gap G45: a NAMED writing map is evaluated once at its definition, so a
      // fold kernel's inner reduce over it reads STORED cells and may
      // reassociate like any stored array (the counter is pinned by
-     // corpus loops/497 and 518); the guard below stays covered by the
-     // INLINE writing choice -- not a `let`, so neither G45 nor G50 (which
-     // stores a NAMED writing choice) forces it.
+     // corpus loops/497 and 518).
      (let name = "G45: a fold kernel's inner reduce over a named writing map reads its stored cells"
       match emitUnder [] "g45k" (kernel writingI) with
       | Error e -> fail name e
@@ -1403,18 +1512,17 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
           if not (accumulatorFadds wl |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
               fail name "the inner fold over the stored map has no `reassoc nsz contract` accumulator (was the map left virtual?)"
           else pass name "the named writing map is stored at its let; its fold reassociates")
-     for (name, w, p) in [ ("G41: ordinary reduce over a writing choice keeps the serial chain", choice writing, choice "v * 1.5") ] do
+     for (name, w, p) in [ ("G41 / G667: a reduce over an inline writing choice reads stored cells", choice writing, choice "v * 1.5") ] do
          match emitUnder [] "g41c" w, emitUnder [] "g41cp" p with
          | Error e, _ | _, Error e -> fail name e
          | Ok wl, Ok pl ->
              let wAcc = accumulatorFadds wl
              let pAcc = accumulatorFadds pl
-             if wAcc.IsEmpty then fail name "writing producer: no accumulator `fadd` identified"
-             elif wAcc |> List.exists (fun f -> flagsOf f <> "contract") then
-                 fail name ($"""writing producer: an accumulator carries flags other than `contract`: {(String.concat " | " wAcc)}""")
+             if not (wAcc |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
+                 fail name "writing choice (stored by the lift, gap G667): no `reassoc nsz contract` accumulator (was the choice left virtual?)"
              elif not (pAcc |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
                  fail name "pure twin: no `reassoc nsz contract` accumulator (the control is vacuous)"
-             else pass name "the accumulator is `fadd contract` over the writing producer; `fadd reassoc nsz contract` over the pure twin")
+             else pass name "the writing choice is stored ahead of its fold, as its pure twin is: `fadd reassoc nsz contract`")
 
     // ---- G41 (Codex re-re-review, finding 12): a NAMED PARTIAL VIEW of a
     // writing deferred value (`let row = m(0)`) was virtual too: folding it ran
@@ -1423,8 +1531,7 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
     // stored at its definition, so a view of either is stored data, like the
     // `|> compute` control, and may reassociate: no NAMED writing value is
     // virtual any more, and the deferred chase through views stays a backstop.
-    // The virtual-writer guard is the inline writing choice above ("G41:
-    // ordinary reduce over a writing choice keeps the serial chain").
+    // An INLINE writing choice is stored by the lift as well (gap G667, above).
     (let mapRhs (body: string) = $"method_for(range<I>, range<J>) <@> lambda(i, j) -> {body}"
      let view (rhs: string) = $"""
 type I = Idx<2>
@@ -1483,12 +1590,12 @@ let total = reduce(row, (+), 0.0)
     // kernel's read of a DEFERRED cell-congruent producer, forced before the
     // fold. A kernel now reads a deferred value privately where a cell executes
     // the read (formalism 10.2): the read is a read-helper call, so the pure
-    // deferred source takes the licensed logical walk, and the orbit-class fold
-    // over such a source is not recovered in this round (the owner's decision,
-    // ledger G373). A STORED source (`|> compute`) takes the licensed
+    // deferred source is computed once into its private-memo slot, and the
+    // orbit-class fold passes over that slot's pool (gap G1021; the ordered
+    // scatter over such a source is still not taken, ledger G373). A STORED source (`|> compute`) takes the licensed
     // accumulator chain in this lane (the C++ lane's compact forms are not
-    // emitted here), so no positive orbit control is left for this shape. The
-    // fact keeps what holds: no source of the shape takes the orbit-class fold,
+    // emitted here). The fact: the pure deferred source takes the orbit-class
+    // fold, a writing one never does,
     // and the named writer folds exactly like its `|> compute` twin: the same
     // fast-math flag sets on the fold's `fadd`s, with a fold present in each
     // (so the comparison is not between two empty answers). Its counter (stored once at its let, 3) is
@@ -1510,7 +1617,7 @@ let seen = G(0)
      // named writer and the materialized one must emit the same fold.
      let writer = "{\n    G(0) = G(0) + 1.0\n    G(0)\n}"
      let orbitLine = "the logical sum over the pool of"
-     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a deferred source read by a kernel takes no orbit-class fold"
+     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a pure deferred source read by a kernel takes the orbit-class fold over its memo slot"
      // the fast-math flag sets of the fold's `fadd`s (the writer programs fold
      // Float32 cells, so `float` as well as `double`)
      let chainFlags (ll: string) =
@@ -1523,12 +1630,12 @@ let seen = G(0)
            emitUnder [] "g4113m" (orbit writer " |> compute") with
      | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e
      | Ok w, Ok p, Ok m ->
-         if p.Contains orbitLine then fail name "the pure deferred source took the orbit-class fold (a kernel read of it is private: ledger G373 says this form is not recovered)"
+         if not (p.Contains orbitLine) then fail name "the pure deferred source did not take the orbit-class fold over its private-memo slot (gap G1021)"
          elif w.Contains orbitLine || m.Contains orbitLine then fail name "a writing source took the orbit-class fold (it would drop evaluations)"
          elif List.isEmpty (chainFlags m) then fail name "materialized writing control: no floating-point fold emitted (the comparison would be vacuous)"
          elif chainFlags w <> chainFlags m then
              fail name "the named writing source and its `|> compute` twin took different fold forms (is the named one still virtual?)"
-         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); no orbit-class fold over a writing or a kernel-read deferred source"""))
+         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); the orbit-class fold over the pure deferred source's slot, none over a writing one"""))
 
     // ---- gap G42: the three-leaf join projections run NATIVELY here ---------
     // corpus tuples/032's shape must be emitted by this lane, not handed back
@@ -1546,8 +1653,8 @@ let (m0, m1, m2) = t
      match emitUnder [] "g42" src with
      | Error e -> fail name ($"the lane refused it: {e}")
      | Ok ll -> if ll.Contains "define" then pass name "native module emitted" else fail name "no function emitted")    // ---- the syrk tile core (microkernel review item M6) --------------------
-    // A same-array comm row contraction at or above the crossover (p >= 16,
-    // k >= 4) materializes through ONE call to blade_llvm_tiles.c, with the
+    // A same-array comm row contraction above the crossover (the C++ lane's
+    // rule, `packedTriWorth`; gap G883) materializes through ONE call to blade_llvm_tiles.c, with the
     // emitter's argument recipe: p, k, the operand pool, ldx = k, the output
     // pool, strict 0, the kc cap, the scale mode + value, the scratch pool and
     // its capacity (EmitLlvm.syrkTileScratchCells). The declaration carries the
@@ -1587,6 +1694,12 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
         [ ("BLADE_SYRK_TILE", None) ] (gramSrc 13 31 "" "x") [] [ tileSym ]
     check "syrk tile: k below the crossover (61 x 3) keeps the nest"
         [ ("BLADE_SYRK_TILE", None) ] (gramSrc 61 3 "" "x") [] [ tileSym ]
+    check "syrk tile: few short rows (17 x 4) keep the nest, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 17 4 "" "x") [] [ tileSym ]
+    check "syrk tile: few long rows (20 x 201) keep the nest, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 20 201 "" "x") [] [ tileSym ]
+    check "syrk tile: 12 x 16 takes the tile, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 12 16 "" "x") [ $"call void {tileSym}(i64 12, i64 16, ptr " ] []
     check "syrk tile: BLADE_SYRK_TILE=0 keeps the nest (the A/B knob)"
         [ ("BLADE_SYRK_TILE", Some "0") ] (gramSrc 61 31 "" "x") [] [ tileSym ]
     check "syrk tile: two DIFFERENT arrays are not a same-array contraction"
@@ -1757,7 +1870,8 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
     // A scalar/array IRApp nested in a tuple must use its ordinary ABI;
     // only actual tuple results need emitTupleParts' inline tuple ABI.
     let memberPins =
-        [ "BLADE_FP_REPRO", Some "1"; "BLADE_OMP_THREADS", Some "1"; "BLADE_BLAS", Some "off"
+        [ "BLADE_STACK_CELLS", Some "0"   // the pools are what is asked about, so they stay pools
+          "BLADE_FP_REPRO", Some "1"; "BLADE_OMP_THREADS", Some "1"; "BLADE_BLAS", Some "off"
           "BLADE_EPILOGUE_LEGS", Some "0"; "BLADE_SIBLING_FOLDS", Some "0"; "BLADE_CSE", Some "0" ]
     let memberCases =
         [ "Repeated scalar calls in tuple members keep outlined pool cleanup", "member_scalar"
@@ -1829,7 +1943,8 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
 
     // A03: existing return plan -> exact owned backing in the ordinary ABI.
     let returnPins reuse =
-        [ "BLADE_FP_REPRO", Some "1"; "BLADE_FP_CONTRACT", Some "off"; "BLADE_OMP_THREADS", Some "1"
+        [ "BLADE_STACK_CELLS", Some "0"   // the pools are what is asked about, so they stay pools
+          "BLADE_FP_REPRO", Some "1"; "BLADE_FP_CONTRACT", Some "off"; "BLADE_OMP_THREADS", Some "1"
           "BLADE_BLAS", Some "off"; "BLADE_CSE", Some "0"; "BLADE_POOL_REUSE", Some reuse
           // since the round-4 merge master's compute elision fuses the fixture's
           // single-reader map into its fold, which leaves A03 no donor pool; the
@@ -2423,7 +2538,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "An Array Returning Call Folded Inside A Kernel Is Freed Per Cell (G184)") with
      | None -> fail "g184_kernel_call_result_freed_per_application" "missing corpus witness memfree/055"
      | Some (_, src) ->
-         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0"); ("BLADE_STACK_CELLS", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_call_result_freed_per_application" e
          | Ok ll ->
              match g184Proof ll "main", g184Proof ll @"bl_per_\d+" with
@@ -2547,23 +2662,86 @@ let one = contains(evens, Int64(44))
             | Error e -> fail pin ("refused for another reason: " + e)
             | Ok _ -> fail pin "emitted: the rebinding inside the loop would be read after it"
     // G536: an unseeded fold over a run-time length is emitted with its BL8003
-    // test; one over literal extents, and a seeded one, carry no test; a map
-    // over a run-time range outside a fold is still refused by name.
+    // test; one over literal extents, and a seeded one, carry no test (a
+    // map over a run-time range outside a fold: G600 below).
     let g536Prefix = "let n = Int64(floor(3.5))\n"
     let bl8003 = "error[BL8003]: reduce: empty array"
     for (pin, src, tested) in
         [ ("g536_unseeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", true)
           ("g536_unseeded_rank_2", g536Prefix + "let r = reduce(method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i) * Float64(j), (+), axes = 2)\n", true)
           ("g536_seeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+), 0.0)\n", false)
-          ("g536_unseeded_literal_range", "let r = reduce(method_for(0..3) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", false) ] do
+          ("g536_unseeded_literal_range", "let r = reduce(method_for(0..3) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", false)
+          // G601: a bare range, a bound that is a cell or a call
+          ("g601_unseeded_bare_range", g536Prefix + "let r = reduce(0..n, (+))\n", true)
+          ("g601_seeded_bare_range", g536Prefix + "let r = reduce(0..n, (+), 1)\n", false)
+          ("g601_bound_of_a_cell_and_a_call", "let xs: Array<Int64 like Idx<2>> = [6, 2]\nfunction half(k: Int64) -> Int64 = k / 2\nlet r = reduce(method_for(0..(half(xs(0)) / xs(1))) <@> lambda(i) -> Float64(i), (+))\n", true) ] do
         match emitUnder [] "facts" src with
         | Error e -> fail pin ("declined: " + e)
         | Ok ll when ll.Contains bl8003 = tested -> pass pin (if tested then "emitted with the BL8003 test" else "emitted with no test")
         | Ok _ -> fail pin (if tested then "emitted without the BL8003 test" else "emitted a BL8003 test nothing asks for")
-    (match emitUnder [] "facts" (g536Prefix + "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n") with
-     | Error e when e.Contains "a loop level with a runtime extent" -> pass "g536_map_outside_a_fold_refused" "refused by name; the C++ lane takes it"
-     | Error e -> fail "g536_map_outside_a_fold_refused" ("refused for another reason: " + e)
-     | Ok _ -> fail "g536_map_outside_a_fold_refused" "emitted: no consumer but the fold takes a run-time axis")
+    // G601: a zip with a run-time range carries the BL8011 test; a bound that
+    // may write stays with the C++ lane by name (loops/677).
+    (match emitUnder [] "facts" (g536Prefix + "let xs: Array<Int64 like Idx<3>> = [10, 20, 30]\nlet r = reduce(method_for(zip(0..n, xs)) <@> lambda(i, x) -> Int64(i) * x, (+), 0)\n") with
+     | Error e -> fail "g601_zip_with_a_run_time_range" ("declined: " + e)
+     | Ok ll when ll.Contains "error[BL8011]: co-iteration extent mismatch" -> pass "g601_zip_with_a_run_time_range" "emitted with the BL8011 test"
+     | Ok _ -> fail "g601_zip_with_a_run_time_range" "emitted without the BL8011 test")
+    (match emitUnder [] "facts" "function mark(a: mut Array<Int64 like Idx<1>>) -> Int64 = {\n    a(0) = a(0) + 1\n    3\n}\nlet mut m: Array<Int64 like Idx<1>> = [0]\nlet r = reduce(method_for(0..mark(m)) <@> lambda(i) -> Int64(i), (+), 0)\n" with
+     | Error e when e.Contains "calls that write nothing" -> pass "g601_writing_bound_refused" "refused by name; the C++ lane takes it"
+     | Error e -> fail "g601_writing_bound_refused" ("refused for another reason: " + e)
+     | Ok _ -> fail "g601_writing_bound_refused" "emitted: this lane's order rules do not read a range's bound")
+    // G600: a map over a run-time length is stored by this lane too (the pin
+    // g536_map_outside_a_fold_refused said it was refused). The length is the
+    // pool's size and the bound of its loops; a deferred map's length is fixed
+    // where the map is declared; what this lane has no shape for is refused by name.
+    let g600 (pin: string) (body: string) (judge: Result<string, string> -> Result<string, string>) =
+        match judge (emitUnder [] "facts" (g536Prefix + body)) with
+        | Ok detail -> pass pin detail
+        | Error why -> fail pin why
+    let emitted (wanted: string -> bool) (what: string) =
+        function
+        | Error e -> Error ("declined: " + e)
+        | Ok (ll: string) -> if wanted ll then Ok what else Error ("emitted without: " + what)
+    let sizedByRegister = System.Text.RegularExpressions.Regex(@"call ptr @blade_alloc_cells\(i64 %")
+    g600 "g600_computed_map_of_run_time_length" "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n"
+        (emitted sizedByRegister.IsMatch "a pool sized by a register")
+    g600 "g600_deferred_map_folded" "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0\nlet a = reduce(m, (+))\n"
+        (emitted (fun ll -> ll.Contains bl8003) "the BL8003 test of an unseeded fold")
+    g600 "g600_deferred_map_read_by_a_function"
+        "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0\nfunction f(k: Int64) -> Float64 = m(k) + m(0)\nlet a = f(1) + f(0)\n"
+        (emitted (fun _ -> true) "native")
+    g600 "g600_two_axes_size_checked" "let m = method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i * j) |> compute\nlet a = m(0, 0)\n"
+        (emitted (fun ll -> ll.Contains "llvm.smul.with.overflow.i64") "the checked product of the lengths")
+    // the C++ lane refuses this join (functions/1057, gap G209), so this one must
+    g600 "g600_join_over_a_run_time_range_refused"
+        "function h(k: Int64) -> Int64 = {\n    let p = method_for(0..k) <@> lambda(i) -> i * 2\n    let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(p, (+), 1))\n    s + t\n}\nlet a = h(n)\n"
+        (function
+         | Error e when e.Contains "gap G209" -> Ok "refused by name, as in the C++ lane"
+         | Error e -> Error ("refused for another reason: " + e)
+         | Ok _ -> Error "emitted: a reading the C++ lane refuses to give")
+    g600 "g600_prodsum_compares_its_run_time_lengths"
+        "let u = Float64(0..n) |> compute\nlet w = Float64(0..n + 2) |> compute\nlet a = prodsum(u, w)\n"
+        (emitted (fun ll -> ll.Contains "BL8011") "the BL8011 test of the operands' lengths")
+    // the lengths are compared where the map is used, not where it is declared
+    g600 "g600_deferred_zip_of_run_time_lengths_refused"
+        "let u = Float64(0..n) |> compute\nlet w = Float64(0..n + 2) |> compute\nlet m = method_for(zip(u, w)) <@> lambda(p, q) -> p - q\nlet a = 1\n"
+        (function
+         | Error e when e.Contains "compared where it is used" -> Ok "refused by name; the C++ lane takes it"
+         | Error e -> Error ("refused for another reason: " + e)
+         | Ok _ -> Error "emitted: the test would stand at the declaration")
+    g600 "g600_extent_read_forces_a_deferred_map"
+        "let m = method_for(0..n) <@> lambda(i: Int64) -> Int64(8) / i\nlet a = extents(m)\n"
+        (emitted sizedByRegister.IsMatch "the map is stored where its length is read")
+    // G536: a named function hands a run-time length back through a pointer passed after
+    // its arguments, and takes one as an i64 beside the pool
+    g600 "g536_function_returning_a_run_time_length"
+        "function f(k: Int64) = {\n    method_for(0..k) <@> lambda(i) -> Float64(i) |> compute\n}\nlet a = f(n)\n"
+        (emitted (fun ll -> ll.Contains ", ptr %rn0" || ll.Contains ", ptr noundef %rn0") "the length handed back through a pointer")
+    g600 "g536_function_taking_a_run_time_length"
+        "function total(x: T^1) -> T^0 = reduce(x, (+))\nlet m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = total(m)\n"
+        (emitted (fun ll -> ll.Contains "%a0n0") "the length beside the pool")
+    g600 "g536_triangular_map_over_a_run_time_length"
+        "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet g = method_for(m, m) <@> lambda(p, q) where comm(p, q) -> p * q |> compute\nlet a = g(1, 0)\n"
+        (emitted sizedByRegister.IsMatch "a packed triangle sized by a register")
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
     // stays INLINE -- the kernels never call the binding (its std::function
     // value, kept for other uses, is never invoked in the C++ lane), no
@@ -2788,7 +2966,9 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 if cap = 336 then Blade.CodeGenExprSupport.syrkTileKc (int64 k)
                 else balancedKc (int64 k) (int64 cap)
             let exact = EmitLlvm.syrkTileScratchCells (int64 p) kc (int64 g)
-            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> exact - 1L
+            // one short of the SMALLER shape's need: short whatever the target
+            let least = EmitLlvm.tileShapes |> List.map (EmitLlvm.syrkTileScratchNeed (int64 p) kc (int64 g)) |> List.min
+            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> least - 1L
             let route = if p = 0 || k = 0 then -1 elif sk = 0 then 1 else 0
             let sc = scale.ToString("R", Globalization.CultureInfo.InvariantCulture)
             let sc = if sc.Contains "." || sc.Contains "E" then sc else sc + ".0"
@@ -2874,7 +3054,10 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 match sk with
                 | 0 -> exact
                 | 1 -> 0L
-                | 2 -> exact - 1L
+                | 2 ->
+                    (if v = 1 then [ (4L, 4L) ] else EmitLlvm.tileShapes)
+                    |> List.map (EmitLlvm.antisymTileScratchNeed (int64 p) (int64 n) (int64 g)) |> List.min
+                    |> fun least -> least - 1L
                 | _ -> EmitLlvm.antisymTileScratchCells (int64 p) (int64 n) (v = 1) 1L
             let route = if p <= 1 || n = 0 then -1 elif sk = 0 then 1 else 0
             $"    {{ {p}, {n}, {comps}, {cx}, {cy}, {v}, {ncmax}, {kcmax}, {g}, {scratch}, {route}, {mode}, {fmtScale scale}, {data} }},")
@@ -2925,7 +3108,8 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 if cap = 336 then Blade.CodeGenExprSupport.syrkTileKc (int64 n)
                 else balancedKc (int64 n) (int64 cap)
             let exact = EmitLlvm.sym3TileScratchCells (int64 p) (int64 n) kc
-            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> exact - 1L
+            let least = EmitLlvm.tileShapes |> List.map (EmitLlvm.sym3TileScratchNeed (int64 p) (int64 n) kc) |> List.min
+            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> least - 1L
             let route = if p = 0 || n = 0 then -1 elif sk = 0 then 1 else 0
             $"    {{ {p}, {n}, {cap}, {edge}, {scratch}, {route}, {mode}, {fmtScale scale}, {data} }},")
     let totalCases = cases.Length + antiCases.Length + sym3Cases.Length
@@ -3031,6 +3215,11 @@ let runLlvmTilesRawBitTests () : BlockResult =
                                 |> Array.takeWhile (fun l -> not (l.Contains "-- End function"))
                             sym, body |> Array.filter (fun l -> l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd") |> Array.length)
                 let txt = census |> List.map (fun (s, k) -> $"{s} {k}") |> String.concat ", "
+                // the maxima and minima of the same object: no arithmetic to fuse, but every entry point there
+                let picks = [ for place in [ ""; "at_" ] do for t in [ "f64"; "f32"; "i64"; "i32" ] -> $"{EmitLlvm.pickSymbolPrefix}{place}{t}" ]
+                let lost = picks |> List.filter (fun p -> not (lines |> Array.exists (fun l -> l.StartsWith (p + ":"))))
+                if lost.IsEmpty then pass $"pick entry points contract={mode}" (String.concat ", " picks)
+                else fail $"pick entry points contract={mode}" $"""missing from the assembly: {(String.concat ", " lost)}"""
                 if census |> List.exists (fun (_, k) -> k < 0) then
                     fail $"vfmadd census contract={mode}" $"an entry point is missing from the assembly: {txt}"
                 elif mode = "off" then
@@ -4673,6 +4862,14 @@ int main(void) {
     void *huge = blade_alloc_cells(pol[0] / 8 + 1, 8);   /* one cell past the block cap */
     blade_free(small); blade_free(huge);
     check("small_and_huge_not_retained", st(2) == t0);
+    /* the middle band (gap G1316): twenty lengths of 1 KB to 16 KB beside the 24 KB pool, which stays */
+    void *mid[20];
+    int n, held = 1;
+    for (n = 0; n < 20; n++) { mid[n] = blade_alloc_cells(200 + 8 * n, 8); *(double *)mid[n] = n; held = held && ((unsigned long long)mid[n] & 63u) == 0; }
+    for (n = 0; n < 20; n++) { held = held && *(double *)mid[n] == n; blade_free(mid[n]); }
+    void *last = blade_alloc_cells(200 + 8 * 19, 8);
+    check("mid_band_keeps_its_own", held && (!on || (last == mid[19] && st(3) == 0)));
+    blade_free(last);
     long long third = pol[1] * 3 / 8 / 8;                    /* 3/8 of the budget, in doubles */
     void *x = blade_alloc_cells(third, 8), *y = blade_alloc_cells(third, 8), *w = blade_alloc_cells(third, 8);
     long long e0 = st(3);
@@ -4755,6 +4952,61 @@ int main(void) {
     }
     evicted_before_exit = st(3);
     printf("SHIM RETAIN TESTS: %d/%d passed\n", pass, total);
+    return pass == total ? 0 : 1;
+}
+"""
+
+/// BLADE_POOL_RETAIN=small (gap G677) through the real shim source: freed
+/// payloads of at most 512 bytes are kept, eight a rounded size; the block that
+/// comes back is the one released, 64-byte aligned, and never one still live.
+let private shimSmallDriver = """
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+void *blade_alloc_cells(long long n, long long cellBytes);
+void blade_free(void *p);
+void blade_pool_small_stats(long long *out);
+static int pass = 0, total = 0;
+static void check(const char *name, int ok) {
+    total++;
+    if (ok) { pass++; printf("  [PASS]: %s\n", name); } else printf("  [FAIL]: %s\n", name);
+}
+static long long st(int k) { long long s[4]; blade_pool_small_stats(s); return s[k]; }
+static void after_shim_flush(void) {
+    printf("  [atexit]: small_left=%lld\n", st(1) - st(0) - st(2));
+    fflush(stdout);
+}
+int main(void) {
+    double *m[20], *a, *b, *c;
+    long long r0, t0;
+    int k, l, i, distinct = 1, values = 1, aligned = 1;
+    atexit(after_shim_flush);              /* before the shim's: runs AFTER it */
+    check("small_on", st(3) == 1);
+    a = (double *)blade_alloc_cells(9, 8);
+    r0 = st(0);
+    blade_free(a);
+    b = (double *)blade_alloc_cells(9, 8);
+    check("small_9_cells_reused", b == a && st(0) == r0 + 1);
+    c = (double *)blade_alloc_cells(17, 8);        /* 136 -> 192 bytes: another size */
+    check("small_other_size_is_a_miss", c != b && st(0) == r0 + 1);
+    blade_free(b);
+    blade_free(c);
+    for (k = 0; k < 20; k++) {
+        m[k] = (double *)blade_alloc_cells(16, 8);
+        if (((uintptr_t)m[k] & 63) != 0) aligned = 0;
+        for (i = 0; i < 16; i++) m[k][i] = 100.0 * k + i;
+        for (l = 0; l < k; l++) if (m[l] == m[k]) distinct = 0;
+    }
+    for (k = 0; k < 20; k++) for (i = 0; i < 16; i++) if (m[k][i] != 100.0 * k + i) values = 0;
+    check("small_live_blocks_distinct_aligned", distinct && values && aligned);
+    t0 = st(1);
+    for (k = 0; k < 20; k++) blade_free(m[k]);
+    check("small_keeps_at_most_eight_a_size", st(1) - t0 <= 8);
+    t0 = st(1);
+    a = (double *)blade_alloc_cells(65, 8);
+    blade_free(a);
+    check("small_65_cells_not_kept", st(1) == t0);
+    printf("SHIM SMALL TESTS: %d/%d passed\n", pass, total);
     return pass == total ? 0 : 1;
 }
 """
@@ -4901,6 +5153,24 @@ let runLlvmRuntimeShimTests () : BlockResult =
                 let evictLine = if keptExpected then "evicted_at_exit=1" else "evicted_at_exit=0"
                 let ok = code = 0 && out.Contains "SHIM RETAIN TESTS:" && not (out.Contains "[FAIL]") && out.Contains evictLine
                 record name ok ($"exit {code}; wanted {evictLine}")
+    // (c) The small-block cache (gap G677): its own define and object, and the
+    // allocator under it. Everything kept is freed by the exit flush.
+    (match buildWith (Some "default"), buildWith (Some "small") with
+     | (_, Ok (o0, i0)), (ds, Ok (os, is')) ->
+         record "pool_retain_small_shim_define_and_identity" (ds = " -DBLADE_POOL_SMALL=1" && os <> o0 && is' <> i0) $"'{ds}'"
+     | _ -> record "pool_retain_small_shim_define_and_identity" false "a shim build under BLADE_POOL_RETAIN=small failed")
+    (let smallDriver = Path.Combine(dir, "shim_small_driver.c")
+     File.WriteAllText(smallDriver, shimSmallDriver)
+     let exe = Path.Combine(dir, $"shim_small{Platforms.exeExtension}")
+     match Build.runProc clang ($"-O2 -DBLADE_POOL_CACHE_STATS=1 -DBLADE_POOL_SMALL=1 -o \"{exe}\" \"{smallDriver}\" \"{shimSrc}\"{Build.clangLibmArg}") 120000 with
+     | Error e -> record "shim_pool_small" false ($"driver compile failed: {e}")
+     | Ok () ->
+         match runExeCapture exe with
+         | Error e -> record "shim_pool_small" false e
+         | Ok (code, out, _) ->
+             printf "%s" out
+             let ok = code = 0 && out.Contains "SHIM SMALL TESTS:" && not (out.Contains "[FAIL]") && out.Contains "small_left=0"
+             record "shim_pool_small" ok ($"exit {code}"))
     printFooter block [ $"{passed} passed"; $"{failed} failed"; "0 skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }
 

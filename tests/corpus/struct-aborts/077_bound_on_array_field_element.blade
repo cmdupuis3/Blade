@@ -1,0 +1,6 @@
+// TEST: Struct Field Of Bounded Elements Violated (aborts)
+// ABORT: Bound violation in an element of 'field xs of S' (max)
+// G775: an array or a tuple field is checked member by member.
+type Prob = Float64<min=0.0, max=1.0>
+struct S { xs: Array<Prob like Idx<2>> }
+let s = S { xs = [0.5, 1.5] }

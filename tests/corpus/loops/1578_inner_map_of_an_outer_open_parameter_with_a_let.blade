@@ -1,0 +1,16 @@
+// TEST: An Inner Map Whose Value Is The Outer Kernel's Open Parameter, Beside A Let
+// Gap G1075. The parameter is open while the kernel is typed (the operand is a choice, a
+// guard or a call). The inner block's value is the parameter; its `let` reads the inner
+// index, and the cells were then typed as the range's (BL3020).
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 0.0]
+let ks: Array<Int64 like I> = [1, 2, 3]
+function same(a: Array<Float64 like I>) -> Array<Float64 like I> = a
+let choice = method_for(xs <|> xs) <@> lambda(v) -> reduce(method_for(range<I>) <@> lambda(i) -> { let c = xs(i); v }, (+)) |> compute
+let guarded = method_for(zip(guard(true, xs), ks)) <@> lambda(v, w) -> reduce(method_for(range<I>) <@> lambda(i) -> { let c = ks(i); v }, (+)) |> compute
+let call = method_for(same(xs)) <@> lambda(v) -> reduce(method_for(range<I>) <@> lambda(i) -> { let c = ks(i); let d = v; d }, (+)) |> compute
+let read = method_for(xs <|> xs) <@> lambda(v) -> reduce(method_for(range<I>) <@> lambda(i) -> { let c = ks(i); c }, (+)) |> compute
+// EXPECT: choice = [3.0, 6.0, 0.0]
+// EXPECT: guarded = [3.0, 6.0, 0.0]
+// EXPECT: call = [3.0, 6.0, 0.0]
+// EXPECT: read = [6, 6, 6]

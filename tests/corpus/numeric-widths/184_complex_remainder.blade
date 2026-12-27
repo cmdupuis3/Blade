@@ -1,0 +1,6 @@
+// TEST: Complex remainder (rejects)
+// ERROR: BL3001
+// G843: a complex number has no remainder (it was BL9002).
+let z: Complex128 = complex(1.0, 2.0)
+let w: Complex128 = complex(1.0, 1.0)
+let r = z % w

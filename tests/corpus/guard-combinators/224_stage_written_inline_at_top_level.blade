@@ -1,0 +1,51 @@
+// TEST: Stage Written Inline Below A Statement's Root
+// Gap G590: a `<$>` stage over a choice or a guard is an array of what the stage
+// returns (formalism 10.4), also where it is a tuple member, a call argument, a
+// struct field, the base of a subscript, an `if` arm or the right-hand side of a
+// whole assignment. It reached the C++ lane as an expression, which it has no
+// form for (BL7004). The map in `idle` divides by zero: the untaken arm runs
+// none of it.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let nil: Int64 = 0
+let yes: Bool = true
+let no: Bool = false
+struct Held { v: Array<Float64 like I>, w: Int64 }
+function dbl(z: Float64) -> Float64 = z * 2.0
+function idbl(n: Int64) -> Int64 = n * 2
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function atot(v: Array<Float64 like I>) -> Float64 = reduce(v, (+))
+function diff(x: T^1, y: T^1) -> T^0 = reduce(x, (+)) - reduce(y, (+))
+let pair = (dbl <$> (a <|> b) |> compute, 1.0)
+let of_pair = reduce(pair[0], (+))
+let uncomputed = (2, dbl <$> guard(yes, b))
+let of_uncomputed = reduce(uncomputed[1], (+))
+let called = tot(dbl <$> (a <|> b) |> compute)
+let bare = atot(dbl <$> (a <|> b))
+let summed = tot(dbl <$> (a <|> b) |> compute) + 1.0
+let guarded = tot(dbl <$> guard(no, a))
+let two = diff(dbl <$> (a <|> b) |> compute, dbl <$> guard(yes, b) |> compute)
+let cell = (dbl <$> (a <|> b) |> compute)(1)
+let held = Held { v = dbl <$> (a <|> b) |> compute, w = 2 }
+let arm = if yes then dbl <$> (a <|> b) |> compute else b
+let other = if no then dbl <$> (a <|> b) |> compute else b
+let idle = if no then idbl <$> guard(yes, method_for(ci) <@> lambda(n: Int64) -> n / nil) |> compute else ci
+let in_call = if yes then tot(dbl <$> (a <|> b)) else 0.0
+let mut w: Array<Float64 like I> = [1.0, 1.0, 1.0]
+w = dbl <$> (a <|> b) |> compute
+// EXPECT: of_pair = 7.0
+// EXPECT: of_uncomputed = 32.0
+// EXPECT: called = 7.0
+// EXPECT: bare = 7.0
+// EXPECT: summed = 8.0
+// EXPECT: guarded = 0.0
+// EXPECT: two = -25.0
+// EXPECT: cell = 8.0
+// EXPECT: held = Held { v = [3.0, 8.0, -4.0], w = 2 }
+// EXPECT: arm = [3.0, 8.0, -4.0]
+// EXPECT: other = [9.0, 4.0, 3.0]
+// EXPECT: idle = [4, 5, 6]
+// EXPECT: in_call = 7.0
+// EXPECT: w = [3.0, 8.0, -4.0]

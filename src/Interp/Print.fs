@@ -64,7 +64,7 @@ exception PrintUnsupported of string
 /// Everything else (ETUnit) falls through to no output.
 let private isPrintableScalarEt (et: ElemType) : bool =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool
     | ETComplex64 | ETComplex128 | ETString -> true
     | ETUnit -> false
 
@@ -100,6 +100,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> formatFloat15 (float f)
         | VInt n -> formatFloat15 (float n)
         | VInt32 n -> formatFloat15 (float n)
+        | VNat32 n -> formatFloat15 (float n)
+        | VNat64 n -> formatFloat15 (float n)
         | _ -> bad ()
     | ETFloat32 ->
         match v with
@@ -107,11 +109,21 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat f -> formatFloat32 (float32 f)
         | VInt n -> formatFloat32 (float32 n)
         | VInt32 n -> formatFloat32 (float32 n)
+        | VNat32 n -> formatFloat32 (float32 n)
+        | VNat64 n -> formatFloat32 (float32 n)
         | _ -> bad ()
     | ETInt64 ->
         match v with
         | VInt n -> formatInt64 n
         | VInt32 n -> formatInt64 (int64 n)
+        | VNat32 n -> formatInt64 (int64 n)
+        | VNat64 n -> formatInt64 (int64 n)
+        | _ -> bad ()
+    | ETNat32 | ETNat64 ->
+        match v with
+        | VNat32 n -> formatNat (uint64 n)
+        | VNat64 n -> formatNat n
+        | VInt n -> formatNat (if et = ETNat32 then uint64 (uint32 n) else uint64 n)
         | _ -> bad ()
     | ETInt32 ->
         match v with
@@ -142,6 +154,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> fc (float f) 0.0
         | VInt n -> fc (float n) 0.0
         | VInt32 n -> fc (float n) 0.0
+        | VNat32 n -> fc (float n) 0.0
+        | VNat64 n -> fc (float n) 0.0
         | _ -> bad ()
     // ETUnit is never a printable scalar (skipped before reaching here).
     | ETUnit -> bad ()
@@ -372,11 +386,12 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             // keep)` -- prints its present cells' KEYS too (it printed the
             // positions in both lanes).
             | None, ArrayElem at, (VCompound _ | VSparse _) when mentionsKeys 8 at.ElemType ->
-                let mapFlat (st: Store) =
+                let rec mapFlat (st: Store) =
                     match st, keysOf at.ElemType with
                     | SInt a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
                     | SInt32 a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[p] else int64 p))
                     | SObj a, _ -> SObj (a |> Array.map (mapValue (fuel - 1) at.ElemType))
+                    | SNested rows, _ -> SNested (rows |> Array.map mapFlat)
                     | _ -> st
                 (match v with
                  | VCompound cv -> VCompound { cv with Data = mapFlat cv.Data }
@@ -442,20 +457,6 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
     // ArrayElem arms produce (byte-for-byte), routing to the ArrayOps emitters
     // for the dense cases and mirroring CodeGen's no-stdout / unsupported arms.
     // Print owns this dispatch; ArrayOps owns the traversal + line formatting.
-    // A FULL compound read bound to a dense trailing-row type is a raw T* view
-    // in C++ -- CodeGen does not auto-print it (comment only). Partial reads
-    // materialize real dense arrays and print normally.
-    let isCompoundRowSubview (b: IRBinding) : bool =
-        match b.Value with
-        | IRIndex (a, (IRTuple coords) :: _, _) ->
-            (match Blade.IR.typeOf a with
-             | ArrayElem at when Blade.CodeGen.isCompoundArrayType at || Blade.CodeGen.isSparseArrayType at ->
-                 let k = at.IndexTypes |> List.tryFind (fun ix -> ix.IxKind = IxKCompound || ix.IxKind = IxKSparse)
-                         |> Option.map _.Rank |> Option.defaultValue coords.Length
-                 (match Blade.IR.classifyCompoundIndexTuple k coords with
-                  | Blade.IR.CompoundFull -> true | Blade.IR.CompoundPartial _ -> false)
-             | _ -> false)
-        | _ -> false
 
     let printArrayBinding (b: IRBinding) (arrType: IRArrayType) : unit =
         // One cell of a tuple or struct array, spelled like its literal
@@ -478,23 +479,15 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | None -> ()
         elif Blade.CodeGen.isSparseArrayType arrType then
             ()   // CodeGen emits a diagnostic C++ comment only -> zero stdout.
-        elif isCompoundRowSubview b then
-            ()   // raw trailing-row T* view: not auto-printed.
         else
         // Ragged-family classification (mirrors genPrintStatements): the
         // three stdout-producing shapes defer (M2.7); a bare ragged sub-view
         // is comment-only (no stdout).
-        // (a second name, `let s = r`, owns a copy of r's rows and prints
-        // like the literal: genPrintStatements' case (d))
-        let isRaggedLiteralBinding =
-            (Blade.CodeGen.isRaggedArrayType arrType || Blade.CodeGen.isDepIdxArrayType arrType)
-            && (b.Value.IsIRArrayLit || b.Value.IsIRVar)
+        let isRaggedLiteralBinding = Blade.CodeGen.isPrintedRaggedRows arrType b.Value
         let isRaggedPeelOutput =
             Blade.CodeGen.isRaggedArrayType arrType
             && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
-        let isRaggedRowBinding =
-            Blade.CodeGen.isRaggedRowType arrType
-            && (b.Value.IsIRIndex || b.Value.IsIRVar)
+        let isRaggedRowBinding = Blade.CodeGen.isPrintedRaggedRow arrType b.Value
         if isRaggedPeelOutput || isRaggedRowBinding || isRaggedLiteralBinding then
             // Ragged literals, rank-1 ragged ROWS, and apply-produced ragged
             // PEEL OUTPUTS all render as the flat backing-pool value sequence,
@@ -579,7 +572,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | Some names -> Set.contains b.Name names
             // Elaborator-internal `__` names are not echoed (genPrintStatements'
             // twin, CodeGen.isInternalBindingName).
-            | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
+            | None -> not (Blade.CodeGen.isInternalBindingName b.Name || irModule.StaticTables.Contains b.Id)
         if isPrintable && wanted then
             // Type dispatch mirrors genPrintStatements after IR.stripUnits.
             match stripUnits b.Type with

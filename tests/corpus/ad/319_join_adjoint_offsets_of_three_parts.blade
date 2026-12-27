@@ -1,0 +1,20 @@
+// TEST: The Gradient Through A Join Gives Each Part Its Own Cells
+// The cotangent of the joined array reaches part k at the sum of the lengths before it: 0, 2 and 5 here. The
+// weights differ in every cell, so a part that reads from the start (wrong, silently) shows in gb and gc.
+import ad
+type A = Idx<2>
+type B = Idx<3>
+function loss(a: Array<Float64 like A>, b: Array<Float64 like B>, c: Array<Float64 like A>) -> Float64 = {
+    let j: Array<Float64 like Idx<7>> = join(a, b, c, 0)
+    j(0) + j(1) * 2.0 + j(2) * 3.0 + j(3) * 4.0 + j(4) * 5.0 + j(5) * 6.0 + j(6) * 7.0
+}
+let a: Array<Float64 like A> = [1.0, 2.0]
+let b: Array<Float64 like B> = [3.0, 4.0, 5.0]
+let c: Array<Float64 like A> = [6.0, 7.0]
+let mut ga: Array<Float64 like A> = [0.0, 0.0]
+let mut gb: Array<Float64 like B> = [0.0, 0.0, 0.0]
+let mut gc: Array<Float64 like A> = [0.0, 0.0]
+let l = ad.grad(loss)(a, b, c, ga, gb, gc)
+// EXPECT: ga = [1.0, 2.0]
+// EXPECT: gb = [3.0, 4.0, 5.0]
+// EXPECT: gc = [6.0, 7.0]

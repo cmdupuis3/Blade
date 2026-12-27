@@ -17,6 +17,12 @@ type VirtualKind =
     | VirtualRange of offset: IRExpr option  // range<I>: elem = i + offset
     | VirtualReverse      // reverse<I>: elem = (n - 1 - i)
 
+/// An ordinary rectangular axis: one coordinate, no symmetry, no dependence on another axis, no halo window. An array
+/// of such axes, and every block that leading subscripts select from it, is one run of its pool in row-major order.
+let isPlainDenseAxis (ix: IRIndexType) : bool =
+    ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone && ix.Dependencies.IsEmpty
+    && (match ix.Tag with Some t -> not (t.StartsWith "__halowin") | None -> true)
+
 /// Per-array element peeling info at a loop level
 type ElementBinding = {
     /// Which input array this element comes from (0-based)
@@ -43,6 +49,11 @@ type ElementBinding = {
     /// distinguish a halo window over a compound domain (ordinal + cidx
     /// alias) from a plain compound coordinate binding.
     SlotTag: string option
+    /// The peel of this level leaves ONE plain dense axis of a literal length,
+    /// under a plain dense axis: consecutive rows are consecutive runs of the
+    /// array's pool, so the row may be addressed without the row table
+    /// (CodeGenLoopNest.directRowPeel, rule `direct-rows`).
+    RowsAreRuns: bool
 }
 
 /// A single loop level: how to iterate + what to peel
@@ -290,6 +301,12 @@ type FlatEpilogue = {
     ChainStep: string -> string
     /// Called when the flat emitter placed the form (publishes to the plan).
     OnEmitted: unit -> unit
+    /// The same for the sibling maps' shared walk, which folds in a form of its
+    /// own (the argument: the walk opens a team).
+    OnCarried: bool -> unit
+    /// Called with the reason when an emitter that took the producer's loop
+    /// over (the sibling maps' shared sweep) did not place the form.
+    OnDeclined: string -> unit
     /// A7c: the producer-input legs riding the same sweep (empty = none).
     /// Only the serial forms (FlatChain, FlatLanesSerial) carry them; when
     /// the form is placed the legs are placed with it (OnEmitted publishes
@@ -478,7 +495,7 @@ let bufferGroupCardinality (g: BufferDimGroup) : IRExpr =
     // never a fallback (section 7.2's failure mode is silent int64
     // wraparound); `cellCountChecked` is the exactly-checked fold that
     // detects it.
-    | IROrbitClass (levels, baseExtent) ->
+    | IROrbitClass (levels, baseExtent, _) ->
         (match baseExtent with
          | IRLit (IRLitInt n) ->
              (match Blade.OrbRank.cellCountChecked (orbRankLevels levels) n with
@@ -1180,6 +1197,16 @@ let buildLoopNestCodeGen
             ArrayRank = arrRank
             Virtual = virtualKind
             SlotTag = slotTag
+            RowsAreRuns =
+                virtualKind.IsRealArray && arrRank = rankComponent + 2
+                && (match arrType with
+                    | Some t when not t.IsVirtual ->
+                        (match slotAt t.IndexTypes rankComponent, slotAt t.IndexTypes (rankComponent + 1) with
+                         | Some here, Some row ->
+                             isPlainDenseAxis here && isPlainDenseAxis row
+                             && (match row.Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false)
+                         | _ -> false)
+                    | _ -> false)
         }
     
     let bindings =
@@ -1435,6 +1462,13 @@ let buildLoopNestCodeGen
         FoldOmpDecline = None
     }
 
+/// A plain dense unsymmetric scalar-element array type: what `storedLeafTraversal` answers for.
+let hasStoredLeafTraversal (at: IRArrayType) : bool =
+    not at.IsVirtual
+    && not at.IndexTypes.IsEmpty
+    && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+    && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false)
+
 /// THE STORED-LEAF TRAVERSAL (gap G233, round 4 wave 10). A fused terminal
 /// (`IRReduceCompute`) whose tree keeps a leaf's NAME (`IRVar p`: the checker's
 /// kept spine / kept leaf, a join leg written `reduce(p, op)`) folds the
@@ -1452,13 +1486,10 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
     match leaf with
     | IRVar (_, ty) ->
         (match ty with
-         | ArrayElem at when not at.IsVirtual
-                             && not at.IndexTypes.IsEmpty
-                             && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
-                             && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false) ->
+         | ArrayElem at when hasStoredLeafTraversal at ->
             let sd = at.IndexTypes |> List.sumBy (_.Rank)
             let pid = builder.FreshId ()
-            let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType }
+            let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType; Stated = [] }
             let k = mkCallable builder defaultLambdaOptions [ p ] (IRVar (pid, at.ElemType)) at.ElemType [] false [] [] false false 256 false
             let kref = registerSyntheticCallable { k with Name = $"__stored_leaf_{k.Id}" }
             let identity = AIDLiteral (builder.FreshId ())

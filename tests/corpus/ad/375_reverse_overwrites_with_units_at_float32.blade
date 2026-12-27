@@ -1,0 +1,24 @@
+// TEST: Reverse Mode Through Overwrites, With Units, At Float32
+// Gap G869. The kept values carry the units and the width of what they hold.
+import ad
+Unit m
+Unit s
+function f(x: Float32<m>, t: Float32<s>) -> Float32<m^2> = {
+    let mut a = [x * 2.0, x]
+    a(0) *= 3.0
+    a(0) = a(0) * a(0) / x
+    let mut v = x / t
+    v *= 2.0
+    v += v * 0.5
+    a(1) += v * t
+    a(0) * a(1)
+}
+let x0: Float32<m> = 3.0
+let t0: Float32<s> = 2.0
+let g = ad.grad(f)(x0, t0)
+let ux: Float32<m> = 1.0
+let zt: Float32<s> = 0.0
+let j = ad.jvp(f)(x0, t0, ux, zt)
+// a(0) = 36 x, a(1) = 4 x: 144 x^2
+// EXPECT: g = (1296.0, 864.0, 0.0)
+// EXPECT: j = (1296.0, 864.0)

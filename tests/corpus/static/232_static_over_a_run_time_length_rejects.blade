@@ -1,0 +1,7 @@
+// TEST: the length of an axis only the run knows (rejects)
+// Gap G864: `extents` is static only where the type states the length.
+// ERROR: BL4002
+// ERROR-CONTAINS: the length of axis 0 is known only at run time
+let ks: Array<Int64 like Idx<1>> = [5]
+let k = ks(0)
+let static q = extents(0..k)

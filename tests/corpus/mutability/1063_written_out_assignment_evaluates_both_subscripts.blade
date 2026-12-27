@@ -1,0 +1,9 @@
+// TEST: A Written-Out Assignment Evaluates Both Of Its Subscripts
+// The control of gap G761: `b(nx()) = b(nx()) + 1` writes two calls, so two run -- the
+// value's first (formalism 2.4), then the target's.
+let mut b: Array<Int64 like Idx<3>> = [10, 20, 30]
+let mut n: Int64 = -1
+function nx() -> Int64 = { n = n + 1; n }
+b(nx()) = b(nx()) + 1
+// EXPECT: b = [10, 11, 30]
+// EXPECT: n = 1

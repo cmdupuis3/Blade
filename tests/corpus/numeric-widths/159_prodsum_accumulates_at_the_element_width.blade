@@ -1,0 +1,28 @@
+// TEST: prodsum sums at the width of its elements
+// Formalism 2.4: an Int32 sum wraps at 32 bits and a Float32 sum rounds to
+// Float32 after every step. The interpreter started an Int32 or Float32
+// `prodsum` from a 64-bit zero, so every later step was a 64-bit one (gap
+// G776): -3303014400, false and 16777218. The Float32 results are shown as
+// differences, which no printing of six digits can hide.
+let i: Array<Int32 like Idx<2>> = [2000000000, 2000000000]
+let wrapped = Int64(prodsum(i, i))
+let positive = prodsum(i, i) > 0
+let f: Array<Float32 like Idx<3>> = [16777216.0, 1.0, 1.0]
+let ones: Array<Float32 like Idx<3>> = [1.0, 1.0, 1.0]
+let rounded = Float64(prodsum(f, ones)) - 16777210.0
+let three = Float64(prodsum(f, ones, ones)) - 16777210.0
+let one = Float64(prodsum(f)) - 16777210.0
+let wide: Array<Float64 like Idx<3>> = [16777216.0, 1.0, 1.0]
+let wide_ones: Array<Float64 like Idx<3>> = [1.0, 1.0, 1.0]
+let kept = prodsum(wide, wide_ones) - 16777210.0
+let rows: Array<Int32 like Idx<2>, Idx<2>> = [[2000000000, 2000000000], [1, 2]]
+let grid = method_for(rows, rows) <@> lambda(a, b) where comm(a, b) -> Int64(prodsum(a, b)) |> compute
+let cells = method_for(rows) <@> lambda(a) -> Int64(prodsum(a, a)) |> compute
+// EXPECT: wrapped = 991952896
+// EXPECT: positive = true
+// EXPECT: rounded = 6.0
+// EXPECT: three = 6.0
+// EXPECT: one = 6.0
+// EXPECT: kept = 8.0
+// EXPECT: grid = [[991952896, 1705032704], [5]]
+// EXPECT: cells = [991952896, 5]

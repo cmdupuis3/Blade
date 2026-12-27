@@ -1,0 +1,56 @@
+// TEST: Members Of A Waiting Tuple Inside Larger Expressions Of A Function Body
+// Gap G961, formalism 10.2: a tuple of maps written in place evaluates nothing when a
+// body binds it, and each projection is that member -- computed, folded, read by
+// position, an operand, or returned -- wherever in the body it stands.
+type I = Idx<3>
+type A = Array<Float64 like I>
+function f(v: Float64) -> Float64 = v * 2.0
+function h(v: Float64) -> Float64 = v + 1.0
+function computed(a: A, b: A) -> A = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    t[0] |> compute }
+function folded(a: A, b: A) -> Float64 = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    let p = t[0]
+    reduce(p, (+)) }
+function cell(a: A, b: A) -> Float64 = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    let q = t[1]
+    q(2) }
+function mixed(a: A, b: A) -> Float64 = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    let s = reduce(t[1], (+))
+    let d = t[0] |> compute
+    s + d(1) + reduce(t[0] + t[1], (+)) }
+function destructured(a: A, b: A) -> A = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    let u = t
+    let (p, q) = u
+    let z = p + q |> compute
+    z + (u[1] |> compute) }
+function returned(a: A, b: A) -> A = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    t[0] }
+function pair(a: A, b: A) -> (A, A) = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    (t[1], t[0]) }
+function whole(a: A, b: A) -> (A, A) = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    let u = t
+    u }
+function chosen(a: A, b: A, c: Bool) -> Float64 = { let t = (method_for(a) <@> f, method_for(b) <@> h)
+    if c then t[0](1) else reduce(t[1], (+)) }
+let a: A = [1.0, 2.0, 3.0]
+let b: A = [4.0, 5.0, 6.0]
+let r1 = computed(a, b)
+let r2 = folded(a, b)
+let r3 = cell(a, b)
+let r4 = mixed(a, b)
+let r5 = destructured(a, b)
+let r6 = returned(a, b)
+let r7 = pair(a, b)
+let r8 = whole(a, b)
+let r9 = chosen(a, b, true)
+let r10 = chosen(a, b, false)
+// EXPECT: r1 = [2.0, 4.0, 6.0]
+// EXPECT: r2 = 12.0
+// EXPECT: r3 = 7.0
+// EXPECT: r4 = 52.0
+// EXPECT: r5 = [12.0, 16.0, 20.0]
+// EXPECT: r6 = [2.0, 4.0, 6.0]
+// EXPECT: r7 = ([5.0, 6.0, 7.0], [2.0, 4.0, 6.0])
+// EXPECT: r8 = ([2.0, 4.0, 6.0], [5.0, 6.0, 7.0])
+// EXPECT: r9 = 4.0
+// EXPECT: r10 = 18.0

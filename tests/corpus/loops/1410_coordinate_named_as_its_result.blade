@@ -1,0 +1,16 @@
+// TEST: A Range Kernel's Coordinate Named As The Result Or An Operand
+// Gap G1000: the coordinate was declared in C++ under the result's own name and hid it. A map failed
+// at g++ (BL9002), and a fold added into the coordinate and printed 0.
+let A: Array<Int64 like Idx<3>> = [1, 2, 3]
+let r = method_for(0..3) <@> lambda(r) -> A(r) |> compute
+let s = reduce(method_for(0..3) <@> lambda(s) -> A(s), (+))
+let B = method_for(0..2, A) <@> lambda(A, x) -> x + A |> compute
+let C = method_for(range<Idx<2>, Idx<3>>) <@> lambda(C, j) -> C * 10 + j |> compute
+function f(q: Int64) = { let g = method_for(0..3) <@> lambda(g) -> g + q |> compute
+  g }
+let t = f(4)
+// EXPECT: r = [1, 2, 3]
+// EXPECT: s = 6
+// EXPECT: B = [[1, 2, 3], [2, 3, 4]]
+// EXPECT: C = [[0, 1, 2], [10, 11, 12]]
+// EXPECT: t = [4, 5, 6]

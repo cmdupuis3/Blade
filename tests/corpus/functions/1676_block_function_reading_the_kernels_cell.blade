@@ -1,0 +1,15 @@
+// TEST: a function declared in a kernel body reads the kernel's cell
+// ============================================================================
+// Found with G538: the flat loop hands its cell on as a const one, which the
+// function's `T&` parameter for a captured name does not take (BL9002).
+// ============================================================================
+let q: Float64 = 3.0
+let rate: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let a = method_for(rate) <@> lambda(w) -> { let k = lambda(x) -> x * w; k(q) } |> compute
+let b = method_for(rate) <@> lambda(w) -> { function k(x) = x + w; k(q) * k(2.0 * w) } |> compute
+let c = reduce(method_for(rate) <@> lambda(w) -> { let k = lambda(x) -> x * w; k(q) }, (+))
+let d = method_for(zip(rate, rate)) <@> lambda(u, w) -> { let k = lambda(x) -> x * w - u; k(q) } |> compute
+// EXPECT: a = [3.0, 6.0]
+// EXPECT: b = [12.0, 30.0]
+// EXPECT: c = 9.0
+// EXPECT: d = [2.0, 4.0]

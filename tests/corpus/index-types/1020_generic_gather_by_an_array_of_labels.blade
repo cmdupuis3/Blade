@@ -1,0 +1,19 @@
+// TEST: A Generic Gather By An Array Of Integer Labels
+// Gap G750: a body that subscripts by the cells of its parameter observes
+// them, so a call with an array of R is the call of the declaration checked at
+// that array (formalism 3.10): the label finds its cell over R, and names the
+// position it spells over an unnamed axis. `scaled` keeps a generic factor
+// beside the read.
+type R = EnumIdx<[2, 0, 1]>
+let u: Array<Int64 like Idx<3>> = [1, 2, 3]
+let w: Array<Int64 like R> = [10, 20, 40]
+let codes: Array<R like Idx<2>> = [2, 1]
+function gather(x: T^1, ix: S^1) -> T^1 = method_for(ix) <@> lambda(k) -> x(k) |> compute
+let over_r = gather(w, codes)
+// EXPECT: over_r = [10, 40]
+let over_positions = gather(u, codes)
+// EXPECT: over_positions = [3, 2]
+function scaled(c: T, ix: S^1) = method_for(ix) <@> lambda(k) -> w(k) * c |> compute
+let three: Int64 = 3
+let s = scaled(three, codes)
+// EXPECT: s = [30, 120]

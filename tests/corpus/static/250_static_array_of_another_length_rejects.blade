@@ -1,0 +1,4 @@
+// TEST: A static array is checked against its annotation (rejects)
+// ERROR: BL3007
+// Gap G865: the annotation of a static array was not read.
+let static arr: Array<Float64 like Idx<2>> = [1.0, 2.0, 3.0]

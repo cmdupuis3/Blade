@@ -1,0 +1,7 @@
+// TEST: A Coordinate Of A Packed Call Result Of Run-Time Extent Is Checked (aborts)
+// Gap G751: the array is no name, so it is bound once and its extent read off
+// that binding.
+// ABORT: BL8006
+function g(m: T^2, k: Int64) -> T^0 = gram(m, m)(0, k)
+let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let s = g(A, 2)

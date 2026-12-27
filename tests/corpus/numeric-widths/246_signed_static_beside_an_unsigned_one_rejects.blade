@@ -1,0 +1,7 @@
+// TEST: Signed Static Beside An Unsigned One (rejects)
+// a signed static takes the unsigned type only when its value fits; it wrapped
+let static count: Nat = 5
+let static step: Int64 = 0 - 3
+let c = count + step
+// ERROR: BL3020
+// ERROR-CONTAINS: does not fit Nat64

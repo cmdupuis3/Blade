@@ -1,0 +1,39 @@
+// TEST: A Static Literal Tree Widens At Every Node
+// G779: the fold asked only whether the VALUE of the whole tree fits, the checker asks at every node; a
+// static value agrees with the same expression at run time (formalism 2.4).
+let static a = 100000 * 100000 / 100000
+let ra = 100000 * 100000 / 100000
+let static b = 65536 * 65536 / 65536
+let rb = 65536 * 65536 / 65536
+let static g = 1.0e30 * 1.0e30 / 1.0e30
+let rg = 1.0e30 * 1.0e30 / 1.0e30
+let static e = exp(100.0)
+let re = exp(100.0)
+let static le = log(exp(100.0))
+let rle = log(exp(100.0))
+let static n = 100000 * 100000 / 1000000000
+let len = extents(0..n)
+let static q = (2147483647 + 1) / 2
+let rq = (2147483647 + 1) / 2
+static function lits() = 100000 * 100000 / 100000
+let static l = lits()
+let rl = lits()
+// one that needs no widening keeps the 32-bit default
+let static w = 2147483647 - 1
+// EXPECT: a = 100000
+// EXPECT: ra = 100000
+// EXPECT: b = 65536
+// EXPECT: rb = 65536
+// EXPECT: g = 1e+30
+// EXPECT: rg = 1e+30
+// EXPECT: e = 2.68811714181614e+43
+// EXPECT: re = 2.68811714181614e+43
+// EXPECT: le = 100.0
+// EXPECT: rle = 100.0
+// EXPECT: n = 10
+// EXPECT: len = 10
+// EXPECT: q = 1073741824
+// EXPECT: rq = 1073741824
+// EXPECT: l = 100000
+// EXPECT: rl = 100000
+// EXPECT: w = 2147483646

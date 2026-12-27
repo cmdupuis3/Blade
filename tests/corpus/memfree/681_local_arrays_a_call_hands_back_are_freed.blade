@@ -1,0 +1,59 @@
+// TEST: Memfree Local Arrays A Call Hands Back Are Freed
+// Gap G964: a function returns `pick(k, x)`, which may hand x back or make an array, with x the function's own:
+// ragged, keyed, named first, or as a member of a tuple or a struct. x is freed unless it is what came back.
+type Trips = Idx<40>
+type J = Idx<3>
+type J4 = Idx<4>
+type A = Array<Float64 like J>
+static struct Cells { p: Nat<J>, k: Nat<J4> } where k >= p
+type Keyed = Array<Int64 like Cells>
+type Rows = Array<Float64 like Idx<2>, RaggedIdx<_>>
+struct Box { v: A, s: Float64 }
+function snap(x: A) = x |> compute
+function halved(x: A) = x * 0.5 |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function pick_same(k: Int64, x: mut A) -> A = if k > 1 then x else snap(x)
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(k: Int64, a: mut Keyed) = if k > 1 then a else make(5)
+function ragged(k: Int64, a: mut Rows) = { let b: Rows = [[4.0], [5.0, 6.0]]; if k > 1 then a else b }
+function named(k: Int64) -> A = { let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    r }
+function given(k: Int64) -> A = { let mut x: A = [1.0, 2.0, 3.0]
+    pick_same(k, x) }
+function by_keys(k: Int64) -> Keyed = { let mut x: Keyed = make(1)
+    keyed(k, x) }
+function by_rows(k: Int64) -> Rows = { let mut x: Rows = [[1.0], [2.0, 3.0]]
+    ragged(k, x) }
+function by_rows_named(k: Int64) -> Rows = { let mut x: Rows = [[1.0], [2.0, 3.0]]
+    let r = ragged(k, x)
+    r }
+function in_tuple(k: Int64) -> (A, Float64) = { let mut x: A = [1.0, 2.0, 3.0]
+    (pick(k, x), x(1)) }
+function in_struct(k: Int64) -> Box = { let mut x: A = [1.0, 2.0, 3.0]
+    Box { v = pick(k, x), s = 1.0 } }
+function two(k: Int64) -> (A, A, Float64) = { let mut x: A = [1.0, 2.0, 3.0]
+    let mut y: A = [4.0, 5.0, 6.0]
+    let a = pick(k, x)
+    (a, pick(k + 1, y), x(1)) }
+function keys_in_tuple(k: Int64) -> (Keyed, Float64) = { let mut x: Keyed = make(1)
+    (keyed(k, x), 2.0) }
+function rows_in_tuple(k: Int64) -> (Rows, Float64) = { let mut x: Rows = [[1.0], [2.0, 3.0]]
+    (ragged(k, x), 2.0) }
+function step(k: Int64) -> Float64 = {
+    let a = named(k)
+    let b = given(k)
+    let c = by_keys(k)
+    let d = by_rows(k)
+    let e = by_rows_named(k)
+    let (f, g) = in_tuple(k)
+    let h = in_struct(k)
+    let (i, j, l) = two(k)
+    let (m, n) = keys_in_tuple(k)
+    let (o, p) = rows_in_tuple(k)
+    a(0) + b(0) + Float64(c((1, 1))) + d(1, 1) + e(0, 0) + f(0) + g + h.v(1) + h.s + i(0) + j(0) + l + Float64(m((1, 2))) + n + o(1, 0) + p
+}
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [42.5, 44.5, 30.0, 30.0]
+// EXPECT: total = 1470.0

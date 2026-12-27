@@ -1,0 +1,6 @@
+// TEST: A Remainder That Reaches Past An Anonymous Slot (aborts)
+// `i % 3` over 0 .. 3 is proved in range. `i % 4` reaches 3, one past the end, and is checked.
+// ABORT: BL8006
+let v: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let inside = method_for(0..4) <@> lambda(i) -> v(i % 3) |> compute
+let outside = method_for(0..4) <@> lambda(i) -> v(i % 4) |> compute

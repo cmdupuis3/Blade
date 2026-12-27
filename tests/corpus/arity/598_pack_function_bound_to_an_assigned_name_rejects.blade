@@ -1,0 +1,8 @@
+// TEST: a name the program assigns again cannot hold a pack function (rejects)
+// Gap G947: BL6001.
+// ERROR: BL3033
+function first(xs: Poly<T>) = xs[0] * 2.0
+function second(xs: Poly<T>) = xs[0] * 3.0
+let mut g = first
+g = second
+let r = g(3.0)

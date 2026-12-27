@@ -21,7 +21,7 @@ open Blade.IR
 let isInlineForm (e: IRExpr) : bool =
     match e with
     | IRMask _ | IRSort _ | IRIntersect _ | IRUnion _ | IRUnique _
-    | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRSegments _ | IRSegmentsGrid _ | IRUngroup _ | IRUngroupRows _ | IRUngroupGrid _ | IRTranspose _ | IRDecompact _ | IRArrayNegate _ | IRArrayConjugate _
+    | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRSegments _ | IRSegmentsGrid _ | IRUngroup _ | IRUngroupRows _ | IRUngroupGrid _ | IRTranspose _ | IRSubset _ | IRDecompact _ | IRArrayNegate _ | IRArrayConjugate _
     | IRReduceCompute _ | IRMatmul _ | IRGramApply _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ -> true
     | IRCompute (IRApplyCombinator _) -> true
     // Every other node: classified, not defaulted (P3-12) -- a new IRExpr
@@ -70,7 +70,7 @@ let isStatementShaped (e: IRExpr) : bool =
     // Data-dependent cardinality forms.
     | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> true
     // Shape-changing / contraction forms.
-    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _
+    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRSubset _
     | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ -> true
     // Whole-array eager unary forms.
     | IRArrayNegate _ | IRArrayConjugate _ -> true
@@ -144,7 +144,7 @@ let isDeferringForm (e: IRExpr) : bool =
     | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
@@ -179,11 +179,19 @@ let isGroupTableForm (e: IRExpr) : bool =
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _
     | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
     | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
+
+/// Is `e` an EAGER operation that builds one array of its own (`sort`,
+/// `transpose`, `subset`, `gram`, ...)? A statement computes it, and no C++
+/// expression renders one. Not an array literal, whose rows its own emitter
+/// walks, and not a deferring form, which is no value until it is forced.
+let isEagerArrayForm (e: IRExpr) : bool =
+    isStatementShaped e && not (isDeferringForm e) && not (isGroupTableForm e) && not e.IsIRArrayLit
+    && (match typeOf e with ArrayElem _ -> true | _ -> false)
 
 /// Is `e` a `<$>` STAGE OVER AN ARRAY, bare or under `|> compute` (gap G339)?
 /// `f <$> c` over an array-valued computation c is an array of c's shape, but
@@ -201,6 +209,38 @@ let isArrayStage (e: IRExpr) : bool =
     | IRFunctorMap (_, c) | IRCompute (IRFunctorMap (_, c)) -> overArray c
     | _ -> false
 
+/// The `<$>` stage over an array written in place at `e`, bare or computed, and
+/// the ARRAY type of its value (gap G590): the shape of the computation it
+/// stands on, with the stage's own result as the cell. `typeOf` answers the
+/// cell alone, so a slot that binds such an operand takes the type from here
+/// (CodeGenBinding.stagedArrayType is the emitter's twin). None when the stage's
+/// result is no closed cell type (isClosedCellType): the operand is left as it
+/// was.
+let arrayStageInPlace (e: IRExpr) : (IRExpr * IRType) option =
+    // WALKER: spine -- the array type under a stack of stages, through compute / guard / choice / fallback (isArrayStage's spine); default = the node's own type, None when it is no array, safe because the operand is then left in place
+    let rec arrayOf (c: IRExpr) : IRType option =
+        match c with
+        | IRCompute x | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOf x
+        | IRFunctorMap (f, x) ->
+            match arrayOf x, stageCellType f with
+            | Some (ArrayElem arr), Some t when isClosedCellType t ->
+                Some (mkArrayLike { arr with ElemType = t })
+            | _ -> None
+        | x -> (match stripUnits (typeOf x) with ArrayElem _ as t -> Some t | _ -> None)
+    // strips IRCompute wrappers; default = the node itself, judged by the match below
+    let rec strip (x: IRExpr) = match x with IRCompute i -> strip i | x -> x
+    match strip e with
+    | IRFunctorMap _ as w when isArrayStage w -> arrayOf w |> Option.map (fun ty -> (w, ty))
+    | _ -> None
+
+/// The type of the name an operand of a loop form, or of a linear-algebra call,
+/// is bound to: `typeOf` answers a `<$>` stage's CELL, which for a tuple-valued
+/// stage is a tuple, so a stage's is the array of its cells (gap G672).
+let private boundOperandType (e: IRExpr) : IRType =
+    match arrayStageInPlace e with
+    | Some (_, ty) -> ty
+    | None -> typeOf e
+
 /// `isStatementShaped` through an explicit `|> compute`. The user's own force
 /// is the SAME routing problem, not a different one: `sequence(a, b) |> compute`
 /// as a body let arrives as `IRCompute(IRSequence ...)`, which matches neither
@@ -215,13 +255,25 @@ let isStatementShapedValue (e: IRExpr) : bool =
     | IRCompute inner -> isStatementShaped inner
     | _ -> isStatementShaped e
 
-/// Is `e` an ARRAY-valued guard (gap G331)? It is its body's cells or zeros of
-/// its body's shape, so no C++ expression renders it: `(p ? A : 0.0)` has no
-/// type. It has to be computed into a name.
-let isArrayGuard (e: IRExpr) : bool =
+/// Is `e` an ARRAY-valued guard, choice or fallback (gaps G331, G592)? A guard is
+/// its body's cells or zeros of its body's shape and a choice decides cell by
+/// cell, so no C++ expression renders one: `(p ? A : 0.0)` has no type, and
+/// `A != 0 ? A : B` over whole arrays compares A's pointer and answers A, its
+/// zero cells included. It has to be computed into a name.
+let isArrayWrapper (e: IRExpr) : bool =
     match e with
-    | IRGuard _ -> (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false)
+    | IRGuard _ | IRChoice _ | IRFallback _ -> (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false)
     | _ -> false
+
+/// Does `e` hold an array that only a STATEMENT can compute where no C++
+/// expression has room for one (gaps G331, G590, G592): an array guard or choice,
+/// or a `<$>` stage over an array bound by a let the lift left in place? Asked of the arms
+/// of a conditional, whose lets stay inside them.
+let armNeedsStatements (e: IRExpr) : bool =
+    e |> existsIRExpr (fun n ->
+        match n with
+        | IRLet (_, v, _) -> (arrayStageInPlace v).IsSome
+        | _ -> isArrayWrapper n)
 
 /// The array-valued guard, choice, fallback or sequence written in place at
 /// `e`, bare or under `|> compute`: the operand a by-name slot has to bind.
@@ -258,7 +310,7 @@ let isArraysSlotAutoMaterialized (e: IRExpr) : bool =
     | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _
-    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
+    | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
     | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _
     | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _
@@ -352,7 +404,7 @@ let internal isNestedLoopComputeArg (e: IRExpr) : bool =
     | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _ | IRGroupSizes _ | IRSort _ | IRReduce _
     | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _
     | IRDecompact _ | IREigh _ | IRLu _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
@@ -382,14 +434,16 @@ let internal isInlineArrayLitArg (e: IRExpr) : bool = e.IsIRArrayLit
 /// through a helper function (`method_for(zip(...)) <@> ... |> compute`) already
 /// does. It is only half the fix: the binding this mints must also be DECLARED
 /// as an `Array<T, N>` rather than a raw `promote<>::type` pointer, which is
-/// CodeGen's `producesWrapperOf` IRIf arm. Changing one without the other trades
-/// the undeclared `arr<i>` for a pointer with no `.extents`.
+/// CodeGen's `producesWrapperOf` IRIf and IRMatch arms. Changing one without the
+/// other trades the undeclared `arr<i>` for a pointer with no `.extents`.
+///
+/// A `match` over arrays is the same select (gap G1073).
 ///
 /// Scalar selects are untouched -- they render inline as an ordinary ternary
 /// and never occupy an array slot.
 let internal isArrayValuedSelect (e: IRExpr) : bool =
     match e with
-    | IRIf _ ->
+    | IRIf _ | IRMatch _ ->
         match typeOf e with
         | ArrayElem _ -> true
         | _ -> false
@@ -397,7 +451,7 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     // variant must be placed here or above, never fall through a wildcard.
     | IRLit _ | IRVar _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRArrayLit _ | IRIndex _
     | IRCurry _ | IRAppAt _ | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _
-    | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRMatch _ | IRLet _
+    | IRTupleCons _ | IRTupleDecons _ | IRFieldAccess _ | IRStructLit _ | IRLet _
     | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRComposeApply _ | IRBind _
     | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _ | IRComposeObj _
     | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _
@@ -408,11 +462,24 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
+
+/// Does such a select have a call for an arm? What it yields is then an array somebody
+/// has to own on that arm (gap G1107).
+let private choosesACall (e: IRExpr) : bool =
+    // WALKER: spine -- the arms under ifs, matches and blocks; default false = "an arm that makes no array of a call"
+    let rec arm (e: IRExpr) =
+        match e with
+        | IRIf (_, a, b) -> arm a || arm b
+        | IRMatch (_, cases) -> cases |> List.exists (fun c -> arm c.Body)
+        | IRLet (_, _, rest) -> arm rest
+        | IRApp (f, _, _) -> not f.IsIRObjectFor
+        | _ -> false
+    isArrayValuedSelect e && arm e
 
 /// A LOOP FORM sitting directly in another loop form's `Arrays` list -- the
 /// fourth instance of the same gap as `isArrayValuedSelect`. A CHAINED MAP
@@ -448,7 +515,7 @@ let internal isNestedLoopFormArg (e: IRExpr) : bool =
     | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _
     | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _
     | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _
-    | IRJoin _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
+    | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _
     | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _
     | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent
     | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> false
@@ -499,11 +566,32 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
     | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _
-    | IRShift _ | IRDiag _ | IRJoin _ | IRRange _ | IRVirtualReverse _
+    | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRRange _ | IRVirtualReverse _
     | IRHaloUnhash _ | IRArity _ | IRNth | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _
     | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _ | IRCompoundProject _ | IRSparseKeys _
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
+
+/// The same for the operand of a loop form, which reads it by name: a member of a tuple too
+/// (`t[0] + t[1]`, `method_for(t[0])`), which the nest spelled `arr0`.
+let internal isArrayMemberAccess (e: IRExpr) : bool =
+    isArrayFieldAccess e
+    || (e.IsIRTupleProj && (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false))
+
+/// A slot's lifted operand that is still an ARRAY guard, choice, fallback or
+/// sequence written in place (gaps G331, G667), bound COMPUTED to a let of its
+/// own, as writing `let t = guard(p, a) |> compute` first does. The slot reads
+/// its operand by name, cell by cell, and no expression spells such an array:
+/// `reduce(guard(p, a), (+))` was refused (BL7004), `reduce(a <|> b, (+))` read
+/// a's cells alone. Its body is still evaluated only where the guard says so,
+/// and inside an arm the let stays in the arm.
+let bindWrapperOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    match arrayWrapperInPlace residual with
+    | Some w ->
+        let id = builder.FreshId()
+        let ty = typeOf w
+        (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
+    | None -> (binds, residual)
 
 /// Lift a single child if it's an inline form. Returns either ([], child)
 /// for the no-rewrite case, or ([(id, ty, child)], IRVar(id, ty)) for the
@@ -512,7 +600,10 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
 /// Also peels any IRLet chain the descendant produced, so the chain
 /// bindings hoist alongside any new lift binding to the caller's wrap
 /// point.
-let liftChild (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+///
+/// An array guard or choice stays in place: the reader of a type (`extents`,
+/// a rank), which evaluates no cell, and `zip`, which stays deferred.
+let private liftChildUncomputed (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
     let (peeled, inner) = peelLetChain child
     if isInlineForm inner then
         let id = builder.FreshId()
@@ -527,12 +618,17 @@ let liftChild (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) li
     else
         (peeled, inner)
 
+/// `liftChildUncomputed` for a slot that reads its operand's cells by name.
+let liftChild (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    liftChildUncomputed builder child |> bindWrapperOperand builder
+
 /// Like `liftChild`, but additionally lifts IRArrayLit. Used at sites
 /// where an inline IRArrayLit can't render (struct field values, function
 /// args). NOT used at IRArrayLit element positions -- there, the inner
 /// IRArrayLit must remain so the genArrayLiteral walker sees full nesting
-/// depth (otherwise dims and per-leaf indexing break).
-let liftChildIncludingArrayLit (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+/// depth (otherwise dims and per-leaf indexing break). An array guard or choice
+/// stays in place here, for a tuple the emitter orders itself.
+let private liftMember (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
     let (peeled, inner) = peelLetChain child
     match inner with
     | IRArrayLit (_, arrTy) ->
@@ -551,21 +647,92 @@ let liftChildIncludingArrayLit (builder: IRBuilder) (child: IRExpr) : (IRId * IR
         (peeled @ [(id, ty, e)], IRVar (id, ty))
     | e -> (peeled, e)
 
+/// `liftMember` for a slot that holds a value: a function argument, a struct
+/// field, the operand of a mask or a sort.
+let liftChildIncludingArrayLit (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    liftMember builder child |> bindWrapperOperand builder
+
 /// Like `liftChild`, but ALSO hoists array-typed applications, partial index
 /// reads and forced computations -- i.e. everything `isNestedLoopComputeArg`
 /// covers. Used for the LINALG intrinsic operands (`gram`, `matmul`): their
 /// emission spells each operand's C++ text more than once (`X.extents[0]`,
 /// `X.extents[1]`, `X.data`), so an unhoisted call operand would be
 /// re-invoked per occurrence, allocating a fresh array each time and handing
-/// the contraction two different (if equal-valued) pools.
+/// the contraction two different (if equal-valued) pools. An array of a call's tuple
+/// (`f(k)[0]`) is such an operand too.
 let liftChildEvaluatedOnce (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
     let (peeled, inner) = peelLetChain child
-    if isInlineForm inner || isNestedLoopComputeArg inner || isArrayFieldAccess inner then
+    let memberOfCall =
+        match inner with
+        | IRTupleProj (IRApp _, _, _) -> (match IR.stripUnits (typeOf inner) with ArrayElem _ -> true | _ -> false)
+        | _ -> false
+    if isInlineForm inner || isNestedLoopComputeArg inner || isArrayFieldAccess inner || memberOfCall then
         let id = builder.FreshId()
-        let ty = typeOf inner
+        let ty = boundOperandType inner
         (peeled @ [(id, ty, inner)], IRVar (id, ty))
     else
-        (peeled, inner)
+        bindWrapperOperand builder (peeled, inner)
+
+/// A slot's lifted operand that is still a COMPUTED `<$>` stage over an array
+/// (gap G590) -- a tuple member, a struct field, a call argument, the base of a
+/// subscript -- bound to a let of its own, as writing `let t = f <$> c |>
+/// compute` first does: no C++ expression renders a stage. `bare` takes the
+/// uncomputed spelling too, for a slot whose operand is a value by the slot's
+/// own rule (a call argument, a member of a tuple that is a value).
+let bindStageOperand (builder: IRBuilder) (bare: bool) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    match residual with
+    | IRFunctorMap _ when not bare -> (binds, residual)
+    | _ ->
+        match arrayStageInPlace residual with
+        | Some (w, ty) ->
+            let id = builder.FreshId()
+            (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
+        | None -> (binds, residual)
+
+/// AN ARRAY GUARD THAT A FOLD READS IN PLACE (gap G791: `reduce(guard(p, m), (+))`),
+/// bare, under `|> compute`, or as a side of a choice: bound to a let of its own and
+/// computed there, as a call's argument is (G331). The fold reads its operand by
+/// name, and no expression renders a guard. A `<$>` stage over one likewise, when it
+/// keeps the type of the cells (a bound stage that changes it is gap G317).
+let private bindGuardOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    // WALKER: spine -- the sides of a computation down to a guard; default false = "no guard here", safe because the operand then keeps the form it had
+    let rec overGuard (e: IRExpr) =
+        match e with
+        | IRGuard _ -> isArrayWrapper e
+        | IRCompute x | IRFunctorMap (_, x) -> overGuard x
+        | IRChoice (a, b) | IRFallback (a, b) -> overGuard a || overGuard b
+        | _ -> false
+    // WALKER: spine -- the array under the stages; default = the node's own type
+    let rec cellUnderStages (e: IRExpr) =
+        match e with
+        | IRCompute x | IRFunctorMap (_, x) | IRGuard (_, x) | IRChoice (x, _) | IRFallback (x, _) -> cellUnderStages x
+        | x -> (match stripUnits (typeOf x) with ArrayElem at -> Some (stripUnits at.ElemType) | _ -> None)
+    let operand =
+        if not (overGuard residual) then None
+        else
+            match arrayStageInPlace residual with
+            | Some (stage, (ArrayElem at as ty)) when cellUnderStages stage = Some (stripUnits at.ElemType) -> Some (stage, ty)
+            | Some _ -> None
+            | None -> arrayWrapperInPlace residual |> Option.map (fun w -> (w, typeOf w))
+    match operand with
+    | Some (w, ty) ->
+        let id = builder.FreshId()
+        (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
+    | None -> (binds, residual)
+
+/// A PLAIN RANGE in a slot that reads an array's cells (an argument, an operand of `join` / `stack`, a fold's array),
+/// written there bare or as `range |> compute`: hoisted to its own let, so the consumer reads the materialized binding
+/// (genRangeBinding) as it does when the range is bound by hand first. No expression spells a range, so left in place
+/// it was BL7001 "no rule for IRRange in expression position" (G1100). The type is spelled here rather than taken from
+/// `typeOf`, whose answer for a range is its ELEMENT under peeling. Compound, sparse, halo and symmetric ranges keep
+/// their own (loud) path.
+let bindRangeOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    match residual with
+    | IRRange (ixs, _) | IRCompute (IRRange (ixs, _)) when ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone) ->
+        let id = builder.FreshId()
+        let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
+        (binds @ [ (id, ty, residual) ], IRVar (id, ty))
+    | _ -> (binds, residual)
 
 /// Like `liftChild`, but ALSO hoists a SYNTHESIZED ELEMENTWISE LOOP
 /// APPLICATION -- `IRApp(IRObjectFor ..., [A])`, what an array/scalar
@@ -605,6 +772,9 @@ let liftChildIncludingLoopApp (builder: IRBuilder) (child: IRExpr) : (IRId * IRT
         let id = builder.FreshId()
         let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
         (peeled @ [(id, ty, inner)], IRVar (id, ty))
+    | IRCompute (IRRange _) -> bindRangeOperand builder (peeled, inner)
+    // A `<$>` stage over an array (`reduce(f <$> sorted, (+))`): read by name.
+    | _ when (arrayStageInPlace inner).IsSome -> bindStageOperand builder true (peeled, inner)
     | _ ->
         let (b, e) = liftChild builder inner
         (peeled @ b, e)
@@ -667,7 +837,7 @@ let liftDeferredOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * 
 ///
 /// The predicate set is deliberately the SAME one the `IRMethodFor` /
 /// `IRApplyCombinator` / `IRComposeApply` arms apply to their `Arrays` slots
-/// (`isArrayFieldAccess`, `isNestedLoopComputeArg`, `isInlineArrayLitArg`,
+/// (`isArrayMemberAccess`, `isNestedLoopComputeArg`, `isInlineArrayLitArg`,
 /// `isArrayValuedSelect`, `isNestedLoopFormArg`, `isStatementShapedArraysArg`)
 /// -- the operand-naming rule is shared, so the hoisting rule has to be -- PLUS
 /// `isInlineForm`, which the loop forms exempt only because codegen
@@ -690,14 +860,14 @@ let liftLoopAppOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * I
         match inner with
         | IRArrayLit _ -> true
         | e ->
-            isInlineForm e || isArrayFieldAccess e || isNestedLoopComputeArg e
+            isInlineForm e || isArrayMemberAccess e || isNestedLoopComputeArg e
             || isInlineArrayLitArg e || isArrayValuedSelect e || isNestedLoopFormArg e
             || isStatementShapedArraysArg e
     if needsName then
         let id = builder.FreshId()
         // IRArrayLit carries its array type in the node rather than through
         // `typeOf` (mirroring liftChildIncludingArrayLit).
-        let ty = match inner with IRArrayLit (_, arrTy) -> mkArrayLike arrTy | _ -> typeOf inner
+        let ty = match inner with IRArrayLit (_, arrTy) -> mkArrayLike arrTy | _ -> boundOperandType inner
         // Identity for everything but the deferring family, exactly as in the
         // three sibling arms.
         (peeled @ [(id, ty, forceDeferringForm inner)], IRVar (id, ty))
@@ -722,13 +892,15 @@ let liftLoopAppOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * I
 /// through the ordinary binding emitters; the interpreter and the LLVM lane
 /// evaluate a let-chain seed where they evaluate any seed). A seed with no map
 /// keeps its inline form (its emission is unchanged), and a reduction join's
-/// per-leg TUPLE of seeds is left as it is.
+/// per-leg TUPLE of seeds is left as it is. An array guard or choice, and a
+/// `<$>` stage over an array, that the lift bound inside the seed is no
+/// expression either (gap G667): it counts as a map does.
 let foldSeedNeedsBinding (seed: IRExpr) : bool =
     let isMapValue (v: IRExpr) =
         match v with
         | IRApplyCombinator _ | IRComposeApply _ | IRReduceCompute _
         | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) -> true
-        | _ -> false
+        | v -> (arrayWrapperInPlace v).IsSome || (arrayStageInPlace v).IsSome
     let (peeled, inner) = peelLetChain seed
     (match inner with
      | IRReduceCompute _ | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) -> true
@@ -835,10 +1007,122 @@ let nodeExtentExprs (n: IRExpr) : IRExpr list =
     | IRSegmentsGrid _ | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _
     | IRZip _ | IRAlign _ | IRStack _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _
-    | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRHaloUnhash _ | IRArity _ | IRNth
+    | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _ | IRHaloUnhash _ | IRArity _ | IRNth
     | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRConstraintCheck _ | IRBreakIf _ | IRReplayRow _ -> []
+
+/// Every type and index expression embedded in the nodes of `e` -- a
+/// variable's or call's type, an array literal's, an apply's output, operand
+/// and shared index types, a range's index records, an `ungroup`'s source
+/// index records -- as extent expressions; and, recursively, those embedded
+/// in the extracted extents themselves, to COMPLETION (types are finite
+/// trees; each extent object is expanded once, by reference, which also keeps
+/// it linear on a type shared by many nodes). Each extent object is returned
+/// once. The per-node half is ONE definition, `nodeExtentExprs` (its
+/// exhaustive constructor table; OptimizeTests
+/// `rec_fold_ring_constructor_table_walkers` pins every type-carrying field
+/// against this function).
+let embeddedExtentExprs (e: IRExpr) : IRExpr list =
+    let acc = ResizeArray<IRExpr>()
+    let seen = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+    let rec visit (depth: int) (root: IRExpr) =
+        let found = ResizeArray<IRExpr>()
+        iterIRExpr (fun n -> found.AddRange(nodeExtentExprs n)) root
+        for x in found do
+            // COMPLETE (gap G89, lane-D review): every extent is expanded
+            // once, by reference -- extents are subterms of finite type
+            // trees, so this terminates without a depth bound (the old bound
+            // of 8 let a write nested deeper slip past every client: the
+            // never-written closure, the foreign-reference census).
+            if seen.Add x then
+                acc.Add x
+                visit (depth + 1) x
+    visit 0 e
+    List.ofSeq acc
+
+/// `iterIRExpr` (its order: children first) over `e`, then over every extent
+/// expression its types carry.
+let iterIRExprAndExtents (f: IRExpr -> unit) (e: IRExpr) : unit =
+    iterIRExpr f e
+    for x in embeddedExtentExprs e do iterIRExpr f x
+
+/// A type with every extent expression it carries rewritten by `f`: the
+/// rewriting twin of `typeExtentExprs`, which it follows case by case.
+let rec mapTypeExtentExprs (f: IRExpr -> IRExpr) (t: IRType) : IRType =
+    let ix (r: IRIndexType) = { r with Extent = f r.Extent }
+    let self = mapTypeExtentExprs f
+    match t with
+    | IRTScalar _ | IRTUnit | IRTNat _ | IRTNamed _ | IRTInfer _ -> t
+    | IRTTuple ts -> IRTTuple (ts |> List.map self)
+    | IRTLoop l -> IRTLoop { l with ArrayTypes = l.ArrayTypes |> List.map self; KernelType = l.KernelType |> Option.map self }
+    | IRTComputation t -> IRTComputation (self t)
+    | IRTPoly (t, v) -> IRTPoly (self t, v)
+    | IRTUnitAnnotated (t, u) -> IRTUnitAnnotated (self t, u)
+    | IRTIdxTagged (t, tag) ->
+        IRTIdxTagged (self t, (match tag with IRefAnon (id, e) -> IRefAnon (id, f e) | other -> other))
+    | IRTDist (order, t, axes) -> IRTDist (order, self t, axes |> List.map ix)
+    | IRTGroupKeys (a, b, ev) -> IRTGroupKeys (ix a, ix b, ev)
+    | IRTArrow (slots, r, identity) ->
+        IRTArrow (slots |> List.map (function
+                      | SIdx r -> SIdx (ix r)
+                      | SIdxVirt r -> SIdxVirt (ix r)
+                      | SVal t -> SVal (self t)), self r, identity)
+
+/// A node with the extent expressions it carries itself rewritten by `f` (the
+/// rewriting twin of `nodeExtentExprs`: the same constructors, its children
+/// left alone). A node whose extents `f` hands back is returned as it is.
+let mapNodeExtentExprs (f: IRExpr -> IRExpr) (n: IRExpr) : IRExpr =
+    if nodeExtentExprs n |> List.forall (fun x -> obj.ReferenceEquals (f x, x)) then n
+    else
+        let ty = mapTypeExtentExprs f
+        let ix (r: IRIndexType) = { r with Extent = f r.Extent }
+        let arr (at: IRArrayType) = { at with IndexTypes = at.IndexTypes |> List.map ix; ElemType = ty at.ElemType }
+        match n with
+        | IRVar (id, t) -> IRVar (id, ty t)
+        | IRParam (name, i, t) -> IRParam (name, i, ty t)
+        | IRZero t -> IRZero (ty t)
+        | IRUnseededSeed (b, t, r) -> IRUnseededSeed (b, ty t, r)
+        | IRUninit t -> IRUninit (ty t)
+        | IRAppAt (fn, args, t, loc) -> IRAppAt (fn, args, ty t, loc)
+        | IRArrayLit (es, at) -> IRArrayLit (es, arr at)
+        | IRApplyCombinator info ->
+            IRApplyCombinator { info with
+                                  OutputType = ty info.OutputType
+                                  ArrayTypes = info.ArrayTypes |> List.map arr
+                                  SharedIndexTypes = info.SharedIndexTypes |> List.map ix
+                                  KernelTDims = info.KernelTDims |> List.map ix }
+        | IRComposeApply info -> IRComposeApply { info with OutputType = ty info.OutputType }
+        | IRMethodFor mf ->
+            IRMethodFor { mf with ArrayTypes = mf.ArrayTypes |> List.map arr; SharedIndexTypes = mf.SharedIndexTypes |> List.map ix }
+        | IRRange (ixs, off) -> IRRange (ixs |> List.map ix, off)
+        | IRVirtualReverse r -> IRVirtualReverse (ix r)
+        | IRUngroup (x, src) -> IRUngroup (x, ix src)
+        | IRUngroupRows (x, g, src) -> IRUngroupRows (x, g, ix src)
+        | IRUngroupGrid (x, srcs, g) -> IRUngroupGrid (x, srcs |> List.map ix, g)
+        | _ ->
+            Blade.Failure.internalError "IR traversal" "mapNodeExtentExprs: a node that carries an extent has no case here"
+
+/// `mapIRExpr` over an expression AND its type channel: `f` reaches the
+/// variables and calls a length is written with (`0..extents(x)[0]`,
+/// `0..h(n)`), which `mapIRExpr` leaves alone. A pass that renames variables
+/// or redirects calls uses this one: with the other, a length keeps the old
+/// name. Returns the rewriter of expressions and that of types, which share
+/// one memo (each extent object is rewritten once).
+let rewriterWithTypeChannel (f: IRExpr -> IRExpr) : (IRExpr -> IRExpr) * (IRType -> IRType) =
+    let memo = System.Collections.Generic.Dictionary<IRExpr, IRExpr>(HashIdentity.Reference)
+    let rec expr (e: IRExpr) : IRExpr = mapIRExpr (mapNodeExtentExprs extent >> f) e
+    and extent (x: IRExpr) : IRExpr =
+        match memo.TryGetValue x with
+        | true, y -> y
+        | _ ->
+            StackGuard.check "IR traversal" Blade.Ast.noSpan
+            let y = expr x
+            memo[x] <- y
+            y
+    expr, mapTypeExtentExprs extent
+
+let mapWithTypeChannel (f: IRExpr -> IRExpr) (e: IRExpr) : IRExpr = fst (rewriterWithTypeChannel f) e
 
 /// `existsIRExpr` over `e` AND the type channel: every extent expression a
 /// type in `e` carries, and those extents' own nodes and types, to completion
@@ -905,8 +1189,45 @@ type LiftContext =
       /// map or an alias of one): its cells can be read one by one without
       /// evaluating a producer (`selectIntoBuffer`)
       StoredName: IRId -> bool
+      /// the tuples, calls and subscripts standing where the C++ emitter gives an
+      /// operand a temporary itself (`markOrderedRoots`), by reference: their
+      /// computed `<$>` stages stay in place
+      OrderedRoots: System.Collections.Generic.HashSet<IRExpr>
       /// a module binding's source name, for a message
       NameOf: IRId -> string option }
+
+/// The nodes of a root value whose COMPUTED `<$>` stages the C++ emitter binds
+/// itself, one at a time and in source order (gap G590): a call that is a whole
+/// statement value (genOrderedCallBinding, a function body's splitOrderedArgs),
+/// and, where a statement goes through `genBinding` (`emitter`: a module
+/// binding, a block's let there, a loop's body), a value tuple, through `if`
+/// arms, and the base of a subscript. A tuple in an `if` arm has to keep its
+/// member in sight there: `ifNeedsOrderedArms` judges it. Everywhere else the
+/// lift binds the stage.
+// WALKER: whitelist -- the statement positions listed above; default () = "not one", safe because the lift then binds the stage to a let ahead of the node
+let rec private markOrderedRoots (roots: System.Collections.Generic.HashSet<IRExpr>) (emitter: bool) (e: IRExpr) : unit =
+    match e with
+    | IRLet (_, v, b) ->
+        markOrderedRoots roots emitter v
+        markOrderedRoots roots emitter b
+    | IRForRange (_, _, _, body) -> markOrderedRoots roots true body
+    // (a whole assignment of an array call binds the call to a let first)
+    | IRAssign (_, (IRApp (_, _, ty) as call)) when (match stripUnits ty with ArrayElem _ -> true | _ -> false) ->
+        roots.Add call |> ignore
+    | IRApp _ -> roots.Add e |> ignore
+    | IRIndex _ when emitter -> roots.Add e |> ignore
+    | IRTuple _ | IRIf _ when emitter -> markArms roots e
+    | _ -> ()
+// WALKER: spine -- `if` arms and nested tuples; default () = a leaf, whose own operands the lift binds
+and private markArms (roots: System.Collections.Generic.HashSet<IRExpr>) (e: IRExpr) : unit =
+    match e with
+    | IRTuple es ->
+        roots.Add e |> ignore
+        es |> List.iter (markArms roots)
+    | IRIf (_, t, f) ->
+        markArms roots t
+        markArms roots f
+    | _ -> ()
 
 /// The storage an assignment target writes: the name at the root of an
 /// element, field or member write (`a(i) = ..`, `s.f = ..`, `x = ..`).
@@ -1309,6 +1630,12 @@ let rec private hoistFoldedOperands (builder: IRBuilder) (comp: IRExpr) : (IRId 
         (binds, (if binds.IsEmpty then comp else IRFunctorMap (f, c')))
     | IRFusion (a, b) -> both a b IRFusion
     | IRParallel (a, b, x) -> both a b (fun (a', b') -> IRParallel (a', b', x))
+    // (an operand of an operand was hoisted here already, as in
+    // `reduce(Int64(mask(xs + 1.0, p)), (+))`: the operand stage starts with it)
+    | IRLet _ ->
+        let (outer, tail) = peelLetChain comp
+        let (binds, tail') = hoistFoldedOperands builder tail
+        if binds.IsEmpty then ([], comp) else (outer @ binds, tail')
     | _ -> ([], comp)
 
 let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr list) (kernelAndSeed: IRExpr list) : unit =
@@ -1323,6 +1650,44 @@ let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr li
         if operands |> List.exists (reads x) && kernelAndSeed |> List.exists (assignsWhole x) then
             refuseRebinding lc x kernelAndSeed (fun name ->
                 $"by a callable a fold runs while it traverses `{name}` (its kernel, its seed, or a kernel of the computation it folds): the fold traverses the storage `{name}` held when the fold began, which no lane can keep while the rebinding runs inside the traversal")
+
+/// `s.v(i) op= w` STORES INTO THE CELL IT READ (formalism 2.4). A `w` that may
+/// rebind the field holding the array, or the struct whole, leaves that cell in the
+/// old array while the store names the new one (gap G799; it read the old array and
+/// stored into the new). An array NAMED by a variable is kept by the checker, in a
+/// let the store goes through (TypeCheckInfer's `mayBeRebound`); one held by a field
+/// is not, and no lane-safe `let` holds an array name (`holdsUnbindableArrayName`),
+/// so the shape is refused. The parser gives a compound assignment and its operator
+/// ONE span, which a written-out `s.v(i) = s.v(i) + w` never has: that one reads and
+/// stores where it says so.
+let private refuseCompoundRebindingItsArray (lc: LiftContext) (assign: IRExpr) : unit =
+    match assign with
+    | IRAssignAt (IRIndex (arr, _, _), IRBinOp (_, _, _, v, opLoc), loc)
+            when loc.Span.StartLine > 0 && loc.Span = opLoc.Span ->
+        // WALKER: spine -- an array target's name and field path; default None = "no named array", safe because a computed base is evaluated once and names nothing a rebinding could change
+        let rec fieldPath (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> Some (id, [])
+            | IRFieldAccess (o, f) -> fieldPath o |> Option.map (fun (id, path) -> (id, path @ [ f ]))
+            | IRIndex (a, _, _) -> fieldPath a
+            | _ -> None
+        (match fieldPath arr with
+         | None -> ()
+         | Some (root, path) ->
+             let rebinds (n: IRExpr) =
+                 match n with
+                 | IRAssign (IRVar (id, _), _) -> id = root
+                 | IRAssign (IRFieldAccess _ as t, _) ->
+                     (match fieldPath t with
+                      | Some (id, p) -> id = root && p.Length <= path.Length && List.take p.Length path = p
+                      | None -> false)
+                 | _ -> false
+             // a call the walk cannot read counts only when the module rebinds the
+             // name whole somewhere (a field store alone does not say which field)
+             if lc.Rebindable root && lc.Reaches rebinds (lc.WholeRebound root) v then
+                 refuseRebinding lc root [ v ] (fun name ->
+                     $"in the value of a compound assignment to a cell of `{name}`: the cell is read before that value runs and stored after it, so it would be read from one array and stored into another"))
+    | _ -> ()
 
 /// THE TRAVERSAL SNAPSHOT (the reviewer's third pass, T3). An operation that
 /// traverses an ARRAY NAME while running a callable of the program -- a sort
@@ -1441,7 +1806,10 @@ and private pinAll (lc: LiftContext) (es: IRExpr list) : (IRId * IRType * IRExpr
 /// left, so a bound residual counts as a later hoisted value for the ones
 /// before it. When nothing is bound the answer is the plain concatenation the
 /// lift always produced.
-let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
+///
+/// `pinEvery`: the node is about to be rebuilt in another order, so every
+/// residual that is not `isOrderStable` is bound, the last one included.
+let private orderLiftedSiblingsWith (pinEvery: bool) (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
     // per operand: does an EARLIER residual hold an array name no `let` can
     // hold? Then a writing residual must not be moved ahead of it (a whole
     // rebinding would be read before the name), and stays in place.
@@ -1464,7 +1832,7 @@ let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) l
                 writingAfter
                 || (pin && lc.MayWrite residual)
                 || binds |> List.exists (fun (_, _, v) -> lc.MayWrite v)
-            ((pin, writingAfter, isHeld) :: decisions, bindsAfter', writingAfter')) (List.zip children unbindableBefore) ([], false, false)
+            ((pin, writingAfter, isHeld) :: decisions, bindsAfter', writingAfter')) (List.zip children unbindableBefore) ([], pinEvery, pinEvery)
     // the two shapes no lane can order (LEAD.md L20) are refused, only where
     // an unbindable array name precedes something
     if unbindableBefore |> List.exists id then
@@ -1492,6 +1860,10 @@ let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) l
             (accB @ binds @ b, accE @ [r])
         else (accB @ binds, accE @ [residual])) ([], [])
 
+/// Operands in source order, evaluated in it.
+let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
+    orderLiftedSiblingsWith false lc children
+
 /// Two operands through `orderLiftedSiblings`.
 let private orderPair (lc: LiftContext) (x: (IRId * IRType * IRExpr) list * IRExpr) (y: (IRId * IRType * IRExpr) list * IRExpr) : (IRId * IRType * IRExpr) list * IRExpr * IRExpr =
     match orderLiftedSiblings lc [ x; y ] with
@@ -1499,8 +1871,8 @@ let private orderPair (lc: LiftContext) (x: (IRId * IRType * IRExpr) list * IREx
     | _ -> Blade.Failure.unreachable "inline-forms lift" "orderPair: two operands in, two out"
 
 /// EVALUATE ONCE (decision-6 round, lane i). The C++ lane's materializers of
-/// mask, sort, unique, intersect, union, join, stack and transpose spell an
-/// operand's text at every use (its extents, its data, once per cell), so an
+/// mask, sort, unique, intersect, union, join, stack, transpose and decompact (gap
+/// G985) spell an operand's text at every use (its extents, its data, once per cell), so an
 /// operand that CALLS ran once per spelling there and once in the interpreter
 /// and the LLVM lane: a writing call wrote several times (`join(bumpa(cnt),
 /// ..)` left cnt = [3] where the interpreter left [1]). Such an operand -- not
@@ -1559,6 +1931,48 @@ let private storedNamesOf (modul: IRModule) : IRId -> bool =
             stored)
     fun id -> census.Value.Contains id
 
+/// THE CALLS INSIDE AN ARM'S ARRAY (gap G660). `selectIntoBuffer` binds an arm that is
+/// no literal to a name and copies it. Where that value is a row, a field or a member
+/// of a call's result (`grid(x)(0)`, `boxed(x).v`, `pair(x)[0]`), or a call with calls
+/// among its arguments (`f(g(x))`), each such call gets a let of its own in the arm,
+/// so that its array has a statement to be freed at: `let g = grid(x) in g(0)`. The
+/// base of a subscript is evaluated before the subscripts anyway; the arguments of a
+/// call are named only when none of them may write, so no read moves across a write.
+let private nameCalls (lc: LiftContext) (value: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    let holdsArray (e: IRExpr) =
+        match stripUnits (typeOf e) with
+        | ArrayElem _ | IRTTuple _ | IRTNamed _ -> true
+        | _ -> false
+    let named (binds: (IRId * IRType * IRExpr) list, call: IRExpr) =
+        let id = lc.Builder.FreshId()
+        let ty = typeOf call
+        (binds @ [ (id, ty, call) ], IRVar (id, ty))
+    // WALKER: whitelist -- the call a view, a field or a member is taken from, and a call's arguments; default ([], e) = "left as written", safe because the value is then evaluated in its place and only its storage may leak
+    let rec inside (e: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+        StackGuard.check "calls inside an arm" Blade.Ast.noSpan
+        match e with
+        | IRIndex (b, idxs, ident) ->
+            let (binds, b') = from b
+            (binds, IRIndex (b', idxs, ident))
+        | IRFieldAccess (b, field) ->
+            let (binds, b') = from b
+            (binds, IRFieldAccess (b', field))
+        | IRTupleProj (b, i, flat) ->
+            let (binds, b') = from b
+            (binds, IRTupleProj (b', i, flat))
+        | IRApp (IRObjectFor _, _, _) -> ([], e)
+        | IRAppAt (f, args, ty, loc) when not (args |> List.exists lc.MayWrite) ->
+            let parts = args |> List.map from
+            (parts |> List.collect fst, IRAppAt (f, parts |> List.map snd, ty, loc))
+        | _ -> ([], e)
+    // the same, `e` itself named when it is a call that hands back storage
+    and from (e: IRExpr) =
+        match e with
+        | IRApp (IRObjectFor _, _, _) -> ([], e)
+        | IRApp _ when holdsArray e -> named (inside e)
+        | _ -> inside e
+    inside value
+
 /// AN ARRAY LITERAL IN AN ARM (gap G631): `if c then [1.0, 2.0] else xs`. A
 /// literal is a statement in the C++ back end (an allocation and its stores), and
 /// an arm renders as the operand of a ternary, so the literal had no rendering
@@ -1599,7 +2013,8 @@ let private selectIntoBuffer (lc: LiftContext) (expr: IRExpr) : IRExpr option =
         let exts =
             at.IndexTypes |> List.map (fun ix ->
                 match ix.Extent with
-                | IRLit (IRLitInt n) when n > 0L && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Some (int n)
+                | IRLit (IRLitInt n) when n > 0L && n <= int64 System.Int32.MaxValue
+                                          && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Some (int n)
                 | _ -> None)
         if at.IsVirtual || exts.IsEmpty || exts |> List.exists Option.isNone then None
         else Some (exts |> List.map Option.get)
@@ -1678,9 +2093,10 @@ let private selectIntoBuffer (lc: LiftContext) (expr: IRExpr) : IRExpr option =
                 | (IRVar _ | IRParam _), _ ->
                     positions rest |> List.map (fun ixs -> store (cell @ ixs) (IRIndex (e, ixs, None)))
                 | _ ->
+                    let (calls, value) = nameCalls lc e
                     let id = lc.Builder.FreshId()
                     let name = IRVar (id, typeOf e)
-                    [ IRLet (id, e, inOrder [| for ixs in positions rest -> store (cell @ ixs) (IRIndex (name, ixs, None)) |]) ]
+                    [ wrapLets calls (IRLet (id, value, inOrder [| for ixs in positions rest -> store (cell @ ixs) (IRIndex (name, ixs, None)) |])) ]
             // WALKER: spine -- the same values as armsFit, each replaced by its stores; default = the leaf `fits` admitted
             let rec intoBuffer (e: IRExpr) =
                 match e with
@@ -1698,18 +2114,88 @@ let private (|SelectIntoBuffer|_|) (lc: LiftContext) (expr: IRExpr) : IRExpr vop
     | Some filled -> ValueSome filled
     | None -> ValueNone
 
-/// `selectIntoBuffer`'s result, wherever it sits: an unfilled buffer and the
-/// select that fills it. A kernel holding one is called, not inlined
-/// (CodeGenExprSupport.kernelBodyNeedsCall): the inlined block has no scope exit
-/// to free the buffer at.
+/// `selectIntoBuffer`'s two lets, by their values: an unfilled buffer and the
+/// select that fills it.
+let isSelectBuffer (cells: IRExpr) (fill: IRExpr) : bool =
+    cells.IsIRUninit
+    && (match snd (peelLetChain fill) with
+        | IRIf _ | IRMatch _ -> true
+        | _ -> false)
+
+/// `selectIntoBuffer`'s result, wherever it sits. A kernel holding one is called,
+/// not inlined (CodeGenExprSupport.kernelBodyNeedsCall): the called body frees the
+/// buffer at its scope's exit, however it is used.
 let holdsSelectBuffer (body: IRExpr) : bool =
     body |> existsIRExpr (fun e ->
         match e with
-        | IRLet (_, IRUninit _, IRLet (_, fill, _)) ->
-            (match snd (peelLetChain fill) with
-             | IRIf _ | IRMatch _ -> true
-             | _ -> false)
+        | IRLet (_, cells, IRLet (_, fill, _)) -> isSelectBuffer cells fill
         | _ -> false)
+
+/// `let a = if c then [1.0, 2.0] else ..` where no pass flattens a let's value: a
+/// block rendered inside an expression (gap G648). The buffer's lets sit INSIDE
+/// a's value and hand the buffer out of it, so the block that binds `a` had
+/// nothing to free. As one chain `a` is the buffer:
+///
+///     let a = uninit in let _ = if c then { a(0) = 1.0; .. } else .. in body
+///
+/// Only the select's own stores name the buffer, so nothing else is renamed, and
+/// an expression that does not name it keeps its identity (the emitter's
+/// substitutions are by reference).
+///
+/// An assignable `let mut a = if ..` names the buffer after its fill, and the
+/// block copied it into a second array that alone was freed. Where nothing else
+/// reads the buffer, `a` is the buffer there too.
+[<return: Struct>]
+let (|SelectBufferLet|_|) (e: IRExpr) : IRExpr voption =
+    let naming (buf: IRId) (x: IRExpr) = x |> existsIRExpr (fun n -> match n with IRVar (v, _) -> v = buf | _ -> false)
+    // the same, a use through a callable's captures included (existsIRExpr reads no callable)
+    let usedBy (buf: IRId) (x: IRExpr) =
+        naming buf x
+        || x |> existsIRExpr (fun n ->
+            match resolveCallable n with
+            | Some c -> c.Captures |> List.exists (fun cap -> cap.Id = buf)
+            | None -> false)
+    let rec rename (buf: IRId) (id: IRId) (x: IRExpr) : IRExpr =
+        StackGuard.check "array literal in an arm" Blade.Ast.noSpan
+        match x with
+        | IRVar (v, ty) when v = buf -> IRVar (id, ty)
+        | _ when not (naming buf x) -> x
+        | ExprShape (children, rebuild) -> rebuild (children |> List.map (rename buf id))
+    match e with
+    | IRLet (buf, cells, IRLet (u, fill, IRLet (id, IRVar (named, _), body)))
+            when named = buf && isSelectBuffer cells fill && not (usedBy buf body) ->
+        ValueSome (IRLet (id, cells, IRLet (u, rename buf id fill, body)))
+    | IRLet (id, (IRLet _ as value), body) ->
+        (match peelLetChain value with
+         | (lets, IRVar (buf, _)) when lets.Length >= 2 ->
+             (match List.splitAt (lets.Length - 2) lets with
+              | (before, [ (owner, _, cells); (u, _, fill) ]) when owner = buf && isSelectBuffer cells fill ->
+                  ValueSome (wrapLets before (IRLet (id, cells, IRLet (u, rename buf id fill, body))))
+              | _ -> ValueNone)
+         | _ -> ValueNone)
+    | _ -> ValueNone
+
+/// A SCALAR's store -- a cell's (a scalar recursion's step, `x(n) = ..`) or a
+/// name's (`acc = acc + reduce(m, (+))`, gap G667) -- whose lifted value folds a
+/// map, an array guard or a stage, written in the value or bound by a let of its
+/// block: none has an expression rendering, so the lets go ahead of the store,
+/// where they are statements. A value that holds none keeps its form.
+let private storeScalar (lc: LiftContext) (store: IRExpr) (target: IRExpr) (v: IRExpr) : IRExpr =
+    if foldSeedNeedsBinding v && not (lc.MayWrite target) then
+        let (tailLets, tail) = liftFoldSeed lc.Builder v
+        wrapLets tailLets (withAssignParts store (target, tail))
+    else withAssignParts store (target, v)
+
+/// An arm of an `if` or a `match` that IS an eager array operation, `if p
+/// then sort(xs, k) else xs`: bound to a let INSIDE the arm, as the block
+/// spelling `{ let r = sort(xs, k); r }` has it, which is evaluated where the
+/// arm is taken.
+let private bindEagerArm (builder: IRBuilder) (arm: IRExpr) : IRExpr =
+    let (lets, tail) = peelLetChain arm
+    if isEagerArrayForm tail then
+        let id = builder.FreshId()
+        wrapLets lets (IRLet (id, tail, IRVar (id, typeOf tail)))
+    else arm
 
 /// Walk an expression bottom-up, hoisting any inline form found in a
 /// non-blessed child position into a fresh IRLet wrapping the parent.
@@ -1741,6 +2227,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         match peelLetChain value' with
         | (hoisted, tail) when not hoisted.IsEmpty && isStatementShaped tail ->
             wrapLets hoisted (IRLet (id, tail, body'))
+        // A named zip (`let z = zip(xs, 0..n)`) is read by the loops over it, which
+        // hold its operands themselves: once no use of the name is left it is no
+        // value to make. Its operands may have no rendering as one (a range).
+        | (hoisted, IRZip _) when not (lc.Reaches (fun n -> match n with IRVar (x, _) -> x = id | _ -> false) false body') ->
+            wrapLets hoisted body'
         | _ -> IRLet (id, value', body')
 
     // The inline forms themselves: descend into their sub-expressions
@@ -1781,7 +2272,10 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
         wrapLets binds (IRUnique aFinal)
     | IRGroupBy (v, k) -> IRGroupBy (liftExpr lc v, liftExpr lc k)
-    | IRGroupKeys ks -> IRGroupKeys (List.map (liftExpr lc) ks)
+    // A key array written in place is read by name in the emitted passes, so it is bound first (gap G1051).
+    | IRGroupKeys ks ->
+        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+        wrapLets binds (IRGroupKeys ks')
     | IRSegments _ -> expr
     | IRUngroup (g, src) -> IRUngroup (liftExpr lc g, src)
     | IRUngroupRows (rows, offs, src) -> IRUngroupRows (List.map (liftExpr lc) rows, offs, src)
@@ -1831,7 +2325,14 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let arr' = liftExpr lc arr
         let kernel' = liftExpr lc kernel
         let init' = init |> Option.map (liftExpr lc)
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) =
+            match liftChildIncludingLoopApp builder arr' |> bindGuardOperand builder with
+            // (a literal the fold walks by name: `reduce(replicate(2, x), (+))` in a kernel)
+            | binds, (IRArrayLit (_, arrTy) as lit) ->
+                let id = builder.FreshId()
+                let ty = mkArrayLike arrTy
+                (binds @ [ (id, ty, lit) ], IRVar (id, ty))
+            | lifted -> lifted
         refuseFoldRebindingItsOperand lc [ arrFinal ] (kernel' :: Option.toList init')
         // a seed holding a map is bound before the fold, after the operand's
         // own hoisted lets (operand, then seed: the evaluation order) -- and
@@ -1866,12 +2367,12 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         wrapLets allBinds (IRProdSum finals)
     | IRExtent (arr, dim) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = liftChildUncomputed builder arr'
         wrapLets binds (IRExtent (arrFinal, dim))
     | IRIndex (arr, idxs, identity) ->
         let arr' = liftExpr lc arr
         let idxs' = idxs |> List.map (liftExpr lc)
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = liftChild builder arr' |> (if lc.OrderedRoots.Contains expr then id else bindStageOperand builder false)
         wrapLets binds (IRIndex (arrFinal, idxs', identity))
     | IRCurry (arr, idx, r) ->
         let arr' = liftExpr lc arr
@@ -1882,9 +2383,13 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let arr' = liftExpr lc arr
         let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
         wrapLets binds (IRTranspose (arrFinal, d1, d2))
+    | IRSubset (arr, dim, start, length) ->
+        let arr' = liftExpr lc arr
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder arr')
+        wrapLets binds (IRSubset (arrFinal, dim, start, length))
     | IRDecompact (arr, d) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
         wrapLets binds (IRDecompact (arrFinal, d))
     | IRHaloUnhash (w, o) ->
         // Scalar coordinate read; the window is a param var -- nothing to lift.
@@ -1915,6 +2420,16 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let m' = liftExpr lc matrix
         let (binds, mFinal) = liftChildEvaluatedOnce builder m'
         wrapLets binds (IRLu mFinal)
+    // `m.lu_solve(f(k), b)` arrives as the two halves of one call: it runs once, under a
+    // name, ahead of the right-hand side
+    | IRLuSolve (IRTupleProj (factors, i, flatL), IRTupleProj (again, j, flatP), b, t) when factors.IsIRAppAt && factors = again ->
+        let (inside, call) = peelLetChain (liftExpr lc factors)
+        let id = builder.FreshId()
+        let named = IRVar (id, typeOf call)
+        let bound = (inside @ [ (id, typeOf call, call) ], IRTupleProj (named, i, flatL))
+        (match orderLiftedSiblings lc [ bound; ([], IRTupleProj (named, j, flatP)); liftChildEvaluatedOnce builder (liftExpr lc b) ] with
+         | (binds, [ lFinal; pFinal; bFinal ]) -> wrapLets binds (IRLuSolve (lFinal, pFinal, bFinal, t))
+         | _ -> Blade.Failure.unreachable "inline-forms lift" "lu_solve: three operands in, three out")
     | IRLuSolve (l, p, b, t) ->
         let l' = liftExpr lc l
         let p' = liftExpr lc p
@@ -1951,11 +2466,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // position; only the wrapped form fell through.
     | IRArrayNegate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayNegate arrFinal)
     | IRArrayConjugate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayConjugate arrFinal)
     | IRReverse (arr, d) ->
         let arr' = liftExpr lc arr
@@ -1967,7 +2482,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         wrapLets binds (IRDiag arrFinal)
     | IRRank arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = liftChildUncomputed builder arr'
         wrapLets binds (IRRank arrFinal)
     | IRShift (arr, d, off, bm) ->
         let arr' = liftExpr lc arr
@@ -1989,34 +2504,26 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // Arrays hoisting rule, not the call-argument one -- see
         // `liftLoopAppOperand`.
         // A plain RANGE in an ordinary call-argument slot (`tot(0..5)`,
-        // `tot(range<I>)`) is hoisted to its own let, as in the by-name
-        // operand slots of `liftChildIncludingLoopApp`: the callee takes an
-        // array, and a bare IRRange has no rendering as a value outside a
-        // binding (BL7001 "no rule for IRRange in expression position") --
-        // binding it by hand first was the only spelling that compiled. Same
-        // spelled array type as there, for the same reason. Compound, sparse
-        // and symmetric ranges keep their existing (loud) path.
+        // `tot(range<I>)`) is hoisted to its own let (bindRangeOperand).
         let liftCallArg (a: IRExpr) =
-            match liftChildIncludingArrayLit builder a with
-            | (binds, (IRRange (ixs, _) as r))
-                when ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone) ->
-                let id = builder.FreshId()
-                let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
-                (binds @ [(id, ty, r)], IRVar (id, ty))
-            // An ARRAY guard or choice in the argument slot (`tot(guard(p, a))`,
-            // gap G331) is a value there (laziness never crosses a call): bound
-            // COMPUTED, as writing `let t = guard(p, a) |> compute` first does.
-            // Its body is still evaluated only where the guard says so. An
-            // argument inside an `if` arm keeps its let inside the arm.
-            | (binds, inner) when (arrayWrapperInPlace inner).IsSome ->
-                let w = (arrayWrapperInPlace inner).Value
-                let id = builder.FreshId()
-                let ty = typeOf w
-                (binds @ [(id, ty, IRCompute w)], IRVar (id, ty))
-            | res -> res
+            match liftChildIncludingArrayLit builder a |> bindRangeOperand builder with
+            // (an ARRAY guard or choice in the argument slot, `tot(guard(p, a))`,
+            // gap G331, is a value there -- laziness never crosses a call -- and
+            // is bound computed already: bindWrapperOperand)
+            // a `<$>` stage over an array likewise (gap G590); a computed one at
+            // a statement's root call is bound in order by the emitter
+            | (_, IRCompute _) as res when lc.OrderedRoots.Contains expr -> res
+            | res -> bindStageOperand builder true res
         let liftArg =
             match fn' with
-            | IRObjectFor _ -> liftLoopAppOperand builder
+            | IRObjectFor _ ->
+                fun (arg: IRExpr) ->
+                    match peelLetChain arg with
+                    // the operands of an outer operator stand in one tuple (`t[0] [*] t[1]`)
+                    | (peeled, IRTuple es) ->
+                        let (binds, es') = es |> List.map (liftLoopAppOperand builder) |> orderLiftedSiblings lc
+                        (peeled @ binds, IRTuple es')
+                    | _ -> liftLoopAppOperand builder arg
             | _ -> liftCallArg
         // Arguments are evaluated left to right: an earlier argument that may
         // write is bound before a later one's hoisted lets (the sibling order).
@@ -2029,20 +2536,20 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // IRArrayLit (BL7001 "no rule for IRArrayLit in expression position").
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
         wrapLets binds (IRJoin (arrsFinal, dim))
     | IRStack arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChild builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChild builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
         wrapLets binds (IRStack arrsFinal)
     | IRZip arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
-        let (binds, arrsFinal) = liftChildren lc arrs'
+        let (binds, arrsFinal) = arrs' |> List.map (liftChildUncomputed builder) |> orderLiftedSiblings lc
         wrapLets binds (IRZip arrsFinal)
     | IRAlign (arrs, sp) ->
         let arrs' = arrs |> List.map (liftExpr lc)
-        let (binds, arrsFinal) = liftChildren lc arrs'
+        let (binds, arrsFinal) = arrs' |> List.map (liftChildUncomputed builder) |> orderLiftedSiblings lc
         wrapLets binds (IRAlign (arrsFinal, sp))
     | IRTuple es ->
         // A tuple component is a VALUE slot, like a function argument: an
@@ -2055,8 +2562,50 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // 10.2): an earlier member that may write is bound before a later
         // member's hoisted lets (the sibling order).
         let es' = es |> List.map (liftExpr lc)
+        // A computed `<$>` stage over an array is bound too (gap G590), unless
+        // the emitter orders this tuple itself (`markOrderedRoots`); so is an
+        // uncomputed one beside a member that is a value (a tuple of nothing
+        // but computations stays deferred, formalism 10.2).
+        let stage =
+            if lc.OrderedRoots.Contains expr then id
+            else
+                let holdsValue =
+                    es' |> List.exists (fun m ->
+                        match m with
+                        | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> false
+                        | IRVar (v, ty) -> lc.StoredName v || (match stripUnits ty with IRTScalar _ -> true | _ -> false)
+                        | _ -> true)
+                bindStageOperand builder holdsValue
+        // (so is an array guard or choice, which the emitter computes itself in
+        // a tuple it orders)
+        // A tuple of nothing but computations is deferred (formalism 10.2). A choice, a fallback or another array
+        // combinator written in place in one is given a name (gap G815): a deferred member is then a map in place
+        // or a name (`isDeferredTupleMember`), in every lane.
+        let combinatorInPlace (m: IRExpr) =
+            match m with
+            | IRChoice _ | IRFallback _ | IRSequence _ | IRBind _ | IRComposeMeth _ ->
+                (match stripUnits (typeOf m) with ArrayElem _ -> true | _ -> false)
+            | _ -> false
+        let allDeferred =
+            lc.OrderedRoots.Contains expr
+            && es' |> List.exists combinatorInPlace
+            && es' |> List.forall (fun m ->
+                match m with
+                | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
+                | IRVar (v, ty) -> not (lc.StoredName v) && (match stripUnits ty with IRTScalar _ -> false | _ -> true)
+                | m -> combinatorInPlace m)
+        let liftOne =
+            if allDeferred then
+                fun (m: IRExpr) ->
+                    if combinatorInPlace m then
+                        let id = builder.FreshId()
+                        let ty = typeOf m
+                        ([ (id, ty, m) ], IRVar (id, ty))
+                    else liftMember builder m
+            elif lc.OrderedRoots.Contains expr then liftMember builder
+            else liftChildIncludingArrayLit builder
         let (binds, esFinal) =
-            es' |> List.map (liftChildIncludingArrayLit builder) |> orderLiftedSiblings lc
+            es' |> List.map (liftOne >> stage) |> orderLiftedSiblings lc
         wrapLets binds (IRTuple esFinal)
     | IRComplex (re, im) ->
         let re' = liftExpr lc re
@@ -2106,17 +2655,20 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // Elements are evaluated left to right: an earlier element that may
         // write is bound before a later one's hoisted lets (the sibling order;
         // a nested literal is ordered element by element and any other
-        // array-valued row is bound whole, `pinResidual`).
+        // array-valued row is bound whole, `pinResidual`). A row that is an array
+        // guard or choice has no name to be read by: bound too.
         let es' = es |> List.map (liftExpr lc)
         let (binds, esPeeled) =
             es'
             |> List.map (fun e ->
                 let (b, e') = peelLetChain e
-                if isInlineForm e' && (match typeOf e' with ArrayElem _ -> false | _ -> true) then
+                // (a row that is an eager array operation, `[sort(a, k), b]`, has no
+                // name to be read by either)
+                if isEagerArrayForm e' || (isInlineForm e' && (match typeOf e' with ArrayElem _ -> false | _ -> true)) then
                     let id = builder.FreshId()
                     let ty = typeOf e'
                     (b @ [(id, ty, e')], IRVar (id, ty))
-                else (b, e'))
+                else bindWrapperOperand builder (b, e'))
             |> orderLiftedSiblings lc
         wrapLets binds (IRArrayLit (esPeeled, ty))
 
@@ -2158,11 +2710,17 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, eFinal) = liftChild builder e'
         wrapLets binds (IRUnaryOp (op, eFinal))
 
+    // A member of what a call or a read hands back (`(f <$> c |> compute)(2)[1]`):
+    // the lets its lift made go ahead of the statement, as every operand's do.
+    | IRTupleProj (e, i, fl) ->
+        let (binds, value) = peelLetChain (liftExpr lc e)
+        wrapLets binds (IRTupleProj (value, i, fl))
+    | IRFieldAccess (e, f) ->
+        let (binds, value) = peelLetChain (liftExpr lc e)
+        wrapLets binds (IRFieldAccess (value, f))
     // Pass-through traversals (no lift at this level; descend into sub-expressions)
-    | IRTupleProj (e, i, fl) -> IRTupleProj (liftExpr lc e, i, fl)
     | IRTupleCons (h, t) -> IRTupleCons (liftExpr lc h, liftExpr lc t)
     | IRTupleDecons e -> IRTupleDecons (liftExpr lc e)
-    | IRFieldAccess (e, f) -> IRFieldAccess (liftExpr lc e, f)
     | IRStructLit (n, flds) ->
         // Nested element types: descend into each field expression,
         // then lift IRArrayLit and inline-form values into auto-let bindings.
@@ -2176,10 +2734,20 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // Fields are evaluated in their written order: an earlier field that
         // may write is bound before a later one's hoisted lets (the sibling
         // order).
+        //
+        // The back ends take a literal in DECLARATION order, so one written in
+        // another order is put into it here, after every field whose place could
+        // be told is bound in its written place (G767).
         let flds' = flds |> List.map (fun (fn, fe) -> (fn, liftExpr lc fe))
-        let (binds, valuesLifted) =
-            flds' |> List.map (fun (_, fe) -> liftChildIncludingArrayLit builder fe) |> orderLiftedSiblings lc
-        wrapLets binds (IRStructLit (n, List.zip (List.map fst flds') valuesLifted))
+        let lifted = flds' |> List.map (fun (_, fe) -> liftChildIncludingArrayLit builder fe |> bindStageOperand builder true)
+        let names = List.map fst flds'
+        let declared = IR.tryLookupStructFieldsByName n |> Option.map (List.map fst) |> Option.defaultValue names
+        let reordered = declared <> names
+        let placeTold = lifted |> List.filter (fun (b, v) -> not b.IsEmpty || not (isOrderStable lc v)) |> List.length
+        let (binds, valuesLifted) = orderLiftedSiblingsWith (reordered && placeTold > 1) lc lifted
+        let values = List.zip names valuesLifted
+        let values = if reordered then declared |> List.map (fun d -> values |> List.find (fst >> (=) d)) else values
+        wrapLets binds (IRStructLit (n, values))
     // An array select with a bracket literal in an arm (gap G631).
     | SelectIntoBuffer lc filled -> liftExpr lc filled
     | IRIf (c, t, e) ->
@@ -2193,12 +2761,15 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // -- a cost change at best, and a panic the interpreter never raises at
         // worst. Statement-shaped values in conditional arms stay refused; of an
         // array literal, the selects `selectIntoBuffer` did not take above.
+        // (An arm that IS an eager array operation, `if p then sort(xs, k) else
+        // xs`, is bound to a let INSIDE it: the block spelling `{ let r =
+        // sort(xs, k); r }`, which every lane evaluates where the arm is taken.)
         let (binds, cFinal) = peelLetChain (liftExpr lc c)
-        wrapLets binds (IRIf (cFinal, liftExpr lc t, liftExpr lc e))
+        wrapLets binds (IRIf (cFinal, bindEagerArm builder (liftExpr lc t), bindEagerArm builder (liftExpr lc e)))
     | IRMatch (scr, cases) ->
         IRMatch (liftExpr lc scr, cases |> List.map (fun c ->
             { c with Guard = c.Guard |> Option.map (liftExpr lc)
-                     Body = liftExpr lc c.Body }))
+                     Body = bindEagerArm builder (liftExpr lc c.Body) }))
     | IRSequence es -> IRSequence (es |> List.map (liftExpr lc))
     | IRGuard (c, b) -> IRGuard (liftExpr lc c, liftExpr lc b)
     | IRReplicate (c, b) -> IRReplicate (liftExpr lc c, liftExpr lc b)
@@ -2236,6 +2807,17 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (la, fa) = peelLetChain (liftExpr lc a)
         let (lb, fb) = peelLetChain (liftExpr lc b)
         wrapLets (la @ lb) (IRFusion (fa, fb))
+    // Over arrays both sides run whole (formalism 10.4), so the lets an inline operand
+    // hoisted (`(method_for([x, y]) <@> f) <|> b`) go above the choice, as a join's do:
+    // no lane reads a side that is a let chain (gap G826). A right side whose own lets
+    // may write runs them after the left side, which is computed first.
+    | IRChoice (a, b) when (match stripUnits (typeOf expr) with ArrayElem _ -> true | _ -> false) ->
+        let (la, fa) = peelLetChain (liftExpr lc a)
+        let (lb, fb) = peelLetChain (liftExpr lc b)
+        if lb |> List.exists (fun (_, _, v) -> lc.MayWrite v) && not (fa.IsIRVar || fa.IsIRParam) then
+            let id, ty = builder.FreshId(), typeOf expr
+            wrapLets (la @ [ (id, ty, (match fa with IRCompute _ -> fa | _ -> IRCompute fa)) ] @ lb) (IRChoice (IRVar (id, ty), fb))
+        else wrapLets (la @ lb) (IRChoice (fa, fb))
     | IRChoice (a, b) -> IRChoice (liftExpr lc a, liftExpr lc b)
     | IRFallback (a, b) -> IRFallback (liftExpr lc a, liftExpr lc b)
     | IRArrayProduct (a, b) -> IRArrayProduct (liftExpr lc a, liftExpr lc b)
@@ -2261,12 +2843,12 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRPolyIndex (p, i) -> IRPolyIndex (liftExpr lc p, liftExpr lc i)
     | IRPolyTail (p, drop) -> IRPolyTail (liftExpr lc p, drop)
     | IRRaggedLookup l -> IRRaggedLookup (liftExpr lc l)
-    | IRCompoundMask mk -> IRCompoundMask (liftExpr lc mk)
-    | IRCompoundProject (parent, plen) -> IRCompoundProject (liftExpr lc parent, plen)
-    | IRSparseKeys (SkRuntime keys) -> IRSparseKeys (SkRuntime (liftExpr lc keys))
+    | IRCompoundMask (mk, axes) -> IRCompoundMask (liftExpr lc mk, axes)
+    | IRCompoundProject (parent, plen, axes) -> IRCompoundProject (liftExpr lc parent, plen, axes)
+    | IRSparseKeys (SkRuntime (keys, labels)) -> IRSparseKeys (SkRuntime (liftExpr lc keys, labels))
     | IRSparseKeys (SkStatic _) | IRSparseKeys (SkDomain _) -> expr
     // Only the base extent can hold a liftable inline form; the level list is data.
-    | IROrbitClass (levels, n) -> IROrbitClass (levels, liftExpr lc n)
+    | IROrbitClass (levels, n, axis) -> IROrbitClass (levels, liftExpr lc n, axis)
     // A WHOLE-ARRAY assignment whose right-hand side is an allocating form
     // (an array literal, a statement-shaped node, an elementwise or combinator
     // computation) has no expression rendering: `a = [3.0, x]` reached the
@@ -2279,8 +2861,14 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // the old value, as the assignment's semantics require; the copy-in-place
     // path then applies to the `target = temp` shape as it does to a written
     // `let`.
-    // (a whole ROW's store too: its cells are copied, so its value needs a name)
-    | IRAssign (target, v) when (match target with LVVar _ -> true | _ -> (rowStoreOf target).IsSome) ->
+    // (a whole ROW's store too: its cells are copied, so its value needs a name;
+    // and an ARRAY MEMBER of a struct or a tuple, `c.v = [7.0, 7.0]`, gap G862:
+    // the member holds the array the name was given, which outlives the store as
+    // one bound by hand does)
+    | IRAssign (target, v) when (match target with
+                                 | LVVar _ | IRFieldAccess _ | IRTupleProj _ -> true
+                                 | _ -> (rowStoreOf target).IsSome) ->
+        refuseCompoundRebindingItsArray lc expr
         let v' = liftExpr lc v
         let (peeled, inner) = peelLetChain v'
         let arrayTyped = (match typeOf inner with ArrayElem _ -> true | _ -> false)
@@ -2294,6 +2882,8 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                     // judges a NAMED fresh value, and the call has read the old
                     // array before the target is touched
                     | IRApp _ -> true
+                    // ... and a choice with a call for an arm (gap G1107)
+                    | IRIf _ | IRMatch _ -> choosesACall inner
                     | _ -> false))
         // a select stored into a buffer of its own (`selectIntoBuffer`) is that
         // fresh value under a name: its lets go ahead of the assignment
@@ -2302,6 +2892,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
             | IRVar (b, _) -> peeled |> List.exists (fun (id, _, v) -> id = b && v.IsIRUninit)
             | _ -> false
         if buffered then wrapLets peeled (withAssignParts expr (target, inner))
+        // a `<$>` stage over an array (gap G590): `typeOf` answers its cell, so
+        // the array test above does not see it
+        elif (arrayStageInPlace inner).IsSome then
+            let (binds, value) = bindStageOperand builder true (peeled, inner)
+            wrapLets binds (withAssignParts expr (target, value))
         elif allocating then
             let id = builder.FreshId()
             let forced =
@@ -2310,7 +2905,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                 | _ -> forceDeferringForm inner
             let ty = typeOf forced
             wrapLets (peeled @ [ (id, ty, forced) ]) (withAssignParts expr (target, IRVar (id, ty)))
-        else withAssignParts expr (target, v')
+        elif arrayTyped then withAssignParts expr (target, v')
+        else storeScalar lc expr target v'
+    | IRAssign (target, v) when (match typeOf v with ArrayElem _ -> false | _ -> true) ->
+        refuseCompoundRebindingItsArray lc expr
+        storeScalar lc expr target (liftExpr lc v)
     | IRAssignAt (t, v, loc) -> IRAssignAt (t, liftExpr lc v, loc)
     | IRBeginPoolScope _ -> expr
     | IRReleasePools (scope, pools, call) -> IRReleasePools (scope, pools, call)
@@ -2330,7 +2929,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2341,7 +2940,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                    // bare one would bind a name genBinding never declares.
                    || isStatementShapedArraysArg inner then
                     let id = builder.FreshId()
-                    let ty = typeOf inner
+                    let ty = boundOperandType inner
                     (peeled @ [(id, ty, forceDeferringForm inner)], IRVar (id, ty))
                 else
                     (peeled, inner))
@@ -2358,7 +2957,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2369,7 +2968,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                    // bare one would bind a name genBinding never declares.
                    || isStatementShapedArraysArg inner then
                     let id = builder.FreshId()
-                    let ty = typeOf inner
+                    let ty = boundOperandType inner
                     (peeled @ [(id, ty, forceDeferringForm inner)], IRVar (id, ty))
                 else
                     (peeled, inner))
@@ -2387,7 +2986,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2398,7 +2997,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                    // bare one would bind a name genBinding never declares.
                    || isStatementShapedArraysArg inner then
                     let id = builder.FreshId()
-                    let ty = typeOf inner
+                    let ty = boundOperandType inner
                     (peeled @ [(id, ty, forceDeferringForm inner)], IRVar (id, ty))
                 else
                     (peeled, inner))
@@ -2434,6 +3033,7 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
           SnapshotCopies = System.Collections.Generic.HashSet<IRId>()
           Reaches = shapeReachesThrough callbacks callables
           StoredName = storedNamesOf modul
+          OrderedRoots = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
           NameOf = fun id -> Map.tryFind id names }
     // A refusal the sibling order raises is about a REBINDING (`refuseRebinding`),
     // and carries the assignment's span when the walk read one. Inside the
@@ -2488,24 +3088,47 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
         | _ -> value
     let liftedBindings =
         modul.Bindings |> List.map (fun b ->
+            markOrderedRoots lc.OrderedRoots true b.Value
             atDeclaration [ b.Name ] (fun () -> { b with Value = liftLicensedTupleFolds (liftExpr lc b.Value) }))
     // A KERNEL lambda whose whole body is a data-dependent form --
     // `lambda(row) -> sort(row, k)` -- is inlined into the loop nest and its
     // body rendered as an expression, where these forms have no rendering
     // (BL7001 "no rule for IRSort in expression position"). Bound to a name it
     // takes the let route the block spelling `{ let r = sort(..); r }` already
-    // took (materializeInlineForm). Named functions return through their own
-    // statement-shaped return arm, so only lambdas are rewritten.
+    // took (materializeInlineForm). The same holds for every form that let
+    // route materializes (G836: `lambda(d) -> m.lu_solve(f, d)`), and for one
+    // that is the last expression of a block. Named functions return through
+    // their own statement-shaped return arm, so only lambdas are rewritten.
+    // (`sequence` and `replicate` are computed where a kernel stands: an array literal of their scalars, a stack of
+    // their arrays, both of which the nest renders, G867)
+    let placeSequences (f: IRFuncDef) (body: IRExpr) =
+        if not (f.Name.StartsWith "__lambda") || not (existsIRExpr _.IsIRSequence body) then body
+        else
+            body |> mapIRExpr (fun n ->
+                match n with
+                | IRSequence es ->
+                    (match typeOf n with
+                     | ArrayElem at when at.IndexTypes.Length = 1 -> IRArrayLit (es, at)
+                     | ArrayElem at when at.IndexTypes.Tail |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone) -> IRStack es
+                     | _ -> n)
+                | IRCompute (IRArrayLit _ | IRStack _ as made) -> made
+                | _ -> n)
     let bindBareInlineBody (f: IRFuncDef) (body: IRExpr) =
-        match body with
-        | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ when f.Name.StartsWith "__lambda" ->
+        if not (f.Name.StartsWith "__lambda") then body
+        else
+        let (lets, tail) = peelLetChain body
+        match tail with
+        | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
+        | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRSubset _ | IRArrayNegate _ | IRArrayConjugate _
+        | IRGram _ | IRGramApply _ | IRMatmul _ | IRSolve _ | IRLuSolve _ ->
             let id = builder.FreshId()
-            let ty = typeOf body
-            IRLet (id, body, IRVar (id, ty))
+            let ty = typeOf tail
+            wrapLets lets (IRLet (id, tail, IRVar (id, ty)))
         | _ -> body
     let liftedFunctions =
         modul.Functions |> List.map (fun f ->
-            atDeclaration [ f.Name; f.SourceName ] (fun () -> { f with Body = bindBareInlineBody f (liftExpr lc f.Body) }))
+            markOrderedRoots lc.OrderedRoots false f.Body
+            atDeclaration [ f.Name; f.SourceName ] (fun () -> { f with Body = bindBareInlineBody f (liftExpr lc (placeSequences f f.Body)) }))
     // A `compound(dense, mask)` constructor keeps its operands OUTSIDE the
     // binding's value (which is a unit placeholder), so the map above never
     // sees them. A COMPUTED mask -- `compound(t, a && b && c)`, or one whose
@@ -2584,6 +3207,29 @@ let liftInlineFormsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
 // and the lowering refusals share.
 // ---------------------------------------------------------------------------
 
+/// A member that leaves a tuple DEFERRED when every member is one (formalism 10.2): a map written in place, or a
+/// name `isDeferred` answers for. The one list: `computeDeferredIds`, `isWhollyDeferredTupleOf` and the
+/// interpreter's two tests ask it (gap G815: the first counted a choice, a scalar one too, and the others did not).
+/// Any other form is a value there, evaluated at the construction; the lift names an array combinator that stands
+/// among computations.
+let isDeferredTupleMember (isDeferred: IRId -> bool) (e: IRExpr) : bool =
+    match e with
+    | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
+    | IRVar (id, _) -> isDeferred id
+    | _ -> false
+
+/// A choice of two NUMBERS is a number, evaluated where it stands, whatever its operands are spelled as: the
+/// deferral rules below and the interpreter's answer for the choice of ARRAYS (gaps G1074, G1101).
+let isScalarChoice (e: IRExpr) : bool =
+    // WALKER: spine -- the operands under choices and guards; default = the node's own type, an array for every map; a `<$>` stage answers false, since its own type is the stage's result (isArrayStage), and a choice over one keeps the deferral it had
+    let rec isNumber (x: IRExpr) =
+        match x with
+        | IRChoice (a, b) -> isNumber a && isNumber b
+        | IRGuard (_, body) -> isNumber body
+        | IRFunctorMap _ -> false
+        | leaf -> (match stripUnits (typeOf leaf) with IRTScalar _ -> true | _ -> false)
+    e.IsIRChoice && isNumber e
+
 /// Which top-level binding ids are deferred (no storage of their own until a
 /// forcing use materializes them). Moved here from CodeGen (which re-exports
 /// it) so the lowering refusals, the interpreter and the llvm lane read the
@@ -2591,6 +3237,7 @@ let liftInlineFormsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
 let computeDeferredIds (bindings: IRBinding list) : Set<int> =
     let isDeferred (ids: Set<int>) (e: IRExpr) =
         match e with
+        | IRChoice _ when isScalarChoice e -> false
         | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRZip _ | IRSequence _ -> true
         | IRVar (id, _) -> Set.contains id ids
         | _ -> false
@@ -2640,7 +3287,7 @@ let computeDeferredIds (bindings: IRBinding list) : Set<int> =
                     | _ -> isDeferred ids e
                 resultIsArray || leafIsDeferred body
             | IRSequence elems -> resultIsArray || (elems |> List.exists (isDeferred ids))
-            | IRTuple elems -> elems |> List.forall (isDeferred ids)
+            | IRTuple elems -> elems |> List.forall (isDeferredTupleMember ids.Contains)
             | ProjOfNamed (pid, _, _, _) -> Set.contains pid ids
             | IRVar (srcId, _) -> Set.contains srcId ids
             | _ -> false
@@ -2756,7 +3403,7 @@ type DeferredView =
 
 let private isArrayTyped (t: IRType) = match stripUnits t with ArrayElem _ -> true | _ -> false
 
-let rec private stripComputes (e: IRExpr) = match e with IRCompute x -> stripComputes x | e -> e
+let rec internal stripComputes (e: IRExpr) = match e with IRCompute x -> stripComputes x | e -> e
 
 let private isMapForm (e: IRExpr) =
     match e with
@@ -2771,7 +3418,8 @@ let explicitComputeMemberOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
     | IRCompute _ ->
         match stripComputes e with
         | IRVar (id, ty) as c when dv.IsDeferred id && isArrayTyped ty -> Some c
-        | c when isMapForm c && isArrayTyped (dv.TypeOfExpr c) -> Some c
+        // (a `<$>` stage's own type is its cell's: gap G590)
+        | c when isMapForm c && (isArrayTyped (dv.TypeOfExpr c) || isArrayStage c) -> Some c
         | _ -> None
     | _ -> None
 
@@ -2779,7 +3427,7 @@ let explicitComputeMemberOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
 let bareDeferredMemberOf (dv: DeferredView) (e: IRExpr) : bool =
     match e with
     | IRVar (id, ty) -> dv.IsDeferred id && isArrayTyped ty
-    | c when isMapForm c -> isArrayTyped (dv.TypeOfExpr c)
+    | c when isMapForm c -> isArrayTyped (dv.TypeOfExpr c) || isArrayStage c
     | _ -> false
 
 /// A member naming a deferred TUPLE (through `|> compute` and deferred
@@ -2841,11 +3489,7 @@ let deferredTupleMembersOf (dv: DeferredView) (e: IRExpr) : IRExpr list option =
 /// Every element of a tuple value is a deferred computation: the whole tuple
 /// is a deferred tuple.
 let isWhollyDeferredTupleOf (dv: DeferredView) (elems: IRExpr list) : bool =
-    elems |> List.forall (fun e ->
-        match e with
-        | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
-        | IRVar (id, _) -> dv.IsDeferred id
-        | _ -> false)
+    elems |> List.forall (isDeferredTupleMember dv.IsDeferred)
 
 /// Some leaf of a (possibly nested) tuple member is an explicit compute of an
 /// unforced array, a bare one, or a named deferred tuple.
@@ -2914,11 +3558,12 @@ let tupleNeedsMemberOrderOf (dv: DeferredView) (value: IRExpr) : bool =
     memberNeedsOrderOf dv value
     || (tupleLeavesOf value |> List.filter (memberMayFailOf dv) |> List.length) >= 2
 
-/// An `if` arm that is an ARRAY GUARD written in place (gap G331): computed
-/// (`guard(p, m) |> compute`), or bare over an array that is not a computation
-/// (`guard(p, a)`, a stored: evaluated where it stands). A bare guard of a map
-/// is an uncomputed arm, as a bare map is, and is not this shape.
-let arrayGuardArmOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
+/// An `if` arm that is an ARRAY GUARD, choice or fallback written in place (gaps
+/// G331, G592): computed (`guard(p, m) |> compute`, `(a <|> b) |> compute`), or a
+/// bare guard or choice of arrays that are not computations (`guard(p, a)`, a
+/// stored: evaluated where it stands). A bare guard of a map is an uncomputed
+/// arm, as a bare map is, and is not this shape.
+let arrayWrapperArmOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
     // WALKER: spine -- strips nested guards to the leaf body; default = the leaf's own judgment (a deferred name, map or wrapper is a computation), safe because a leaf judged a computation leaves the arm as it was
     let rec leafIsComputation (x: IRExpr) =
         match x with
@@ -2926,24 +3571,78 @@ let arrayGuardArmOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
         | IRParallel _ | IRFusion _ -> true
         | x -> isDeferringForm x || bareDeferredMemberOf dv x
     match stripComputes e with
-    | IRGuard (_, body) as g when isArrayTyped (dv.TypeOfExpr g) ->
-        (match e with
-         | IRCompute _ -> Some g
-         | _ when not (leafIsComputation body) -> Some g
+    | (IRGuard _ | IRChoice _ | IRFallback _) as w when isArrayTyped (dv.TypeOfExpr w) ->
+        (match e, w with
+         | IRCompute _, _ -> Some w
+         | _, IRGuard (_, body) when not (leafIsComputation body) -> Some w
+         | _, IRChoice (l, r) when not (leafIsComputation l || leafIsComputation r) -> Some w
          | _ -> None)
     | _ -> None
 
+/// WHERE A GUARD'S FALSE SIDE IS KNOWN WITHOUT RUNNING ITS BODY (formalism 10.4,
+/// gap G790): the array type and the length of each axis, for a dense or packed
+/// (symmetric, antisymmetric, Hermitian) array of numbers or Bools whose extents are
+/// all literals. Such a guard runs its body only where its condition holds. None: the
+/// body has to run to tell the shape of the zeros.
+let staticGuardShape (t: IRType) : (IRArrayType * int64 list) option =
+    match stripUnits t with
+    | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
+        let axes =
+            at.IndexTypes |> List.map (fun ix ->
+                match ix.Extent with
+                | IRLit (IRLitInt n) when n > 0L && ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty
+                                          && (match ix.Symmetry with
+                                              | SymNone -> ix.Rank = 1
+                                              | SymSymmetric | SymAntisymmetric | SymHermitian -> (productFrameFactorsOf ix).IsNone
+                                              | SymWreath -> false) ->
+                    Some (List.replicate ix.Rank n)
+                | _ -> None)
+        let number =
+            match stripUnits at.ElemType with
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex128 | ETComplex64) -> true
+            | _ -> false
+        if number && axes |> List.forall Option.isSome then Some (at, axes |> List.collect Option.get) else None
+    | _ -> None
+
+/// The deferred names the evaluation of a guard's body forces under their own
+/// names: the operands of the maps it computes and what its other forms read, not
+/// a map it computes itself (a copy). No lane's print list follows the condition,
+/// so they are forced whether it holds or not, as the operands of a guard over one
+/// map are. `valueOf` answers a deferred name's computation.
+let guardNamedInputs (valueOf: IRId -> IRExpr option) (body: IRExpr) : IRId list =
+    let rec reads (e: IRExpr) : IRId list =
+        StackGuard.check "guard inputs" Blade.Ast.noSpan
+        match e with
+        | IRVar (id, _) -> if (valueOf id).IsSome then [ id ] else []
+        | e -> let (ExprShape (kids, _)) = e in kids |> List.collect reads
+    // WALKER: spine -- the maps the body computes, through choices, stages, guards, lets and deferred names; default `reads` = every deferred name in the node, safe because forcing one early only evaluates it where the body would
+    let rec go (seen: Set<IRId>) (e: IRExpr) : IRId list =
+        StackGuard.check "guard inputs" Blade.Ast.noSpan
+        match e with
+        | IRCompute x | IRFunctorMap (_, x) -> go seen x
+        | IRGuard (c, x) -> reads c @ go seen x
+        | IRChoice (a, b) | IRFallback (a, b) -> go seen a @ go seen b
+        | IRLet (_, v, x) -> go seen v @ go seen x
+        | IRVar (id, _) ->
+            (match valueOf id with
+             | Some v when not (seen.Contains id) -> go (seen.Add id) v
+             | _ -> [])
+        | IRApplyCombinator info -> info.Arrays |> List.collect reads
+        | IRComposeApply info -> info.InputArrays |> List.collect reads
+        | e -> reads e
+    go Set.empty body |> List.distinct
+
 /// THE member-ordered `if` judgment (gap G59): an arm, through nested `if`s,
 /// is a non-deferred tuple holding such a member, or is itself an explicit
-/// compute or an array guard (arrayGuardArmOf). The C++ emitter routes exactly these through its ordered path,
+/// compute or an array guard or choice (arrayWrapperArmOf). The C++ emitter routes exactly these through its ordered path,
 /// and Lowering.refuseDeferredWritesAndUnorderedIfs audits exactly these.
 let ifNeedsOrderedArms (dv: DeferredView) (value: IRExpr) : bool =
-    // WALKER: spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf / arrayGuardArmOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read
+    // WALKER: spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf / arrayWrapperArmOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read
     let rec armNeeds (e: IRExpr) =
         match e with
         | IRIf (_, t, f) -> armNeeds t || armNeeds f
         | IRTuple es -> not (isWhollyDeferredTupleOf dv es) && es |> List.exists (memberNeedsOrderOf dv)
-        | e -> (explicitComputeMemberOf dv e).IsSome || (arrayGuardArmOf dv e).IsSome
+        | e -> (explicitComputeMemberOf dv e).IsSome || (arrayWrapperArmOf dv e).IsSome
     match value with
     | IRIf (_, t, f) -> armNeeds t || armNeeds f
     | _ -> false
@@ -2964,9 +3663,8 @@ let isNonExpressionNode (e: IRExpr) : bool =
     // exprToCppCore: "functor_map in expression position". Only the computed
     // spelling: a bare IRFunctorMap is also a Reynolds sum's envelope.
     | IRCompute (IRFunctorMap _) -> true
-    // renderGuardExpr: `(p ? A : 0.0)` over an array A has no C++ type (G331)
-    | IRGuard _ -> isArrayGuard e
-    | _ -> false
+    // no C++ expression decides cell by cell (G331, G592: isArrayWrapper)
+    | _ -> isArrayWrapper e
 
 /// Does the kernel body render as a single C++ expression? False when a
 /// materializing node appears anywhere in it (including as an `IRLet` RHS, which

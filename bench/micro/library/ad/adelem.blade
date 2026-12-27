@@ -1,0 +1,15 @@
+// KERNEL: res
+// PRINT: chk
+import ad as ad
+type I = Idx<2000003>
+type S = Array<Float64 like I>
+let y = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 3571 + 7) % 9973) / 9973.0 |> compute
+let x = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+function loss(x: S, a: Float64, b: Float64) -> Float64 = {
+    let z = a * x + b
+    let p = exp(z) * y - z * z
+    reduce(p, (+))
+}
+let mut g: S = method_for(range<I>) <@> lambda(i) -> 0.0 |> compute
+let res = ad.grad(loss)(x, Float64(0.75), Float64(0.125), g)
+let chk = res[0] + res[1] + res[2] + g(5) + g(2000000)

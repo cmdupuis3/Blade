@@ -1,0 +1,11 @@
+// TEST: A Computed `match` Arm Of A `mut` Parameter Is A Copy
+// Gap G758, the `match` member.
+type I = Idx<3>
+let mut a: Array<Int64 like I> = [1, 2, 3]
+function f(x: mut Array<Int64 like I>, k: Int64) -> Array<Int64 like I> = match k with
+    | 0 -> x |> compute
+    | _ -> x
+let mut v = f(a, 0)
+v(2) = 77
+// EXPECT: a = [1, 2, 3]
+// EXPECT: v = [1, 2, 77]

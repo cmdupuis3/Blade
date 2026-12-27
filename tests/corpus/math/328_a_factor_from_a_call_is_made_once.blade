@@ -1,0 +1,23 @@
+// TEST: m.lu_solve(f(k), b) runs f once
+// Gap G1113: the call was written into both halves of the factor, so it ran again for every cell the solve read (a new
+// factorization each time, and a write of f repeated). A matrix operand that is a member of a call ran as often.
+import math as m
+type I = Idx<3>
+type M = Array<Float64 like I, I>
+let a: M = [[4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]]
+let b: Array<Float64 like I> = [6.0, 12.0, 18.0]
+let mut calls: Array<Int64 like Idx<2>> = [0, 0]
+function factors(s: Float64) = {
+    calls(0) = calls(0) + 1
+    let scaled: M = a * s
+    m.lu(scaled)
+}
+function two(s: Float64) -> (M, M) = {
+    calls(1) = calls(1) + 1
+    (a * s, a + s)
+}
+let x = floor(m.lu_solve(factors(2.0), b) * 1000.0 + 0.5)
+let y = floor(m.lu_solve_t(factors(1.0), b) * 1000.0 + 0.5)
+let p = m.matmul(two(1.0)[0], a)
+let made = calls
+// EXPECT: made = [2, 1]

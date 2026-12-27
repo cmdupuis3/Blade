@@ -1,0 +1,7 @@
+// TEST: `rank` of a named lambda's call is refused (rejects)
+// Gap G796: a lambda is no `static function`.
+// ERROR: BL3028
+// ERROR-CONTAINS: the call of `h` would not happen
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let h = lambda(a) -> a + 1.0
+let r = 1 + rank(h(xs))

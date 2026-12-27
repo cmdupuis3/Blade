@@ -1,0 +1,42 @@
+// TEST: `!` applies to each cell of a Bool array, at every rank and instance
+// Gap G768: `!m` over an array was one Bool, `false`. It is the array of the
+// negated cells (formalism 2.4), for a literal array, a rank-2 one, a packed
+// one, a declared array parameter, and at each array instance of a generic
+// function (as functions/521 has it for the comparisons).
+let b = [true, false, true]
+let nb = !b
+// EXPECT: nb = [false, true, false]
+let back = !nb
+// EXPECT: back = [true, false, true]
+let falses = reduce(Int64(nb), (+))
+// EXPECT: falses = 1
+
+let y: Array<Int64 like Idx<2>> = [1, 3]
+let g = method_for(y, y) <@> lambda(p, q) -> p > q |> compute
+// EXPECT: g = [[false, false], [true, false]]
+let ng = !g
+// EXPECT: ng = [[true, true], [false, true]]
+
+function flip(z: Array<Bool like Idx<3>>) = !z
+let fb = flip(b)
+// EXPECT: fb = [false, true, false]
+
+function negate(z: T) = !z
+let n1 = negate(b)
+// EXPECT: n1 = [false, true, false]
+let n2 = negate(g)
+// EXPECT: n2 = [[true, true], [false, true]]
+let n0 = negate(true)
+// EXPECT: n0 = false
+function negate_row(z: T^1) = !z
+let nr = negate_row(b)
+// EXPECT: nr = [false, true, false]
+
+// The packed table S(i, j) = u(i) * u(j): the logical cells that are at most 3
+// are (0, 0), (0, 1), (1, 0), (0, 2) and (2, 0).
+let u: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let S = method_for(u, u) <@> lambda(p, q) where comm(p, q) -> p * q |> compute
+let above = S > 3.0
+let below = !above
+let small_cells = reduce(Int64(below), (+), axes = 2)
+// EXPECT: small_cells = 5

@@ -1,0 +1,13 @@
+// TEST: A set operation declared at its operand's length compares its own (aborts)
+// Gap G720: `reduce` folded 5 cells of the 2.
+// ABORT: BL8011
+type P = Idx<5>
+type Q = Idx<4>
+function isect(x: Array<Int64 like P>, y: Array<Int64 like Q>) -> Array<Int64 like P> = {
+    let r = intersect(x, y)
+    r
+}
+let p: Array<Int64 like P> = [1, 2, 3, 4, 5]
+let q: Array<Int64 like Q> = [3, 4, 6, 7]
+let i1 = isect(p, q)
+let r = reduce(i1, (+))

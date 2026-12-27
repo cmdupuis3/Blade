@@ -1,0 +1,32 @@
+// TEST: Memfree Returned Shape Tables Are Freed
+// An array whose length only the run knows brings a table of its lengths. The
+// caller frees it with the array, whichever form the function returned.
+type Trips = Idx<40>
+type J = Idx<4>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+function ramp(n: Int64) = Float64(0..n) * 2.0 |> compute
+function named_ramp(n: Int64) = { let t = Float64(0..n) + 1.0 |> compute; t }
+function halved(n: Int64) = method_for(ramp(n)) <@> lambda(x) -> x * 0.5 |> compute
+function piped(n: Int64) = { let r = ramp(n); (object_for(lambda(x) -> x + 1.0) >>@ object_for(lambda(y) -> y * 3.0)) <@> r |> compute }
+function sorted_ramp(n: Int64) = { let r = ramp(n); sort(r, lambda(x) -> 0.0 - x) }
+function stacked(n: Int64) = { let a = ramp(n); let b = named_ramp(n); stack(a, b) }
+function joined(n: Int64) = { let a = ramp(n); join(a, w, 0) }
+function handed_on(n: Int64) = joined(n)
+function either(up: Bool, n: Int64) = if up then joined(n) else ramp(n)
+function row(n: Int64) = { let s = stacked(n); s(1) }
+function total_of(u: T^1) -> T^0 = reduce(u, (+))
+function trip(k: Int64) -> Float64 = {
+    let n = 3 + k % 2
+    let a = named_ramp(n)
+    let b = halved(n)
+    let c = piped(n)
+    let d = sorted_ramp(n)
+    let e = stacked(n)
+    let f = handed_on(n)
+    let g = either(k > 19, n)
+    let h = row(n)
+    a(0) + b(1) + c(2) + d(0) + e(1, 2) + f(n) + g(1) + h(0) + total_of(ramp(n)) + reduce(named_ramp(n), (+)) + Float64(extents(ramp(n)))
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 2100.0

@@ -1,0 +1,8 @@
+// TEST: An imported struct's constraint reads its own module
+// MODULE: Main
+module Main
+from Lib import Range
+let lo: Float64 = 0.1
+let r = Range { a = 0.1, b = 0.2 }
+let q = r.b
+// EXPECT: q = 0.2

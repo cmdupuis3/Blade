@@ -1,0 +1,47 @@
+// TEST: Nat Casts And Literals
+// Gap G824: `Nat(x)` converts as `Int32(x)` does (an integer wraps, a float
+// truncates), a literal-only expression adapts to `Nat`, and a literal reaches
+// 2^64 - 1. `Nat` in call position was an unbound variable (BL2001), `2 + 3` a type
+// mismatch and the top half of the range no literal (BL0003).
+Unit meters
+let n: Nat = 2 + 3
+let back: Nat = 3 - 5 + 4
+let k: Int64 = 0 - 1
+let wrapped = Nat(k)
+let same = Int64(wrapped)
+let floored = Nat(floor(2.7))
+let flag = Nat(true)
+let cells = Nat([1, 2, 3])
+let top: Nat = 18446744073709551615
+let middle: Nat = 9223372036854775808
+let hex: Nat = 0xFFFFFFFFFFFFFFFF
+let third = top / 3
+let is_top = top == 18446744073709551615
+let row: Array<Nat like Idx<2>> = [18446744073709551615, 1]
+let x: Float64 = 1.0e19
+let large = Nat(floor(x))
+function twice(d: Nat<meters>) -> Nat<meters> = d + d
+let d = twice(3)
+let static size: Nat = 4
+let static next: Nat = size * 2 + 1
+let below = size - 5
+// EXPECT: n = 5
+// EXPECT: back = 2
+// EXPECT: k = -1
+// EXPECT: wrapped = 18446744073709551615
+// EXPECT: same = -1
+// EXPECT: floored = 2
+// EXPECT: flag = 1
+// EXPECT: cells = [1, 2, 3]
+// EXPECT: top = 18446744073709551615
+// EXPECT: middle = 9223372036854775808
+// EXPECT: hex = 18446744073709551615
+// EXPECT: third = 6148914691236517205
+// EXPECT: is_top = true
+// EXPECT: row = [18446744073709551615, 1]
+// EXPECT: x = 1e+19
+// EXPECT: large = 10000000000000000000
+// EXPECT: d = 6
+// EXPECT: size = 4
+// EXPECT: next = 9
+// EXPECT: below = 18446744073709551615

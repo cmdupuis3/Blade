@@ -1,0 +1,10 @@
+// TEST: A name the imported module does not have is reported as the member it is (rejects)
+// ERROR: BL2002 @ 9:9-9:19
+// ERROR-CONTAINS: module 'stats' (imported as `st`) has no member named 'std'
+// ERROR-CONTAINS: Did you mean `st.stddev`?
+// ============================================================================
+// Deep review 2, card L7. The report was `Unbound variable: st`, which sends the
+// reader to the import line, where nothing is wrong: the module has no `std`.
+import stats as st
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = st.std(xs)

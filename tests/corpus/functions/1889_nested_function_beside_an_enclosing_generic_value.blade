@@ -1,0 +1,15 @@
+// TEST: a nested function's own type stays its own beside a value of the function around it
+// `z > b` and `z + b` made `z` the type of `b`: an array `z` beside a scalar `b`
+// answered one Bool (the test of its pointer) or did not compile (BL9002).
+function above(b) = { let m = lambda(z) -> z > b; m([b - b, b + b]) }
+function added(b) = { let m = lambda(z) -> b + z; m([b, b + b]) }
+function both(b) = { function m(z) = z * b; (m(b), m([b, b])) }
+function rows(b: T^1) = { let m = lambda(z) -> z > b; m(b + b) }
+let r1 = (above(1.0), above(3))
+let r2 = (added(1.0), added(2))
+let r3 = (both(1.5), both(2))
+let r4 = rows([1, -2])
+// EXPECT: r1 = ([false, true], [false, true])
+// EXPECT: r2 = ([2.0, 3.0], [4, 6])
+// EXPECT: r3 = ((2.25, [2.25, 2.25]), (4, [4, 4]))
+// EXPECT: r4 = [true, false]

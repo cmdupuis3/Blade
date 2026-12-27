@@ -1,0 +1,13 @@
+// TEST: GroupBy Over A Key Parameter (rejects)
+// ERROR: BL3007
+// ERROR-CONTAINS: 'ks' is not one
+// Gap G573 inside a function: the parameter holds the key array, so the body
+// has to build the grouping itself (functions/068 is the accepted spelling).
+type N = Idx<4>
+function sums(xs: Array<Float64 like N>, ks: Array<Int64 like N>) = {
+    let gr = group_by(xs, ks)
+    reduce(gr, (+))
+}
+let xs: Array<Float64 like N> = [1.0, 2.0, 3.0, 4.0]
+let ks: Array<Int64 like N> = [1, 2, 1, 2]
+let s = sums(xs, ks)

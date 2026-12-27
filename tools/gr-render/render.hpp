@@ -166,6 +166,7 @@ class Renderer {
     drawTraces();
     drawAxes();
     drawLabels();
+    drawLegend();
     if (frame_.colorbar) drawColorbar();
   }
 
@@ -318,7 +319,7 @@ class Renderer {
   }
 
   void drawHeatmap(const Trace &t) {
-    setColormap(t.colorscale);
+    applyColormap(t);
     std::vector<int> colors(std::size_t(t.nx) * std::size_t(t.ny));
     for (int i = 0; i < t.ny; ++i)
       for (int j = 0; j < t.nx; ++j)
@@ -334,7 +335,7 @@ class Renderer {
   }
 
   void drawContour(const Trace &t, bool filled) {
-    setColormap(t.colorscale);
+    applyColormap(t);
     int nh = t.ncontours;
     if (nh < 2) nh = 2;
     std::vector<double> h(static_cast<std::size_t>(nh));
@@ -364,6 +365,19 @@ class Renderer {
       gr_setlinewidth(1.5);
       gr_contour(t.nx, t.ny, nh, x.data(), y.data(), h.data(), z.data(), 1000);
       gr_setlinewidth(1.0);
+    }
+  }
+
+  // Make the trace's colorscale the current GR colormap: its inline stops
+  // when it has them, its named scale otherwise.
+  static void applyColormap(const Trace &t) {
+    if (t.stops.size() >= 2) {
+      std::vector<Anchor> a;
+      a.reserve(t.stops.size());
+      for (const Stop &s : t.stops) a.push_back(Anchor{s.pos, s.r, s.g, s.b});
+      installAnchors(a.data(), int(a.size()));
+    } else {
+      setColormap(t.colorscale);
     }
   }
 
@@ -450,6 +464,85 @@ class Renderer {
     gr_settextalign(GKS_K_TEXT_HALIGN_NORMAL, GKS_K_TEXT_VALIGN_NORMAL);
   }
 
+  // The legend: one row per NAMED scatter trace, a sample of its line or
+  // marker in its own palette colour and then its name, in a box at the top
+  // right of the plot area. Shown as plotly shows it: when layout.showlegend
+  // says so, and otherwise once there are two series to tell apart.
+  //
+  // Drawn in NDC (transformation 0), like the labels, so its size follows the
+  // text and not the data range.
+  void drawLegend() {
+    struct Entry {
+      int slot;
+      const Trace *trace;
+    };
+    std::vector<Entry> entries;
+    int series = 0;
+    for (const Trace &t : fig_.traces) {
+      if (t.kind != Kind::Scatter) continue;
+      if (!t.name.empty()) entries.push_back(Entry{series, &t});
+      ++series;
+    }
+    const bool wanted = fig_.showlegend == 1 || (fig_.showlegend == -1 && series >= 2);
+    if (!wanted || entries.empty()) return;
+
+    const double h = charHeight(0.026);
+    const double row = 1.7 * h;
+    const double pad = 0.6 * h;
+    const double sample = 2.6 * h;
+    gr_setcharheight(h);
+    gr_settextalign(GKS_K_TEXT_HALIGN_LEFT, GKS_K_TEXT_VALIGN_HALF);
+    double widest = 0.0;
+    for (const Entry &e : entries) {
+      double tbx[4], tby[4];
+      gr_inqtext(0.0, 0.0, const_cast<char *>(e.trace->name.c_str()), tbx, tby);
+      const double w = *std::max_element(tbx, tbx + 4) - *std::min_element(tbx, tbx + 4);
+      widest = std::max(widest, w);
+    }
+    const double inset = 0.012 * frame_.s;
+    const double x1 = frame_.vx1 - inset;
+    const double y1 = frame_.vy1 - inset;
+    double x0 = x1 - (pad + sample + pad + widest + pad);
+    const double y0 = y1 - (2.0 * pad + row * double(entries.size()));
+    if (x0 < frame_.vx0 + inset) x0 = frame_.vx0 + inset;  // a very long name: keep the box in the plot
+
+    gr_setclip(0);
+    gr_selntran(0);
+    gr_setfillintstyle(GKS_K_INTSTYLE_SOLID);
+    gr_setfillcolorind(0);
+    gr_fillrect(x0, x1, y0, y1);
+    gr_setlinecolorind(1);
+    gr_setlinewidth(1.0);
+    gr_drawrect(x0, x1, y0, y1);
+    gr_settextcolorind(1);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      const Trace &t = *entries[i].trace;
+      const int color = traceColor(entries[i].slot);
+      const double y = y1 - pad - (double(i) + 0.5) * row;
+      const double sx0 = x0 + pad, sx1 = x0 + pad + sample;
+      if (t.lines) {
+        double lx[2] = {sx0, sx1}, ly[2] = {y, y};
+        gr_setlinecolorind(color);
+        gr_setlinewidth(2.0);
+        gr_polyline(2, lx, ly);
+        gr_setlinewidth(1.0);
+        gr_setlinecolorind(1);
+      }
+      if (t.markers) {
+        double mx = 0.5 * (sx0 + sx1), my = y;
+        gr_setmarkertype(GKS_K_MARKERTYPE_SOLID_CIRCLE);
+        gr_setmarkersize(1.0);
+        gr_setmarkercolorind(color);
+        gr_polymarker(1, &mx, &my);
+        gr_setmarkercolorind(1);
+      }
+      text(sx1 + pad, y, GKS_K_TEXT_HALIGN_LEFT, GKS_K_TEXT_VALIGN_HALF, h, t.name);
+    }
+    gr_selntran(1);
+    gr_setfillcolorind(1);
+    gr_settextalign(GKS_K_TEXT_HALIGN_NORMAL, GKS_K_TEXT_VALIGN_NORMAL);
+  }
+
   // A colorbar is a viewport-sized paint job, so it MUST be bracketed by
   // savestate/restorestate with a narrow strip viewport of its own -- drawn
   // into the plot's viewport it repaints over the whole plot.
@@ -463,7 +556,7 @@ class Renderer {
   void drawColorbar() {
     if (gridTrace_ < 0) return;
     gr_savestate();
-    setColormap(fig_.traces[std::size_t(gridTrace_)].colorscale);
+    applyColormap(fig_.traces[std::size_t(gridTrace_)]);
     gr_setviewport(frame_.cbx0, frame_.cbx1, frame_.vy0, frame_.vy1);
     gr_setwindow(0.0, 1.0, zr_.lo, zr_.hi);
     gr_setspace(zr_.lo, zr_.hi, 0, 90);

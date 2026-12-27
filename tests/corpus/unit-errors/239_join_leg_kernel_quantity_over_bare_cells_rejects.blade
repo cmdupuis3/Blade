@@ -1,0 +1,9 @@
+// TEST: A Join Leg's Quantity Parameters Over Bare Cells (rejects)
+// ERROR: BL3010
+// Gap G650, the twin of 237 for one leg of a reduction join.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let xs: Array<Float64 like Idx<3>> = [3.0, 1.0, 2.0]
+let total, top = object_for(<&!>) <@> (reduce(xs, (+)), reduce(xs, lambda(a: Float64<speed>, b: Float64<speed>) -> if a > b then a else b, 0.0))

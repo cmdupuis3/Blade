@@ -1,0 +1,12 @@
+// TEST: private-memo 225: kernels that fold their rows cannot fail
+// `reduce(a * b, (+))` and `reduce(a, (+))` over rows of a stored array: the rows
+// have one length and it is not zero, so the maps are filled where they are bound
+// (gap G413).
+type I = Idx<3>
+type K = Idx<4>
+let x: Array<Float64 like I, K> = method_for(range<I>, range<K>) <@> lambda(i, k) -> Float64(Int64(i) + Int64(k)) |> compute
+let t = method_for(x, x) <@> lambda(p, q) where comm(p, q) -> reduce(p * q, (+))
+let s = method_for(x) <@> lambda(p: Float64^1) -> reduce(p, (+)) / 4.0
+function f(i: Nat<I>, j: Nat<I>) -> Float64 = t(i, j) + s(j)
+let a = f(0, 1) + f(2, 2)
+// EXPECT: a = 80.0

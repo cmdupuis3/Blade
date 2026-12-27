@@ -1,0 +1,9 @@
+// TEST: A Compound Read By A Computed Value That Is No Label (aborts)
+// Gap G753: looked up among the labels of its axis.
+// ABORT: BL8006
+type R = EnumIdx<[3, 1, 2]>
+type I = Idx<2>
+let w: Array<Int64 like R, I> = [[10, 0], [20, 21], [40, 41]]
+let C = compound(w, mask(w, lambda(x) -> x > 0))
+let k: Int64 = 0
+let a = C(k, 1)

@@ -4,9 +4,10 @@
 // the declaration it abbreviates, so this use takes its own instance and the
 // program is accepted, as the `function` spelling is. (Before, a refusal:
 // R11, `g(3.0)` having made the parameter a Float64.) `g(3.0)` is the Float32
-// instance (`x / 2` = 1.5) and the kernel's `g(v)` the Int64 one (integer division).
+// instance and the kernel's `g(v)` the Int64 one. (`x / 2` is refused at the float
+// instance, functions/1888.)
 function test() = {
-    let f = lambda(x) -> x / 2
+    let f = lambda(x) -> x * x
     let g = f
     let a = g(3.0)
     let xs: Array<Int64 like Idx<2>> = [3, 5]
@@ -14,4 +15,4 @@ function test() = {
     (a, ys)
 }
 let r = test()
-// EXPECT: r = (1.5, [1, 2])
+// EXPECT: r = (9.0, [9, 25])

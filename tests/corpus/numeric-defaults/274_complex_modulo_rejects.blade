@@ -1,0 +1,5 @@
+// TEST: A complex remainder (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: a complex number has none
+let z = complex(1.0, 2.0)
+let r = z % z

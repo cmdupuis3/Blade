@@ -1,0 +1,26 @@
+// TEST: A Sparse Array With Trailing Axes Is Read By Key And Written By Key
+// Beside 1258: two and three trailing axes, a key given as a tuple and as a value.
+type N = Idx<2>
+type J = Idx<2>
+type K = Idx<3>
+let static keys = [(0, 1), (2, 3)]
+let v = method_for(range<N, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let mut S = sparse(v, keys)
+let a = S((2, 3), 1, 2)
+let k = (0, 1)
+let b = S(k, 1, 0)
+let row = S((2, 3), 0)
+S((2, 3), 1, 2) = 7
+let c = S((2, 3), 1, 2)
+let d = S((2, 3), 1, 1)
+let w = method_for(range<N, J, J, K>) <@> lambda(a, b, c, d) -> Int64(a) * 1000 + Int64(b) * 100 + Int64(c) * 10 + Int64(d) |> compute
+let T = sparse(w, keys)
+let e = T((2, 3), 1, 0, 2)
+let last = T((0, 1), 1, 1)
+// EXPECT: a = 112
+// EXPECT: b = 10
+// EXPECT: row = [100, 101, 102]
+// EXPECT: c = 7
+// EXPECT: d = 111
+// EXPECT: e = 1102
+// EXPECT: last = [110, 111, 112]

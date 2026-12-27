@@ -1,0 +1,8 @@
+// TEST: a float literal beside a local function's parameter refuses an integer call (G807) (rejects)
+// At the top level this was BL3019 already; in a body it converted silently.
+function g(k: Int64) = {
+    let f = lambda(x) -> x * 0.5
+    f(3)
+}
+let r = g(0)
+// ERROR: BL3019

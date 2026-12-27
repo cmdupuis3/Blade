@@ -1,0 +1,26 @@
+// TEST: Guard Condition Is Read Once
+// Gap G762: `guard(p, c)` is c if p, else zeros, and p is one Bool (formalism
+// 10.4). The condition stood in the map's kernel, so a condition that writes ran
+// once per cell: `once` was [1, 0, 0, 0] and n was 4 after it. Under a stage and
+// in a function body too.
+type I = Idx<4>
+let y: Array<Int64 like I> = [1, 2, 3, 4]
+let mut n: Int64 = 0
+function turn(k: Int64) -> Bool = { n = n + 1; n == k }
+function idbl(v: Int64) -> Int64 = v * 2
+let once = guard(turn(1), method_for(y) <@> lambda(v) -> v) |> compute
+let n1 = n
+let missed = guard(turn(1), method_for(y) <@> lambda(v) -> v + 1) |> compute
+let staged = idbl <$> guard(turn(3), method_for(y) <@> lambda(v) -> v) |> compute
+let n3 = n
+function pick(x: Array<Int64 like I>, k: Int64) -> Array<Int64 like I> = guard(turn(k), method_for(x) <@> lambda(v) -> v) |> compute
+let taken = pick(y, 4)
+let left = pick(y, 4)
+// EXPECT: once = [1, 2, 3, 4]
+// EXPECT: n1 = 1
+// EXPECT: missed = [0, 0, 0, 0]
+// EXPECT: staged = [2, 4, 6, 8]
+// EXPECT: n3 = 3
+// EXPECT: taken = [1, 2, 3, 4]
+// EXPECT: left = [0, 0, 0, 0]
+// EXPECT: n = 5

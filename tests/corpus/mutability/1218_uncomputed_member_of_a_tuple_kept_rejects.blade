@@ -1,0 +1,16 @@
+// TEST: a member still waiting may not be handed to a function that keeps it (rejects)
+// The other half of 1216: without `|> compute`, `t[0]` is a map with no cells.
+type I = Idx<3>
+type A = Array<Float64 like I>
+let mut saved: A = [0.0, 0.0, 0.0]
+function keep(x: A) -> Float64 = {
+    saved = x
+    x(0)
+}
+function first(b: A) -> Float64 = {
+    let f = lambda(x) -> x + 1.0
+    let t = (method_for(b) <@> f, method_for(b) <@> f)
+    keep(t[0])
+}
+let r1 = first([1.0, 2.0, 3.0])
+// ERROR: BL4005

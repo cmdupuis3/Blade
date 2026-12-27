@@ -1,0 +1,9 @@
+// TEST: a fold over a compound reads each kept cell when it reaches it
+// The compound twin of 189 (gap G764): the kernel writes a kept cell the fold
+// has not reached, and the fold reads it as written. The interpreter folded a
+// copy of the cells made before the first step, 1 + 3 + 4 = 8.
+let v: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let mut c = compound(v, mask(v, lambda(x) -> x != 2))
+let s = reduce(c, lambda(a, b) -> { c(3) = 100; a + b })
+// EXPECT: s = 104
+// EXPECT: c = [1, 3, 100]

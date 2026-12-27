@@ -151,7 +151,7 @@ let rec internal mentionsAnyOf (names: Set<string>) (e: Expr) : bool =
     | ExprKind.ExprLit _ -> false
     | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner)
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner -> mentionsAnyOf names inner
-    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r) ->
+    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r) | ExprKind.ExprSubset (l, _, r) ->
         mentionsAnyOf names l || mentionsAnyOf names r
     | ExprKind.ExprApp (f, args) -> mentionsAnyOf names f || any args
     | ExprKind.ExprArrayLit es | ExprKind.ExprTuple es | ExprKind.ExprStack es -> any es
@@ -170,7 +170,7 @@ let rec internal containsSort (e: Expr) : bool =
     | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner)
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner
     | ExprKind.ExprGuard (_, inner) | ExprKind.ExprReplicate (_, inner)
-    | ExprKind.ExprTranspose (inner, _, _) -> containsSort inner
+    | ExprKind.ExprTranspose (inner, _, _) | ExprKind.ExprSubset (inner, _, _) -> containsSort inner
     | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r)
     | ExprKind.ExprAssign (l, r) -> containsSort l || containsSort r
     | ExprKind.ExprApp (f, args) -> containsSort f || any args
@@ -244,7 +244,7 @@ let internal expandSort (fname: string) (_ctx: Ctx)
             let iotaN = sortIotaName name
             let permN = sortPermName name
             let invN = sortInvName name
-            let wantInv = (errMode.Value <> "jvp")
+            let wantInv = reverseMode ()
             // Already expanded? A composition round (`ad.jvp(ad.grad(f))`)
             // re-runs this pre-pass over a body this pass itself wrote, so
             // the plumbing is REUSED by name -- which is also what keeps the
@@ -417,7 +417,7 @@ let internal subsetHead =
 /// of them. Each message says what was met and the nearest spelling that
 /// works.
 let internal combinatorOpMsg (op: BinOp) : string =
-    let grad = (errMode.Value <> "jvp")   // grad and vjp share the reverse sweep
+    let grad = reverseMode ()
     match op with
     | OpApply ->
         if grad then
@@ -503,6 +503,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
         arrs |> iterR (fun a ->
             match a.Kind with
             | ExprKind.ExprHalo _ | ExprKind.ExprRange _ -> Ok ()
+            | ExprKind.ExprZip es -> es |> iterR (walkExpr fname ctx onVar inKernel)
             | _ -> walkExpr fname ctx onVar inKernel a)
     // A let-bound `object_for(kern)` is a deferred iteration and gets no
     // tangent of its own -- but its kernel may CAPTURE differentiable data, and
@@ -548,6 +549,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
         let walkOperand (a: Expr) =
             match a.Kind with
             | ExprKind.ExprHalo _ | ExprKind.ExprRange _ -> Ok ()
+            | ExprKind.ExprZip es -> es |> iterR (walkExpr fname ctx onVar inKernel)
             | _ -> walkExpr fname ctx onVar inKernel a
         // a var-bound loop side carries its binding's taint to the result
         (match lo2.Kind with ExprKind.ExprVar n -> onVar n | _ -> ())
@@ -617,7 +619,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
     // LinearForms, admitted above -- and are listed only so a future grammar
     // change trips the exhaustiveness check rather than falling through.)
     | { Kind = ExprKind.ExprLambda _ } ->
-        err fname (if errMode.Value = "grad"
+        err fname (if reverseMode ()
                    then $"{subsetHead}; this kernel lambda is never applied to a loop object in a position reverse mode can lower, so there is nothing to differentiate it AGAINST -- apply it (`let m = <loop> <@> <kernel> |> compute`) where its result is used"
                    else $"{subsetHead}; a kernel lambda is differentiable only as the kernel of a `<@>` application, not as a value in its own right")
     | { Kind = ExprKind.ExprMethodFor _ } | { Kind = ExprKind.ExprObjectFor _ } ->
@@ -695,7 +697,7 @@ let rec internal occursFree (name: string) (e: Expr) : bool =
     | ExprKind.ExprPartialApp (_, i, _) | ExprKind.ExprReynolds (i, _)
     | ExprKind.ExprField (i, _) -> o i
     | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprTupleIndex (l, r)
-    | ExprKind.ExprDotDot (l, r) | ExprKind.ExprGuard (l, r)
+    | ExprKind.ExprDotDot (l, r) | ExprKind.ExprSubset (l, _, r) | ExprKind.ExprGuard (l, r)
     | ExprKind.ExprReplicate (l, r) | ExprKind.ExprMask (l, r)
     | ExprKind.ExprCompound (l, r) | ExprKind.ExprSparse (l, r)
     | ExprKind.ExprIntersect (l, r) | ExprKind.ExprUnion (l, r)
@@ -813,6 +815,8 @@ let rec internal renameExpr (ren: Map<string, string>) (e: Expr) : Result<Expr, 
     | ExprKind.ExprAlign (es, spec) -> rlist es |> Result.map (fun es' -> re (ExprAlign (es', spec)))
     | ExprKind.ExprStack es -> rlist es |> Result.map (fun es' -> re (ExprStack es'))
     | ExprKind.ExprJoin (es, d) -> rlist es |> Result.map (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) ->
+        r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> re (ExprSubset (a', d, g))))
     | ExprKind.ExprPure inner -> r inner |> Result.map (fun i -> re (ExprPure i))
     | ExprKind.ExprCompute inner -> r inner |> Result.map (fun i -> re (ExprCompute i))
     | ExprKind.ExprRead inner -> r inner |> Result.map (fun i -> re (ExprRead i))
@@ -1056,9 +1060,60 @@ let rec internal boundNames (stmts: NStmt list) : string list =
 
 // ANF + inlining
 
+/// The names outside themselves that the calls hoisted into `stmts` may assign,
+/// through every function they reach: (those assigned whole, all of them). Only
+/// a STATEMENT of an inlinable body assigns (`convertStmts` refuses any other).
+let internal writtenByHoisted (ctx: Ctx) (stmts: NStmt list) : Set<string> * Set<string> =
+    let rec reach (seen: Set<string>) (names: string list) =
+        match names with
+        | [] -> seen
+        | n :: rest when seen.Contains n || not (ctx.Decls.ContainsKey n) -> reach seen rest
+        | n :: rest -> reach (seen.Add n) (Set.toList (allVarsDeep ctx.Decls[n].Body) @ rest)
+    let rec root (isWhole: bool) (target: Expr) =
+        match target.Kind with
+        | ExprKind.ExprVar n -> [ (n, isWhole) ]
+        | ExprKind.ExprApp (x, _) | ExprKind.ExprField (x, _) | ExprKind.ExprTupleIndex (x, _) | ExprKind.ExprTyped (x, _) -> root false x
+        | _ -> []
+    let rec targets (ss: Stmt list) =
+        ss |> List.collect (fun s ->
+            match unwrapStmt s with
+            | StmtExpr { Kind = ExprKind.ExprAssign (l, _) } | StmtAssign (l, _, _) -> root true l
+            | StmtForIn (_, _, body) -> targets body
+            | _ -> [])
+    let writes =
+        stmts
+        |> List.collect (function NLet (_, _, v) -> Set.toList (allVarsDeep v) | _ -> [])
+        |> reach Set.empty |> Set.toList
+        |> List.collect (fun n ->
+            let fd = ctx.Decls[n]
+            let body = match fd.Body.Kind with ExprKind.ExprBlock (ss, _) -> ss | _ -> []
+            let own = Set.union (surfaceBoundNames body) (fd.Params |> List.map _.Name |> Set.ofList)
+            targets body |> List.filter (fun (t, _) -> not (own.Contains t)))
+    (writes |> List.filter snd |> List.map fst |> Set.ofList, writes |> List.map fst |> Set.ofList)
+
+/// Does the value of `e` read what `writes` (`writtenByHoisted`) change? A whole
+/// array named as an operand is its storage.
+let internal readsWritten (writes: Set<string> * Set<string>) (e: Expr) : bool =
+    let (whole, any) = writes
+    match e.Kind with
+    | ExprKind.ExprLit _ -> false
+    | ExprKind.ExprVar n -> whole.Contains n
+    | _ -> not any.IsEmpty && not (Set.intersect any (allVarsDeep e)).IsEmpty
+
+/// An operand evaluated BEFORE calls that write what it reads, bound to a let
+/// ahead of them: `st(0) * x + bump(x)` with `bump` writing `st` read the new
+/// cell, in the replayed primal and in the derivative (gap G861). A whole array
+/// named as an operand is its storage and is left as it is.
+let internal pinBefore (ctx: Ctx) (writes: Set<string> * Set<string>) (e: Expr) : NStmt list * Expr =
+    if not (readsWritten writes e) then ([], e)
+    else
+        let name = fresh ctx "__hv"
+        ([ NLet (name, false, e) ], inheritSpan e (ExprVar name))
+
 /// Hoist user-function calls out of nested expression positions into
 /// preceding lets, so calls only appear as direct `let x = f(args)` values.
-/// Intrinsics and array reads stay in place.
+/// Intrinsics and array reads stay in place, but where a later call writes what
+/// they read (`pinBefore`).
 let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt list * Expr, string> =
     let recurse = hoistCalls fname ctx
     let re k = inheritSpan e k
@@ -1066,7 +1121,10 @@ let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt 
     // then the rewritten operands.
     let hoistAll (xs: Expr list) : Result<NStmt list * Expr list, string> =
         traverseR recurse xs
-        |> Result.map (fun pairs -> (pairs |> List.collect fst, pairs |> List.map snd))
+        |> Result.map (fun pairs ->
+            List.foldBack (fun (own: NStmt list, x) (later: NStmt list, xs) ->
+                let (pin, x') = if later.IsEmpty then ([], x) else pinBefore ctx (writtenByHoisted ctx later) x
+                (own @ pin @ later, x' :: xs)) pairs ([], []))
     match e.Kind with
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name }, args) when Map.containsKey name ctx.Decls ->
         // hoist arguments first (post-order), then this call
@@ -1078,8 +1136,7 @@ let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt 
     | ExprKind.ExprApp (f, args) ->
         hoistAll args |> Result.map (fun (stmts, args') -> (stmts, re (ExprApp (f, args'))))
     | ExprKind.ExprBinOp (m, op, l, r) ->
-        recurse l |> Result.bind (fun (sl, l') ->
-        recurse r |> Result.map (fun (sr, r') -> (sl @ sr, re (ExprBinOp (m, op, l', r')))))
+        hoistAll [ l; r ] |> Result.map (fun (stmts, both) -> (stmts, re (ExprBinOp (m, op, both[0], both[1]))))
     | ExprKind.ExprUnaryOp (op, inner) ->
         recurse inner |> Result.map (fun (s, i') -> (s, re (ExprUnaryOp (op, i'))))
     | ExprKind.ExprTyped (inner, t) ->
@@ -1393,6 +1450,8 @@ let rec internal staticExtentOf (ctx: Ctx) (env: Map<string, int>) (e: Expr) : i
         parts |> List.fold (fun acc p ->
             acc |> Option.bind (fun tot -> staticExtentOf ctx env p |> Option.map (fun n -> tot + n)))
             (Some 0)
+    | ExprKind.ExprSubset (a, 0, range) -> staticExtentOf ctx env a |> Option.bind (subsetLength range)
+    | ExprKind.ExprSubset (a, _, _) -> staticExtentOf ctx env a
     // A halo traversal's extent is the SHRUNK interior, N - Shrink, read
     // off the same access record the checker and the runtime guards use
     // (docs/plans/structural/02, 2.1). This arm used to compute
@@ -1485,7 +1544,7 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     // its shape is the shrunk interior N - Shrink, from the surface
     // literals. Its FLOW is GradSweeps.adjointOfInit's gather arm (the
     // shape is only offered where that flow exists: reverse mode).
-    | _ when errMode.Value = "grad" && (soleHaloOf e).IsSome ->
+    | _ when reverseMode () && (soleHaloOf e).IsSome ->
         (match soleHaloOf e with
          | Some (inner, offs, _) ->
              haloAccessOfSurface ctx inner offs |> Option.map (fun (h, n) -> [ n - int h.Shrink ])
@@ -1523,6 +1582,11 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
              let total = h + (tail |> List.sumBy (function Some (h2 :: _) -> h2 | _ -> 0))
              Some (total :: rest)
          | _ -> None)
+    | ExprKind.ExprSubset (a, d, range) ->
+        (match staticDimsOf ctx denv a with
+         | Some ds when d < ds.Length ->
+             subsetLength range (ds[d]) |> Option.map (fun n -> ds |> List.mapi (fun i k -> if i = d then n else k))
+         | _ -> None)
     | ExprKind.ExprGram (a, b) ->
         (match staticDimsOf ctx denv a, staticDimsOf ctx denv b with
          | Some (i :: _), Some (j :: _) -> Some [i; j]
@@ -1536,7 +1600,68 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     | ExprKind.ExprSort (a, _) -> staticDimsOf ctx denv a
     // a solve against LU factors: the right-hand side's shape
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, [ _; _; b ]) when isLuSolveName n -> staticDimsOf ctx denv b
+    // Lifted arithmetic: array operands of one operator have one shape (the
+    // checker refuses another), a scalar operand has none. The flow is
+    // GradSweeps.adjointOfInit's lifted arm.
+    | ExprKind.ExprBinOp (Elementwise, LiftedOp, l, r) ->
+        (match staticDimsOf ctx denv l with Some ds -> Some ds | None -> staticDimsOf ctx denv r)
+    | ExprKind.ExprUnaryOp (_, inner) -> staticDimsOf ctx denv inner
+    // a partial fold keeps the leading axes
+    | ExprKind.ExprReduce (src, _, _, axesOpt) ->
+        (match staticDimsOf ctx denv src, axesOpt with
+         | Some ds, None when ds.Length > 1 -> Some (List.take (ds.Length - 1) ds)
+         | Some ds, Some { Kind = ExprKind.ExprLit (LitInt k) } when k >= 1L && int k < ds.Length -> Some (List.take (ds.Length - int k) ds)
+         | _ -> None)
+    // a row, `A(i)` with fewer indices than A has axes
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, ixs) when Map.containsKey n denv ->
+        let ds = denv[n]
+        if ixs.Length < ds.Length && ixs |> List.forall (fun ix -> (staticDimsOf ctx denv ix).IsNone)
+        then Some (List.skip ixs.Length ds)
+        else None
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) when liftsOverArrays ctx n ->
+        args |> List.tryPick (staticDimsOf ctx denv)
     | _ -> None
+
+/// The value at `idx` of an array written as lifted arithmetic: every array
+/// operand becomes its read at `idx`, every scalar operand stays. This is the
+/// one meaning of such an array for both sweeps, so an active scalar operand
+/// is met once per cell. None when an operand has no cell rule (a combinator,
+/// a gather, an outer operator): the normalization binds those first.
+let rec internal liftedCell (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (idx: Expr list) (e: Expr) : Expr option =
+    let cell = liftedCell ctx dims arrays idx
+    let re k = Some (inheritSpan e k)
+    if not (producesArray ctx dims arrays e) then
+        Some e
+    else
+        match e.Kind with
+        | ExprKind.ExprVar _ -> re (ExprApp (e, idx))
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n } as f, ixs) when Set.contains n arrays ->
+            if ixs |> List.exists (producesArray ctx dims arrays) then None
+            else re (ExprApp (f, ixs @ idx))
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n } as f, args) when liftsOverArrays ctx n ->
+            traverseO cell args |> Option.bind (fun args' -> re (ExprApp (f, args')))
+        | ExprKind.ExprBinOp (Elementwise, (LiftedOp as op), l, r) ->
+            Option.map2 (fun l' r' -> inheritSpan e (ExprBinOp (Elementwise, op, l', r'))) (cell l) (cell r)
+        | ExprKind.ExprUnaryOp (op, inner) -> cell inner |> Option.bind (fun i -> re (ExprUnaryOp (op, i)))
+        | ExprKind.ExprCompute inner | ExprKind.ExprPure inner -> cell inner
+        // an array ascription says nothing about one cell that the operands do not
+        | ExprKind.ExprTyped (inner, _) when producesArray ctx dims arrays inner -> cell inner
+        | _ -> None
+
+/// Is `e` an array written as lifted arithmetic (or a row, or a chain of
+/// those) that `liftedCell` reads by cell? A bare name is an alias, which has
+/// a rule of its own.
+let internal isLiftedArray (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (e: Expr) : bool =
+    let rec strip (x: Expr) =
+        match x.Kind with
+        | ExprKind.ExprCompute i | ExprKind.ExprPure i | ExprKind.ExprTyped (i, _) -> strip i
+        | _ -> x
+    match (strip e).Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when isLuSolveName n -> false
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when Set.contains n arrays || liftsOverArrays ctx n ->
+        producesArray ctx dims arrays e
+    | ExprKind.ExprBinOp (_, LiftedOp, _, _) | ExprKind.ExprUnaryOp _ -> producesArray ctx dims arrays e
+    | _ -> false
 
 /// Zero array literal for a dims list (rank-general).
 let rec internal zerosOfDims (w: AdWidth) (dims: int list) : Expr =

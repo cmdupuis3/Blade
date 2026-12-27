@@ -1,0 +1,55 @@
+// TEST: Memfree Call Arguments In Every Place Are Freed
+// Gap G700: an array a call is handed and nothing else names, where the statement
+// could not bind it: under `prodsum`, under an explicit `|> compute`, beside an
+// argument that writes, in the arms of an `if` whose value is a tuple.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+let mut hits: Float64 = 0.0
+function mk(x: Float64) -> A = { hits = hits + 1.0; make(x) }
+function hit(x: Float64) -> Float64 = { hits = hits + 1.0; x }
+// two operands of one product sum
+function folded(k: Int64) -> Float64 = {
+    prodsum(half(make(Float64(k))), make(1.0))
+}
+// a call forced by name
+function forced(k: Int64) -> Float64 = {
+    let t = half(make(Float64(k))) |> compute
+    sum_of(t)
+}
+// the arms of a tuple
+function paired(k: Int64) -> Float64 = {
+    let t = if k > 1 then (sum_of(half(make(hit(Float64(k))))), Float64(1.0)) else (Float64(0.0), Float64(2.0))
+    t[0] + t[1]
+}
+// the inner call writes: an arm, a fold and its start
+function written(k: Int64) -> Float64 = {
+    let mut x: A = [0.0, 0.0, 0.0]
+    if k > 1 then { x(1) = sum_of(half(mk(Float64(k)))) } else { x(1) = 1.0 }
+    x(1) + reduce(half(mk(Float64(k))), lambda(a, b) -> a + b, sum_of(mk(1.0)))
+}
+// after a whole assignment in the arm
+function beside(k: Int64) -> Float64 = {
+    let mut a: A = [0.0, 0.0, 0.0]
+    let s = if k > 1 then { a = make(2.0); sum_of(half(mk(Float64(k)))) } else 1.0
+    s + a(0)
+}
+let folded_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> folded(k), (+))
+let forced_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> forced(k), (+))
+let paired_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> paired(k), (+))
+let written_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> written(k), (+))
+let beside_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> beside(k), (+))
+let total = folded_sum + forced_sum + paired_sum + written_sum + beside_sum
+// EXPECT: folded_sum = 2500.0
+// EXPECT: forced_sum = 1230.0
+// EXPECT: paired_sum = 1267.5
+// EXPECT: written_sum = 2697.5
+// EXPECT: beside_sum = 1303.5
+// EXPECT: total = 8998.5

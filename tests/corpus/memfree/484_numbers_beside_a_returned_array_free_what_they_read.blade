@@ -1,0 +1,62 @@
+// TEST: numbers in a returned tuple, struct or literal free what they read
+// Gap G54: the members are evaluated before the function frees its arrays, so an array only a number reads is freed
+// at every call. The owned-move test counts the blocks left at 40 and at 4 trips.
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+struct Pt { x: Float64, y: Float64 }
+struct Tagged { v: A, s: Float64 }
+Unit meters
+type Len = Float64<meters>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let one_meter: Len = 1.0
+let len: Array<Len like I> = [1.0, 2.0, 3.0, 4.0]
+function app(f: Float64 -> Float64, z: Float64) -> Float64 = f(z) + 1.0
+function stats(u: A, c: Float64) -> (Float64, Float64) = {
+    let w = u * c |> compute
+    let k = lambda(z: Float64) -> z * w(1)
+    (reduce(w, (+)), k(2.0) + w(0))
+}
+function nested(u: A, c: Float64) -> ((Float64, Float64), Float64) = {
+    let w = u + c |> compute
+    ((w(0), reduce(method_for(u) <@> lambda(x) -> x * w(2), (+))), 1.5)
+}
+function point(u: A, c: Float64) -> Pt = {
+    let w = u - c |> compute
+    Pt { x = w(3), y = reduce(u, lambda(p, q) -> p + q * w(0), 0.0) }
+}
+function beside(u: A, c: Float64) -> (A, Float64) = {
+    let w = u * c |> compute
+    let kept = u + c |> compute
+    (kept, reduce(w, (+)) + kept(0))
+}
+function tagged(u: A, c: Float64) -> Tagged = {
+    let w = u * c |> compute
+    Tagged { v = u + 1.0, s = app(lambda(z: Float64) -> z * w(1), 2.0) }
+}
+function row(u: A, c: Float64) -> A = {
+    let w = u * c |> compute
+    let k = lambda(z: Float64) -> z * w(1)
+    [k(1.0), app(k, 2.0), w(3), c]
+}
+function measured(u: Array<Len like I>, c: Float64) -> Len = {
+    let w = u * c |> compute
+    reduce(w, (+))
+}
+function trip(k: Float64) -> Float64 = {
+    let (s, t) = stats(a, k)
+    let n = nested(a, k)
+    let p = point(a, k)
+    let (b, bs) = beside(a, k)
+    let g = tagged(a, k)
+    let r = row(a, k)
+    let m = measured(len, k)
+    s + t + n[0][0] + n[0][1] + n[1] + p.x + p.y + b(0) + b(3) + bs + g.v(0) + g.s + reduce(r, (+)) + m / one_meter
+}
+let one = trip(2.0)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(Float64(k)), (+))
+// EXPECT: a = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: one_meter = 1.0
+// EXPECT: len = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: one = 162.5
+// EXPECT: total = 43600.0

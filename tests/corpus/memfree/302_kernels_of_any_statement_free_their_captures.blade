@@ -1,0 +1,76 @@
+// TEST: What the kernels of a function's statements read is freed with it
+// Gap G680: `w` is read only by kernels that have run when their statement ends,
+// but the statement is not one whole fold or one map: arithmetic around a fold,
+// a joined fold, direct calls of a local lambda, a kernel named twice, one that
+// writes a number, a fold in an arm, a block step. Each leaked `w` once a call.
+type T = Idx<3>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function arithmetic(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let s = 2.0 * reduce(u, lambda(p, q) -> p + q * w(0), 0.0) + 1.0
+    s
+}
+function joined(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let (s, t) = reduce((method_for(range<I>) <@> lambda(i) -> w(i)) <&!> (method_for(range<I>) <@> lambda(i) -> w(i) * u(i)), (+))
+    s + t
+}
+function local_calls(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let k = lambda(v: Float64) -> v * w(1) + w(0)
+    let s = k(1.0)
+    s + k(2.0)
+}
+function named_twice(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let k = lambda(v: Float64) -> v * w(1)
+    let m = method_for(u) <@> k |> compute
+    let n = reduce(method_for(u) <@> k, (+))
+    reduce(m, (+)) + n
+}
+function writes(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let mut hits: A = [0.0, 0.0, 0.0, 0.0]
+    let s = reduce(method_for(range<I>) <@> lambda(i) -> {
+        hits(i) = w(i)
+        w(i) * 2.0
+    }, (+))
+    s + reduce(hits, (+))
+}
+function arms(u: A, c: Bool) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let s = if c then reduce(u, lambda(p, q) -> p + q * w(3), 0.0) else reduce(u, lambda(p, q) -> p + q * w(0), 0.0)
+    s * 0.5
+}
+function stepped(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let s = 2.0 * reduce(u, lambda(p, q) -> p + q * w(0), 0.0)
+            prefix(t - 1) * 0.5 + s
+        }
+    reduce(x, (+))
+}
+let r1 = arithmetic(a)
+let r2 = joined(a)
+let r3 = local_calls(a)
+let r4 = named_twice(a)
+let r5 = writes(a)
+let r6 = arms(a, true) + arms(a, false)
+let r7 = stepped(a)
+function visit(k: Int64) -> Float64 =
+    arithmetic(a) + joined(a) + local_calls(a) + named_twice(a) + writes(a) + arms(a, k % 2 == 0) + stepped(a) + Float64(k)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> visit(Int64(k)), (+))
+// EXPECT: r1 = 11.0
+// EXPECT: r2 = 20.0
+// EXPECT: r3 = 4.0
+// EXPECT: r4 = 20.0
+// EXPECT: r5 = 15.0
+// EXPECT: r6 = 12.5
+// EXPECT: r7 = 42.5
+// EXPECT: total = 5530.0

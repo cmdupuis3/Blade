@@ -1,0 +1,13 @@
+// TEST: A Struct Field Read Off An Unannotated Parameter Converts (G769)
+Unit meter
+Unit km = 1000 * meter
+struct Leg { a: Float64<km>, n: Int64 }
+let h: Float64<meter> = 500.0
+let legs: Array<Leg like Idx<2>> = [Leg { a = 1.0, n = 1 }, Leg { a = 2.0, n = 2 }]
+let sums = method_for(legs) <@> lambda(p) -> p.a + h |> compute
+let above = mask(legs, lambda(p) -> p.a > 1.5 * 1000.0 * h / 500.0)
+let written = method_for(legs) <@> lambda(p) -> { let r: Float64<meter> = p.a
+    r } |> compute
+// EXPECT: sums = [1.5, 2.5]
+// EXPECT: above = [false, true]
+// EXPECT: written = [1000.0, 2000.0]

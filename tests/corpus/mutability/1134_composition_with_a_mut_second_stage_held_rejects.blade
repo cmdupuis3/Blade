@@ -1,0 +1,12 @@
+// TEST: A Composition Whose SECOND Stage Has A Mut Parameter Is Refused As A Value (rejects)
+// index-types/603 has the mut stage first. The refusal must look at every stage of the chain.
+type I = Idx<3>
+function dbl(a: Float64) -> Float64 = a * 2.0
+function poke(a: mut Array<Float64 like I>) -> Float64 = {
+    a(0) = 9.0
+    reduce(a, (+))
+}
+let held = (object_for(dbl) >>@ object_for(poke), 1.0)
+// ERROR: BL4005
+// ERROR-CONTAINS: a composition whose stage has a mut parameter
+// REJECT-AT: lower

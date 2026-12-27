@@ -1,0 +1,11 @@
+// TEST: An Operator Passed As A Function Adds Two Magnitudes (rejects)
+// ERROR: BL3006
+// Gap G1112: 2 km plus 500 meters gave 502.0.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function sec(f, x) = f(x, h)
+let s = sec((+), q)

@@ -1,0 +1,83 @@
+// TEST: Memfree Handed Back Parameters Stay
+// Neighbours of G964: the storage a call hands back is the argument's, whole or a row
+// of it, through a second name, a second call or the argument's own name, and stays
+// the argument's however the result is used; so does one a third name still holds.
+type J = Idx<3>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+let mut base: A = [1.0, 2.0, 3.0]
+let mut saved: A = [0.0, 0.0, 0.0]
+function halved(x: A) = x * 0.5 |> compute
+function same(x: mut A) -> A = x
+function pick(up: Bool, x: mut A) -> A = if up then x else [7.0, 8.0, 9.0]
+function row(k: Int64, m: mut AA) -> A = if k > 1 then m(1) else if k > 0 then m(0) else [7.0, 8.0, 9.0]
+function through_a_name(up: Bool, x: mut A) -> A = { let b = halved(x); let c = same(x); let d = c; if up then d else b }
+function part(up: Bool, m: mut AA) -> A = { let r = m(1); let b = halved(r); if up then r else b }
+function second_holder(up: Bool, x: mut A) -> A = { let b = halved(x); saved = b; if up then x else b }
+function chosen_row(up: Bool, x: mut A) -> A = { let b: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]; if up then x else b(1) }
+function points_elsewhere(up: Bool, x: mut A) -> A = { saved = halved(x); if up then x else [7.0, 8.0, 9.0] }
+function whole_and_row(up: Bool) -> Float64 = {
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let mut r = row(2, m)
+    let s = row(1, m)
+    let t = pick(up, r)
+    m(1, 0) = 40.0
+    m(0, 0) = 10.0
+    r(0) + s(0) + t(0) + m(1, 1)
+}
+function first_of(up: Bool, x: mut A) -> Float64 = { let mut r = pick(up, x); r(0) = r(0) + 1.0; x(0) }
+function held_twice(up: Bool) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let mut a = pick(up, x)
+    let mut b = pick(up, a)
+    let c = pick(true, b)
+    x = pick(false, x)
+    x(0) = 100.0
+    a(0) + b(1) + c(2) + x(0)
+}
+function own_name(up: Bool) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let mut y: A = [4.0, 5.0, 6.0]
+    let r = pick(up, x)
+    x = halved(y)
+    y = r
+    y(0) = 9.0
+    r(0) + x(0) + y(1)
+}
+function later_name(up: Bool) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(up, x)
+    x = halved(x)
+    x = r
+    x(1) + x(2)
+}
+function gives(up: Bool, x: mut A) -> A = { let r = pick(up, x); r }
+function names(up: Bool) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let a = through_a_name(up, x)
+    let b = part(up, m)
+    let c = second_holder(up, x)
+    let d = chosen_row(up, x)
+    let e = gives(up, x)
+    let f = pick(up, base)
+    let g = points_elsewhere(up, base)
+    x(0) = 30.0
+    m(1, 0) = 60.0
+    a(0) + b(0) + c(0) + d(0) + e(0) + f(1) + g(1) + saved(1)
+}
+let rows = [whole_and_row(true), whole_and_row(false)]
+let mut kept: A = [1.0, 2.0, 3.0]
+let once = first_of(true, kept) + first_of(false, kept)
+let held = [held_twice(true), held_twice(false), own_name(true), own_name(false), later_name(true), later_name(false)]
+let named = [names(true), names(false), names(true)]
+let mut top = pick(true, kept)
+top(2) = 70.0
+let still_there = kept(0) + kept(2) + base(2)
+// EXPECT: rows = [95.0, 62.0]
+// EXPECT: once = 4.0
+// EXPECT: held = [106.0, 124.0, 5.0, 17.0, 5.0, 17.0]
+// EXPECT: named = [156.0, 31.0, 156.0]
+// EXPECT: top = [2.0, 2.0, 70.0]
+// EXPECT: still_there = 75.0

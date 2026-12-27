@@ -1,0 +1,7 @@
+// TEST: A literal coordinate of a wreath array outside its base is refused (rejects)
+// Gap G787: each coordinate is a position of the base axis, as a compact group's is.
+// ERROR: BL4003
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let r = W(0, 0, 0, 3)

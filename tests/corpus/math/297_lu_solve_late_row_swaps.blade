@@ -1,0 +1,50 @@
+// TEST: Math lu_solve: later row swaps with unequal multipliers, plain and transposed
+// The factor is stored in LAPACK's layout: a row swap at step k also moves the
+// multipliers of the earlier steps, so ALL the swaps are applied to the right
+// side before the elimination (gap G777). Swap k and elimination step k
+// interleaved is right only when no later step swaps two rows with different
+// multipliers, which is why math/083's matrix (0.5 and 0.5) does not see it.
+//
+//   A swaps rows (0, 2), then (1, 2); the multipliers of column 0 are 0.25 and 0:
+//     LU = [[4,1,0],[0,2,1],[0.25,-0.125,3.125]], piv = [2, 2, 2]
+//     b = A [1,2,3] = [7,10,6]; P b = [6,7,10]; y = [6, 7, 10 - 1.5 + 0.875 = 9.375];
+//     x = [(6 - 2) / 4, (7 - 3) / 2, 9.375 / 3.125] = [1, 2, 3]
+//     A^T [1,2,3] = [14, 5, 7]
+//   B swaps at every step, (0, 3), (1, 2), (2, 3), with the multipliers of
+//   column 0 all different (0.25, 0.5, 0) and those of column 1 too (0.5, 0.25):
+//     LU = [[4,0,4,0],[0.25,2,0,2],[0.5,0.5,2,2],[0,0.25,0.5,1]], piv = [3, 2, 3, 3]
+//     c = B [1,2,3,4] = [28,14,16,16], B^T [1,2,3,4] = [21,8,25,14]
+// Every intermediate of both systems is exact in binary, at Float32 as well.
+import math as m
+type N = Idx<3>
+type M = Idx<4>
+let A: Array<Float64 like N, N> = [[0.0, 2.0, 1.0], [1.0, 0.0, 3.0], [4.0, 1.0, 0.0]]
+let b: Array<Float64 like N> = [7.0, 10.0, 6.0]
+let bt: Array<Float64 like N> = [14.0, 5.0, 7.0]
+let xs = m.solve(A, b)
+// EXPECT: xs = [1.0, 2.0, 3.0]
+let (LU, piv) = m.lu(A)
+// EXPECT: LU = [[4.0, 1.0, 0.0], [0.0, 2.0, 1.0], [0.25, -0.125, 3.125]]
+// EXPECT: piv = [2, 2, 2]
+let x = m.lu_solve(LU, piv, b)
+// EXPECT: x = [1.0, 2.0, 3.0]
+let xt = m.lu_solve_t(LU, piv, bt)
+// EXPECT: xt = [1.0, 2.0, 3.0]
+
+let B: Array<Float64 like M, M> = [[2.0, 1.0, 4.0, 3.0], [0.0, 0.5, 1.0, 2.5], [1.0, 2.0, 1.0, 2.0], [4.0, 0.0, 4.0, 0.0]]
+let c: Array<Float64 like M> = [28.0, 14.0, 16.0, 16.0]
+let ct: Array<Float64 like M> = [21.0, 8.0, 25.0, 14.0]
+let g = m.lu(B)
+let y = m.lu_solve(g, c)
+// EXPECT: y = [1.0, 2.0, 3.0, 4.0]
+let yt = m.lu_solve_t(g, ct)
+// EXPECT: yt = [1.0, 2.0, 3.0, 4.0]
+
+let B32: Array<Float32 like M, M> = [[2.0, 1.0, 4.0, 3.0], [0.0, 0.5, 1.0, 2.5], [1.0, 2.0, 1.0, 2.0], [4.0, 0.0, 4.0, 0.0]]
+let c32: Array<Float32 like M> = [28.0, 14.0, 16.0, 16.0]
+let ct32: Array<Float32 like M> = [21.0, 8.0, 25.0, 14.0]
+let g32 = m.lu(B32)
+let y32 = m.lu_solve(g32, c32)
+// EXPECT: y32 = [1.0, 2.0, 3.0, 4.0]
+let yt32 = m.lu_solve_t(g32, ct32)
+// EXPECT: yt32 = [1.0, 2.0, 3.0, 4.0]

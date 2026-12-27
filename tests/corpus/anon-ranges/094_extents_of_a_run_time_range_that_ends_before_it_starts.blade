@@ -1,0 +1,8 @@
+// TEST: A run-time range whose end is before its start has length 0
+// The compiled lane answered end - start, -3 (G1076); the cells of such a range are none.
+let k: Int64 = 2
+let e = extents(5..k)
+let xs = 5..k
+let n = extents(xs)
+// EXPECT: e = 0
+// EXPECT: n = 0

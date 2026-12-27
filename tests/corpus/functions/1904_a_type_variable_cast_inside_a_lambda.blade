@@ -1,0 +1,17 @@
+// TEST: Functions: `T(x)` in a lambda reads the type variable of the function around it
+// The lambda's own signature does not use the letter, so `T` is the function's
+// element. It was "Unbound variable: T". The operand of the cast needs a written type
+// where nothing else gives it one ahead of the cast (`i: Int64`).
+function scaled(row: T^1) = method_for(row) <@> lambda(x) -> x * T(2) |> compute
+function weighted(row: T^1) = {
+    let n = extents(row)
+    let total = reduce(method_for(zip(row, 1..(n + 1))) <@> lambda(x, i: Int64) -> x * T(i), (+))
+    total
+}
+let a = scaled([1.0, 2.5])
+let xs: Array<Float64 like Idx<3>> = [0.5, 1.5, 2.0]
+let b: Array<Float64 like Idx<3>> = scaled(xs)
+let c: Float64 = weighted(xs)
+// EXPECT: a = [2.0, 5.0]
+// EXPECT: b = [1.0, 3.0, 4.0]
+// EXPECT: c = 9.5

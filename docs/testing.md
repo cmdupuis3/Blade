@@ -15,7 +15,8 @@ How to test the compiler, and what each test can see. The pin grammar of a corpu
 | Before landing a large change | `blade test`, and the lanes above | 1 hour and more |
 
 Times are from 2026-12-22. `blade test integration` runs the whole corpus, leaves out five slow blocks,
-and takes a sample of the differentials. CI runs `blade test smoke` on every push and the long lanes at
+and takes a sample of the differentials and of the Zarr programs. The interpreter also runs every corpus
+test that pins a value and must print the same. CI runs `blade test smoke` on every push and the long lanes at
 night.
 
 Two habits prevent most false conclusions:
@@ -39,10 +40,59 @@ run one after another.
 | `test opt-diff` | every program with all optimizer passes off and on, in the reproducible build | errors that need the fast folds |
 | `test opt-diff-licensed` | the same in the default build, to 1e-9 | differences smaller than that |
 | `test llvm <dir>` | the LLVM back end with the C++ one | programs LLVM declines, which are skipped |
+| `test zarr`, `csv`, `netcdf`, `icechunk` | each program they run, in C++, with the interpreter: the printed values and every store written | programs the interpreter does not run, which each key lists at its end |
+
+| `test program-gen` | generated programs whose values the generator knows: the interpreter, the C++ lane and the LLVM lane, each with the known value | errors in what the generator does not write (see below) |
 
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
 Printed numbers have 15 digits, so a change in the last bits needs a test that prints the bits
 (`BLADE_PRINT_BITS`).
+
+## What `test integration` misses
+
+It is a first filter, not a replacement for the long lanes. Measured in December 2026 by putting errors
+into the compiler, one at a time, and running it:
+
+| Errors | Caught at first | Remark |
+|---|---|---|
+| Each of the 57 optimizer switches forced off | 52 of 57, with the tests added since | the other five are for reading Zarr files in blocks; `zarr` catches them |
+| 20 random errors, 8 old bugs put back, 4 errors in the C++ headers | 17 of 32 | the longer keys catch 6 of the 15 missed; 9 were caught by nothing that was run |
+| 12 new random errors, after tests for the first 15 were added | 7 of 12 | `zarr` catches 1 of the 5 missed; 4 were caught by nothing that was run |
+
+Every missed error now has a fast test that fails with it. The goal was 90% of what the full suite
+catches. The new errors are the fair measure, and they give 7 of 8: just short, on a small sample. So:
+
+- A green run does not fully cover a change to a file format, the interpreter or the LLVM back end. Run the
+  keys it prints, or `blade test affected`. For the one new error that a longer key catches, that list
+  names the key.
+- Most of what it misses, the full suite misses too: a decision nobody wrote a test for. A new rule in
+  the compiler needs a test that fails without it.
+
+The stored executables were checked by running the suite with and without them, three times: every result was
+the same.
+
+## Generated programs
+
+`blade test program-gen` writes small random programs and runs each on every lane. The generator computes the
+value of every binding itself, so it also sees an error that all lanes share, such as one in the type checker.
+A program that goes wrong is cut down to a few lines, printed, and saved with its `// EXPECT:` pins, ready to be
+moved into `tests/corpus/`.
+
+- Without arguments it runs 25 programs in a minute or two: five of each class. The classes are `guards`, `choices`,
+  `structs`, `functions` (functions as values) and `everyday` (means, anomalies, masks, running totals, matrix
+  products, groups, units). Name one to run it alone.
+- `--seed N --count K` runs other programs. `--only P` repeats one. A new seed is a new search, so use one after a
+  change to the type checker, the lowering or a generator.
+- `--lanes interp,cpp,llvm,repro,nogates` picks the lanes. The first three are the default; `repro` is the
+  reproducible build, `nogates` the build with every optimizer pass off.
+- A program that the front end refuses is counted by its code. `--refusals` cuts each of them down and prints it: some
+  are right refusals of a rule the generator does not know, and some are errors.
+- It is not part of `blade test` or of the nightly run, because a new seed may find an old error.
+
+`blade test borrow-gen` does the same for one class: writes around uncomputed values.
+
+Not generated yet: compact, compound and ragged arrays as values, `let rec` apart from running totals, and generic
+functions other than a few fixed ones.
 
 ## Writing a test
 
@@ -52,6 +102,8 @@ One program per file, in the folder of its subject. The files are found, not lis
   `blade run --print-form test`. A test that pins nothing must say why, with `// NOPINS:`.
 - A warning must be pinned, and a pinned warning must appear. When you fix a false warning, remove its
   pin in the same change.
+- A line that starts with `internal:` on the compiler's stderr fails the test that printed it, whatever
+  the program prints. One printed outside a test fails the run, in a block of its own, "Compiler stderr".
 - Values are compared to 1e-9 relative, with fast folds on. For a value that nearly cancels, use whole
   numbers. Do not loosen a pin.
 - A test that stops with an error pins one failure. Which of two failures is reported first is not
@@ -59,6 +111,10 @@ One program per file, in the folder of its subject. The files are found, not lis
 - Corpus and example files are compared byte for byte. Do not let an editor reformat them.
 - The examples in `docs/` and `CLAUDE.md` are tests too: `blade test docs [<page>]`. The flags after
   ```` ```blade ```` are explained at the top of `tests/DocTests.fs`.
+
+A test writes under `generated_cpp_tests/`, or into a folder of its own in the system's temporary directory.
+A run that leaves or changes a file anywhere else in the checkout fails, in a block of its own, "Checkout"
+(`tests/CheckoutGuard.fs`).
 
 The suite clears every setting that changes the generated code and pins a few, among them BLAS off and
 threads for every licensed loop. A test about a setting sets it itself.
@@ -82,8 +138,8 @@ suite.
 - Joining the value tests of a folder into larger programs, for a first answer in a minute. Decided and
   tried by hand. A test may take another route through the optimizer there, so it adds to the single
   tests and does not replace them.
-- Measuring how many errors `test integration` misses: by switching off each optimizer pass, and by
-  planting about 20 faults in the compiler.
+- The other 7 of the 10 planned comparisons with and without stored executables. A nightly run could
+  collect them.
 - Pins for about 25 error codes that no corpus test shows.
 - Splitting up the slow `cli` block.
 - Running the front end on several programs at once. The record of too-deep recursions is shared by the

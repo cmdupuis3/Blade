@@ -1,0 +1,12 @@
+// TEST: A cell times a matrix a map computed, in a kernel
+// Gap G1146: the kernel's product walked the axes the matrix's map iterated and took each
+// row, the axis that map's kernel gave, for a cell (BL9002). A generic body and a chain of calls meet it too.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let m = method_for(xs) <@> lambda(b) -> b * xs |> compute
+let r_left = method_for(xs) <@> lambda(a) -> a * m |> compute
+// EXPECT: r_left = [1.0, 2.0, 2.0, 4.0, 2.0, 4.0, 4.0, 8.0]
+let r_right = method_for(xs) <@> lambda(a) -> m - a |> compute
+// EXPECT: r_right = [0.0, 1.0, 1.0, 3.0, -1.0, 0.0, 0.0, 2.0]
+function k(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y |> compute
+let r_twice = k(xs, k(xs, xs))
+// EXPECT: r_twice = [1.0, 2.0, 2.0, 4.0, 2.0, 4.0, 4.0, 8.0]

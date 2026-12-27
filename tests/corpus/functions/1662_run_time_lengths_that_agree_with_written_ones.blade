@@ -1,0 +1,60 @@
+// TEST: Run-Time Lengths That Agree With Written Ones
+// The places of functions/1649 to 1661, and 1666, with three cells where three are written:
+// each is compared (BL8011) and runs.
+// EXPECT: r_let = 6.0
+// EXPECT: r_result = 12.0
+// EXPECT: r_if = 6.0
+// EXPECT: r_match = 6.0
+// EXPECT: r_value = 6.0
+// EXPECT: r_type = 6.0
+// EXPECT: r_handed = 6.0
+// EXPECT: r_generic = 14.0
+// EXPECT: r_stage = [7.0, 13.0]
+// EXPECT: r_fold = [10.0, 14.0, 18.0]
+// EXPECT: r_nested = 10.0
+// EXPECT: r_tuple = 12.0
+// EXPECT: r_assigned = 6.0
+// EXPECT: r_self = 6.0
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 150.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+let g3: V3 = [7.0, 8.0, 9.0]
+let m = method_for(Float64([1.0, 2.0]), d) <@> lambda(a, b) -> a * b |> compute
+function f3(v: V3) -> Float64 = reduce(v, (+))
+let a: V3 = d
+let r_let = reduce(a, (+))
+function times(k: Float64) -> V3 = d * k
+let r_result = reduce(times(2.0), (+))
+let b = if n > 5 then g3 else d
+let r_if = reduce(b, (+))
+let c = match n with
+    | 77 -> g3
+    | _ -> d
+let r_match = reduce(c, (+))
+function ap(f: T^1 -> Float64, v: T^1) -> Float64 = f(v)
+let r_value = ap(f3, d)
+function ap3(f: Array<Float64 like Idx<3>> -> Float64, v: T^1) -> Float64 = f(v)
+let r_type = ap3(lambda(v) -> reduce(v, (+)), d)
+function made(f: Float64 -> Array<Float64 like Idx<3>>) -> Float64 = reduce(f(1.0), (+))
+let r_handed = made(lambda(k: Float64) -> d * k)
+function square(v: T^1) -> T^1 = v * v
+function total(f: Float64^1 -> V3, v: Float64^1) -> Float64 = reduce(f(v), (+))
+let r_generic = total(square, d)
+let r_stage = (object_for(f3) >>@ object_for(lambda(x) -> x + 1.0)) <@> m |> compute
+let r_fold = reduce(m, lambda(a: T^1, b: T^1) -> a + b, g3)
+function outer(k: Float64) -> Float64 = {
+    function h(w: T^1, v: V3) -> T^0 = w(0) * k + v(2)
+    h(g3, d)
+}
+let r_nested = outer(1.0)
+function pair(t: (V3, Float64)) -> Float64 = reduce(t[0], (+)) * t[1]
+let r_tuple = pair((d, 2.0))
+function assigned(k: Float64) -> Float64 = {
+    let mut e: V3 = [1.0, 2.0, 3.0]
+    e = d
+    reduce(e, (+)) * k
+}
+let r_assigned = assigned(1.0)
+function again(v: V3, k: Int64) -> Float64 = if k == 0 then reduce(v, (+)) else again(d, k - 1)
+let r_self = again(g3, 2)

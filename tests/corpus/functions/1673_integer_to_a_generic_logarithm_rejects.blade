@@ -1,0 +1,7 @@
+// TEST: an integer handed to a declaration that takes its logarithm (rejects)
+// ERROR: BL3019
+// ============================================================================
+// Gap G540: the instance would return an Int32, which a logarithm is not.
+// ============================================================================
+function lg(v) = log_base(v, 2.0)
+let a = lg(8)

@@ -1,0 +1,10 @@
+// TEST: a recursive function in a block handed an array it applies (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: at the top level
+// ============================================================================
+// Gap G538: its array instance is not built. At top level the program runs.
+// ============================================================================
+let r = {
+    function fact(v, n) = if n <= 0 then v(0) else fact(v, n - 1)
+    fact([1, 2], 3)
+}

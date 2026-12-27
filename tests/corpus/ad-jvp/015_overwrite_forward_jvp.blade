@@ -1,7 +1,6 @@
 // TEST: JVP Non-Additive Overwrite (accepted forward)
-// THE BOUNDARY SHIFT, documented: this exact program is ad/007's reject --
-// grad refuses non-additive reassignment because its reverse sweep
-// re-evaluates forward expressions at final values. Forward mode has no
+// Reverse mode has to keep the old value for this (ad/007), because its sweep
+// evaluates forward expressions again at final values. Forward mode has no
 // reverse sweep: the tangent assignment is emitted BEFORE its primal and
 // reads pre-assignment values, so overwrites differentiate exactly.
 // f: t = 2x, then t = t*t -> f = 4x^2; at x = 3: primal 36, d = 8x = 24.

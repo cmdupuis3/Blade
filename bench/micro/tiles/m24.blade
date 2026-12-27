@@ -1,0 +1,21 @@
+type R = Idx<24>
+type M = Array<Float64 like R, R>
+function prod(a: M, b: M) -> M = (range<R, R> <@> lambda(i, j) -> prodsum(a(i), b(j))) |> compute
+function step(p: M, k: Int64) -> M = {
+    let q = prod(p, p)
+    let r = prod(q, p)
+    let t = q + r * 0.25
+    let u = t - p * 0.5 |> compute
+    let nn = 1.0 + reduce(u * u, (+), axes = 2)
+    u / nn + 0.1 |> compute
+}
+let p0: M = method_for(range<R>, range<R>) <@> lambda(i, j) -> 1.0 / Float64(i + j + 1) |> compute
+type Step = Idx<20000>
+let s = {
+let rec x: Array<Float64 like Step, R, R> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: p0
+    | prefix :: n -> prefix :: step(prefix(n - 1), Int64(n))
+reduce(x(19999), (+), axes = 2)
+}

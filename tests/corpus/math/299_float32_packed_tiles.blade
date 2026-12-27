@@ -1,0 +1,33 @@
+// TEST: Float32 gram, matmul and comm at shapes that reach the packed tile's edges and K blocks
+// The Float32 twin of 298: ragged row and column panels in both tile shapes
+// (6 x 16, 8 x 48), and a K block split whose partial is stored and reloaded.
+// H is gram over two arrays, G gram(A, A), C a comm nest with a scalar tail, P
+// a matmul. Entries are small integers, so every sum is exact in Float32; each
+// cell is compared with its own dot product.
+import math as m
+type M1 = Idx<19>
+type P1 = Idx<53>
+type K1 = Idx<300>
+type T1 = Idx<31>
+let A1: Array<Float32 like M1, K1> = method_for(range<M1>, range<K1>) <@> lambda(i, s) -> Float32((i * 7 + s * 3) % 11) - 5.0 |> compute
+let B1 = method_for(range<P1>, range<K1>) <@> lambda(j, s) -> Float32((j * 5 + s * 2) % 13) - 6.0 |> compute
+let D1 = method_for(range<P1>, range<T1>) <@> lambda(i, s) -> Float32((i * 3 + s * 5) % 7) - 3.0 |> compute
+let E1: Array<Float32 like K1, P1> = method_for(range<K1>, range<P1>) <@> lambda(s, j) -> Float32((j * 5 + s * 2) % 13) - 6.0 |> compute
+let H = gram(A1, B1)
+let G = gram(B1, B1)
+let C = method_for(D1, D1) <@> lambda(x: Array<Float32 like T1>, y: Array<Float32 like T1>) where comm(x, y) -> prodsum(x, y) / 2.0 |> compute
+let P = m.matmul(A1, E1)
+let bad_h = reduce(Int64(method_for(range<M1>, range<P1>) <@> lambda(i, j) -> H(i, j) != prodsum(A1(i), B1(j)) |> compute), (+), axes = 2)
+let bad_g = reduce(Int64(method_for(range<P1>, range<P1>) <@> lambda(i, j) -> G(i, j) != prodsum(B1(i), B1(j)) |> compute), (+), axes = 2)
+let bad_c = reduce(Int64(method_for(range<P1>, range<P1>) <@> lambda(i, j) -> C(i, j) != prodsum(D1(i), D1(j)) / 2.0 |> compute), (+), axes = 2)
+let bad_p = reduce(Int64(method_for(range<M1>, range<P1>) <@> lambda(i, j) -> P(i, j) != H(i, j) |> compute), (+), axes = 2)
+let corner = H(18, 52)
+let diag = G(52, 52)
+let half = C(0, 52)
+// EXPECT: bad_h = 0
+// EXPECT: bad_g = 0
+// EXPECT: bad_c = 0
+// EXPECT: bad_p = 0
+// EXPECT: corner = 28.0
+// EXPECT: diag = 4222.0
+// EXPECT: half = -15.5

@@ -1,0 +1,8 @@
+// TEST: a type that names a static read off a type ahead of its declaration (rejects)
+// Gap G864: such a static is settled where it is declared (the other statics may be used ahead).
+// ERROR: BL3028
+// ERROR-CONTAINS: the static 'm' reads a type, so it has a value only from its declaration on
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+type Axis = Idx<m>
+let static m = rank(xs)
+let row: Array<Float64 like Axis> = [0.5, 1.5]

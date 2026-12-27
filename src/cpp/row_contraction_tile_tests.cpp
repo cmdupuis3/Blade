@@ -1,5 +1,5 @@
 // row_contraction_tile_tests.cpp -- RAW-BIT tests of the antisym-pair tile
-// (blade_tiles.h blade_anti_tile_6x8 / _4x4, driver blade_pgemm::dantisym_tri)
+// (blade_tiles.h blade_anti_tile_seq / _4x4, driver blade_pgemm::dantisym_tri)
 // and the rank-3 simplex tile (W panel + the gram core, driver
 // blade_pgemm::dsym3_tri) against the serial per-cell forms they replace,
 // compiled in the SAME translation unit and the SAME -ffp-contract mode (the
@@ -202,9 +202,11 @@ void anti(size_t p, size_t n, size_t cx, size_t cy, int sk, double sc, Data d, b
           size_t ncMax, unsigned long long seed, size_t kcMax = 0) {
     char buf[200];
     std::snprintf(buf, sizeof buf, "antisym %s p=%zu n=%zu c=(%zu,%zu) scale=%d/%g %s %s nc<=%zu kc<=%zu",
-                  variant == 1 ? "4x4" : "6x8", p, n, cx, cy, sk, sc, dataName(d),
+                  variant == 2 ? "blocked" : variant == 1 ? "4x4" : "6x8", p, n, cx, cy, sk, sc, dataName(d),
                   th ? "threaded" : "serial", ncMax, kcMax);
     check(run_anti(p, n, cx, cy, sk, sc, d, th, variant, ncMax, seed, kcMax), buf);
+    // The default schedule sets its own blocks: once per shape, beside the whole-chain visit.
+    if (variant == 0 && ncMax == 0 && kcMax == 0) anti(p, n, cx, cy, sk, sc, d, th, 2, 0, seed);
 }
 
 // ---- simplex ----

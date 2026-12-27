@@ -1,13 +1,15 @@
 // TEST: a named lambda's literal argument takes its own instance's width, as a function's does
 // Design-finding note 3 (formalism 4.3): `f(1.0)` is a Float32 instance (a
-// literal argument nothing fixes takes its default) and the ascribed `b` a
+// literal argument nothing fixes takes its default) and `f(Float64(2.0))` a
 // Float64 one -- the reading `function f(v) = v / 3.0` has. Under D5's one
 // value, the later Float64 use made `a` a Float64 too.
+// (The pin was 1.00000002980232 over `f(2.0)`: the Float32 instance's result was
+// converted to the ascribed Float64 without a word. That is 1717 now.)
 function g() -> Float64 = {
     let f = lambda(v) -> v / 3.0
     let a = f(1.0)
-    let b: Float64 = f(2.0)
+    let b: Float64 = f(Float64(2.0))
     b + Float64(a)
 }
 let r = g()
-// EXPECT: r = 1.00000002980232
+// EXPECT: r = 1.00000000993411

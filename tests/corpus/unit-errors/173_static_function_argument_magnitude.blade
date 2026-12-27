@@ -1,0 +1,13 @@
+// TEST: Static Function Argument In Another Magnitude (rejects)
+// ERROR: BL3006
+// G770: an argument is not converted, at compile time as at run time.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+static function g(a: Float64<meter>) -> Float64<meter> = a + 1.0
+let static sd: Float64<km> = 2.0
+let static b = g(sd)

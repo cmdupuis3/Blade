@@ -1,0 +1,12 @@
+// TEST: A Key Of Untagged Integers For Two Axes Warns Once
+// Gap G1003 (the owner's word): swapped, such a key may read another cell and nothing can tell. A
+// written tuple drew one warning a coordinate, a tuple held by a name none before the round.
+// WARN: BL4003
+type Pass = Idx<3>
+type Position = Idx<7>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p
+let t = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * 10 + Int64(k) |> compute
+let a: Int64 = 1
+let b: Int64 = 2
+let written = t((a, b))
+// EXPECT: written = 12

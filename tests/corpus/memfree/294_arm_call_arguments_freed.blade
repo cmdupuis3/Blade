@@ -1,0 +1,73 @@
+// TEST: The argument arrays of a call in a conditional arm are freed in the arm
+// G681: an array a call makes as an argument, under an `if` or `match` arm or
+// right of `&&`, cannot move ahead of the statement: the arm may not run. It is
+// freed inside the arm. The block of a scalar step frees its own too.
+type T = Idx<3>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function make(c: Float64) -> A = method_for(range<I>) <@> lambda(i) -> c + Float64(i) |> compute
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function total_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+// arms that are calls: the arguments are freed in the arm, the result by the caller
+function pick(u: A, x: Float64, n: Int64) -> A = if n > 0 then inner(make(x)) else inner(inner(u))
+// 15 + 7 + 7 + 1 + 7 at n = 1 and 1 + 2 + 10 + 0 + 2.5 at n = 0, with x = 2
+function arms(u: A, x: Float64, n: Int64) -> Float64 = {
+    let below = 1.0 + (if n > 0 then total_of(make(x)) else 0.0)
+    let block = if n > 0 then {
+        let g = make(x)
+        total_of(inner(g))
+    } else x
+    let cased = match n with
+        | 0 -> total_of(make(1.0))
+        | _ -> total_of(inner(make(x)))
+    let both = if n > 0 && total_of(make(x)) > 10.0 then Float64(1.0) else 0.0
+    let picked = reduce(pick(u, x, n), (+))
+    below + block + cased + both + picked
+}
+// the arm that does not run would divide by zero
+function guarded(n: Int64) -> Float64 = {
+    let s = if n > 0 then total_of(make(Float64(10 / n))) else 0.0
+    let t = n > 0 && total_of(make(Float64(10 / n))) > 20.0
+    if t then s + 1.0 else s
+}
+function arm_steps() -> Array<Float64 like T> = {
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: (if Int64(t) > 1 then 0.5 * total_of(make(prefix(t - 1))) else 1.0)
+    x
+}
+function block_steps() -> Array<Float64 like T> = {
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let g = make(prefix(t - 1))
+            total_of(inner(g)) * 0.25
+        }
+    x
+}
+let p1 = arms(a, 2.0, 1)
+let p0 = arms(a, 2.0, 0)
+let g0 = guarded(0)
+let g2 = guarded(2)
+let g5 = guarded(5)
+let s1 = arm_steps()
+let s2 = block_steps()
+let visits = method_for(range<Trips>) <@> lambda(j) ->
+    arms(a, 2.0, 1) + arms(a, 2.0, 0) + reduce(arm_steps(), (+)) + reduce(block_steps(), (+)) + Float64(j) |> compute
+let total = reduce(visits, (+))
+// EXPECT: p1 = 37.0
+// EXPECT: p0 = 15.5
+// EXPECT: g0 = 0.0
+// EXPECT: g2 = 27.0
+// EXPECT: g5 = 14.0
+// EXPECT: s1 = [1.0, 1.0, 5.0]
+// EXPECT: s2 = [0.75, 1.125, 1.3125]
+// 40 * 62.6875 + 780
+// EXPECT: total = 3287.5

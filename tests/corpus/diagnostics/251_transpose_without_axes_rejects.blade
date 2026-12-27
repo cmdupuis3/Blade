@@ -1,0 +1,8 @@
+// TEST: A builtin missing its second argument says which, inside another call (rejects)
+// ERROR: BL1001 @ 7:24-7:25
+// ERROR-CONTAINS: `transpose` takes the two axes it swaps as a second argument
+// ============================================================================
+// The report was `Expected ')' but got keyword 'transpose'`: the argument list
+// around the call ended at the failing argument and swallowed what was wrong.
+let a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let n = abs(transpose(a))

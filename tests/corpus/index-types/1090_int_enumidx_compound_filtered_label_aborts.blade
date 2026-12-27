@@ -1,0 +1,7 @@
+// TEST: the label of a cell the mask rejected (aborts)
+// Gap G753: B(1) read the cell of position 1, which is label 0's.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let B = compound(v, mask(v, lambda(x) -> x < 40))
+let x = B(1)
+// ABORT: BL8006

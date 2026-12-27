@@ -1,0 +1,8 @@
+// TEST: An imported maker's closures share their module's state and keep their parameter
+// MODULE: Cfg
+module Cfg
+let mut gain: Int64 = 1
+function setg(v: Int64) -> Int64 = { gain = v
+    v }
+function scaler(k: Int64) = lambda(x: Int64) -> x * k * gain
+let offset = lambda(x: Int64) -> x + gain

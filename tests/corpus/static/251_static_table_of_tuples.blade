@@ -1,0 +1,23 @@
+// TEST: A static table of tuples is an array of them, a nest of unequal depth a tuple
+// Gap G865. A ragged nest has the type its literal has.
+let static spec = [(0, 0, 1), (1, 1, 2)]
+let static names = [("A", 1), ("E", 2)]
+let static ragged = [[1, 2], [3, 4, 5]]
+let static nested = ([1, 2], 0.5)
+let static tree = [7, [8, 9]]
+let r = rank(spec)
+let e = extents(names)
+let second = spec(1)
+let rr = rank(ragged)
+let last = ragged(1, 2)
+let inner = nested[0](1)
+let half: Float32 = nested[1]
+let deep = tree[1](0)
+// EXPECT: r = 1
+// EXPECT: e = 2
+// EXPECT: second = (1, 1, 2)
+// EXPECT: rr = 2
+// EXPECT: last = 5
+// EXPECT: inner = 2
+// EXPECT: half = 0.5
+// EXPECT: deep = 8

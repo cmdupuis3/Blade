@@ -31,7 +31,7 @@
 #include <math.h>
 #include <time.h>
 #include <immintrin.h>
-#include "clangtimer.h"
+#include "mk_port.h"
 
 #define OBSERVE(p) __asm__ __volatile__("" : : "r"(p) : "memory")
 #define BARRIER()  __asm__ __volatile__("" : : : "memory")
@@ -210,8 +210,10 @@ static double bw_write_nt(double* BR b,size_t nd){
 static double tv[REPS];
 
 int main(int argc,char**argv){
+    /* probe_mlp [reps] [doubles in the E/A/B buffer] [sections, of "EABCD"] */
     int reps=(argc>1)?atoi(argv[1]):REPS; if(reps>REPS) reps=REPS;
-    size_t nd=18045028;                                  /* 138 MB, DRAM-resident */
+    size_t nd=(argc>2)?(size_t)strtoull(argv[2],NULL,10):18045028;   /* 138 MB: DRAM only below a smaller L3 */
+    const char* sec=(argc>3)?argv[3]:"EABCD";
     double* a=(double*)_mm_malloc(nd*sizeof(double),64);
     double* b=(double*)_mm_malloc(nd*sizeof(double),64);
     if(!a||!b){ printf("alloc fail\n"); return 2; }
@@ -222,7 +224,8 @@ int main(int argc,char**argv){
            __VERSION__, nd*8.0/1048576.0, reps);
 
     /* ---------------- [E] roofline, three methods ---------------- */
-    printf("\n[E] SINGLE-CORE ROOFLINE (DRAM-resident, %.0f MB)\n", nd*8.0/1048576.0);
+    if(strchr(sec,'E')){
+    printf("\n[E] SINGLE-CORE ROOFLINE (%.0f MB)\n", nd*8.0/1048576.0);
     printf("    %-34s %10s %10s %8s\n","method","ms","GB/s","lines/elem");
     for(int r=0;r<reps;r++) tv[r]=bw_read8(a,nd,&sink);
     double m_read8=median(tv,reps);
@@ -239,20 +242,23 @@ int main(int argc,char**argv){
     for(int r=0;r<reps;r++) tv[r]=bw_write_nt(b,nd);
     double m_wrnt=median(tv,reps);
     printf("    %-34s %10.3f %10.2f %8s\n","write only, NON-TEMPORAL stores",m_wrnt*1e3,1.0*nd*8.0/m_wrnt/1e9,"1 W");
+    }
 
     /* ---------------- [A] sequential stream-count sweep ---------------- */
+    double gseq[17]; for(int R=0;R<17;R++) gseq[R]=NAN;
+    if(strchr(sec,'A')){
     printf("\n[A] READ BANDWIDTH vs INDEPENDENT STREAM COUNT (sequential)\n");
     printf("    %4s %10s %10s %9s\n","R","ms","GB/s","vs R=1");
-    double gseq[17];
     for(int R=1;R<=16;R++){
         for(int r=0;r<reps;r++) tv[r]=read_seq(a,nd,R,&sink);
         double m=median(tv,reps);
         size_t per=(nd/(size_t)R)&~(size_t)7; double bytes=(double)per*R*8.0;
         gseq[R]=bytes/m/1e9;
         printf("    %4d %10.3f %10.2f %8.2fx\n",R,m*1e3,gseq[R],gseq[R]/gseq[1]);
-    }
+    } }
 
     /* ---------------- [B] prefetch-defeated sweep ---------------- */
+    if(strchr(sec,'B')){
     printf("\n[B] SAME SWEEP, HARDWARE PREFETCHER DEFEATED (random 64B-line order per stream)\n");
     printf("    (index array adds 4 B per 64 B line = 6.25%% traffic, read sequentially, NOT counted)\n");
     printf("    %4s %10s %10s %9s %12s\n","R","ms","GB/s","vs R=1","seq/perm");
@@ -275,16 +281,19 @@ int main(int argc,char**argv){
         printf("    %4d %10.3f %10.2f %8.2fx %11.2fx\n",R,m*1e3,gper[R],gper[R]/gper[1],gseq[R]/gper[R]);
     }
     _mm_free(perm);
+    }
 
     /* ---------------- [C] row-blocking win vs working set ---------------- */
+    if(strchr(sec,'C')){
     printf("\n[C] PACKED SYMV ROW-BLOCKING WIN vs WORKING SET\n");
     printf("    MLP predicts the win GROWS with miss latency (~1.0x when L1-resident).\n");
     printf("    A uop/port mechanism predicts it is FLAT across working sets.\n");
     printf("    %6s %10s %8s %10s %10s %10s %10s %8s %8s %8s %6s\n",
-           "n","S bytes","level","R1 ms","R2 ms","R4 ms","R8 ms","R2/R1","R4/R1","R8/R1","bits");
-    { const size_t ns[4]={79,311,1301,6007};
-      const char* lv[4]={"L1","L2","L3","DRAM"};
-      for(int q=0;q<4;q++){
+           "n","S bytes","S size","R1 ms","R2 ms","R4 ms","R8 ms","R2/R1","R4/R1","R8/R1","bits");
+    /* L1, L2, L3, DRAM on Zen 3.  601 and 12007 are for a 2 MB L2 and a large L3. */
+    { const size_t ns[6]={79,311,1301,6007,601,12007};
+      const char* lv[6]={"25K","379K","6.5M","138M","1.4M","550M"};
+      for(int q=0;q<6;q++){
         size_t n=ns[q], cells=n*(n+1)/2;
         double* S=(double*)_mm_malloc(cells*sizeof(double),64);
         double* x=(double*)_mm_malloc(n*sizeof(double),64);
@@ -316,10 +325,11 @@ int main(int argc,char**argv){
         sink+=y[0];
         _mm_free(S);_mm_free(x);_mm_free(y);_mm_free(yr);
       }
-    }
+    } }
 
     /* ---------------- [D] blocking win with panel order randomized -------- */
-    printf("\n[D] ROW-BLOCKING WIN, PANEL ORDER SEQUENTIAL vs RANDOM (n=6007, DRAM)\n");
+    if(strchr(sec,'D')){
+    printf("\n[D] ROW-BLOCKING WIN, PANEL ORDER SEQUENTIAL vs RANDOM (n=6007, 138 MB)\n");
     { size_t n=6007, cells=n*(n+1)/2;
       double* S=(double*)_mm_malloc(cells*sizeof(double),64);
       double* x=(double*)_mm_malloc(n*sizeof(double),64);
@@ -351,7 +361,7 @@ int main(int argc,char**argv){
       printf("    >> if the win were PREFETCH it should collapse toward 1.00x on random panels\n");
       sink+=y[0];
       _mm_free(S);_mm_free(x);_mm_free(y);_mm_free(o1);_mm_free(o4);
-    }
+    } }
 
     printf("\n(sink %.6g)\n", sink);
     _mm_free(a);_mm_free(b);

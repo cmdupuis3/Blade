@@ -197,12 +197,12 @@ let compileUnit (f: unit -> 'r) (onTooDeep: Diagnostic -> 'r) : 'r =
         | Some d -> onTooDeep d
         | None -> v
 
-/// Run `f` at a DECLARATION: a BL7006 raised inside it with no span (the IR-side guards know none) is re-raised
-/// at `span`, the declaration being processed (`IR.declSpanOf` its binding). The per-declaration loops of the
-/// back ends and the optimizer driver call it; a trip with a span keeps its own.
+/// Run `f` at a DECLARATION: a diagnostic raised inside it with no span (the IR-side guards and a back end's
+/// refusals know none) is re-raised at `span`, the declaration being processed (`IR.declSpanOf` its binding). The
+/// per-declaration loops of the back ends call it; a diagnostic with a span keeps its own.
 let inline at (span: Span) ([<InlineIfLambda>] f: unit -> 'T) : 'T =
     try f ()
-    with BladeDiagnosticException d when d.Code = Code && d.Span.StartLine = 0 && span.StartLine > 0 ->
+    with BladeDiagnosticException d when d.Span.StartLine = 0 && span.StartLine > 0 ->
         raise (BladeDiagnosticException { d with Span = span })
 /// `at` whose span is computed only when a span-less BL7006 arrives (a whole-module stage, which names its
 /// best candidate declaration then: IR.deepestDeclarationSpan).

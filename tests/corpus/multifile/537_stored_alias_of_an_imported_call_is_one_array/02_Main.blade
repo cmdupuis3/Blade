@@ -1,0 +1,13 @@
+// TEST: Stored alias of an imported call is one array
+// MODULE: Main
+// Gap G611. The reach of the call that makes E is followed into Lib: `mk`
+// calls `base` and reads a number, and nothing there writes, so F is E and the
+// comm product is packed. It was dense: a reach that crossed an import was
+// refused whole.
+module Main
+import Lib
+let E = Lib.mk(1.0)
+let F = E
+let P = method_for(E, F) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: F = [2.0, 4.0, 6.0]
+// EXPECT: P = [[4.0, 8.0, 12.0], [16.0, 24.0], [36.0]]

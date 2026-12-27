@@ -1,0 +1,8 @@
+// TEST: A parameter may share the name of a static function that only unfolds
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+function f(rep: Int64) -> Int64 = rep + 1
+let y = f(2)
+let A = Float64([1.0, 2.0])
+let s = static method_for(rep(A, 2)) <@> lambda(a, b) -> a * 2.0 + b |> compute
+// EXPECT: y = 3
+// EXPECT: s = [[3.0, 4.0], [5.0, 6.0]]

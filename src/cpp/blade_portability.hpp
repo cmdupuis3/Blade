@@ -29,6 +29,45 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
+// THE g++ 15 / 16 PERMUTATION FAULT (gap G780). The `forwprop` pass of g++ 15.3,
+// 16.1 and 16.2 merges the permutations of two butterflies (`x + y, x - y`, twice)
+// and can put the merged one ahead of the load it reads: the program computes with
+// an undefined register, without a message (`sp.ifft2` at 2 x 3 was the witness).
+// The merge is new in GCC 15; 14.2 is right. Its test, can_blend_vec_perm_simplify_seqs_p,
+// compares the second input's definition with the first of the two permutations it
+// will reuse (v_1_stmt) and not with the other (v_2_stmt).
+//
+// So the pass is off for every function from here on. A pragma, so that a program
+// written by `blade emit` and compiled by hand has it; Build.optFlags passes the
+// same option, which also covers the standard headers above this line. Turning off
+// the SLP vectorizer instead is not enough (measured: 6 of 30 builds stay wrong with
+// 16.2), and a pragma cannot name one instance of the pass.
+//
+// NO UPPER BOUND: no fixed release is known (2026-12-24). GCC's trunk tests both
+// permutations (vec_perm_simplify_seq_v_in_before_p, commit 69a4682, 2026-12-08);
+// give the condition an end here and in Build.permutationGuardFlagsFor when a
+// release carries that. `-DBLADE_KEEP_FORWPROP` leaves this pragma out: Blade's own
+// command line defines it beside the option (gap G1154), and by itself it leaves the
+// pass on.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15 && !defined(BLADE_KEEP_FORWPROP)
+  #pragma GCC optimize ("no-tree-forwprop")
+#endif
+
+// ---------------------------------------------------------------------------
+// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802, fixed in
+// 15.3). With an FMA -march and -ffp-contract=fast (g++'s default), the vector
+// form of `a * b - c, a * b + c` took a permuted product for a multiplication and
+// computed `(a*b) * (a*b) -+ c`: `sp.fft` at n = 4096 was off by 2000, without a
+// message. The pattern is tried under `fast` only, so contraction is `on` here
+// (inside one expression, not across statements). Blade's own command line passes
+// the same option (Build.contractGuardFlagsFor) or another mode, and defines
+// BLADE_KEEP_FP_CONTRACT either way; define it by hand when you compile with
+// -ffp-contract=off.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 15 && __GNUC_MINOR__ < 3 && !defined(BLADE_KEEP_FP_CONTRACT)
+  #pragma GCC optimize ("-ffp-contract=on")
+#endif
+
+// ---------------------------------------------------------------------------
 // BLADE_RESTRICT -- restrict qualifier on a pointer declaration.
 //
 //  * nvcc's DEVICE pass accepts `__restrict__` regardless of host compiler, and
@@ -226,13 +265,27 @@
   #define BLADE_OMP_PRAGMA_(x) _Pragma(#x)
 #endif
 
-// G503: metadata-priced ragged/grouped traversal, no active worker team below
-// the cutoff. Keep the macro empty in builds without OpenMP.
+// BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows) / _IF(rows, condition) -- "thread
+// the loop over `rows` rows of unequal work". The same dynamic schedule as
+// BLADE_OMP_PARALLEL_FOR_DYNAMIC, but a thread claims a run of neighbouring rows
+// (blade_omp_row_chunk, below) and not one row: with short rows the claims, one
+// atomic operation each, and the cache lines that neighbouring results share cost
+// more than the work. A million rows of 4 cells took 2.5 times the serial time at
+// one thread and got slower with every further one.
+// G503: _IF is the metadata-priced ragged/grouped traversal, no active worker
+// team below the cutoff. Keep the macros empty in builds without OpenMP.
+#ifndef BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS
+  #if defined(_OPENMP) && (_OPENMP >= 200805)
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic, blade_omp_row_chunk(rows)))
+  #else
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows)
+  #endif
+#endif
 #ifndef BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF
   #if defined(_OPENMP) && (_OPENMP >= 200805)
-    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic) if(condition))
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(rows, condition) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic, blade_omp_row_chunk(rows)) if(condition))
   #else
-    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition)
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(rows, condition)
   #endif
 #endif
 
@@ -260,6 +313,46 @@
   #else
     #define BLADE_OMP_SIMD
   #endif
+#endif
+
+// ---------------------------------------------------------------------------
+// BLADE_IVDEP_WIDE(n) / BLADE_OMP_SIMD_WIDE(n) / BLADE_OMP_PARALLEL_FOR_SIMD_WIDE(n) /
+// BLADE_OMP_PARALLEL_FOR_WIDE(n) -- the four annotations of a map's loop, with 512-bit vectors asked for
+// (`n` cells, 64 bytes). Under -march=native g++ prefers 256-bit vectors on
+// every Intel CPU; `simdlen` is the one spelling it honours for a single loop.
+// The emitter picks the loops (CodeGenLoopNest.fs: long, unit stride); this
+// header picks the targets: AVX512-BF16 stands for the CPUs without the large
+// clock drop of the first AVX-512 generations (Sapphire Rapids, Zen 4 and
+// later). Only Emerald Rapids is measured. Everywhere else, and with
+// BLADE_VECTOR_WIDTH=256 (which emits the plain forms), nothing changes.
+// `omp simd` claims what `ivdep` claims here: one write an iteration, to a
+// pool the loop does not read. The cell loops of recurrences claim it by the
+// planner's proof (OptimizePlans: SliceCells, FrontInteriors): they read the
+// buffer they write, but never a cell another iteration of the loop writes.
+// The values do not depend on the width: a map has no accumulator.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__AVX512BF16__) && defined(_OPENMP) && (_OPENMP >= 201307)
+  #define BLADE_IVDEP_WIDE(n) BLADE_OMP_PRAGMA_(omp simd simdlen(n))
+  #define BLADE_OMP_SIMD_WIDE(n) BLADE_OMP_PRAGMA_(omp simd simdlen(n))
+  #define BLADE_OMP_PARALLEL_FOR_SIMD_WIDE(n) BLADE_OMP_PRAGMA_(omp parallel for simd simdlen(n))
+  #define BLADE_OMP_PARALLEL_FOR_WIDE(n) BLADE_OMP_PRAGMA_(omp parallel for simd simdlen(n))
+#else
+  #define BLADE_IVDEP_WIDE(n) BLADE_IVDEP
+  #define BLADE_OMP_SIMD_WIDE(n) BLADE_OMP_SIMD
+  #define BLADE_OMP_PARALLEL_FOR_SIMD_WIDE(n) BLADE_OMP_PARALLEL_FOR_SIMD
+  #define BLADE_OMP_PARALLEL_FOR_WIDE(n) BLADE_OMP_PARALLEL_FOR
+#endif
+
+// The vector pass of a replayed block (check-replay v1): independent cells and
+// one flag, `__bad`, or-ed over them. The second form asks for `n` cells of 512 bits.
+#if defined(_OPENMP) && (_OPENMP >= 201307)
+  #define BLADE_OMP_SIMD_QUIET BLADE_OMP_PRAGMA_(omp simd reduction(|:__bad))
+#else
+  #define BLADE_OMP_SIMD_QUIET
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && defined(__AVX512BF16__) && defined(_OPENMP) && (_OPENMP >= 201307)
+  #define BLADE_OMP_SIMD_QUIET_WIDE(n) BLADE_OMP_PRAGMA_(omp simd simdlen(n) reduction(|:__bad))
+#else
+  #define BLADE_OMP_SIMD_QUIET_WIDE(n) BLADE_OMP_SIMD_QUIET
 #endif
 
 #ifndef BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION
@@ -305,6 +398,14 @@
   inline int blade_omp_get_num_threads() { return 1; }
   inline int blade_omp_get_thread_num() { return 0; }
 #endif
+#include <cstddef>
+// The rows a thread claims at once under a dynamic schedule: 64 claims a thread
+// over the loop, so a run is at most 1/64 of a thread's even share of the rows,
+// and single rows below 64 a thread.
+inline size_t blade_omp_row_chunk(size_t rows) {
+    const size_t run = rows / (64 * (size_t)blade_omp_get_max_threads());
+    return run > 1 ? run : 1;
+}
 
 // ---------------------------------------------------------------------------
 // BLADE_REPRO_FN -- the `where repro` discharge on an emitted function

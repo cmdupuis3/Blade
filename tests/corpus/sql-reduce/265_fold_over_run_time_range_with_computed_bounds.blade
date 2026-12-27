@@ -1,0 +1,11 @@
+// TEST: A fold over a run-time range bounded by a cell, a division and a call
+// Gap G601: each bound is evaluated once, where the range stands. a runs over
+// 2..4 (a cell; a call that divides), b over 0..4 (a division), c over 0..2.
+let cuts: Array<Int64 like Idx<2>> = [2, 9]
+function half(k: Int64) -> Int64 = k / 2
+let a = reduce(method_for(cuts(0)..half(cuts(1))) <@> lambda(i) -> Int64(i) * 10, (+))
+let b = reduce(method_for(0..(cuts(1) / cuts(0))) <@> lambda(i) -> Int64(i), (+), 1)
+let c = reduce(0..cuts(0), (+))
+// EXPECT: a = 50
+// EXPECT: b = 7
+// EXPECT: c = 1

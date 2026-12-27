@@ -1,0 +1,13 @@
+// TEST: A parameter beside a static of its name does not size an operation (rejects)
+// ERROR: BL5200
+// ERROR-CONTAINS: 'k' is not a `let static` binding
+// The sweeps were read by name, so the call ran the module's 3 whatever `k` was.
+import math as m
+type I = Idx<2>
+let static k = 3
+function top(a: Array<Float64 like I, I>, k: Int64) -> Float64 = {
+    let (q, lam) = m.eigh(a, k)
+    lam(0)
+}
+let A: Array<Float64 like I, I> = [[2.0, 1.0], [1.0, 2.0]]
+let v = top(A, 40)

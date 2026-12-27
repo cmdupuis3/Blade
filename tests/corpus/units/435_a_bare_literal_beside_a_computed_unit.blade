@@ -1,0 +1,23 @@
+// TEST: a bare literal in a kernel takes no unit from the kernel's cells
+// ============================================================================
+// Gap G1118: `if .. then t * t else 0.0` over cells in meters was refused (BL3006,
+// meter^2 vs meter): the literal has the type variable of `t`, and with it t's unit.
+// ============================================================================
+Unit meter
+Unit km = 1000 * meter
+let d: Array<Float64<meter> like Idx<3>> = [1.0, 2.0, 3.0]
+let near: Float64<meter> = 1.0
+let r1: Array<Float64<meter^2> like Idx<3>> = method_for(d) <@> lambda(t) -> if t > near then t * t else 0.0 |> compute
+let k = lambda(t, q) -> if q == 0 then t * t else 0.0
+let r2: Array<Float64<meter^2> like Idx<3>> = method_for(zip(d, [0, 1, 0])) <@> k |> compute
+let r3 = method_for(zip(d, [0, 1, 2])) <@> lambda(t, q) -> match q with | 0 -> t * t | 1 -> 1.0 | _ -> 0.0 |> compute
+let r4 = method_for(d) <@> lambda(t) -> { let c = [t * t, 0.0]
+  c(0) + c(1) } |> compute
+let (total, squares) = reduce((method_for(zip(d, [0, 1, 0])) <@> lambda(t, q) -> if q == 0 then t else 0.0) <&!> (method_for(zip(d, [0, 1, 0])) <@> k), (+))
+let mean_sq: Float64<meter^2> = squares
+// EXPECT: r1 = [0.0, 4.0, 9.0]
+// EXPECT: r2 = [1.0, 0.0, 9.0]
+// EXPECT: r3 = [1.0, 1.0, 0.0]
+// EXPECT: r4 = [1.0, 4.0, 9.0]
+// EXPECT: total = 4.0
+// EXPECT: mean_sq = 10.0

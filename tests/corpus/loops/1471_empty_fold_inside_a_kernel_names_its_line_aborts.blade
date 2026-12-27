@@ -1,0 +1,8 @@
+// TEST: an empty fold inside a kernel names the line it stands on (aborts)
+// Gap G983: the kernel is a function of its own in C++, and its guards had no line.
+let n = Int64(floor(0.5))
+let one = 1
+
+let total = reduce(method_for(0..2) <@> lambda(k) -> reduce(method_for(0..n) <@> lambda(p) -> p + k, (+)), (+))
+// ABORT: BL8003
+// ABORT: .blade:5

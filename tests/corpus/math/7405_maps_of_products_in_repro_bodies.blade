@@ -1,0 +1,69 @@
+// TEST: products written as maps in a where repro body round every product before they add it
+// `where repro` promises that every operation is rounded on its own (formalism 2.4). The register tile
+// lives outside the function and used to fuse there. Row x times row y is 0.0 when each product is rounded,
+// and 2^-54 when a step is fused: s * s is 1 + 2^-26 + 2^-54, and the first term is -(1 + 2^-26).
+// Every size is above the tile's crossover.
+// The last function is called by the kernel of a map outside. No matmul here, so the LLVM lane takes the file.
+type P = Idx<60>
+type T = Idx<4>
+type J = Idx<24>
+let q: Float64 = 1.0000000149011612
+let s: Float64 = 1.0000000074505806
+
+// rows x, y, x, y, ...
+let a: Array<Float64 like P, T> = method_for(range<P, T>) <@> lambda(i, t) -> if Int64(t) == 1 then s else if Int64(t) > 1 then Float64(0.0) else if Int64(i) % 2 == 0 then Float64(-1.0) else q |> compute
+// columns y
+let b: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> if Int64(t) == 1 then s else if Int64(t) > 1 then Float64(0.0) else q |> compute
+let r: Array<Float64 like J, T> = method_for(range<J, T>) <@> lambda(j, t) -> if Int64(t) == 1 then s else if Int64(t) > 1 then Float64(0.0) else q |> compute
+// triples (-1, s), (1, 1), (q, s): the product of the first two is exact, the third may fuse
+let x3: Array<Float64 like P, T> = method_for(range<P, T>) <@> lambda(i, t) -> {
+    let k = Int64(i) % 3
+    if Int64(t) > 1 then Float64(0.0)
+    else if k == 1 then Float64(1.0)
+    else if Int64(t) == 1 then s
+    else if k == 0 then Float64(-1.0)
+    else q
+} |> compute
+
+type Dense = Array<Float64 like P, J>
+function by_map(u: Array<Float64 like P, T>, v: Array<Float64 like T, J>) where repro -> Dense =
+    method_for(range<P, J>) <@> lambda(i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> u(i, t) * v(t, j), (+), 0.0) |> compute
+function by_rows(u: Array<Float64 like P, T>, v: Array<Float64 like J, T>) where repro -> Dense =
+    method_for(range<P, J>) <@> lambda(i, j) -> prodsum(u(i), v(j)) |> compute
+function by_comm(u: Array<Float64 like P, T>) where repro -> Array<Float64 like SymIdx<2, P>> =
+    method_for(u, u) <@> lambda(f: Array<Float64 like T>, g: Array<Float64 like T>) where comm(f, g) -> prodsum(f, g) |> compute
+function by_comm3(u: Array<Float64 like P, T>) where repro -> Array<Float64 like SymIdx<3, P>> =
+    method_for(u, u, u) <@> lambda(f: Array<Float64 like T>, g: Array<Float64 like T>, h: Array<Float64 like T>) where comm(f, g, h) -> prodsum(f, g, h) |> compute
+// a packed matrix times a vector: row 0 is (-1, s, 0, ..), the vector (q, s, 0, ..)
+let pk: Array<Float64 like SymIdx<2, P>> = method_for(range<SymIdx<2, P>>) <@> lambda(i, j) -> if Int64(i) + Int64(j) == 0 then Float64(-1.0) else if Int64(i) + Int64(j) == 1 then s else Float64(0.0) |> compute
+let w: Array<Float64 like P> = method_for(range<P>) <@> lambda(i) -> if Int64(i) == 0 then q else if Int64(i) == 1 then s else Float64(0.0) |> compute
+function by_packed(k: Array<Float64 like SymIdx<2, P>>, v: Array<Float64 like P>) where repro -> Array<Float64 like P> =
+    method_for(range<P>) <@> lambda(i) -> reduce(method_for(range<P>) <@> lambda(j) -> k(i, j) * v(j), (+), 0.0) |> compute
+function row_dot(f: Array<Float64 like T>, g: Array<Float64 like T>) where repro -> Float64 = prodsum(f, g)
+
+let c1 = by_map(a, b)(58, 23)
+// EXPECT: c1 = 0.0
+let c2 = by_rows(a, r)(58, 23)
+// EXPECT: c2 = 0.0
+let g3 = by_comm(a)
+let c3 = g3(56, 59)
+// EXPECT: c3 = 0.0
+let g4 = by_comm3(x3)
+let c4 = g4(54, 55, 56)
+// EXPECT: c4 = 0.0
+let c5 = by_packed(pk, w)(0)
+// EXPECT: c5 = 0.0
+let d6 = method_for(range<P>, range<J>) <@> lambda(i, j) -> row_dot(a(i), r(j)) |> compute
+let c6 = d6(58, 23)
+// EXPECT: c6 = 0.0
+
+// the antisymmetric pair: component 0 is the row x everywhere, component 1 is y in odd rows and zero in even ones
+type C = Idx<2>
+type E = Idx<8>
+let z: Array<Float64 like P, C, E> = method_for(range<P, C, E>) <@> lambda(i, c, t) ->
+    if Int64(t) > 1 || (Int64(c) == 1 && Int64(i) % 2 == 0) then Float64(0.0) else if Int64(t) == 1 then s else if Int64(c) == 0 then Float64(-1.0) else q |> compute
+function by_anti(v: Array<Float64 like P, C, E>) where repro -> Array<Float64 like AntisymIdx<2, P>> =
+    method_for(v, v) <@> lambda(f: Array<Float64 like C, E>, g: Array<Float64 like C, E>) where anticomm(f, g) -> prodsum(f((0 : C)), g((1 : C))) - prodsum(g((0 : C)), f((1 : C))) |> compute
+let g7 = by_anti(z)
+let c7 = g7(56, 59)
+// EXPECT: c7 = 0.0

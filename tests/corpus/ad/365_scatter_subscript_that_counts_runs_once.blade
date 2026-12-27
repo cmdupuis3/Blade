@@ -1,0 +1,33 @@
+// TEST: A Differentiated Scatter Evaluates Its Subscript Once
+// Gap G799. The sweeps name a target several times (the store, the read of its cotangent,
+// the reset, the tangent store), and each copy called `inc`: one scatter ran it 4 times
+// under grad and 3 times under jvp. f moves c(0) by 1 + 2 + 2 + 3 = 8, each time.
+import ad
+let mut c: Array<Int64 like Idx<2>> = [0, 0]
+function inc(q: Int64) -> Int64 = { c(0) = c(0) + q; q - 1 }
+function sq(q: Float64) -> Float64 = { c(1) = c(1) + 1; q * q }
+function f(x: Array<Float64 like Idx<3>>) -> Float64 = {
+    let mut a: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+    a(inc(1)) += sq(x(0)) * x(1)
+    a(inc(2)) += x(2)
+    a(inc(2)) -= x(1)
+    a(inc(3)) = 0.0
+    a(0) * a(0) + 3.0 * a(1) + a(2)
+}
+let v = Float64([1.0, 2.0, 3.0])
+let p = f(v)
+let n0 = (c(0), c(1))
+let mut dr = Float64([0.0, 0.0, 0.0])
+let r = ad.grad(f)(v, dr)
+let n1 = (c(0), c(1))
+let t = ad.jvp(f)(v, [1.0, 0.0, 0.0])
+let n2 = (c(0), c(1))
+// a(0) = 1 + x0^2 x1 = 3, a(1) = 2 + x2 - x1 = 3, a(2) = 0: 9 + 9 = 18, and
+// d/dx0 = 2 * 3 * 2 x0 x1 = 24, d/dx1 = 2 * 3 * x0^2 - 3 = 3, d/dx2 = 3
+// EXPECT: p = 18.0
+// EXPECT: r = 18.0
+// EXPECT: dr = [24.0, 3.0, 3.0]
+// EXPECT: t = (18.0, 24.0)
+// EXPECT: n0 = (8, 1)
+// EXPECT: n1 = (16, 2)
+// EXPECT: n2 = (24, 3)

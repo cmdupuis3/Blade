@@ -1,0 +1,37 @@
+// TEST: Memfree A Returned Pipeline Owns Its Shape Table
+// Gap G717: a pipeline that does not fuse, over a local array whose length only the
+// run knows. Its result took the operand's length table by pointer, and the
+// function freed operand and table: the caller read freed memory.
+function f(n: Int64) = {
+    let t = Float64(0..n) * 0.5 |> compute
+    let up = lambda(v: Float64) -> { let q = v * 2.0
+        let r = q + 1.0
+        r * q }
+    let more = lambda(v: Float64) -> { let q = v * 3.0
+        let r = q + 1.0
+        r * q }
+    let s = (object_for(up) >>@ object_for(more)) <@> t |> compute
+    s
+}
+function g(n: Int64) = {
+    let t = Float64(0..n) * 0.5 |> compute
+    let up = lambda(v: Float64) -> { let q = v * 2.0
+        let r = q + 1.0
+        r * q }
+    let m = method_for(t, t) <@> lambda(a, b) -> a + b * 2.0 |> compute
+    (object_for(up) >>@ object_for(up)) <@> m |> compute
+}
+let three = f(3)
+let n_three = extents(three)
+let four = f(4)
+let five = f(5)
+let n_five = extents(five)
+let total = reduce(four, (+)) + reduce(five, (+))
+let square = g(2)
+let n_square = extents(square)
+// EXPECT: three = [0.0, 42.0, 342.0]
+// EXPECT: n_three = 3
+// EXPECT: n_five = 5
+// EXPECT: total = 7092.0
+// EXPECT: square = [[0.0, 156.0], [20.0, 600.0]]
+// EXPECT: n_square = (2, 2)

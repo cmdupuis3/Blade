@@ -1,0 +1,50 @@
+// TEST: Memfree Arrays Beside A Parameter In Both Compiled Lanes
+// Gaps G829, G964: memfree/2260 in the forms the LLVM lane compiles itself (no struct of arrays), and an array
+// returned under a third name, which that lane left behind too. The owned-move test counts the blocks left at 40
+// and at 4 trips in both lanes.
+type Trips = Idx<40>
+type J = Idx<3>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+function halved(x: A) -> A = x * 0.5 |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function other_name(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let r = pick(k, x)
+    x = halved(x)
+    (r, x)
+}
+function two(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    (pick(k, x), pick(k + 1, x))
+}
+function third_name(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let mut y = pick(k, x)
+    x = pick(k, y)
+    x
+}
+function third_name_again(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let mut y = pick(k, x)
+    x = pick(k, y)
+    x(0) = x(0) + 1.0
+    y
+}
+function in_arms(k: Int64, x: mut A) -> (A, Float64) = if k > 1 then (x, 2.0) else (halved(x), 3.0)
+function later_write(k: Int64, x: mut A) -> (A, Float64) = ((if k > 1 then x else halved(x)), { x(1) = 5.0; 1.0 })
+function step(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let t = other_name(k)
+    let (p, q) = two(k)
+    let a = third_name(k)
+    let b = third_name_again(k)
+    let i = in_arms(k, x)
+    let w = later_write(k, x)
+    t[0](2) + t[1](2) + p(2) + q(2) + a(2) + b(0) + i[0](2) + w[0](1) + x(1)
+}
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [6.5, 9.75, 23.0, 28.5]
+// EXPECT: total = 677.5

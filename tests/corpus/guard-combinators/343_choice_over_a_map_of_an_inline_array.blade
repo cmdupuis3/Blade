@@ -1,0 +1,20 @@
+// TEST: Choice Over A Map Of An Inline Array
+// Gap G826: the map of an inline array is a let chain, which two lanes could not read as a side
+// of `<|>`: the interpreter took the right side whole (c was [-1, -1]) and the C++
+// lane refused (BL7004). A right side whose operands write runs them after the left.
+let mut n: Int64 = 0
+function f(x: Int64) -> Int64 = { n = n + 1; x * n }
+let a: Int64 = 5
+let z: Int64 = 0
+let c = ((method_for([a, z]) <@> lambda(x) -> x) <|> [a - 6, a - 6]) |> compute
+let d = ((method_for([f(1), z]) <@> lambda(x) -> { n = n + 10; x - 1 }) <|> (method_for([f(2), f(3)]) <@> lambda(x) -> x)) |> compute
+let m = n
+function g(k: Int64) -> Int64 = reduce((method_for([k, 0]) <@> lambda(x) -> x) <|> [k + 7, 8], (+))
+let r = g(4)
+// EXPECT: n = 23
+// EXPECT: a = 5
+// EXPECT: z = 0
+// EXPECT: c = [5, -1]
+// EXPECT: d = [44, -1]
+// EXPECT: m = 23
+// EXPECT: r = 12

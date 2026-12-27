@@ -1,0 +1,34 @@
+// TEST: a float literal in a kernel over a generic row takes the instance's width (G807)
+// The literal's partner is a kernel parameter still open there; the product was
+// typed at the literal's own width, and the Float32 instance refused.
+let y: Array<Float32 like Idx<3>> = [0.1, 0.2, 0.3]
+let w: Array<Float64 like Idx<3>> = [0.1, 0.2, 0.3]
+function kern(row: T^1) = method_for(row) <@> lambda(x) -> x * 0.1 + x |> compute
+function op(row: T^1) = method_for(row * 0.5) <@> lambda(x) -> 0.1 * x + x |> compute
+function fold(row: T^1) = reduce(row, lambda(a, x) -> a + x * 0.1)
+function rows(m: T^2) = method_for(m) <@> lambda(r) -> reduce(r * 0.5, (+)) * 0.1 |> compute
+function read(a: T^1) = method_for(range<Idx<3>>) <@> lambda(i) -> a(i) * 0.1 + a(i) |> compute
+let k32 = kern(y)
+let k64 = kern(w)
+let o32 = op(y)
+let o64 = op(w)
+let f32 = fold(y)
+let f64 = fold(w)
+let M: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let r32 = rows(M)
+let r64 = rows(Float64(M))
+let d32 = read(y)
+let d64 = read(w)
+// (the Float32 instance computed in Float32: its cells, widened, are not the Float64 ones)
+let seen = Float64(k32)
+// EXPECT: seen = [0.109999999403954, 0.219999998807907, 0.330000013113022]
+// EXPECT: k32 = [0.11, 0.22, 0.33]
+// EXPECT: k64 = [0.11, 0.22, 0.33]
+// EXPECT: o32 = [0.055, 0.11, 0.165]
+// EXPECT: o64 = [0.055, 0.11, 0.165]
+// EXPECT: f32 = 0.15
+// EXPECT: f64 = 0.15
+// EXPECT: r32 = [0.15, 0.35]
+// EXPECT: r64 = [0.15, 0.35]
+// EXPECT: d32 = [0.11, 0.22, 0.33]
+// EXPECT: d64 = [0.11, 0.22, 0.33]

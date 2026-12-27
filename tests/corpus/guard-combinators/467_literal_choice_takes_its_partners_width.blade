@@ -1,0 +1,12 @@
+// TEST: a literal beside `<|>` takes the width of the value beside it
+// Gap G1086: BL3001, "expected Float64, got Float32"; `s + 1.0` adapted.
+let s: Float64 = 0.5
+let n: Int64 = 7
+let a = s <|> 1.0
+let b = 0.1 <|> s
+let c = n <|> 1
+let d: Float64 = 0.1 <|> 0.2
+// EXPECT: a = 0.5
+// EXPECT: b = 0.1
+// EXPECT: c = 7
+// EXPECT: d = 0.1

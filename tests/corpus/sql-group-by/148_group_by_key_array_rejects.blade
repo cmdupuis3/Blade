@@ -1,0 +1,12 @@
+// TEST: GroupBy Over The Key Array (rejects)
+// ERROR: BL3007 @ 10:23-10:25
+// ERROR-CONTAINS: let gk = group_keys(ks)
+// `group_by` takes the GROUPING, not the keys (gap G573). The key array typed
+// like a grouping and failed in g++ on `ks__offsets` (BL9002); the interpreter
+// said "grouping operand is not a group_keys value". 043 is the same slip at
+// `group_bucket`.
+type N = Idx<4>
+let xs: Array<Float64 like N> = [1.0, 2.0, 3.0, 4.0]
+let ks: Array<Int64 like N> = [1, 2, 1, 2]
+let gr = group_by(xs, ks)
+let s = reduce(gr, (+))

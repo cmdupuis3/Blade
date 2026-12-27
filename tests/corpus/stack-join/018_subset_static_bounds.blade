@@ -1,0 +1,15 @@
+// TEST: Subset Bounds Are Anything That Folds
+// `let static` names, arithmetic over them and a static function's value, at the top level and in a function.
+let static OFF = 2
+let static LEN = 3
+static function twice(n: Int32) -> Int32 = n * 2
+let v = Float64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+let a = subset(v, 0, OFF..OFF + LEN)
+let b = subset(v, 0, LEN - OFF..twice(OFF))
+function inner(x: Array<Float64 like Idx<6>>, off: Float64) -> Float64 = {
+    reduce(subset(x, 0, OFF..twice(OFF)), (+)) * off
+}
+let c = inner(v, 10.0)
+// EXPECT: a = [3.0, 4.0, 5.0]
+// EXPECT: b = [2.0, 3.0, 4.0]
+// EXPECT: c = 70.0

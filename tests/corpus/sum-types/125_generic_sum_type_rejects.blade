@@ -1,0 +1,5 @@
+// TEST: A sum type declared with a type parameter is refused at the parameter (rejects)
+// ERROR: BL1004 @ 3:12-3:15
+// ERROR-CONTAINS: generic `type` declarations are not built
+type Option<T> = Some : T | None
+let x = Some(1.0)

@@ -1,0 +1,60 @@
+// TEST: real, imag, arg and abs in a function whose parameter has no type
+// ============================================================================
+// Gap G1115 (and G493): in a function `real(b)` was one Float64 too, so an
+// array argument was BL9002 or BL3025, and `reduce(abs(b), (+))` over `b: T^1`
+// was typed complex. The result has the argument's shape and component width.
+// ============================================================================
+Unit volts
+let z: Array<Complex128 like Idx<3>> = [complex(1.0, 2.0), complex(3.0, 4.0), complex(5.0, 0.0)]
+let w: Array<Complex64 like Idx<3>> = [complex(1.0, 2.0), complex(3.0, 4.0), complex(5.0, 0.0)]
+let u: Array<Complex128<volts> like Idx<3>> = z
+let one: Complex128 = complex(3.0, 4.0)
+let one32: Complex64 = complex(3.0, 4.0)
+function re(b) = real(b)
+function angle(b) = arg(b)
+function resum(b) = reduce(real(b), (+))
+function imsum(b: T^1) = reduce(imag(b), (+))
+function absum(b: T^1) = reduce(abs(b), (+))
+function power(b) = real(b) * real(b) + imag(b) * imag(b)
+let a1: Float64 = re(one)
+let a2: Array<Float64 like Idx<3>> = re(z)
+let a3: Float32 = re(one32)
+let a4: Array<Float32 like Idx<3>> = re(w)
+let a5: Array<Float64<volts> like Idx<3>> = re(u)
+let b1: Float64 = angle(one32)
+let b2: Array<Float64 like Idx<3>> = angle(u)
+let c1: Float64 = resum(z)
+let c2: Float32 = resum(w)
+let c3: Float64<volts> = resum(u)
+let d1: Float64 = imsum(z)
+let d2: Float32 = imsum(w)
+let e1: Float64 = absum(z)
+let e2: Float32 = absum(w)
+let e3: Float64<volts> = absum(u)
+let p1 = power(one)
+let p2: Float64<volts^2> = reduce(power(u), (+))
+// over the rows of a matrix with a unit
+let m: Array<Complex128<volts> like Idx<2>, Idx<2>> = [[complex(1.0, 2.0), complex(3.0, 4.0)], [complex(0.0, 1.0), complex(2.0, 0.5)]]
+let s1: Array<Float64<volts> like Idx<2>> = method_for(m) <@> lambda(r) -> reduce(real(r), (+)) |> compute
+let s2: Array<Float64 like Idx<2>> = method_for(m) <@> lambda(r) -> reduce(arg(r), (+)) |> compute
+let s3: Array<Float64<volts> like Idx<2>> = method_for(m) <@> lambda(r) -> reduce(abs(r), (+)) |> compute
+// EXPECT: a1 = 3.0
+// EXPECT: a2 = [1.0, 3.0, 5.0]
+// EXPECT: a3 = 3.0
+// EXPECT: a4 = [1.0, 3.0, 5.0]
+// EXPECT: a5 = [1.0, 3.0, 5.0]
+// EXPECT: b1 = 0.927295218001612
+// EXPECT: b2 = [1.10714871779409, 0.927295218001612, 0.0]
+// EXPECT: c1 = 9.0
+// EXPECT: c2 = 9.0
+// EXPECT: c3 = 9.0
+// EXPECT: d1 = 6.0
+// EXPECT: d2 = 6.0
+// EXPECT: e1 = 12.2360679774998
+// EXPECT: e2 = 12.2361
+// EXPECT: e3 = 12.2360679774998
+// EXPECT: p1 = 25.0
+// EXPECT: p2 = 55.0
+// EXPECT: s1 = [4.0, 2.0]
+// EXPECT: s2 = [2.0344439357957, 1.81577498992176]
+// EXPECT: s3 = [7.23606797749979, 3.06155281280883]

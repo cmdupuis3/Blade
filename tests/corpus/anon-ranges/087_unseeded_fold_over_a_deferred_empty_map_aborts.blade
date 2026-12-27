@@ -1,0 +1,6 @@
+// TEST: an unseeded fold over a deferred map of negative length (aborts)
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let xs: Array<Int64 like Idx<3>> = [2, -4, 0]
+let m = method_for(0..xs(1)) <@> lambda(i) -> Float64(i)
+let t = reduce(m, (+))
+// ABORT: BL8003

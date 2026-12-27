@@ -1,0 +1,7 @@
+// TEST: A cell past the ragged row a called condition picks aborts (aborts)
+// Gap G656: the row is chosen by an `if` whose condition is a call.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+function yes(k: Int64) -> Bool = k > 0
+let u = Float64([[1.0], [2.0, 3.0]])
+let one: Int64 = 0 + 1
+let bad = (if yes(one) then u(0) else u(1))(one)

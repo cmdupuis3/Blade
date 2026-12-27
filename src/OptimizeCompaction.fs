@@ -257,7 +257,7 @@ let fuseSelectedTerminalModule (builder: IRBuilder) (programFuncs: IRCallable li
                         | ArrayElem at when not at.IsVirtual && at.ElemType = IRTScalar ETFloat64 ->
                             match at.IndexTypes with
                             | [ ix ] -> ix.IxKind = IxKCompound && ix.Rank = 1 && ix.Symmetry = SymNone
-                                        && ix.Dependencies.IsEmpty && ix.Extent = IRCompoundMask (IRLit IRLitUnit)
+                                        && ix.Dependencies.IsEmpty && (match ix.Extent with IRCompoundMask (IRLit IRLitUnit, _) -> true | _ -> false)
                             | _ -> false
                         | _ -> false
                     let inputs =
@@ -1351,7 +1351,7 @@ let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>
     let elemBytes (t: IRType) : int64 option =
         match stripUnits t with
         | IRTScalar (ETFloat64 | ETInt64 | ETComplex64) -> Some 8L
-        | IRTScalar (ETFloat32 | ETInt32) -> Some 4L
+        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
         | IRTScalar ETBool -> Some 1L
         | IRTScalar ETComplex128 -> Some 16L
         | _ -> None

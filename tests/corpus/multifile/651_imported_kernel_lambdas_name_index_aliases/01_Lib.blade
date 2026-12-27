@@ -1,0 +1,14 @@
+// TEST: Imported kernel lambdas name dependent, product and chunked aliases
+// MODULE: Lib
+// Gap G931, what G730 left: such a lambda was not spliced at an importer's kernel.
+module Lib
+let static n = 3
+type I = Idx<n>
+type Pr = <I, Idx<2>>
+type Dp = DepIdx<I, lambda(i) -> Idx<n - i>>
+type Sy = SymIdx<2, I>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let grid = lambda(x) -> x + reduce(method_for(range<Pr>) <@> lambda(i, j) -> Float64(i) * Float64(j), (+), axes = 2)
+let inline_grid = lambda(x) -> x + reduce(method_for(range<<I, Idx<n>>>) <@> lambda(i, j) -> Float64(i) * Float64(j), (+), axes = 2)
+let rows = lambda(x) -> { let t: Array<Float64 like Dp> = [[x, x, x], [x, x], [x]]
+    reduce(t(1), (+)) }

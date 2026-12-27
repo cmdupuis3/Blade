@@ -1,0 +1,11 @@
+// TEST: a generic function's result is not in its constant's unit alone (rejects)
+// ERROR: BL3006
+// ============================================================================
+// The mirror of units/363: this was accepted.
+// ============================================================================
+Unit m
+Unit s
+let km: Float64<m> = 2.0
+let q: Float64<s> = 3.0
+function area(x) = x * km
+let a: Float64<m> = area(q)

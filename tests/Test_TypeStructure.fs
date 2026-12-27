@@ -908,7 +908,7 @@ let private test_orbidx_depth2_record_and_cardinality () =
               if levels <> [ (2, false); (2, true) ] then
                   yield $"levels = {(ppOrbitLevels levels)}, expected [(2,-), (2,+)] outermost-last"
               match ix.Extent with
-              | IROrbitClass (_, IRLit (IRLitInt 4L)) -> ()
+              | IROrbitClass (_, IRLit (IRLitInt 4L), _) -> ()
               | other -> yield sprintf "base extent = %A, expected IROrbitClass (_, 4)" other
               match card with
               | Ok 21L -> ()

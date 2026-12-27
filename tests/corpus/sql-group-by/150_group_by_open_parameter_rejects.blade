@@ -1,0 +1,14 @@
+// TEST: GroupBy Over An Unannotated Parameter (rejects)
+// ERROR: BL3007
+// ERROR-CONTAINS: 'g' is not one
+// The type of `g` is open while the body is read, and no call can make it a
+// grouping: one cannot cross a call (037, BL3017). Handed the key array, the
+// parameter is refused where `group_by` reads it (gap G573).
+type N = Idx<4>
+function sums(xs: Array<Float64 like N>, g) = {
+    let gr = group_by(xs, g)
+    reduce(gr, (+))
+}
+let xs: Array<Float64 like N> = [1.0, 2.0, 3.0, 4.0]
+let ks: Array<Int64 like N> = [1, 2, 1, 2]
+let s = sums(xs, ks)

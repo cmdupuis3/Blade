@@ -1,0 +1,5 @@
+// TEST: A static function that only unfolds, called at run time (rejects)
+// ERROR: BL4002
+// ERROR-CONTAINS: static function 'rep' only unfolds
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+let y = rep(1, 3)

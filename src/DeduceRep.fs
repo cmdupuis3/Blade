@@ -664,6 +664,7 @@ let private statusOf (ctx: RepCtx) : Map<IRId, RepStatusT> -> TypedExpr -> RepSt
         | TExprTuple es | TExprStack es | TExprZip es -> aggOf es
         | TExprArrayLit (es, _) -> aggOf es
         | TExprJoin (es, _) -> aggOf es
+        | TExprSubset (a, _, _, _) -> aggOf [ a ]
 
         // SOUNDNESS: virtual arrays ENUMERATE INDICES, no rep structure.
         // (Perm can't say this unconditionally -- `range<Idx<N>>` IS its

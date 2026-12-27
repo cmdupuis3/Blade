@@ -77,8 +77,7 @@ let private knownFindingsK10b : (string * string * string) list =
       "src/EmitLlvm.fs", "forcePrivatePrereqs", "K10b-F11"
       "src/EmitLlvm.fs", "applyToArr", "K10b-F11"
       "src/EmitLlvm.fs", "forcePrivateOperandInputs/isMapCapture", "K10b-F12"
-      "src/EmitLlvm.fs", "forceComputeOperandsAtTop/resolve", "K10b-F14"
-      "src/EmitLlvm.fs", "deferredBindingIds/deferredValue", "K10b-F15" ]
+      "src/EmitLlvm.fs", "forceComputeOperandsAtTop/resolve", "K10b-F14" ]
 
 let private allKnownFindings = knownFindings @ knownFindingsK10b
 

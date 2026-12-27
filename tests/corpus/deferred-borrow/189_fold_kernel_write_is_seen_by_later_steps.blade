@@ -1,0 +1,30 @@
+// TEST: a fold reads each cell when it reaches it, after its kernel's writes
+// A fold over a stored array whose kernel writes that array reads the cells in
+// ascending order, and the writes are ordered side effects (020): a cell
+// written before the fold reaches it is read as written. The interpreter read
+// every cell before the first step (gap G764) and answered 6 for `ahead`.
+// A cell already folded does not change the fold (`behind`).
+type I = Idx<3>
+let mut y: Array<Int64 like I> = [1, 2, 3]
+let ahead = reduce(y, lambda(a, b) -> { y(2) = 100; a + b })
+let mut z: Array<Int64 like I> = [1, 2, 3]
+let seeded = reduce(z, lambda(a, b) -> { z(1) = 50; a + b }, 0)
+let mut u: Array<Int64 like I> = [1, 2, 3]
+let behind = reduce(u, lambda(a, b) -> { u(0) = 100; a + b })
+function inside(n: Int64) -> Int64 = {
+    let mut w: Array<Int64 like I> = [n, n, n]
+    reduce(w, lambda(a, b) -> { w(2) = 7; a + b })
+}
+let in_body = inside(1)
+// a running total stored back into the array it folds
+let mut t: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let mut k = Int64(0)
+let last = reduce(t, lambda(a, b) -> { k = k + 1; t(k) = a + b; a + b })
+// EXPECT: ahead = 103
+// EXPECT: y = [1, 2, 100]
+// EXPECT: seeded = 54
+// EXPECT: behind = 6
+// EXPECT: u = [100, 2, 3]
+// EXPECT: in_body = 9
+// EXPECT: last = 10
+// EXPECT: t = [1, 3, 6, 10]

@@ -1,0 +1,19 @@
+// TEST: Two Stored Maps Are Computed Inside The Loop That Folds Them
+// ============================================================================
+// `blocked-sweep v1`: a and b are stored, then folded three times in one joined
+// loop; their cells are computed there, 512 at a time (1301 cells: two whole
+// blocks and a tail). Both arrays stay stored: `ends` reads them afterwards. The
+// maps come from a function called twice (`call-elision` writes its map out).
+type I = Idx<1301>
+function fill(seed: Int64) -> Array<Float64 like I> = {
+    method_for(range<I>) <@> lambda(i) where omp -> Float64((Int64(i) * seed) % 11) - 5.0 |> compute
+}
+let (product, total, ends) = {
+    let a = fill(3)
+    let b = fill(7)
+    let p = reduce(method_for(zip(a, b)) <@> lambda(u, v) -> u * v, lambda(x, y) where omp -> x + y, 0.0)
+    (p, reduce(a, (+)) + reduce(b, (+)), a(0) + a(511) + a(512) + a(1300) + 0.5 * b(1024) + b(1300))
+}
+// EXPECT: product = 6509.0
+// EXPECT: total = -11.0
+// EXPECT: ends = -4.0

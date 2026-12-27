@@ -1,0 +1,17 @@
+// TEST: abs of a difference of two generic results over a row map (G837)
+from stats import mean
+let D: Array<Float64 like Idx<7>, Idx<4>> = method_for(range<Idx<7>, Idx<4>>) <@> lambda(i, j) -> Float64(i * j % 5) |> compute
+function co3(a: T^1, b: T^1, c: T^1) where comm(a, b, c) = mean(a * b * c)
+let g = {
+    let an = method_for(transpose(D, [0, 1])) <@> lambda(row) -> row |> compute
+    let t = method_for(an, an, an) <@> co3 |> compute
+    let d = mean(reduce(an, (+)))
+    let g = abs(reduce(t, (+), axes = 3) - d)
+    g
+}
+let h = {
+    let t = method_for(D, D, D) <@> co3 |> compute
+    abs(mean(reduce(D, (+))) - reduce(t, (+), axes = 3))
+}
+// EXPECT: g = 279.0
+// EXPECT: h = 1308.85714285714

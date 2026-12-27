@@ -213,7 +213,7 @@ let rec private reach (t: Tables) (seen: Set<IRId>) (e: TypedExpr) : Reach =
     | TExprMethodFor _ | TExprObjectFor _ | TExprCompose _ | TExprReynolds _ | TExprZero
     | TExprLit _ | TExprWildcard | TExprQualified _ | TExprBinOp _ | TExprUnaryOp _ | TExprPolyTail _
     | TExprField _ | TExprTuple _ | TExprComplexLit _ | TExprFma _ | TExprArrayLit _ | TExprRange _
-    | TExprDotDot _ | TExprReverse _ | TExprZip _ | TExprStack _ | TExprJoin _ | TExprRead _
+    | TExprDotDot _ | TExprReverse _ | TExprZip _ | TExprStack _ | TExprJoin _ | TExprSubset _ | TExprRead _
     | TExprFillRandom _ | TExprRandGen _ | TExprArity _ | TExprRank _ | TExprMask _ | TExprCompound _
     | TExprSparse _ | TExprIntersect _ | TExprUnion _ | TExprUnique _ | TExprContains _
     | TExprDisplayEmit _ | TExprDisplayJson _ | TExprDisplayNum _ | TExprDisplayStr _ | TExprGroupBy _
@@ -336,7 +336,8 @@ let private zeroOf (et: ElemType) : ZVal option =
     | ETFloat32 | ETFloat64 -> Some (ZF (0.0, et))
     | ETComplex64 | ETComplex128 -> Some (ZC (0.0, 0.0, et))
     | ETBool -> Some (ZB false)
-    | ETUnit | ETString -> None
+    // (Nat: this evaluation is signed, so it declines)
+    | ETUnit | ETString | ETNat32 | ETNat64 -> None
 
 let private posZero (x: float) = System.BitConverter.DoubleToInt64Bits x = 0L
 
@@ -405,7 +406,7 @@ let private evalBin (op: BinOp) (a: ZVal) (b: ZVal) : ZVal option =
         | OpSub -> Some (ZF (roundTo et (x - y), et))
         | OpMul -> Some (ZF (roundTo et (x * y), et))
         | OpDiv -> Some (ZF (roundTo et (x / y), et))
-        | OpCaret -> Some (ZF (roundTo et (System.Math.Pow (x, y)), et))
+        | OpCaret -> Some (ZF (roundTo et (Blade.BladeMath.powOfBuild x y), et))
         | OpMath2 "atan2" -> Some (ZF (roundTo et (System.Math.Atan2 (x, y)), et))
         // a NaN compares false both ways; `compare` would order it
         | OpEq -> Some (ZB (x = y)) | OpNeq -> Some (ZB (x <> y))
@@ -732,12 +733,15 @@ let stageZeroHits (program: TypedProgram) : StageZeroHit list =
     let seenSpans = System.Collections.Generic.HashSet<Span * string>()
     let rec walk (enclosing: Span) (e: TypedExpr) =
         let span = if e.Span = noSpan then enclosing else e.Span
-        match e.Kind with
-        | TExprFunctorMap (f, c) ->
-            match judgeOne t span f c with
-            // an array instance re-checks its origin's source: one verdict per site
-            | Some h when seenSpans.Add ((h.Span, h.Stage)) -> hits.Add h
-            | _ -> ()
+        let stage =
+            match e.Kind with
+            | TExprFunctorMap (f, c) -> Some (f, c)
+            // a stage that returns an array for a cell, typed as its row map (gap G671)
+            | TExprApply ({ IsRowStage = true; Arrays = [ c ] } as info) -> Some (info.Kernel, c)
+            | _ -> None
+        match stage |> Option.bind (fun (f, c) -> judgeOne t span f c) with
+        // an array instance re-checks its origin's source: one verdict per site
+        | Some h when seenSpans.Add ((h.Span, h.Stage)) -> hits.Add h
         | _ -> ()
         for child in Blade.TypeCheckSupport.typedExprChildren e do walk span child
     for r in roots program do walk r.Span r

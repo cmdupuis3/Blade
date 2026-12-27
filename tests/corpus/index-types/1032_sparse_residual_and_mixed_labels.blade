@@ -1,0 +1,21 @@
+// TEST: A Sparse Residual Keeps Its Axes, And Labels Meet Plain Keys
+// Gap G754: what a partial key leaves free is still an axis of labels; a value of R into a key
+// of plain integers is its written value, the member of a tuple included.
+type R = EnumIdx<[2, 0, 1]>
+type I = Idx<4>
+let keys: Array<(Nat<R>, Nat<R>, Nat<I>) like Idx<4>> = [(2, 0, 3), (0, 1, 1), (0, 0, 2), (0, 1, 0)]
+let vals = [77, 88, 99, 66]
+let S = sparse(vals, keys)
+let T = S((0, _, _))
+let cell = T((1, 0))
+let row = T((1, _)) |> compute
+let plain: Array<(Int64, Int64) like Idx<2>> = [(2, 0), (0, 1)]
+let uv = [5, 6]
+let U = sparse(uv, plain)
+let mixed = method_for(range<R>) <@> lambda(r) -> if r == 1 then 0 else U((r, if r == 2 then 0 else 1)) |> compute
+let held = (keys(0)[0], keys(0)[1])
+let by_held = U(held)
+// EXPECT: cell = 66
+// EXPECT: row = [88, 66]
+// EXPECT: mixed = [5, 6, 0]
+// EXPECT: by_held = 5

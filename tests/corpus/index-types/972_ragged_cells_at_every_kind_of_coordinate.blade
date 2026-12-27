@@ -1,0 +1,25 @@
+// TEST: Ragged cells at called, looked-up and window coordinates
+// Gap G656: each read and write below is checked against its row's own length.
+type R = EnumIdx<[10, 20]>
+function yes(k: Int64) -> Bool = k > 0
+function next(k: Int64) -> Int64 = k + 1
+let u = Float64([[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]])
+let one: Int64 = 0 + 1
+let picked = (if yes(one) then u(1) else u(0))(one)
+// EXPECT: picked = 3.0
+let picked_called = (if yes(one) then u(2) else u(0))(next(one))
+// EXPECT: picked_called = 6.0
+let rows = method_for(halo<Idx<3>, [0, 1]>) <@> lambda(w) -> u(w(1), 0) - u(w(0), 0) |> compute
+// EXPECT: rows = [1.0, 2.0]
+let along = method_for(halo<Idx<3>, [0, 1]>) <@> lambda(w) -> u(2, w(1)) + u(2, w(0)) |> compute
+// EXPECT: along = [9.0, 11.0]
+let keyed: Array<Float64 like R, RaggedIdx<_>> = [[7.0], [8.0, 9.0]]
+let key: Int64 = 0 + 20
+let looked_up = keyed(key, one)
+// EXPECT: looked_up = 9.0
+let mut v = Float64([[1.0], [2.0, 3.0]])
+let j = next(0)
+v(j, j) = 30.0
+v(one, next(-1)) = 20.0
+let written = v(1, 0) + v(1, 1)
+// EXPECT: written = 50.0

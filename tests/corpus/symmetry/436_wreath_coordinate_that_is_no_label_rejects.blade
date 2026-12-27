@@ -1,0 +1,8 @@
+// TEST: A Wreath Read By A Literal That Is No Label (rejects)
+// Gap G787: every raw coordinate is a label of the base axis.
+// ERROR: BL4003
+type R = EnumIdx<[2, 5, 1]>
+let v: Array<Int64 like R> = [1, 2, 3]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(p, q) where comm(p, q) -> p + q |> compute
+let a = W(2, 5, 1, 0)

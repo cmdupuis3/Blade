@@ -1,8 +1,8 @@
 // TEST: A recursion step writes its row in place when it reads only earlier rows
 // G520, plan rule row-dest. A step that gathers is no cell expression, so its
 // result was a pool of its own, copied into the row and freed, every step. Its
-// final map now writes the row -- unless an argument may be that row, or the
-// step function is named anywhere else.
+// final map now writes the row -- unless an argument may be that row. A step
+// function named anywhere else too is called through a second body (G686).
 let static steps = 23
 let static cells = 7
 type S = Idx<steps>
@@ -65,7 +65,7 @@ function chained() -> A = {
         | prefix :: t -> prefix :: back(prefix(t - 1) + 1.0)
     w((steps - 1 : S)) + w((0 : S))
 }
-// declined: `twice` is called from two recursions
+// `twice` is called from two recursions: each writes its row through a second body
 function first() -> A = {
     let rec w: Array<Float64 like S, I> =
         match w with

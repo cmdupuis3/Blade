@@ -1,0 +1,10 @@
+// TEST: An imported static struct is an index type
+// MODULE: Lib
+// Found with G730: `range<Pair>` of another module's static struct was BL3028.
+module Lib
+let static n: Int64 = 3
+type I = Idx<n>
+static struct Pair {
+    i: Int64 in 0 .. n,
+    j: Int64 in 0 .. n
+} where i + j == n - 1

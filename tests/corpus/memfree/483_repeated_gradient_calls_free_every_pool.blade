@@ -1,0 +1,37 @@
+// TEST: repeated gradient calls free every pool
+// Gap G78: a gradient of a function with a map of its own, called from a recursion's step and from a kernel. The
+// owned-move test counts the blocks left at 40 and at 4 trips, in the C++ lane and in the LLVM lane.
+import ad as ad
+type H = Idx<7>
+type Trips = Idx<40>
+type Inner = Idx<5>
+function f(a: Array<Float64 like H>) -> Float64 = {
+    let d = method_for(halo<H, [-1, 0, 1]>) <@> lambda(w) -> a(w(1)) * a(w(-1)) |> compute
+    reduce(d, (+))
+}
+function g(a: Array<Float64 like H>, s: Float64) -> Float64 = {
+    let d = method_for(halo<H, [-1, 0, 1]>) <@> lambda(w) -> a(w(1)) - a(w(-1)) * s |> compute
+    let rec acc: Array<Float64 like Inner> =
+        match acc with
+        | zero -> zero
+        | zero :: t -> zero :: d(0)
+        | prefix :: n -> prefix :: prefix(n - 1) * 0.5 + d(1)
+    reduce(acc, (+))
+}
+function step(a: Array<Float64 like H>, s: Float64) -> Float64 = {
+    let b = a * s |> compute
+    let mut db: Array<Float64 like H> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let v = ad.grad(f)(b, db)
+    v + db(1) + g(b, s)
+}
+let a0: Array<Float64 like H> = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5]
+let rec x: Array<Float64 like Trips> =
+    match x with
+    | zero -> zero
+    | zero :: t -> zero :: 1.0
+    | prefix :: n -> prefix :: prefix(n - 1) * 0.5 + step(a0, 1.0) * 0.125
+let early = x(3)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(a0, Float64(k)), (+))
+// EXPECT: a0 = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5]
+// EXPECT: early = 4.8076171875
+// EXPECT: total = 135874.375

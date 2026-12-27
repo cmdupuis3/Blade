@@ -1,0 +1,38 @@
+// TEST: Row Stages Over Operands No Map Is Fused From
+// Gap G671: a stage that returns an array for a cell over a sort's result, a
+// call's result and another stage is the row map `method_for(c) <@> f`: an
+// unannotated lambda, a function, a function by an alias, a composition, the
+// `object_for(<$>)` spelling, and inside a function body.
+type I = Idx<2>
+let raw: Array<Float64 like I> = [2.5, 1.5]
+let s = sort(raw, lambda(x: Float64) -> x)
+function plus(x: Array<Float64 like I>, d: Float64) -> Array<Float64 like I> = x + d
+function square(x: Float64) -> Float64 = x * x
+function pair(x: Float64) -> Array<Float64 like Idx<2>> = [x, x + 1.0]
+let same_pair = pair
+let spelled = method_for(s) <@> pair |> compute
+let named = pair <$> s |> compute
+let aliased = same_pair <$> s |> compute
+let written = (lambda(x) -> [x, x * 2.0]) <$> s |> compute
+let of_call = pair <$> plus(raw, 1.0) |> compute
+let of_stage = pair <$> (square <$> s) |> compute
+let composed = (square >> pair) <$> s |> compute
+let folded = object_for(<$>) <@> (pair, square, s) |> compute
+function inside(x: Array<Float64 like I>) -> Array<Float64 like I, Idx<2>> = {
+    let y = plus(x, 2.0)
+    pair <$> y |> compute
+}
+let returned = inside(raw)
+let cell = named(1, 1)
+let totals = reduce(named, (+))
+// EXPECT: spelled = [[1.5, 2.5], [2.5, 3.5]]
+// EXPECT: named = [[1.5, 2.5], [2.5, 3.5]]
+// EXPECT: aliased = [[1.5, 2.5], [2.5, 3.5]]
+// EXPECT: written = [[1.5, 3.0], [2.5, 5.0]]
+// EXPECT: of_call = [[3.5, 4.5], [2.5, 3.5]]
+// EXPECT: of_stage = [[2.25, 3.25], [6.25, 7.25]]
+// EXPECT: composed = [[2.25, 3.25], [6.25, 7.25]]
+// EXPECT: folded = [[2.25, 3.25], [6.25, 7.25]]
+// EXPECT: returned = [[4.5, 5.5], [3.5, 4.5]]
+// EXPECT: cell = 3.5
+// EXPECT: totals = [4.0, 6.0]

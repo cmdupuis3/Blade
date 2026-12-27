@@ -1,0 +1,22 @@
+// TEST: Text Labels Read In Every Spelling
+// What gap G1001's rule admits: text, and a value of the type.
+type P = EnumIdx<["a", "b"]>
+let w: Array<Int64 like P> = [10, 20]
+let s = "a"
+function pick(x: T^1, i: S) -> T^0 = x(i)
+function at(x, i) = x(i)
+function here(i: S) = w(i)
+let S = method_for(w, w) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let B = compound(w, mask(w, lambda(x) -> x > 0))
+let mut q: Array<Int64 like P> = [1, 2]
+q("b") = 5
+q(s) = 6
+let read = (w("b"), w(s), pick(w, "b"), pick(w, s), at(w, s), here(s), S("b", s), B(s))
+let ranged = method_for(range<P>) <@> lambda(p) -> pick(w, p) + w(p) |> compute
+let pairs = method_for(range<P>, range<P>) <@> lambda(p, r) -> S(p, r) |> compute
+let steps = method_for(halo<P, [0, 1]>) <@> lambda(h) -> w(h(1)) - w(h(0)) |> compute
+// EXPECT: q = [6, 5]
+// EXPECT: read = (20, 10, 20, 10, 10, 10, 200, 10)
+// EXPECT: ranged = [20, 40]
+// EXPECT: pairs = [[100, 200], [200, 400]]
+// EXPECT: steps = [10]

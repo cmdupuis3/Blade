@@ -1,0 +1,29 @@
+// TEST: A Fold Over An Array Times A Scalar Keeps The Cells' Unit
+// Gap G1093. The fold read the map's own type, whose unit was the scalar's alone: the
+// sum of kilometres doubled had no unit, and 500 metres were added to it as 500.
+Unit m
+Unit s
+Unit km = 1000 * m
+type I = Idx<3>
+let d: Array<Float64<km> like I> = [1.0, 2.0, 0.0]
+let h: Float64<m> = 500.0
+let t: Float64<s> = 2.0
+let after = reduce(d * 2.0, (+)) + h
+let before = reduce(2.0 * d, (+)) + h
+let stored = reduce(d * 2.0 |> compute, (+)) + h
+let halved = reduce(d / 2.0, (+)) + h
+let both = reduce((d * 2.0) <&!> (d + d), (+))
+let member = both[0] + h
+let largest = reduce(d * 2.0 |> compute, lambda(p, q) -> if p > q then p else q) + h
+let product: Float64<km*s> = reduce(d * t, (+))
+function in_a_body(v: Array<Float64<km> like I>, by: Float64<s>) -> Float64<km> = reduce(v * by, (+)) / by + h
+let called = in_a_body(d, t)
+// EXPECT: after = 6.5
+// EXPECT: before = 6.5
+// EXPECT: stored = 6.5
+// EXPECT: halved = 2.0
+// EXPECT: both = (6.0, 6.0)
+// EXPECT: member = 6.5
+// EXPECT: largest = 4.5
+// EXPECT: product = 6.0
+// EXPECT: called = 3.5

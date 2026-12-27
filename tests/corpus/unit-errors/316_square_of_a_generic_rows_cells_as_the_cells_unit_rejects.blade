@@ -1,0 +1,7 @@
+// TEST: The squares of a generic row's cells are not of the cells' unit (rejects)
+// `squares` was typed with the unit of its argument, and this passed (G1120).
+Unit second
+let q: Array<Float64<second> like Idx<2>> = [3.0, 4.0]
+function squares(x: T<second>^1) = x <@> lambda(t) -> t * t |> compute
+let b: Array<Float64<second> like Idx<2>> = squares(q)
+// ERROR: BL3001

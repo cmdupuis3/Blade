@@ -1,0 +1,15 @@
+// TEST: A Map Of A Block Read Two Kernels Deep
+// The cause of G940, without a fold over all axes: the inner kernel captures the
+// outer one's `i`, so it is a function of its own, which could not name `xs`.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let h = {
+    let t = method_for(xs) <@> lambda(a) -> a * 2.0
+    method_for(range<Idx<3>>) <@> lambda(i) -> reduce(method_for(range<Idx<3>>) <@> lambda(j) -> t(i) + t(j), (+)) |> compute
+}
+let k = {
+    let s = method_for(xs) <@> lambda(a) -> a + 1.0
+    let t = method_for(s) <@> lambda(a) -> a * 2.0
+    method_for(range<Idx<3>>) <@> lambda(i) -> reduce(method_for(range<Idx<3>>) <@> lambda(j) -> t(i) * t(j), (+)) |> compute
+}
+// EXPECT: h = [18.0, 24.0, 30.0]
+// EXPECT: k = [72.0, 108.0, 144.0]

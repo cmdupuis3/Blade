@@ -262,10 +262,24 @@ type BoundClosure =
       /// caller whose contraction licence would re-fuse it).
       KeepErased: bool }
 
-/// A direct member of a returned tuple or struct literal.
-type FreshReturnMember =
+/// The closure a lifted lambda with captures is rendered as where it stands for a
+/// value (CodeGenExpr.renderVarExpr). A block's `let f = lambda(..) -> ..` is
+/// `auto f = <Text>;`, which CodeGen.settleCallables reads back.
+type ClosureLiteral =
+    { /// The lifted function it calls.
+      Callee: string
+      Text: string
+      /// The `std::function` type it converts to where it is a value.
+      Erased: string }
+
+/// One step into a returned tuple or struct.
+type FreshReturnStep =
     | TupleReturnMember of int
     | StructReturnMember of string
+
+/// A member of a returned tuple or struct literal: the steps to it from outside, one
+/// for a direct member, more for a tuple inside a tuple (gap G715).
+type FreshReturnMember = FreshReturnStep list
 
 /// Whether a callee's return value is a pool the CALLER owns. `FreshPool` means
 /// every return hands back storage this call allocated; `NotFresh` means it may
@@ -282,10 +296,26 @@ type FreshReturnMember =
 type FreshReturn =
     | NotFresh
     | FreshPool
-    // A literal carrier's ONE fresh array member. This is deliberately not
+    // EVERY array member of a returned tuple or struct literal, each a pool of
+    // its own that no other member names (gap G640). This is deliberately not
     // FreshPool: neither the carrier nor an arbitrary projection owns a pool.
     // Caller admission must prove the carrier and its borrowed reads die here.
-    | FreshMember of FreshReturnMember * IRType
+    | FreshMembers of (FreshReturnMember * IRType) list
+    /// The array handed in at one of these argument positions (a `mut` parameter,
+    /// which a function hands back as itself, formalism 2.7), or a row of it; or,
+    /// when `mayBeNew`, an array this call made that nobody else names. Not
+    /// FreshPool: only the caller can tell which came back, by comparing it with
+    /// what it handed in (gap G964, `mayBeNewCall`).
+    | LentOrNew of positions: int list * mayBeNew: bool
+    /// EVERY array member of a returned tuple or struct, where one may be an array handed
+    /// in (or a row of it), or where two may be one array: `((if k > 0 then x else [7.0]),
+    /// 1.0)`, `(pick(k, x), pick(k + 1, x))`. The caller frees each distinct one that it
+    /// did not hand in (gap G964, `mayBeNewMembers`).
+    | LentMembers of LentMember list
+
+/// A member of LentMembers: the arguments it may stand in, and whether it may be an array
+/// the call made.
+and LentMember = { Path: FreshReturnMember; Type: IRType; Positions: int list; MayBeNew: bool }
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
@@ -330,6 +360,40 @@ type TrackedAlloc =
 
 type AllocScopeKind = SFunc | SLoop
 
+/// How an array handed over to the end of its function (CodeGenExpr.holdToEnd) is told
+/// from what the function returns.
+type HeldKey =
+    /// A dense or packed pool; the text that counts its cells, "0" for a packed one.
+    | HeldPool of cells: string
+    /// A heap table, or another bare block.
+    | HeldTable
+    /// A keyed, ragged or compound array: only beside a value that holds no array.
+    | HeldShape
+
+/// The `frame_pools` of the function body being rendered (Scope.FramePools).
+type FramePools = {
+    /// Its value holds no dense or packed array, so storage of any shape may be held: a
+    /// keyed array is returned whole or not at all. Otherwise only a pool the return can
+    /// be compared with, a row of it too: `leave` spares the one it names.
+    AnyShape: bool
+    /// The function's own body frame is open (or was): every later one is a part of it,
+    /// an arm or a block, which hands its array to the statement around it.
+    mutable BodyOpen: bool
+    /// The C++ names of the arrays handed over so far, for what the plan says of them.
+    mutable Held: Set<string>
+    /// What the plan is told once the body is written (settleFramePools): a block hands an
+    /// array over behind the statements that name it.
+    mutable Reports: (Set<string> -> unit) list }
+
+/// The body these belong to is written: tell the plan what became of its arrays.
+let settleFramePools (pools: FramePools option) : unit =
+    match pools with
+    | Some p ->
+        let reports = List.rev p.Reports
+        p.Reports <- []
+        for report in reports do report p.Held
+    | None -> ()
+
 /// One live scope's bookkeeping. Mutable because registration happens deep inside
 /// string-building code that cannot thread a return value back out; the frame is
 /// reached through the emission state's stack instead.
@@ -341,7 +405,27 @@ type AllocScope = {
     mutable Allocs: TrackedAlloc list
     mutable Escapes: Set<IRId>
     mutable SuppressNames: Set<string>
+    /// The heap tables of lengths emitted while this frame was innermost, by their
+    /// C++ names (emitExtentsTable). A return may hand one on with its array.
+    mutable HeapTables: Set<string>
+    /// The condition a free waits for, by the tracked name: storage the frame owns
+    /// on some runs only (an array a call may have made or handed back, gap G964).
+    mutable Guards: Map<string, string>
     mutable CurrentOwner: IRId option
+    /// The owners asTemporaries stamped: storage a statement makes to build its
+    /// value from, which the value does not refer to. It is freed here even where
+    /// the value leaves.
+    mutable Temporaries: Set<IRId>
+    /// The targets of whole-array assignments whose previous arrays this frame may keep
+    /// and free at its end: nothing of them outlives it (genFuncBody, gap G964).
+    mutable Keeps: Set<IRId>
+    /// The C++ names of the `GivenUp` stores the frame's assignments use, one a target;
+    /// the body declares them at its top (CodeGenLoopNest.givenUpStores).
+    mutable GivenUp: Set<string>
+    /// The C++ name of the array the body returns, when it may be one of the arrays kept.
+    mutable Returned: string option
+    /// Does this frame's renderer declare them?
+    mutable DeclaresGivenUp: bool
     /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
     /// Their C++ names die with the frame's closing brace, so the pop (and the
     /// exception-path truncate) retires them from streamBufDeclsCell -- a later
@@ -352,6 +436,11 @@ type AllocScope = {
     /// whose cells are automatic arrays unless it is named here. Not `Escapes`:
     /// that set also pins what a kernel of the frame merely reads.
     mutable Leaves: Set<IRId>
+    /// Where the frame's statements may hand a pinned array to the end of the function
+    /// (CodeGenLoopNest.holdPinned): the lets that leave with its value under their own
+    /// names, which need no such care. None: an arm or a block whose own value is an array
+    /// may hand it to the statement around it, so nothing of it is held.
+    mutable Holds: Set<IRId> option
 }
 
 type internal SibStash =
@@ -363,6 +452,21 @@ type internal SibStash =
 /// window name, and its ordinary render (the fallback flush).
 type internal SegStash =
     { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
+
+/// A blocked sweep being emitted (OptimizeBlockedSweep): the maps' nest records,
+/// stashed at their own statements, until the join's loop takes them.
+type internal BlockedEmission =
+    { Plan: Blade.OptimizePlans.BlockedSweepPlan
+      mutable Maps: SibStash list
+      /// By map: the lanes of its loop's 512-bit form, asked once for all arms.
+      Wide: System.Collections.Generic.Dictionary<string, int option>
+      /// The join's emission is running.
+      mutable Active: bool
+      /// Decided at the join's nest, once for all its arms: Ok (the form the join's
+      /// own loop keeps inside the blocks) = the maps ride it; Error = why not.
+      mutable Rides: Result<string, string> option
+      /// The maps' cells are written (in the join's loop, or by their own loops).
+      mutable Done: bool }
 
 type internal SibEmission =
     { Group: Blade.Optimize.SiblingMapGroup
@@ -459,6 +563,10 @@ type internal EmissionFacts =
       /// Filled by `computeCopyInPlaceMuts` (below, where the freshness helpers live);
       /// read here so `exprToCppCore`'s IRAssign arm can consult it.
       CopyInPlaceMuts: Map<IRId, int> ref
+      /// The waiting maps of the module that a function computes for what it returns
+      /// (CodeGenLoopNest.placeReturnedCarriers): `let c = g |> compute` in a body is
+      /// then an array of the body's own, whichever way it is made (CodeGen's arm).
+      ComputedModuleMaps: Set<IRId> ref
       /// Every let-bound value of the module being emitted (module bindings and the
       /// lets inside every function body; ids are unique per program), installed by
       /// each emitter's program entry (CodeGen.genModule*, EmitLlvm) so the write
@@ -483,6 +591,9 @@ type internal EmissionFacts =
       GroupedCaptureFacts: Map<IRId, IRId> ref
       /// See the note at `reboundVarIdsCell` in CodeGenExprSupport.fs.
       ReboundVarIds: Set<IRId> ref
+      /// The rebound bindings that are LOCAL (a let inside a function body or inside
+      /// a module binding's value): see closureValueCaptureOf in CodeGenExprSupport.fs.
+      ReboundLocalIds: Set<IRId> ref
       /// The PARAMETER ids of the program's source functions (lifted kernel lambdas
       /// excluded: their parameters are cells of the operands they peel). Shape
       /// monomorphization copies one argument's literal extent onto another
@@ -491,6 +602,24 @@ type internal EmissionFacts =
       /// prodsum's guard reads this set -- the wave-end review of G249). Installed
       /// by CodeGen's program entries beside reboundVarIds.
       FunctionParamIds: Set<IRId> ref
+      /// The `mut` parameters (Lowering.lentParamIds): what a returned `if` may name
+      /// and hand back as itself, never as a copy (copiedChoice). Installed before
+      /// FreshReturnFacts, by both compiled lanes.
+      LentParamIds: Set<IRId> ref
+      /// The functions (and members of what they return) whose array comes with a
+      /// table of lengths fixed at compile time, though the declared type leaves one
+      /// open (CodeGenExprSupport.computeFixedTableReturns): nobody frees it.
+      FixedTableReturns: Set<IRId * FreshReturnMember option> ref
+      /// The functions no array of which outlives a call but in what it returns
+      /// (CodeGenLoopNest.computeClosedFrames): each may free, when it ends, an array
+      /// whose last name it cannot place.
+      ClosedFrames: Set<IRId> ref
+      /// ... and those of which the same holds and whose body binds no let, so that they
+      /// have nothing to free (`function f(k, x: mut A) = (pick(k, x), 1.0)`).
+      ClosedWithoutLets: Set<IRId> ref
+      /// The lets of those functions that a closure of theirs assigns: the closure hands
+      /// what it assigns to its maker's `frame_pools` (framePoolsParam).
+      FrameTargets: Map<IRId, bool> ref
       /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
       ExtentsOnlyGroupBys: Set<IRId> ref
       /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
@@ -499,11 +628,17 @@ type internal EmissionFacts =
       /// by computeScopeEscapes (R is spared from its scope's frees, T is not
       /// pinned) and by the two statement-position IRAssign emitters.
       OwnedMoveAssigns: Map<IRId, IRId> ref
+      /// The values among them that may be the target's own array handed back (`x =
+      /// pick(k, x)`, LentOrNew, gap G964): the move compares the two first.
+      OwnedMoveLent: Set<IRId> ref
+      /// The targets of admitted moves whose previous array another name of the body
+      /// may stand for: the C++ lane keeps it until the body ends (gap G964).
+      OwnedMoveHeld: Set<IRId> ref
       /// The statement text of an admitted owned move, `T = R` -> `deallocate(T);
-      /// T = R` (no trailing `;`), given T's and R's emitted names. Installed per
+      /// T = R` (no trailing `;`), given (T, R) and their emitted names. Installed per
       /// program by CodeGen (it reads the allocation frames, which live in
       /// CodeGenLoopNest, compiled after this file): `CodeGenLoopNest.renderOwnedMove`.
-      mutable OwnedMoveRenderer: IRId -> string -> string -> bool -> string
+      mutable OwnedMoveRenderer: IRId * IRId -> string -> string -> bool -> string
       /// The bodies that take the Int64 -> Float64 split (CodeGenExprSupport,
       /// i64SplitReachOf), installed once per module before any body is rendered.
       mutable I64SplitReach: Set<IRId>
@@ -575,6 +710,15 @@ type internal EmissionUnit =
       /// appends that include only then. Same collect-then-append shape as
       /// tilesUsedCell.
       FoldLanesUsed: bool ref
+      /// How many `where repro` functions whose C++ definition carries
+      /// BLADE_REPRO_FN (contraction off) enclose the text being rendered: 1 inside
+      /// one, 0 elsewhere, and 0 in a main-local lambda, which cannot carry it.
+      ReproAttrDepth: int ref
+      /// Set when a solver was emitted as a `blade_dense::` call (nativeBodiesEnabled);
+      /// the assembly appends blade_dense.hpp only then.
+      DenseUsed: bool ref
+      /// The same for the transforms of `blade_fft::`.
+      FftUsed: bool ref
       /// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
       /// kernel in blade_packed_gemm.hpp); the assembly appends that include only
       /// then. Same collect-then-append shape as tilesUsedCell.
@@ -758,6 +902,8 @@ type internal EmissionTables =
       /// Every closure bound under a `std::function` type so far
       /// (BoundClosure, above; CodeGen.settleCallables).
       BoundClosures: System.Collections.Generic.List<BoundClosure>
+      /// Every closure literal rendered so far (ClosureLiteral, above).
+      ClosureLiterals: System.Collections.Generic.HashSet<ClosureLiteral>
       /// THE SLOT READERS (the private memo's run-time loop versioning): per read
       /// helper served by a built slot, (the helper's C++ name, its reader's -- a
       /// file-scope function that reads the cell from the slot with no flag test --
@@ -773,6 +919,10 @@ type internal EmissionTables =
       /// while a map over it is traversed. None for an id no module binds (a local
       /// of a function body). Installed per program assembly (CodeGen).
       TopLevelStored: (IRId -> (bool * IRExpr) option) ref
+      /// ARE THE ARRAYS A MAP WALKS TOGETHER PROVED EQUAL IN LENGTH?
+      /// (OptimizeStorage.coIterationAgrees over every module: is an id a parameter ->
+      /// the application.) Installed with TopLevelStored, for the same reading.
+      CoIterationAgrees: ((IRId -> bool) -> ApplyInfo -> bool) ref
       /// THE DEFERRED MODULE VALUES A CALLABLE MAY NAME (decision 6, L18 / L22): module
       /// binding id -> its deferred value, for every module let of a map (or another
       /// deferred form) with no `|> compute`. A callable's capture of one is a MARKER
@@ -807,7 +957,19 @@ type internal EmissionTables =
       /// still know how its target's pool was allocated before freeing it. Every
       /// registration made with NO live frame is recorded here by name; it frees
       /// nothing and is read only by `renderOwnedMove`.
-      MainAllocLedger: Map<string, TrackedAlloc> ref }
+      MainAllocLedger: Map<string, TrackedAlloc> ref
+      /// The packed (symmetric, antisymmetric) pools registered so far, by C++ name:
+      /// the free that mirrors each one's allocation, and whether its extents table is
+      /// known to be static. Written by `CodeGenLoopNest.registerAlloc`; read by the
+      /// two owners such a pool passes to, a caller and an owned move (gap G981).
+      PackedPools: System.Collections.Generic.Dictionary<string, string * string * bool>
+      /// The free of the packed pool each emitted function returns, whole (None) or as
+      /// a member of a tuple or a struct (gap G980), taken from the allocation itself:
+      /// a caller cannot derive it from its own type (gap G981).
+      ReturnedPacked: System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>
+      /// The emitted functions whose returned array brings a HEAP extents table, made
+      /// for that array alone: whoever frees the pool deletes the table (gap G1050).
+      ReturnedTables: System.Collections.Generic.HashSet<IRId> }
 
 /// Hand-overs set around one emitter call and consumed inside it (keyed by C++
 /// output name, group id, operand node or binding id).
@@ -835,6 +997,10 @@ type internal EmissionHandoffs =
       /// The member being emitted, keyed by its C++ output name (the apply emitter
       /// knows the name, not the let id): (group id, member position).
       SiblingPending: System.Collections.Generic.Dictionary<string, int * int>
+      /// Blocked sweeps: by the join's id; a map's C++ name to its join while its
+      /// statement is emitted.
+      Blocked: System.Collections.Generic.Dictionary<IRId, BlockedEmission>
+      BlockedPending: System.Collections.Generic.Dictionary<string, IRId>
       /// The C++ holders a fold over a deferred computation declared for its
       /// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
       /// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
@@ -892,13 +1058,30 @@ type internal EmissionScope =
       /// The frees of each admitted rebinding literal R, recorded when R's own let
       /// materializes (see KernelMoves).
       mutable KernelMoveFrees: Map<IRId, string list>
+      /// For a let on the chain of an expression block, the names whose own blocks end
+      /// where its block ends (gap G710): in `{ let mut a = ..; let s = sort(xs, k);
+      /// a = s; .. }` nothing reads `a` after the block of `s`, so `a = s` keeps `s` no
+      /// longer than its own let does. Set by the renderers of `a`'s block.
+      mutable BlockTails: Map<IRId, Set<IRId>>
       /// The dense pools the lets of an expression block own (gap G508), by emitted
       /// name: the template arguments of their `deallocate<>`. Such a pool has no
       /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
       /// its registration here. Set by renderLetExpr around the block it renders.
       mutable InlinePools: Map<string, string>
+      /// The names in InlinePools whose table of lengths is on the heap and their own:
+      /// what a call made at a run-time length (gap G1050).
+      mutable InlineTables: Set<string>
+      /// The lets of an expression block that take arrays of run-time length over (gap
+      /// G1050), by emitted name: the block declares a `GivenUp` beside each, where the
+      /// tables they give up wait until the block ends, and frees what they hold last.
+      /// The value: is the table the name holds its own to free (a call's), or freed under
+      /// the name its let gave it? Set around the block, read by renderOwnedMove.
+      mutable InlineKeeps: Map<string, bool>
       /// Expression-local owning sparse wrappers, scoped like InlinePools.
       mutable InlineSparsePools: Set<string>
+      /// The function body being rendered may hold an array to its end (Facts.ClosedFrames,
+      /// CodeGenLoopNest.holdToEnd). None: main's top level, or a body that cannot.
+      mutable FramePools: FramePools option
       /// See the note at `streamedMaskCell` in CodeGenState.fs.
       StreamedMask: Set<string> ref
       /// See the note at `deferredMaskCell` in CodeGenState.fs.
@@ -931,14 +1114,23 @@ let internal newCppEmission () : CppEmission =
       Facts =
           { FreshReturnFacts = ref Map.empty
             CopyInPlaceMuts = ref Map.empty
+            ComputedModuleMaps = ref Set.empty
             ProgramLetValues = ref Map.empty
             ProgramCallbackArgs = ref Map.empty
             ProgramMutableArrayLets = ref Set.empty
             GroupedCaptureFacts = ref Map.empty
             ReboundVarIds = ref Set.empty
+            ReboundLocalIds = ref Set.empty
             FunctionParamIds = ref Set.empty
+            LentParamIds = ref Set.empty
+            FixedTableReturns = ref Set.empty
+            ClosedFrames = ref Set.empty
+            ClosedWithoutLets = ref Set.empty
+            FrameTargets = ref Map.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
+            OwnedMoveLent = ref Set.empty
+            OwnedMoveHeld = ref Set.empty
             OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
             I64SplitReach = Set.empty
             RecReplayPlans = ref [] }
@@ -951,6 +1143,9 @@ let internal newCppEmission () : CppEmission =
             LapackUsed = ref false
             TilesUsed = ref false
             FoldLanesUsed = ref false
+            ReproAttrDepth = ref 0
+            DenseUsed = ref false
+            FftUsed = ref false
             PackedGemmUsed = ref false
             OrbitScatterUsed = ref false
             OmpApiUsed = ref false
@@ -979,21 +1174,28 @@ let internal newCppEmission () : CppEmission =
             DeferredCaptureValues = ref Map.empty
             ReadHelperMaps = ref Map.empty
             BoundClosures = System.Collections.Generic.List<BoundClosure>()
+            ClosureLiterals = System.Collections.Generic.HashSet<ClosureLiteral>()
             MemoSlotReaders = ref []
             MemoFilling = ref Set.empty
             TopLevelStored = ref (fun _ -> None)
+            CoIterationAgrees = ref (fun _ info -> info.Arrays.Length < 2)
             MemoSlots = ref Map.empty
             LuCompanion = ref Map.empty
             RecReplayActive = ref None
             StreamBufDecls = ref Set.empty
             AllocScopeStack = ref []
-            MainAllocLedger = ref Map.empty }
+            MainAllocLedger = ref Map.empty
+            PackedPools = System.Collections.Generic.Dictionary<string, string * string * bool>()
+            ReturnedPacked = System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>()
+            ReturnedTables = System.Collections.Generic.HashSet<IRId>() }
       Handoffs =
           { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
             CompactRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
             PreReadNests = ref 0
             SiblingEmission = System.Collections.Generic.Dictionary<int, SibEmission>()
             SiblingPending = System.Collections.Generic.Dictionary<string, int * int>()
+            Blocked = System.Collections.Generic.Dictionary<IRId, BlockedEmission>()
+            BlockedPending = System.Collections.Generic.Dictionary<string, IRId>()
             ReduceRangeHolders = System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference)
             ReduceRangeHolderDecls = System.Collections.Generic.Dictionary<IRId, (int * IRExpr list * (CodeGenContext -> string list)) list>() }
       Scope =
@@ -1003,8 +1205,12 @@ let internal newCppEmission () : CppEmission =
             I64SplitScope = false
             KernelMoves = Map.empty
             InlinePools = Map.empty
+            InlineTables = Set.empty
+            InlineKeeps = Map.empty
             InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
+            BlockTails = Map.empty
+            FramePools = None
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
 
@@ -1140,6 +1346,11 @@ let recordCodegenDecision (rule: string) (subject: string) (outcome: Blade.Effec
                    | Some s -> s
                    | None -> shownDeclName (if subject = "" then decl else subject))
               Outcome = outcome; Evidence = evidence }
+
+/// Turn the applied record of `rule` on `subject` into a declined one: the emission did
+/// not carry it out after all.
+let withdrawCodegenDecision (rule: string) (subject: string) (why: string) (evidence: string list) : unit =
+    Blade.Effects.Decisions.withdraw rule (shownDeclName subject) why evidence
 
 /// The emission state's `Channels.ExprWarnings` (CppEmission, CodeGenState.fs).
 let exprWarningsCell () : string list ref = (emission ()).Channels.ExprWarnings
@@ -1531,6 +1742,29 @@ let fpReassocEnabled () : bool = not (fpReproEnabled ())
 let domainDiagonalEnabled () : bool =
     Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal <> Blade.Toolchain.SwitchOff
 
+/// BLADE_DOMAIN_DIAGONAL=single: one diagonal per inner run in the C++ lane, not groups of them.
+let domainDiagonalGroups () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.domainDiagonal with
+    | Blade.Toolchain.SwitchOther w when w.ToLowerInvariant() = "single" -> false
+    | _ -> true
+
+/// `BLADE_WALKED_READS`: unset/`1`/`on` reads an array stored over the key set the
+/// loop walks by position (`CodeGenLoopNest.walkedReads`); `0`/`off` looks each
+/// key up, for A/B. A function, re-read per call, like every knob here.
+let walkedReadsEnabled () : bool =
+    Blade.Toolchain.envSwitch Blade.Knobs.walkedReads <> Blade.Toolchain.SwitchOff
+
+/// May this build run a library kernel from its native body (`blade_dense.hpp`)
+/// (or `blade_fft.hpp`) instead of the source that defines it? Only where the reorder licence holds:
+/// the two agree to rounding, not to the bit. `BLADE_NATIVE_BODIES=0` compiles
+/// the source, for A/B. A `where repro` body declines library routes, and an `lu`, `lu_solve` or
+/// `solve` it performs is emitted inside it, so it keeps the source; a kernel it CALLS
+/// (`inv`, `det`, ...) is a function of its own, and the demand is not transitive
+/// (docs/formalism.md §2.4). A function, re-read per call, like every knob here.
+let nativeBodiesEnabled () : bool =
+    fpReassocEnabled () && not (Blade.LinAlgPatterns.reproScopeActive ())
+    && Blade.Toolchain.envSwitch Blade.Knobs.nativeBodies <> Blade.Toolchain.SwitchOff
+
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
 /// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`
@@ -1900,6 +2134,10 @@ let tilesUsedCell () : bool ref = (emission ()).Unit.TilesUsed
 
 /// The emission state's `Unit.FoldLanesUsed` (CppEmission, CodeGenState.fs).
 let foldLanesUsedCell () : bool ref = (emission ()).Unit.FoldLanesUsed
+/// The emission state's `Unit.DenseUsed`.
+let denseUsedCell () : bool ref = (emission ()).Unit.DenseUsed
+/// The emission state's `Unit.FftUsed`.
+let fftUsedCell () : bool ref = (emission ()).Unit.FftUsed
 
 /// The emission state's `Unit.OrbitScatterUsed` (CppEmission, CodeGenState.fs).
 let orbitScatterUsedCell () : bool ref = (emission ()).Unit.OrbitScatterUsed
@@ -2099,6 +2337,8 @@ let mpiDatatypeOf (et: ElemType) : string option =
     | ETFloat32 -> Some "MPI_FLOAT"
     | ETInt64 -> Some "MPI_LONG_LONG"
     | ETInt32 -> Some "MPI_INT"
+    | ETNat32 -> Some "MPI_UNSIGNED"
+    | ETNat64 -> Some "MPI_UNSIGNED_LONG_LONG"
     | ETComplex128 -> Some "MPI_C_DOUBLE_COMPLEX"
     | ETComplex64 -> Some "MPI_C_FLOAT_COMPLEX"
     | _ -> None
@@ -2339,6 +2579,9 @@ let noteDeferredStored (id: IRId) : unit =
     let cell = deferredUnstoredCell ()
     if Map.containsKey id cell.Value then cell.Value <- Map.remove id cell.Value
 
+/// Is this binding deferred and not materialized so far: a name with no array behind it?
+let isDeferredUnstored (id: IRId) : bool = Map.containsKey id (deferredUnstoredCell ()).Value
+
 /// The deferred value of a module binding a callable may capture (the marker table,
 /// CppEmission.Tables.DeferredCaptureValues); None for anything else.
 let deferredCaptureValue (id: IRId) : IRExpr option = Map.tryFind id (emission ()).Tables.DeferredCaptureValues.Value
@@ -2360,6 +2603,10 @@ let boundClosures () : BoundClosure list = (emission ()).Tables.BoundClosures |>
 
 /// Record one, where its definition is rendered.
 let noteBoundClosure (c: BoundClosure) : unit = (emission ()).Tables.BoundClosures.Add c
+
+/// The closure literals rendered so far (ClosureLiteral), and one more.
+let closureLiterals () : ClosureLiteral list = (emission ()).Tables.ClosureLiterals |> List.ofSeq
+let noteClosureLiteral (c: ClosureLiteral) : unit = (emission ()).Tables.ClosureLiterals.Add c |> ignore
 
 /// Install the slot readers (CodeGen.installMemoSlotReaders).
 let setMemoSlotReaders (rs: (string * string * string) list) : unit = (emission ()).Tables.MemoSlotReaders.Value <- rs
@@ -2441,6 +2688,7 @@ let installTopLevelStored (modules: IRModule list) : unit =
             if not (owner.ContainsKey b.Id) then owner[b.Id] <- (m, b)
     let proofs = System.Collections.Generic.Dictionary<string, IRBinding -> Result<string * IRBinding list, string>>()
     let verdicts = System.Collections.Generic.Dictionary<IRId, bool>()
+    (emission ()).Tables.CoIterationAgrees.Value <- Blade.OptimizeStorage.coIterationAgrees modules
     (emission ()).Tables.TopLevelStored.Value <-
         fun id ->
             match owner.TryGetValue id with
@@ -2464,6 +2712,9 @@ let installTopLevelStored (modules: IRModule list) : unit =
 
 /// The top-level storage fact of `id` (installTopLevelStored); None for a local.
 let topLevelStored (id: IRId) : (bool * IRExpr) option = (emission ()).Tables.TopLevelStored.Value id
+
+/// Are the arrays `info` walks together proved equal in length? (coIterationAgrees)
+let coIterationAgrees (isParam: IRId -> bool) (info: ApplyInfo) : bool = (emission ()).Tables.CoIterationAgrees.Value isParam info
 
 /// Is a slot's fill being emitted? (Its producer writes nothing and keeps
 /// nothing: condition 4 of the plan, so a slot it reads is read in place.)
@@ -2578,6 +2829,16 @@ let deferredCaptureSentinel (id: IRId) (resolved: string) : string option =
         if not (List.contains entry cell.Value) then cell.Value <- cell.Value @ [entry]
         Some token
     | _ -> None
+
+/// A refusal that counts only if its sentinel reaches the translation unit: it
+/// joins the queue settleStreamedValueLeaks settles, so a render that is made and
+/// then discarded costs nothing (exprError refuses, and warns, at the render).
+/// `token` is the identifier rendered in place, `BLADE_CODEGEN_ERROR_..`.
+let deferredExprError (token: string) (msg: string) : string =
+    let entry = (token, msg, (currentDeclCell ()).Value)
+    let cell = streamedLeaksCell ()
+    if not (List.contains entry cell.Value) then cell.Value <- cell.Value @ [entry]
+    token
 
 /// Settle the deferred leaks against the finished translation unit: each whose
 /// sentinel actually appears becomes a BL7004 refusal (spanned at the
@@ -2961,6 +3222,12 @@ let private reservedIn (section: string) (s: string) : bool =
     | Some h -> h.Contains s
     | None -> false
 
+/// Is `s` a name of nested_array_utilities, which the runtime hoists with a
+/// using-directive? No value, callable, type or constructor of the program is
+/// spelled so (valueSpellingReserved moves it), so in emitted C++ an
+/// unqualified `s(` that is no member access calls the runtime's function.
+let isHoistedRuntimeName (s: string) : bool = reservedIn "runtimeNamespaceNames" s
+
 /// Names the emitter itself writes UNQUALIFIED into every scope it emits user
 /// names into (the print pass's `cout << .. << endl`, the `^` operator's
 /// `pow(..)`), and the prefixes of its runtime entry points and scaffolding
@@ -3108,7 +3375,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
     let rec plainScalar (t: IRType) =
         match t with
         | Tagged inner -> plainScalar inner
-        | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETBool | ETUnit) | IRTNat _ | IRTUnit -> true
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETBool | ETUnit) | IRTNat _ | IRTUnit -> true
         | _ -> false
     let rec functionValued (t: IRType) =
         match t with
@@ -3345,6 +3612,8 @@ let installTextIndexAliases (modules: IRModule list) : unit =
 let primTypeToCpp = function
     | ETInt32 -> "int32_t"
     | ETInt64 -> "int64_t"
+    | ETNat32 -> "uint32_t"
+    | ETNat64 -> "uint64_t"
     | ETFloat32 -> "float"
     | ETFloat64 -> "double"
     | ETComplex64 -> "std::complex<float>"
@@ -3445,6 +3714,16 @@ let declaresAsRaggedRow (arrTy: IRArrayType) : bool =
     (isRaggedArrayType arrTy || isDepIdxArrayType arrTy)
     && arrTy.IndexTypes.Length = 1
 
+/// The TRAIL argument of a compound or sparse wrapper with `trailing` trailing
+/// axes, and the initializer of its extents: written for two or more only (one
+/// axis's extent is the wrapper's stride).
+let tabulatedTrailArg (trailing: int) : string = if trailing >= 2 then $", {trailing}" else ""
+let tabulatedTrailInit (extents: string list) : string =
+    if extents.Length >= 2 then ", {{ " + String.concat ", " extents + " }}" else ""
+/// The extents initializer of a wrapper shaped as the wrapper `source` is.
+let tabulatedTrailOf (source: string) (at: IRArrayType) : string =
+    if at.IndexTypes.Length > 2 then $", {source}.trailing_extents" else ""
+
 /// Convert an IRType in array-element position to a C++ type string.
 /// Dispatches via active patterns:
 ///   - PrimElem / AnyPrimElem: render the primitive (with units erased).
@@ -3535,7 +3814,7 @@ and irTypeToCpp = function
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
         | IRefNamed name ->
             (match inner with
-             | IRTScalar (ETInt64 | ETInt32)
+             | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64)
                  when Set.contains (Blade.Types.TypeOrigins.cppName name) (emission ()).Names.TextIndexAliases.Value ->
                  irTypeToCpp inner
              | _ -> typeCppName name)
@@ -3628,7 +3907,7 @@ and cppArrayTypeStr (arr: IRArrayType) : string =
             |> List.tryFind (fun idx -> idx.IxKind = IxKCompound)
             |> Option.map (_.Rank)
             |> Option.defaultValue (arrayRank arr)
-        $"Compound<{(elemTypeToCpp arr.ElemType)}, {rank}>"
+        $"Compound<{(elemTypeToCpp arr.ElemType)}, {rank}{tabulatedTrailArg (arr.IndexTypes.Length - 1)}>"
     elif isSparseArrayType arr then
         // Sparse<T, RANK>: an explicit key enumeration. RANK is the key tuple
         // arity, carried on the sparse index type's Rank -- same read-off
@@ -3638,7 +3917,7 @@ and cppArrayTypeStr (arr: IRArrayType) : string =
             |> List.tryFind (fun idx -> idx.IxKind = IxKSparse)
             |> Option.map (_.Rank)
             |> Option.defaultValue (arrayRank arr)
-        $"Sparse<{(elemTypeToCpp arr.ElemType)}, {rank}>"
+        $"Sparse<{(elemTypeToCpp arr.ElemType)}, {rank}{tabulatedTrailArg (arr.IndexTypes.Length - 1)}>"
     elif declaresAsRaggedRow arr then
         // Rank-1 peeled row: carries its length inline as `.len`. Shared with
         // the peel's row bindings via `declaresAsRaggedRow` (see its doc for

@@ -1,0 +1,7 @@
+// TEST: A field read of a number (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: `.foo` reads a field
+// ERROR-CONTAINS: a value of type Int64
+// (G995) The checker answered an open type and g++ met a member of an int64_t (BL9002).
+let v: Int64 = 3
+let w = v.foo

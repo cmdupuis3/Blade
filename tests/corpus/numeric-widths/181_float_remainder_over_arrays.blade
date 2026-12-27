@@ -1,0 +1,41 @@
+// TEST: Float % Over Arrays, In Kernels And Folds
+// G843: elementwise, against a scalar on either side, the outer form, a named
+// kernel, a generic function at both classes, folds from the left.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [7.5, -7.5, 1.0e17]
+let ys: Array<Float64 like I> = [2.0, 2.0, 3.0]
+let zs: Array<Float32 like Idx<2>> = [7.5, -7.25]
+let cells = xs % ys
+let right = xs % 4.0
+let left = 10.0 % ys
+let outer = [7.5, 9.25] [%] [2.0, 4.0]
+let narrow = zs % 2.0
+let kernel = method_for(xs) <@> lambda(x) -> x % 4.0 + 1.0 |> compute
+let pairs = method_for(zip(xs, ys)) <@> lambda(x, y) -> x % y |> compute
+function wrap(x: T, m: T) -> T = x % m
+let generic = wrap(-7.5, 2.0)
+let whole = wrap(-7, 2)
+let section = reduce(xs, (%))
+let folded = reduce(xs, lambda(a, b) -> a % b)
+let summed = reduce(method_for(xs) <@> lambda(x) -> x % 2.0, (+), 0.0)
+let guarded = method_for(range<I>) <@> lambda(i) -> if ys(i) > 2.5 then xs(i) % ys(i) else 0.0 |> compute
+type Step = Idx<4>
+let rec angle: Array<Float64 like Step> =
+    match angle with
+    | zero -> zero
+    | zero :: s -> zero :: 5.0
+    | prefix :: n -> prefix :: (prefix(n - 1) + 5.0) % 6.0
+// EXPECT: cells = [1.5, -1.5, 1.0]
+// EXPECT: right = [3.5, -3.5, 0.0]
+// EXPECT: left = [0.0, 0.0, 1.0]
+// EXPECT: outer = [[1.5, 3.5], [1.25, 1.25]]
+// EXPECT: narrow = [1.5, -1.25]
+// EXPECT: kernel = [4.5, -2.5, 1.0]
+// EXPECT: pairs = [1.5, -1.5, 1.0]
+// EXPECT: generic = -1.5
+// EXPECT: whole = -1
+// EXPECT: section = 0.0
+// EXPECT: folded = 0.0
+// EXPECT: summed = 0.0
+// EXPECT: guarded = [0.0, 0.0, 1.0]
+// EXPECT: angle = [5.0, 4.0, 3.0, 2.0]

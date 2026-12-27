@@ -1,0 +1,10 @@
+// TEST: An imported kernel lambda that names an index type is refused as in one module (rejects)
+// MODULE: Lib
+// Gap G565: the text of `op` names the index type `I`, so it was not spliced at
+// Main's fold and the split program was accepted, where the four lines in ONE
+// module are BL3019 at the literal call (the twin of 320).
+module Lib
+type I = Idx<3>
+let w: Array<Int64 like I> = [1, 2, 3]
+let ys: Array<Int64 like Idx<3>> = [1, 2, 3]
+let op = lambda(x, y) -> x + y + reduce(method_for(range<I>) <@> lambda(i) -> w(i), (+))

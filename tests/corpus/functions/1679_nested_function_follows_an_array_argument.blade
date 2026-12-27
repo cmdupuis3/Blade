@@ -1,0 +1,51 @@
+// TEST: A named lambda or nested function of a block follows an array argument
+// Gap G800. In a block, `!z`, `z > 1.0` and `z + 1.0` over the undeclared parameter were
+// typed one scalar, as in a kernel lambda, so an array call answered `true` for a whole
+// array (`!`, comparisons) or did not compile (`+`). A named lambda of a block is a
+// nested function (formalism 4.3), and a call that hands it an array is typed as a
+// call of a top-level function is.
+function flip(x: Array<Bool like Idx<2>>) = { let neg = lambda(z) -> !z; neg(x) }
+let a = flip([true, false])
+function big(x: Array<Float64 like Idx<2>>) = { let gt = lambda(z) -> z > 1.0; gt(x) }
+let b = big([1.0, 2.0])
+function up(x: Array<Float64 like Idx<2>>) = { let inc = lambda(z) -> z + 1.0; inc(x) }
+let c = up([1.0, 2.0])
+function flip_f(x: Array<Bool like Idx<2>>) = { function neg(z) = !z; neg(x) }
+let d = flip_f([true, false])
+function big_t(x: Array<Float64 like Idx<2>>) = { function gt(z: T) = z > 1.0; gt(x) }
+let e = big_t([1.0, 2.0])
+function up_t(x: Array<Float64 like Idx<2>>) = { function inc(z: T) = z + 1.0; inc(x) }
+let f = up_t([1.0, 2.0])
+// a block at top level, and two instances of one name
+let y: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let g = { let inc = lambda(z) -> z + 1.0; (inc(y), inc(3.0)) }
+let h = { let neg = lambda(z) -> !z; neg([true, false]) }
+let both = { let neg = lambda(z) -> !(z && true); (neg([true, false]), neg(true)) }
+// inside a lambda
+let outer = lambda(x) -> { let neg = lambda(z) -> !z; neg(x) }
+let i = outer([true, false])
+let j = outer(true)
+// inside a row kernel
+let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [0.0, 5.0, 1.0]]
+let k = method_for(A) <@> lambda(row: T^1) -> { let more = lambda(z) -> z + 1.5; reduce(more(row), (+)) } |> compute
+// a cast (gap G933), and a captured value beside a generic function's array
+let l = { let m = lambda(z) -> Int64(z > 1.0); m(y) }
+let m = { let half = lambda(z) -> Float32(z) * 0.5; (half(y), half(3.0)) }
+let two: Float32 = 2.0
+function scaled(x: T^1) = { let f = lambda(z) -> z * two + 1.0; f(x) }
+let n = scaled(Float32([1.0, 2.0]))
+// EXPECT: a = [false, true]
+// EXPECT: b = [false, true]
+// EXPECT: c = [2.0, 3.0]
+// EXPECT: d = [false, true]
+// EXPECT: e = [false, true]
+// EXPECT: f = [2.0, 3.0]
+// EXPECT: g = ([2.0, 3.0], 4.0)
+// EXPECT: h = [false, true]
+// EXPECT: both = ([false, true], false)
+// EXPECT: i = [false, true]
+// EXPECT: j = false
+// EXPECT: k = [10.5, 10.5]
+// EXPECT: l = [0, 1]
+// EXPECT: m = ([0.5, 1.0], 1.5)
+// EXPECT: n = [3.0, 5.0]

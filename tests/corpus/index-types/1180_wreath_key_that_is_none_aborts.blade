@@ -1,0 +1,9 @@
+// TEST: A computed key that is none of the base EnumIdx aborts at a wreath read (aborts)
+// Gap G787:
+// ABORT: BL8006
+type R = EnumIdx<[2, 0, 1]>
+let A: Array<Float64 like R> = [1.0, 2.0, 5.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let k = 3 * reduce(Int64(mask(A, lambda(x) -> x > 4.0)), (+))
+let r = W(2, k, 2, 2)

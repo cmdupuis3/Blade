@@ -1,0 +1,26 @@
+// TEST: Arrays Assigned In Nested Blocks Of A Step
+// Gap G757 in function bodies: two arrays assigned in one step, one of them in a
+// block inside the step's block, and assignments in the blocks of a `let` chain.
+type I = Idx<4>
+type T = Idx<6>
+let sd: Array<Int64 like I> = [1, 2, 3, 4]
+function run(k: Int64) -> Int64 = {
+    let mut keep: Array<Int64 like I> = [0, 0, 0, 0]
+    let mut z: Array<Int64 like I> = [1, 1, 1, 1]
+    let rec h: Array<Int64 like T, I> =
+        match h with
+        | zero -> zero
+        | zero :: s -> zero :: sd
+        | p :: n -> p :: { keep = p(n - 1); let q = { z = keep + p(n - 1); reduce(z, (+)) }; method_for(p(n - 1)) <@> lambda(v) -> v + k + q |> compute }
+    reduce(h(5), (+)) + reduce(keep, (+)) * 10 + reduce(z, (+))
+}
+let r = method_for(0..3) <@> lambda(i) -> run(Int64(i)) |> compute
+function arm(k: Int64) -> Int64 = {
+    let mut keep: Array<Int64 like I> = [0, 0, 0, 0]
+    let s = { let w = method_for(sd) <@> lambda(v) -> v * k |> compute; keep = w; let u = { let ww = method_for(keep) <@> lambda(v) -> v * 2 |> compute; keep = ww; Int64(3) }; u }
+    reduce(keep, (+)) + s
+}
+let r2 = [arm(0), arm(1), arm(2)]
+// EXPECT: sd = [1, 2, 3, 4]
+// EXPECT: r = [1377810, 1446694, 1515578]
+// EXPECT: r2 = [3, 23, 43]

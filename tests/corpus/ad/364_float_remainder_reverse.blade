@@ -1,0 +1,35 @@
+// TEST: The Gradient Of Float %
+// G843: `%` was differentiated as an integer operation, with the derivative 0:
+// silently wrong for floats. x % y = x - q * y with the whole number q =
+// trunc(x / y), constant between the jumps: d/dx = 1, d/dy = -q.
+import ad as ad
+function f(x: Float64, y: Float64) -> Float64 = x * y + x % y
+let (v, dx, dy) = ad.grad(f)(7.5, 2.0)
+let (nv, ndx, ndy) = ad.grad(f)(-7.5, 2.0)
+// central differences, away from a jump
+let e: Float64 = 0.0009765625
+let cx = (f(7.5 + e, 2.0) - f(7.5 - e, 2.0)) / (2.0 * e)
+let cy = (f(7.5, 2.0 + e) - f(7.5, 2.0 - e)) / (2.0 * e)
+type I = Idx<3>
+function loss(xs: Array<Float64 like I>, m: Float64) -> Float64 = {
+    let sq: Array<Float64 like I> = method_for(xs) <@> lambda(x) -> (x % m) * (x % m) |> compute
+    reduce(sq, (+))
+}
+let xs: Array<Float64 like I> = [7.5, -3.5, 1.0]
+let mut dxs: Array<Float64 like I> = [0.0, 0.0, 0.0]
+let (lv, dm) = ad.grad(loss)(xs, 2.0, dxs)
+function g32(x: Float32) -> Float32 = (x % 2.0) * x
+let (gv, gd) = ad.grad(g32)(Float32(7.5))
+// EXPECT: v = 16.5
+// EXPECT: dx = 3.0
+// EXPECT: dy = 4.5
+// EXPECT: nv = -16.5
+// EXPECT: ndx = 3.0
+// EXPECT: ndy = -4.5
+// EXPECT: cx = 3.0
+// EXPECT: cy = 4.5
+// EXPECT: lv = 5.5
+// EXPECT: dxs = [3.0, -3.0, 2.0]
+// EXPECT: dm = -12.0
+// EXPECT: gv = 11.25
+// EXPECT: gd = 9.0

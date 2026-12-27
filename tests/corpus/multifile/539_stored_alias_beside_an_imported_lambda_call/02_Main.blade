@@ -1,0 +1,15 @@
+// TEST: Stored alias beside a call of an imported lambda
+// MODULE: Main
+// Gap G612: a lambda under a name of another module is judged by its text, like
+// a function, and an array parameter read by position is no call. Neither
+// writes, so A and B stay one array and P is packed.
+module Main
+import Lib
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let B = A
+let h = Lib.half(B(1))
+let e = Lib.ends(A)
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: h = 1.0
+// EXPECT: e = 4.0
+// EXPECT: P = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]

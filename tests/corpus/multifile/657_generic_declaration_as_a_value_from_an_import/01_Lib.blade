@@ -1,0 +1,9 @@
+// TEST: an importer uses a library's generic declarations as values
+// MODULE: Lib
+// Gap G538 across modules: each use takes its own instance, whichever module it
+// is in, and the library's own uses decide nothing for the importer.
+module Lib
+function twice(v) = v + v
+let key = lambda(v) -> 0.0 - v
+let own = (twice, key)
+let used = own[0](2) + 1

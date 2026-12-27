@@ -1,0 +1,7 @@
+// TEST: A generic subscript given text that is no label aborts (aborts)
+// Gap G785:
+// ABORT: BL8006
+type P = EnumIdx<["x", "y", "z"]>
+let w: Array<Float64 like P> = [1.0, 2.0, 3.0]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+let r = pick(w, "q")

@@ -1,0 +1,6 @@
+// TEST: Nat Compared With Int64 (rejects)
+// Gap G824: `5 > -7` was false in the C++ lane and true in the others.
+let n: Nat = 5
+let k: Int64 = 0 - 7
+let s = n > k
+// ERROR: BL3020

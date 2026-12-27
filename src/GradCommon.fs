@@ -135,6 +135,10 @@ let internal mul a b = syn (ExprBinOp (Elementwise, OpMul, a, b))
 let internal div a b = syn (ExprBinOp (Elementwise, OpDiv, a, b))
 let internal pow a b = syn (ExprBinOp (Elementwise, OpCaret, a, b))
 let internal neg a = syn (ExprUnaryOp (OpNeg, a))
+/// The whole number `l % r` took away, trunc(l / r), as (l - l % r) / r: beside a
+/// jump the rounded quotient l / r can lie on the other side of it, and this one
+/// belongs to the remainder that was computed. Its unit is l's over r's.
+let internal wholeQuotient l r = div (sub l (syn (ExprBinOp (Elementwise, OpMod, l, r)))) r
 /// `Float64(e)` (at the working width, `Float32(e)` under a Float32 function) -- the explicit conversion the mixing rule (formalism 2.4)
 /// requires where a rule's coefficient may be an integer: the power rule's
 /// `e * b^(e - 1)` over an Int exponent `k` is `Float64(k) * b^(Float64(k) - 1.0)`.
@@ -410,6 +414,10 @@ type internal FlowCell<'T when 'T : not struct and 'T : not null>(make: unit -> 
 /// boundary. Per program (FlowCell, gap G193).
 let internal errMode = FlowCell<string>(fun () -> "grad")
 
+/// Is a REVERSE sweep being synthesized (`ad.grad` or `ad.vjp`)? The two share
+/// every lowering; only the seed differs.
+let internal reverseMode () : bool = errMode.Value <> "jvp"
+
 let internal err (fname: string) (msg: string) : Result<'a, string> =
     Error $"{errMode.Value}({fname}): {msg}"
 
@@ -435,6 +443,13 @@ let internal haloGatherEnabled () : bool =
 /// OFF: the K passes. Read per call; an optimizer gate (opt-diff compares).
 let internal adGatherFuseEnabled () : bool =
     match Blade.Toolchain.envSwitch Blade.Knobs.adGatherFuse with
+    | Blade.Toolchain.SwitchOff -> false
+    | _ -> true
+
+/// Whole sums of a gradient stay folds (GradFolds, rule `ad-fold v1`). OFF:
+/// the loops and buffers the sweeps write. Read per call; an optimizer gate.
+let internal adFoldEnabled () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.adFold with
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 
@@ -554,7 +569,7 @@ let rec internal mentionsDeep (names: Set<string>) (e: Expr) : bool =
     | ExprKind.ExprAlign (es, _) | ExprKind.ExprJoin (es, _) -> any es
     | ExprKind.ExprBlock (ss, fe) -> (ss |> List.exists (stmtMentionsDeep names)) || opt fe
     | ExprKind.ExprObjectFor k -> m k
-    | ExprKind.ExprDotDot (l, h) -> m l || m h
+    | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> m l || m h
     | ExprKind.ExprHalo (_, o) -> m o
     | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
     | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i
@@ -621,7 +636,7 @@ let rec internal allVarsDeep (e: Expr) : Set<string> =
     | ExprKind.ExprBlock (ss, fe) ->
         ss |> List.fold (fun acc s -> Set.union acc (stmtAllVarsDeep s)) (opt fe)
     | ExprKind.ExprObjectFor k -> allVarsDeep k
-    | ExprKind.ExprDotDot (l, h) -> any [l; h]
+    | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> any [l; h]
     | ExprKind.ExprHalo (_, o) -> allVarsDeep o
     | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
     | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i
@@ -717,6 +732,7 @@ let rec internal substKernMany (subs: Map<string, Expr>) (e: Expr) : Expr option
     | ExprKind.ExprAlign (es, spec) -> sList es |> Option.bind (fun es' -> re (ExprAlign (es', spec)))
     | ExprKind.ExprStack es -> sList es |> Option.bind (fun es' -> re (ExprStack es'))
     | ExprKind.ExprJoin (es, d) -> sList es |> Option.bind (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> s2 (fun x y -> ExprSubset (x, d, y)) a rng
     | ExprKind.ExprSequence es -> sList es |> Option.bind (fun es' -> re (ExprSequence es'))
     | ExprKind.ExprGroupKeys es -> sList es |> Option.bind (fun es' -> re (ExprGroupKeys es'))
     | ExprKind.ExprPure i -> s1 (fun a -> ExprPure a) i
@@ -853,6 +869,11 @@ let internal resetLetAnnotations (fname: string) =
         if fst k = fname then d.Remove k |> ignore
 let internal setLetAnnotations (fname: string) (annotations: Map<string, TypeExpr>) =
     for KeyValue (name, ty) in annotations do letAnnotations.Value[(fname, name)] <- ty
+/// The array type the let `name` of the function being synthesized was given.
+let internal letArrayAnnotation (ctx: Ctx) (fname: string) (name: string) : TypeExpr option =
+    match letAnnotations.Value.TryGetValue ((fname, name)) with
+    | true, ty when (match resolveTy ctx ty with TyArray _ -> true | _ -> false) -> Some ty
+    | _ -> None
 let internal restoredLetAnnotation (name: string) : TypeExpr option =
     match letAnnotations.Value.TryGetValue ((letAnnotationOwner.Value, name)) with
     | true, ty -> Some ty
@@ -895,7 +916,7 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                 let value =
                     match binding.Type with
                     | Some ((TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128) as ty)
-                    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Complex64" | "Complex128"), []) as ty) ->
+                    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" | "Complex64" | "Complex128"), []) as ty) ->
                         inheritSpan binding.Value (ExprTyped (binding.Value, ty))
                     | _ -> binding.Value
                 // an ARRAY annotation (written or through a type alias) is
@@ -904,7 +925,7 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                 // (the let then declares it, whatever name it is given)
                 note name (match binding.Type with
                            | Some (TyArray _ as ty) -> Some ty
-                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64"), _) as ty)
+                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), _) as ty)
                                when literalDecides binding.Value -> Some ty
                            | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
                            | _ -> None)
@@ -984,6 +1005,22 @@ let internal zeroFormerOfCount (n: int64) (ty: TypeExpr) : Expr =
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (syn (ExprLit (LitInt n))) ]) ]),
                                       syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), ty))))))))
 
+/// The bounds of a `subset`'s range: lo, and hi unless it runs to the end of the axis. None when one is not a
+/// literal here (SubsetForms has already written every bound over module statics as its value).
+let internal subsetBounds (range: Expr) : (int * int option) option =
+    match range.Kind with
+    | ExprKind.ExprDotDot ({ Kind = ExprKind.ExprLit (LitInt lo) }, { Kind = ExprKind.ExprLit (LitInt hi) }) when 0L <= lo && lo < hi -> Some (int lo, Some (int hi))
+    | ExprKind.ExprDotDot ({ Kind = ExprKind.ExprLit (LitInt lo) }, { Kind = ExprKind.ExprWildcard }) when 0L <= lo -> Some (int lo, None)
+    | _ -> None
+
+/// The length of an axis of `extent` positions under `subset`; None for bounds the checker will refuse.
+let internal subsetLength (range: Expr) (extent: int) : int option =
+    match subsetBounds range with
+    | Some (lo, hi) ->
+        let hi = defaultArg hi extent
+        if lo < hi && hi <= extent then Some (hi - lo) else None
+    | None -> None
+
 /// The C1 LINEAR CLOSURE: combinator forms that only REINDEX or WRAP, so
 /// their tangent is the same form applied to the tangents of their
 /// differentiable operands, with non-differentiable operands (masks,
@@ -1005,6 +1042,7 @@ let internal (|LinearForm|_|) (e: Expr) : (Expr list * (Expr list -> Expr)) opti
     | ExprKind.ExprStack es -> Some (es, fun ts -> re (ExprStack ts))
     | ExprKind.ExprSequence es -> Some (es, fun ts -> re (ExprSequence ts))
     | ExprKind.ExprJoin (es, d) -> Some (es, fun ts -> re (ExprJoin (ts, d)))
+    | ExprKind.ExprSubset (a, d, rng) -> Some ([a], fun ts -> re (ExprSubset (List.head ts, d, rng)))
     | ExprKind.ExprReplicate (cnt, body) -> Some ([body], fun ts -> re (ExprReplicate (cnt, List.head ts)))
     | ExprKind.ExprTranspose (a, d1, d2) -> Some ([a], fun ts -> re (ExprTranspose (List.head ts, d1, d2)))
     | ExprKind.ExprDecompact (a, d) -> Some ([a], fun ts -> re (ExprDecompact (List.head ts, d)))
@@ -1014,10 +1052,14 @@ let internal (|LinearForm|_|) (e: Expr) : (Expr list * (Expr list -> Expr)) opti
         Some ([l; r], fun ts -> re (ExprBinOp (m, OpFallback, ts[0], ts[1])))
     | _ -> None
 
-/// Structural array-ness, used by the taint pass so a local bound to a
-/// linear combinator is tracked as an ARRAY. Under-reporting here is a
-/// silent-zero bug (an element read of an untracked array yields no
-/// tangent), so the forms are listed exhaustively rather than inferred.
+/// The scalar operators that lift elementwise over array operands.
+[<return: Struct>]
+let internal (|LiftedOp|_|) (op: BinOp) : unit voption =
+    match op with
+    | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr -> ValueSome ()
+    | _ -> ValueNone
+
 // The LU derivative actions (plan-fortran-killer-2 section 6.3). A body
 // that factors once (`let f = m.lu(A)`, elaborated `__math_lu(A)`) and
 // applies the factors (`m.lu_solve(f, b)` -> `__math_lu_solve(f[0], f[1], b)`)
@@ -1048,25 +1090,73 @@ let internal luFactorMatrix (luOf: Map<string, string>) (luE: Expr) : string opt
 let internal luFactorMsg =
     "differentiating lu_solve needs the factor as a let-bound `let f = m.lu(A)` in the same body applied as `m.lu_solve(f, b)` (v1); the two-halves spelling `m.lu_solve(LU, piv, b)` and a factor taken outside the function are not traceable to their matrix"
 
-let rec internal producesArray (arrays: Set<string>) (e: Expr) : bool =
+/// A call that lifts elementwise over its array arguments: the unary and
+/// binary math intrinsics, `abs`, and the numeric casts, unless the module
+/// declares a function of that name.
+let internal liftsOverArrays (ctx: Ctx) (name: string) : bool =
+    (isMathIntrinsic name || isBinaryMathIntrinsic name || name = "abs"
+     || (Blade.Types.castTargetOf name).IsSome)
+    && not (Map.containsKey name ctx.Decls)
+
+/// Does the type spell an array of rank >= 1?
+let internal isArrayTy (ctx: Ctx) (t: TypeExpr) : bool =
+    match resolveTy ctx t with
+    | TyArray _ -> true
+    | TyVar (_, Some r) -> r > 0
+    | TyAbstractArray (_, { Kind = ExprKind.ExprLit (LitInt r) }, _) -> r > 0L
+    | TyAbstractArray _ -> true
+    | _ -> false
+
+/// Is the value of `e` an array? `arrays` are the names bound to one, `dims`
+/// the extents known for some of them (an application of a name to fewer
+/// indices than it has axes is a row, so it answers true). The taint pass
+/// tracks a local by this answer; both sweeps refuse to read by element a
+/// name that carries differentiable data and is not tracked, so a form
+/// missing here is a refusal, not a dropped term.
+let rec internal producesArray (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (e: Expr) : bool =
+    let go = producesArray ctx dims arrays
+    // `extents(A)` is one number for a rank-1 array, so it makes the
+    // arithmetic around it an array only when A is known to have more axes.
+    let operand (x: Expr) =
+        match x.Kind with
+        | ExprKind.ExprExtents { Kind = ExprKind.ExprVar a } ->
+            (match Map.tryFind a dims with Some ds -> ds.Length > 1 | None -> false)
+        | ExprKind.ExprExtents _ -> false
+        | _ -> go x
     match e.Kind with
     | ExprKind.ExprArrayLit _ -> true
     // a solve against LU factors is a vector shaped like its right-hand side
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when isLuSolveName n -> true
     | ExprKind.ExprVar n -> Set.contains n arrays
-    | ExprKind.ExprStack _ | ExprKind.ExprSequence _ | ExprKind.ExprJoin _
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, ixs) when Set.contains n arrays ->
+        (match Map.tryFind n dims with Some ds -> ixs.Length < ds.Length | None -> false) || List.exists go ixs
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) when liftsOverArrays ctx n -> List.exists operand args
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) ->
+        (match Map.tryFind n ctx.Decls |> Option.bind _.ReturnType with
+         | Some t -> isArrayTy ctx t
+         | None -> false)
+    | ExprKind.ExprStack _ | ExprKind.ExprSequence _ | ExprKind.ExprJoin _ | ExprKind.ExprSubset _
     | ExprKind.ExprReplicate _ | ExprKind.ExprTranspose _ | ExprKind.ExprDecompact _
     | ExprKind.ExprCompound _ | ExprKind.ExprGroupBy _ | ExprKind.ExprMask _
     | ExprKind.ExprSort _ | ExprKind.ExprUnique _
     | ExprKind.ExprIntersect _ | ExprKind.ExprUnion _ -> true
+    | ExprKind.ExprTyped (_, t) when isArrayTy ctx t -> true
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner
-    | ExprKind.ExprGuard (_, inner) | ExprKind.ExprTyped (inner, _) -> producesArray arrays inner
-    | ExprKind.ExprBinOp (_, OpFallback, l, r) -> producesArray arrays l || producesArray arrays r
+    | ExprKind.ExprGuard (_, inner) | ExprKind.ExprTyped (inner, _) -> go inner
+    | ExprKind.ExprUnaryOp (_, inner) -> operand inner
     // a map application (C2) always yields an array-shaped result
     | ExprKind.ExprBinOp (_, OpApply, _, _) -> true
+    // `<|:>`, and arithmetic or a comparison, which lifts over an array operand
+    | ExprKind.ExprBinOp (_, OpFallback, l, r) -> go l || go r
+    | ExprKind.ExprBinOp (_, LiftedOp, l, r) -> operand l || operand r
     // grouping-derived data arrays (2.17a): the row->bucket map and
     // per-group sizes are Int arrays read by index
     | ExprKind.ExprGroupBucket _ | ExprKind.ExprExtents _ -> true
     | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ -> true
+    // a fold of fewer axes than its source has
+    | ExprKind.ExprReduce ({ Kind = ExprKind.ExprVar a }, _, _, axes) when Map.containsKey a dims ->
+        (match axes with
+         | None -> dims[a].Length > 1
+         | Some { Kind = ExprKind.ExprLit (LitInt k) } -> int64 dims[a].Length > k
+         | Some _ -> false)
     | _ -> false
-

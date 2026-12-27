@@ -1,0 +1,16 @@
+// TEST: The negation of a ragged array keeps its rows
+// Gap G1142: the whole-array form built a rectangle (BL9002).
+let rg = [[1, 2], [3], [4, 5, 6]]
+let r_neg = -rg
+// EXPECT: r_neg = [[-1, -2], [-3], [-4, -5, -6]]
+function neg(r: T^2) = -r
+let r_gen = neg(rg)
+// EXPECT: r_gen = [[-1, -2], [-3], [-4, -5, -6]]
+function negd(r: Array<Int32 like Idx<3>, RaggedIdx<_>>) = -r
+let r_ann = negd(rg)
+// EXPECT: r_ann = [[-1, -2], [-3], [-4, -5, -6]]
+let r_sum = reduce(-rg, (+))
+// EXPECT: r_sum = [-3, -3, -15]
+let z: Array<Complex128 like Idx<3>, RaggedIdx<_>> = [[complex(1.0, 2.0)], [complex(3.0, 4.0), complex(5.0, 6.0)], [complex(0.0, 1.0)]]
+let r_conj = conj(z)
+// EXPECT: r_conj = [[(1.0,-2.0)], [(3.0,-4.0), (5.0,-6.0)], [(0.0,-1.0)]]

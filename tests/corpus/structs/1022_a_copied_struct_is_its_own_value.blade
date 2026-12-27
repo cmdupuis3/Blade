@@ -1,0 +1,43 @@
+// TEST: A Copied Struct Is Its Own Value
+// Gap G766. The interpreter shared one field table between the copies, so `c.k = 7`
+// changed `b` too (REPL, notebooks). A copy from a name, a field, a tuple, a function,
+// an `if` and a block, and a write through a function that captures the name.
+struct P { k: Int64, j: Int64 }
+struct Q { p: P, n: Int64 }
+let mut b = P { k = 1, j = 2 }
+let mut c = b
+c.k = 7
+let copied = (b.k, c.k)
+let mut q = Q { p = b, n = 1 }
+q.p.k = 20
+let mut qp = q.p
+qp.k = 21
+let nested = (b.k, q.p.k, qp.k)
+let mut t = (b, 5)
+let mut tb = t[0]
+tb.k = 30
+let mut u = t
+u[0].k = 31
+let tupled = (b.k, t[0].k, tb.k, u[0].k)
+function id(p: P) = p
+let mut d = id(b)
+d.k = 40
+let mut e = if b.k > 0 then b else c
+e.k = 50
+let mut f = { let x = b; x }
+f.k = 60
+let selected = (b.k, d.k, e.k, f.k)
+function poke(v: Int64) -> Int64 = { b.k = v; b.k }
+let before = b
+let poked = poke(9)
+let captured = (before.k, b.k)
+b = c
+b.j = 80
+let assigned = (b.j, c.j)
+// EXPECT: copied = (1, 7)
+// EXPECT: nested = (1, 20, 21)
+// EXPECT: tupled = (1, 1, 30, 31)
+// EXPECT: selected = (1, 40, 50, 60)
+// EXPECT: poked = 9
+// EXPECT: captured = (1, 9)
+// EXPECT: assigned = (80, 2)

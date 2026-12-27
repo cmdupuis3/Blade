@@ -1,0 +1,22 @@
+// TEST: returned closures that write one module binding and keep their own parameters
+// functions/1616's rule (gap G778) where the closure itself writes the shared
+// binding: `n` counts the calls of all four closures, and each has its own `k`.
+let mut n: Int64 = 0
+let mk = lambda(k: Int64) -> lambda(x: Int64) -> { n = n + 1
+    x * k + n }
+let f = mk(2)
+let g = mk(3)
+let a = f(5)
+let b = g(5)
+// EXPECT: a = 11
+// EXPECT: b = 17
+function mkn(k: Int64) = lambda(x: Int64) -> { n = n + 1
+    x * k + n }
+let f1 = mkn(2)
+let g1 = mkn(3)
+let c = f1(5)
+let d = g1(5)
+let e = n
+// EXPECT: c = 13
+// EXPECT: d = 19
+// EXPECT: e = 4

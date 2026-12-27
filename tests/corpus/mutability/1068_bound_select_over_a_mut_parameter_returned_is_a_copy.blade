@@ -1,0 +1,65 @@
+// TEST: An If Or Match Value Bound Over A Mut Parameter And Returned Is A Copy
+// Gap G801. A name bound to an `if` or `match` holds its own storage, so what the
+// function returns is the caller's; only the parameter handed back shares (`tail`).
+// Every lane returned the caller's own array, also from an arm that computes.
+type I = Idx<3>
+type A = Array<Float64 like I>
+function bound(x: mut A, p: Bool) -> A = { let r = if p then x |> compute else x
+    r }
+function boundname(x: mut A, p: Bool) -> A = { let r = if p then x else x
+    r }
+function alias(x: mut A) -> A = { let r = x
+    r }
+function cp(x: mut A) -> A = { let r = x |> compute
+    r }
+function blockv(x: mut A) -> A = { let r = { let t = x
+        t }
+    r }
+function reass(x: mut A) -> A = { let mut r: A = [0.0, 0.0, 0.0]
+    r = x
+    r }
+let mut a: A = [1.0, 2.0, 3.0]
+let b1 = bound(a, true)
+let b2 = bound(a, false)
+let b3 = boundname(a, true)
+let b4 = alias(a)
+let b5 = cp(a)
+let b6 = blockv(a)
+let b7 = reass(a)
+a(0) = 100.0
+let z = [b1(0), b2(0), b3(0), b4(0), b5(0), b6(0), b7(0)]
+function own(x: mut A, p: Bool) -> A = { let mut r = if p then x else x
+    r(1) = 50.0
+    r }
+function mt(x: mut A, k: Int64) -> A = { let r = match k with
+        | 1 -> x
+        | _ -> x |> compute
+    r }
+function twice(x: mut A, p: Bool) -> A = { let r = if p then x else x
+    let s = r
+    s }
+function tail(x: mut A, p: Bool) -> A = if p then x else x
+function re(x: mut A, p: Bool) -> A = { let mut r = x |> compute
+    r = if p then x else r
+    r }
+function lent2(x: mut A, p: Bool) -> A = { let r = if p then tail(x, p) else x
+    r }
+function plus(u: A) -> A = u + 1.0 |> compute
+function fresh(x: mut A, p: Bool) -> A = { let r = if p then x else plus(x)
+    x(2) = x(2) + 1.0
+    r }
+let mut d: A = [1.0, 2.0, 3.0]
+let c1 = own(d, true)
+let c2 = mt(d, 1)
+let c3 = mt(d, 2)
+let c4 = twice(d, true)
+let c5 = tail(d, true)
+let c6 = re(d, true)
+let c7 = lent2(d, true)
+let c8 = fresh(d, true)
+d(0) = 100.0
+let y = [c1(0), c2(0), c3(0), c4(0), c5(0), c6(0), c7(0), c8(0)]
+let w = [c1(1), d(1), c8(2), d(2), c1(2), c5(2)]
+// EXPECT: z = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+// EXPECT: y = [1.0, 1.0, 1.0, 1.0, 100.0, 1.0, 1.0, 1.0]
+// EXPECT: w = [50.0, 2.0, 3.0, 4.0, 3.0, 4.0]

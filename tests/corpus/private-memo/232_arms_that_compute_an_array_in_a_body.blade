@@ -1,0 +1,54 @@
+// TEST: private-memo 232: arms that compute an array in a function body, a kernel and a loop step (gaps G1058, G666)
+type Four = Idx<4>
+type Step = Idx<3>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let zs: Array<Int64 like Four> = [1, 2, 0, 4]
+let n = Int64(floor(3.5))
+let z = Float64(10.0)
+function forced(k: Int64) -> Array<Float64 like Four> = if k > 2 then (method_for(x) <@> lambda(v) -> v * 2.0) |> compute else x
+function arith(k: Int64, a: Array<Float64 like Four>, s: Float64) -> Array<Float64 like Four> = if k > 2 then a * s + z else a
+function cased(k: Int64, a: Array<Float64 like Four>) -> Array<Float64 like Four> = match k with | 0 -> a | j -> a * Float64(j)
+function guarded(k: Int64, a: Array<Float64 like Four>) -> Array<Float64 like Four> = if k > 2 then guard(k > 9, a) else a
+function sorted_or(k: Int64, a: T^1) = if k > 2 then sort(a, lambda(v) -> 0.0 - v) else a
+function lets(k: Int64, a: Array<Float64 like Four>) -> Float64 = {
+    let s = reduce(a, (+))
+    let mut t: Float64 = 0.0
+    t = t + 1.0
+    let p = if k > 2 then { let w = a - s
+        w * t } else a
+    reduce(p, (+))
+}
+function by_length(k: Int64, m: Int64) -> Float64 = {
+    let u = Float64(0..m) |> compute
+    let v = if k > 2 then u * 2.0 else u
+    reduce(v, (+))
+}
+function untaken(k: Int64) -> Array<Int64 like Four> = if k > 100 then (method_for(zs) <@> lambda(v) -> 60 / v) |> compute else zs
+let a1 = forced(n)
+let a2 = forced(0)
+let b1 = arith(n, x, 2.0)
+let c1 = cased(n, x)
+let d1 = guarded(n, x)
+let e1 = sorted_or(n, x)
+let f1 = lets(n, x)
+let f2 = lets(0, x)
+let g1 = by_length(n, 4)
+let h1 = untaken(n)
+let kernel = method_for(0..3) <@> lambda(i) -> reduce(if i > 0 then x * Float64(i) else x, (+)) |> compute
+let rec path: Array<Float64 like Step, Four> =
+    match path with
+    | zero -> zero
+    | zero :: s -> zero :: x
+    | prefix :: i -> prefix :: (if n > 2 then prefix(i - 1) * 2.0 else x)
+// EXPECT: a1 = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: a2 = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: b1 = [12.0, 14.0, 16.0, 18.0]
+// EXPECT: c1 = [3.0, 6.0, 9.0, 12.0]
+// EXPECT: d1 = [0.0, 0.0, 0.0, 0.0]
+// EXPECT: e1 = [4.0, 3.0, 2.0, 1.0]
+// EXPECT: f1 = -30.0
+// EXPECT: f2 = 10.0
+// EXPECT: g1 = 12.0
+// EXPECT: h1 = [1, 2, 0, 4]
+// EXPECT: kernel = [10.0, 10.0, 20.0]
+// EXPECT: path = [[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0], [4.0, 8.0, 12.0, 16.0]]

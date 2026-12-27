@@ -35,8 +35,7 @@ then in the checkout this directory sits in, then as `blade` on `PATH`. Until th
   gives a rank other than 2); `Mut[...]` around an array the function writes; and `Type("Float64<meters>")` for any
   other Blade type.
 - **An axis name** used twice means one length, checked at every call. Two names do not mix, even at equal length:
-  Blade refuses to add a `station` array to a `time` array. (It does not see it yet inside `gram` and `prodsum`, nor in a
-  generic function that gives its parameters different types, `x: T^1, y: X^1`.)
+  Blade refuses to add a `station` array to a `time` array. (It does not see it yet inside `gram` and `prodsum`.)
 - **The body** of a decorated function is `...`; anything else is refused, because it would not run.
 - **The first call compiles**, which takes some seconds. Later calls and later runs use the cache. `cross.compile()`
   builds ahead of time, and `stats.exports` / `stats.skipped` list what the file offers and why the rest cannot be
@@ -158,7 +157,8 @@ Values and order count, as in xarray's `join="exact"`.
 - NumPy arguments and numbers have no unit, and Blade lets them meet any.
 - The result's unit is in its `attrs["units"]`, as Blade spells it: a unit declared as `Unit km = 1000 * meters` comes
   back as `1000 * meters`. A scalar with a unit comes back as a DataArray without dimensions, so that it can carry it.
-- Blade can lose a unit on the way through a generic function. The result then has none, and the call warns.
+- A float result that Blade gives no unit, where an argument had one (a count of cells, say), carries none, and the
+  call warns.
 
 Refused, each with a sentence that names the argument: chunked (dask) arrays (pass `.compute()`), a MultiIndex, and
 element types Blade does not have, such as `datetime64`.

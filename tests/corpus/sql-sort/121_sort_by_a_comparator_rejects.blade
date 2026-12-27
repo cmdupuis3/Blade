@@ -1,0 +1,6 @@
+// TEST: Sort By A Comparator Of Two Parameters (rejects)
+// Gap G1051: it was reported as an error of the compiler (BL7004).
+// ERROR: BL3002
+// ERROR-CONTAINS: takes a key of ONE parameter
+let xs = Float64([3.0, 1.0, 2.0])
+let r = sort(xs, lambda(a, b) -> a - b)

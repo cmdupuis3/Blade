@@ -1,0 +1,24 @@
+// TEST: Keys No Swap Could Hide In Draw No Warning
+// Gap G1003: tags, one untagged coordinate, literals, one axis named twice, and one field.
+type Pass = Idx<3>
+type Position = Idx<7>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p
+let t = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * 10 + Int64(k) |> compute
+let a: Int64 = 1
+let b: Int64 = 2
+let tagged = t(((a : Pass), (b : Position)))
+let one = t(((a : Pass), b))
+let with_literal = t((a, 5))
+let literals = t((1, 2))
+static struct Pairs { i: Nat<Pass>, j: Nat<Pass> } where i <= j
+let u = method_for(range<Pairs>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) |> compute
+let same_axis = u((a, b))
+static struct Late { k: Nat<Position> } where k >= 2
+let v = method_for(range<Late>) <@> lambda(k) -> Int64(k) |> compute
+let one_field = v(b)
+// EXPECT: tagged = 12
+// EXPECT: one = 12
+// EXPECT: with_literal = 15
+// EXPECT: literals = 12
+// EXPECT: same_axis = 12
+// EXPECT: one_field = 2

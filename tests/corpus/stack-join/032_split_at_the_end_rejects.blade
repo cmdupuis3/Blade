@@ -1,0 +1,6 @@
+// TEST: Split At The End Of The Axis (rejects)
+// The second part would hold nothing, and a dimension with no content is never written.
+// ERROR: BL4004
+// ERROR-CONTAINS: the range 3..3 is out of bounds
+let v = Float64([1.0, 2.0, 3.0])
+let (l, r) = split(v, 0, 3)

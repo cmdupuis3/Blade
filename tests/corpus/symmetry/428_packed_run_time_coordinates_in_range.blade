@@ -1,0 +1,29 @@
+// TEST: Coordinates In Range Of Packed Arrays Of Run-Time Extent
+// Gap G751: the accepted twin of symmetry/423 to 426, in both coordinate orders,
+// on the zero diagonal, through a write, and beside a plain axis.
+function cell(v: T^1, i: Int64, j: Int64) -> T^0 = {
+    let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+    S(i, j)
+}
+let A: Array<Int64 like Idx<3>> = [10, 20, 30]
+let inside = cell(A, 0, 2)
+// EXPECT: inside = 300
+let mirrored = cell(A, 2, 1)
+// EXPECT: mirrored = 600
+let src: Array<Int64 like Idx<5>> = [1, 2, 3, 4, 5]
+let n = reduce(src, (+)) - 12
+let v = (0..n) + 1 |> compute
+let mut S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+S(n - 1, 0) = 77
+let written = S(0, 2)
+// EXPECT: written = 77
+let kept = S(1, 1)
+// EXPECT: kept = 4
+let K = method_for(v, v) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let k = K(2, 0)
+// EXPECT: k = 2
+let zero_diagonal = K(1, 1)
+// EXPECT: zero_diagonal = 0
+let T = method_for(v, v, A) <@> lambda(x, y, z) where comm(x, y) -> (x + y) * z |> compute
+let t = T(2, 0, 1)
+// EXPECT: t = 80

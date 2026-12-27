@@ -1,0 +1,5 @@
+// TEST: Subset Along An Axis The Array Lacks (rejects)
+// ERROR: BL4004
+// ERROR-CONTAINS: dimension 1 is out of range for a rank-1 array
+let v = Float64([1.0, 2.0, 3.0])
+let w = subset(v, 1, 0..2)

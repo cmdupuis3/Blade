@@ -1,0 +1,67 @@
+// TEST: A call argument of a block step that is handed on, kept or ordered is safe
+// RV7 controls (gap G676): the array a nested call makes is the step's own
+// result, is kept by the call it is passed to, or is made beside an argument
+// that writes what it reads.
+type T = Idx<6>
+type I = Idx<4>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let mut saved: A = [0.0, 0.0, 0.0, 0.0]
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function outer(u: A, v: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) + v((3 - i : I)) |> compute
+function same(u: A) -> A = u
+function keep(u: A) -> Float64 = {
+    saved = u
+    1.0
+}
+function bump(u: mut A) -> Float64 = {
+    u(0) = u(0) + 1.0
+    u(0)
+}
+function mix(s: Float64, v: A) -> A = method_for(range<I>) <@> lambda(i) -> v(i) + s * 0.25 |> compute
+// the call hands its argument back: the row is copied before the array is freed
+function handed(u: A) -> Float64 = {
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let pp = prefix(t - 1)
+            same(outer(pp, inner(pp)))
+        }
+    reduce(x((5 : T)), (+))
+}
+// the call stores its argument in module storage
+function keeps(u: A) -> Float64 = {
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let pp = prefix(t - 1)
+            let k = keep(inner(pp))
+            method_for(range<I>) <@> lambda(i) -> pp(i) * 0.5 + k |> compute
+        }
+    reduce(x((5 : T)), (+))
+}
+// the first argument writes the array the second one reads: source order
+function ordered(u: A) -> Float64 = {
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let pp = prefix(t - 1)
+            let mut c = method_for(range<I>) <@> lambda(i) -> pp(i) + 0.5 |> compute
+            mix(bump(c), inner(c))
+        }
+    reduce(x((5 : T)), (+))
+}
+let h = handed(a)
+let k = keeps(a)
+let o = ordered(a)
+let sum_saved = reduce(saved, (+))
+// EXPECT: h = 75.9375
+// EXPECT: k = 8.0625
+// EXPECT: o = 11.958984375
+// EXPECT: sum_saved = 4.0625

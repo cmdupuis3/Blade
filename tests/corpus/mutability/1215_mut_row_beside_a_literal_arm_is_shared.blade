@@ -1,0 +1,40 @@
+// TEST: A Row Of A `mut` Parameter Beside A Literal Arm Is Shared
+// Gap G871 for a row: read at the parameter's own position, at one the arm binds,
+// and through a name the arm gives the row.
+type R = Idx<2>
+type I = Idx<3>
+type A = Array<Float64 like I>
+type M = Array<Float64 like R, I>
+function plain(k: Int64, m: mut M) -> A = if k < 2 then m((k : R)) else [7.0, 8.0, 9.0]
+function bound(k: Int64, m: mut M) -> A =
+    if k < 2 then { let j = 1 - k
+        m((j : R)) } else [7.0, 8.0, 9.0]
+function named(k: Int64, m: mut M) -> A =
+    if k < 2 then { let j = 1 - k
+        let row = m((j : R))
+        row } else [7.0, 8.0, 9.0]
+function direct(k: Int64, m: mut M) -> A = if k < 2 then { let row = m(((1 - k) : R))
+    row } else [7.0, 8.0, 9.0]
+let mut m: M = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let mut r1 = plain(0, m)
+r1(0) = 50.0
+let m1 = m |> compute
+let mut r2 = plain(5, m)
+r2(0) = 51.0
+let mut r3 = bound(0, m)
+r3(1) = 60.0
+let m2 = m |> compute
+let mut r4 = named(1, m)
+r4(2) = 70.0
+let m3 = m |> compute
+let mut r5 = named(4, m)
+r5(2) = 71.0
+let mut r6 = direct(0, m)
+r6(0) = 80.0
+let m4 = m |> compute
+// EXPECT: m1 = [[50.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: r2 = [51.0, 8.0, 9.0]
+// EXPECT: m2 = [[50.0, 2.0, 3.0], [4.0, 60.0, 6.0]]
+// EXPECT: m3 = [[50.0, 2.0, 70.0], [4.0, 60.0, 6.0]]
+// EXPECT: r5 = [7.0, 8.0, 71.0]
+// EXPECT: m4 = [[50.0, 2.0, 70.0], [80.0, 60.0, 6.0]]

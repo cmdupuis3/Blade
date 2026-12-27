@@ -1,0 +1,8 @@
+// TEST: a zip whose first operand is longer than a map of run-time length (aborts)
+// The walk is bounded by the first operand, so the second would be read past its end.
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let n = Int64(floor(3.5))
+let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let a = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
+let c = method_for(zip(xs, a)) <@> lambda(x, y) -> x + y |> compute
+// ABORT: BL8011

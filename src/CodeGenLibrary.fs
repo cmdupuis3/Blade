@@ -87,7 +87,7 @@ let private harmlessCalls =
                  "omp_get_num_threads"; "omp_get_thread_num"; "omp_get_max_threads" ]
 
 let private harmlessNamespaces =
-    [ "std::"; "nested_array_utilities::"; "orbit_wreath_utilities::"; "blade_fold::"; "blade_arith::"; "blade_libm::"
+    [ "std::"; "nested_array_utilities::"; "orbit_wreath_utilities::"; "blade_fold::"; "blade_arith::"; "blade_libm::"; "blade_own::"; "blade_quiet::"
       "blade_rand::"; "linearized_storage::"; "symmetric::"; "antisymmetric::"; "blade_scatter::" ]
 
 /// (may fail by itself, the callables it names). A name nothing here defines counts as able to fail.
@@ -175,8 +175,14 @@ let private failureTest (masked: string) : string -> bool =
 
 let private parallelRx = Regex(@"\bBLADE_OMP_PARALLEL\w*|#[ \t]*pragma[ \t]+omp[ \t]+parallel\b[^\n]*", RegexOptions.Compiled)
 
-/// A vectorized loop of one thread. An exception may not leave it either.
-let private simdRx = Regex(@"\bBLADE_OMP_SIMD(_REDUCTION)?\b", RegexOptions.Compiled)
+/// A vectorized loop of one thread, in each of its spellings (blade_portability.hpp): plain, with a reduction, with a
+/// width, with the flag of the quiet checks. `BLADE_IVDEP_WIDE` is one too. An exception may not leave it either.
+let private simdRx = Regex(@"\bBLADE_OMP_SIMD\w*|\bBLADE_IVDEP_WIDE\b", RegexOptions.Compiled)
+
+/// A call of one of the runtime's folds over terms (blade_fold_lanes.hpp; `__jrows` is the row fold's alias), up to
+/// the parenthesis that opens its arguments. Those folds evaluate their term functor inside vectorized loops.
+let private termFoldRx = Regex(@"\b(?:blade_fold|__jrows)::[\w:<>, ]*\(", RegexOptions.Compiled)
+let private termFunctorRx = Regex(@"\[&\]\s*\(", RegexOptions.Compiled)
 
 /// One replacement of `Length` characters at `At`.
 type private TextEdit = { At: int; Length: int; Text: string }
@@ -200,7 +206,7 @@ let private applyEdits (text: string) (edits: ResizeArray<TextEdit>) : string =
 /// (The one critical section the emitter writes, a memo slot's fill, holds its own failure: CodeGenState.memoGuarded.)
 let captureWorkerFailures (text: string) : string =
     let masked = mask text
-    if not (parallelRx.IsMatch masked || simdRx.IsMatch masked) then text
+    if not (parallelRx.IsMatch masked || simdRx.IsMatch masked || termFoldRx.IsMatch masked) then text
     else
     let mayFail = failureTest masked
     let edits = ResizeArray<TextEdit>()
@@ -245,7 +251,7 @@ let captureWorkerFailures (text: string) : string =
             let rec innermost (level: int) (at: int) : (int * int) option =
                 let at = skipSpace masked at
                 let at =
-                    let hint = Regex.Match(masked.Substring(at, min 200 (masked.Length - at)), @"^(BLADE_IVDEP|BLADE_\w*UNROLL\w*(\([^)]*\))?)\s*")
+                    let hint = Regex.Match(masked.Substring(at, min 200 (masked.Length - at)), @"^(BLADE_IVDEP(_WIDE\([^)]*\))?|BLADE_\w*UNROLL\w*(\([^)]*\))?)\s*")
                     if hint.Success then at + hint.Length else at
                 if not (String.CompareOrdinal(masked, at, "for", 0, 3) = 0) then None
                 else
@@ -261,9 +267,12 @@ let captureWorkerFailures (text: string) : string =
             | Some (_, outerStop), Some (brace, stop) ->
                 if mayFail (masked.Substring(brace, stop - brace)) then
                     // No exception may be raised in a `simd` region, caught or not: the vector half goes.
-                    if isMacro && m.Value.Contains "_SIMD" then
+                    // (`BLADE_OMP_PARALLEL_FOR_WIDE(n)` is `parallel for simd` at a width)
+                    if isMacro && (m.Value.Contains "_SIMD" || m.Value.EndsWith "_WIDE") then
                         let spec = Regex.Match(text.Substring(m.Index, headEnd - m.Index), @"\((.*)\)$", RegexOptions.Singleline)
-                        let plain = if spec.Success then $"#pragma omp parallel for reduction({spec.Groups[1].Value})\n" else "BLADE_OMP_PARALLEL_FOR"
+                        let plain =
+                            if m.Value.EndsWith "_REDUCTION" && spec.Success then $"#pragma omp parallel for reduction({spec.Groups[1].Value})\n"
+                            else "BLADE_OMP_PARALLEL_FOR"
                         edits.Add { At = m.Index; Length = headEnd - m.Index; Text = plain }
                     wrap (brace + 1) (stop - 1) outerStop
             | _ ->
@@ -285,7 +294,33 @@ let captureWorkerFailures (text: string) : string =
                     if body < masked.Length && masked[body] = '{' then closing masked '{' '}' body
                     else match masked.IndexOf(';', afterHead) with | -1 -> None | k -> Some k)
         let safe = match stop with Some stop -> not (mayFail (masked.Substring(loop, stop - loop))) | None -> false
-        if not safe then edits.Add { At = m.Index; Length = headEnd - m.Index; Text = "" }
+        // (`GCC ivdep` is a promise about the loop's reads and writes, and an exception may leave such a loop)
+        if not safe then edits.Add { At = m.Index; Length = headEnd - m.Index; Text = (if m.Value = "BLADE_IVDEP_WIDE" then "BLADE_IVDEP" else "") }
+    // The runtime's folds over terms run their functor inside `omp simd` loops of their own. A functor that may fail
+    // is handed over as `blade_fold::throwing(...)`, and the fold then takes the same chains without the pragma.
+    for m in termFoldRx.Matches masked do
+        let opens = m.Index + m.Length - 1
+        match closing masked '(' ')' opens with
+        | None -> ()
+        | Some argsStop ->
+            let mutable from = opens
+            for f in termFunctorRx.Matches(masked.Substring(opens, argsStop - opens)) do
+                let at = opens + f.Index
+                // (a lambda inside a functor's body is part of that body)
+                if at >= from then
+                    match closing masked '(' ')' (at + f.Length - 1) with
+                    | Some afterParams ->
+                        (match masked.IndexOf('{', afterParams) with
+                         | brace when brace >= 0 && brace < argsStop ->
+                             (match closing masked '{' '}' brace with
+                              | Some stop ->
+                                  from <- stop
+                                  if mayFail (masked.Substring(brace, stop - brace)) then
+                                      edits.Add { At = at; Length = 0; Text = "blade_fold::throwing(" }
+                                      edits.Add { At = stop; Length = 0; Text = ")" }
+                              | None -> ())
+                         | _ -> ())
+                    | None -> ()
     applyEdits text edits
 
 // ---- The module's own values -----------------------------------------------------------------------------------
@@ -716,11 +751,13 @@ let private declared (entryFunctions: Set<IRId>) (modul: IRModule) : IRFuncDef l
 
 /// Before a library is emitted: an exported function keeps the signature it declares. The one plan that changes a
 /// function to suit the calls in the file is the row destination (OptimizeRowDest.fs: a recursion's step function
-/// takes the row to write as an extra parameter); it goes for the exports and stays for the rest. Returns the
-/// declared functions, for `planExports`.
+/// takes the row to write as an extra parameter). An export is a second place that names the function, and the plan
+/// has a form for that: the function stays as declared, and the recursion calls a second body made for it
+/// (`RowDestPlan.Second`). Returns the declared functions, for `planExports`.
 let keepDeclaredSignatures (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IRModule) : Set<IRId> =
     let exported = declared entryFunctions modul |> List.filter (fun f -> match request.Exports with Some names -> List.contains f.SourceName names | None -> true) |> List.map _.Id |> Set.ofList
-    Blade.OptimizePlans.updatePlans (fun plans -> { plans with RowDest = plans.RowDest |> Map.filter (fun callee _ -> not (exported.Contains callee)) })
+    Blade.OptimizePlans.updatePlans (fun plans ->
+        { plans with RowDest = plans.RowDest |> Map.map (fun _ p -> if exported.Contains p.Callee then { p with Second = true } else p) })
     declared entryFunctions modul |> List.map _.Id |> Set.ofList
 
 /// The functions of the entry module that can be called from outside, and the ones that cannot, each with why.
@@ -877,7 +914,7 @@ let private dtypeName (et: ElemType) : string =
     match et with
     | ETInt32 -> "int32" | ETInt64 -> "int64" | ETFloat32 -> "float32" | ETFloat64 -> "float64"
     | ETComplex64 -> "complex64" | ETComplex128 -> "complex128" | ETBool -> "bool"
-    | ETUnit | ETString -> Blade.Failure.unreachable "library manifest" "an element type `elemOf` refuses"
+    | ETUnit | ETString | ETNat32 | ETNat64 -> Blade.Failure.unreachable "library manifest" "an element type `elemOf` refuses"
 
 let private json (s: string) = Blade.Effects.Decisions.jsonString s
 let private jsonList (xs: string list) = "[" + String.concat ", " xs + "]"

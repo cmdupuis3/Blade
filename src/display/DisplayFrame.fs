@@ -82,6 +82,30 @@ let mutable private sunk = 0
 /// them instead of re-running the binding that computed them.
 let private produced = ResizeArray<string * bool * bool>()
 
+/// The top-level binding the run is evaluating now, set by Interp/Run.fs as it
+/// reaches each one ("" before the first). Two readers: `bufferedOwners`
+/// below, and a session that wants to know where a run stopped.
+let mutable private owner = ""
+
+/// For each frame that went to the BUFFER this run, in order, the top-level
+/// binding that emitted it (or replayed it from a memo). Parallel to what
+/// `drain` hands back over the whole run, and therefore to the `display` array
+/// of an `ide serve` eval response, which is how a session can say which of
+/// those frames the CURRENT submission produced and which are an earlier
+/// cell's, run again. Kept apart from `produced` because that tuple is the
+/// session memo's own shape.
+let private bufferOwners = ResizeArray<string>()
+
+/// Name the top-level binding the run is about to evaluate.
+let setOwner (name: string) = owner <- name
+
+/// The top-level binding the run was evaluating when it last named one. After
+/// a run that stopped early, this is where it stopped.
+let currentOwner () = owner
+
+/// The emitting binding of each buffered frame of the last run, in order.
+let bufferedOwners () : string list = List.ofSeq bufferOwners
+
 /// The LIVE FRAME SINK, installed by `IdeServe`'s eval handler for the length
 /// of one evaluation and by nothing else. When it is set, a frame whose mime is
 /// exactly `StreamMime` is handed to it AS IT IS PRODUCED and is NOT buffered
@@ -112,6 +136,8 @@ let clearSink () = sink <- None
 let resetRun () =
     buffer.Clear()
     produced.Clear()
+    bufferOwners.Clear()
+    owner <- ""
     ordinal <- 0
     sunk <- 0
 
@@ -156,7 +182,9 @@ let replay (frames: (string * bool * bool) list) : unit =
         | Some f when sank ->
             sunk <- sunk + 1
             f line
-        | _ -> buffer.Add line
+        | _ ->
+            buffer.Add line
+            bufferOwners.Add owner
         produced.Add(line, sank, usedOrdinal)
 
 /// `encoding` implied by a mime type (spec section 1): JSON-shaped mimes carry
@@ -281,6 +309,7 @@ let private deliver (hasId: bool) (head: string) (line: string) : bool =
             true
         | _ ->
             buffer.Add line
+            bufferOwners.Add owner
             false
     // `emit` consumes an ordinal and `emitId` does not, which is exactly
     // `hasId` -- recorded so a replay reproduces the same id sequence.

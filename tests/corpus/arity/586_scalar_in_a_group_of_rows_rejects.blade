@@ -1,0 +1,5 @@
+// TEST: a scalar in the group of a pack of rank-1 arrays is refused (rejects)
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+function pick(args: Poly<T^1>, k: Int32) -> T^0 = args[1](0)
+let a = pick((y, 2.0), 1)
+// ERROR: BL3001

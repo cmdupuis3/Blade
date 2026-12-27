@@ -1,0 +1,8 @@
+// TEST: Choice Fails Where Only Its Right Side Does (aborts)
+// Gap G765: every cell of both sides of an array choice runs (formalism 10.4), so
+// `10 / 0` fails at a cell the left side supplies. The LLVM lane skipped that cell
+// and printed [10, 2, 10, 4].
+let y: Array<Int64 like Idx<4>> = [0, 2, 0, 4]
+let z: Array<Int64 like Idx<4>> = [1, 0, 1, 1]
+let c = ((method_for(y) <@> lambda(v) -> v) <|> (method_for(z) <@> lambda(v) -> 10 / v)) |> compute
+// ABORT: BL8013

@@ -1,0 +1,9 @@
+// TEST: ML Subset Of Invariants Certifies
+// Some of an invariant array's values are invariant, as a join of invariant arrays is (107). A subset of the
+// REPRESENTATION values is refused before the certificate is asked: their axis is no dense one (BL4004).
+import ml as ml
+let static S = [(0, 0, 1), (1, 1, 1)]
+function first(a: Array<Float64 like IrrepsIdx<S>>) where ml.equiv(O3) -> Array<Float64 like Idx<1>> =
+    subset(ml.norms(S, a), 0, 1..2)
+let v = first(Float64([1.0, 3.0, 4.0, 0.0]))
+// EXPECT: v = [5.0]

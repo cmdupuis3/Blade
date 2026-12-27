@@ -6,6 +6,7 @@ function centered_product(a: Poly<T^1>) where comm(a) -> T^1 = {
     | _ -> let head :: tail = a; (head - mean(head)) * centered_product(tail)
 }
 function forward(a: Poly<T^1>) -> T^1 = centered_product(a)
-let grouped = ([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
-let result = forward(grouped)
+// (the elements written flat: a lone pack takes each argument as one element, so
+// a tuple of arrays there is refused before the body is read, arity/583)
+let result = forward([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
 // ERROR: BL3019

@@ -1,0 +1,19 @@
+// TEST: A generic subscript given a label reads the label's cell
+// Gap G785: the body was judged once, as an integer, and the instance compared a String with a number.
+// (An integer into the text labels is refused: index-types/1047, gap G1001.)
+// EXPECT: r1 = 3.0
+// EXPECT: r2 = 3.0
+// EXPECT: r3 = [1.0, 2.0, 3.0]
+// EXPECT: r5 = 200.0
+// EXPECT: r6 = 3.0
+type P = EnumIdx<["x", "y", "z"]>
+let w: Array<Float64 like P> = [1.0, 2.0, 3.0]
+let u: Array<Float64 like Idx<3>> = [100.0, 200.0, 300.0]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+function outer(x: T^1, i: S) -> T^0 = pick(x, i)
+function named(x: Array<Float64 like P>, i: S) -> Float64 = x(i)
+let r1 = pick(w, "z")
+let r2 = outer(w, "z")
+let r3 = method_for(range<P>) <@> lambda(p) -> pick(w, p) |> compute
+let r5 = pick(u, 1)
+let r6 = named(w, "z")

@@ -1,0 +1,49 @@
+// TEST: Reverse Mode Through Overwritten Numbers And Whole Arrays
+// Gap G869. `s += s * x` gave (144.0, 1248.0) for (144.0, 168.0), and `y += y * y`
+// (504.0, 3090.0) for (504.0, 606.0). `s = s * q` and `y = 3.0 * y` were refused.
+// In `f`, a loop reads a number and a cell that later statements overwrite.
+import ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function number(x: Float64) -> Float64 = {
+    let mut s = x
+    s += s * x
+    s * s
+}
+function whole(x: Float64) -> Float64 = {
+    let mut y: Array<Float64 like Idx<2>> = [x, 2.0 * x]
+    y += y * y
+    y(0) * y(1)
+}
+function f(x: S, c: Float64) -> Float64 = {
+    let mut s = c * c
+    let mut a: Array<Float64 like Idx<2>> = [2.0, 1.0]
+    a(1) = c
+    let q = reduce(method_for(x) <@> lambda(v) -> v * v * s * a(1), (+))
+    s = s * q
+    a(1) *= s
+    let mut y: S = 2.0 * x
+    y = 3.0 * y
+    y += y * c
+    reduce(y, (+)) + a(1) * a(1) + s
+}
+let g1 = ad.grad(number)(3.0)
+let j1 = ad.jvp(number)(3.0, 1.0)
+let g2 = ad.grad(whole)(3.0)
+let j2 = ad.jvp(whole)(3.0, 1.0)
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let g3 = ad.grad(f)(x0, Float64(2.0), dx)
+let j3 = ad.jvp(f)(x0, Float64(2.0), [1.0, 0.0, 0.0], Float64(0.0))
+let j4 = ad.jvp(f)(x0, Float64(2.0), [0.0, 0.0, 1.0], Float64(0.0))
+let j5 = ad.jvp(f)(x0, Float64(2.0), [0.0, 0.0, 0.0], Float64(1.0))
+// q = 14 c^3, s = 14 c^5 = 448, a(1) = 14 c^6 = 896, sum of y = 36 (1 + c) = 108
+// EXPECT: g1 = (144.0, 168.0)
+// EXPECT: j1 = (144.0, 168.0)
+// EXPECT: g2 = (504.0, 606.0)
+// EXPECT: j2 = (504.0, 606.0)
+// EXPECT: dx = [229458.0, 458898.0, 688338.0]
+// EXPECT: g3 = (803372.0, 4818052.0)
+// EXPECT: j3 = (803372.0, 229458.0)
+// EXPECT: j4 = (803372.0, 688338.0)
+// EXPECT: j5 = (803372.0, 4818052.0)

@@ -1,0 +1,6 @@
+// TEST: A computed extent below zero is refused in a parameter type (rejects)
+// Gap G735: in an annotation it was a length no array could have.
+let static n = 3
+function f(v: Array<Float64 like Idx<2 - n>>) -> Float64 = reduce(v, (+))
+// ERROR: BL4003 @ 3:38-3:43
+// ERROR-CONTAINS: folds to -1

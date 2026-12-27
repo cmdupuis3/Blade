@@ -30,6 +30,13 @@
 #include <vector>
 // The retained-block cache's counters (run_pool_cache_tests reads them).
 #define BLADE_POOL_CACHE_STATS 1
+// The balance tests count new[] and delete[]; so they replace
+// both. The placement of blocks (gap G1311) replaces them too, and has a build of its own, BLADE_POOL_TEST_PLACED.
+#if !defined(BLADE_POOL_TEST_PLACED)
+#  define BLADE_POOL_ALIGN_MIN 0
+#  define BLADE_POOL_HUGE_MIN 0
+#  define BLADE_POOL_MID_MIN 0
+#endif
 #include "nested_array_utilities.hpp"
 #include "nested_array_types.hpp"
 #include "linearized_storage.hpp"
@@ -42,9 +49,9 @@ using namespace nested_array_utilities;
 //
 // Replacing the global array operators is legal here because this is a
 // standalone binary. It gives the one property the teardown tests need and that
-// values cannot show: that every heap block allocate<> made -- the pool AND each
-// interior pointer row, whose count depends on the per-level span formula -- is
-// handed back exactly once.
+// values cannot show: that every heap block allocate<> made -- the pool AND the
+// one block of its pointer rows, whose length depends on the per-level span
+// formula -- is handed back exactly once.
 //
 // Counting is TU-WIDE: any new[]/delete[] anywhere in the program moves these,
 // including test scaffolding. So the assertions never read the counter as an
@@ -74,6 +81,9 @@ using namespace nested_array_utilities;
 static size_t g_live_arrays = 0;
 static size_t g_total_arrays = 0;
 
+#if defined(BLADE_POOL_TEST_PLACED)
+BLADE_POOL_NEW_OPERATORS
+#else
 void* operator new[](std::size_t sz) {
     void* p = ::operator new(sz);   // throws std::bad_alloc on failure
     g_live_arrays++;
@@ -88,6 +98,7 @@ void operator delete[](void* p, std::size_t) noexcept {
     if (p) g_live_arrays--;
     ::operator delete(p);
 }
+#endif
 
 // READ THE COUNTERS ONLY THROUGH THESE. A call through a volatile function
 // pointer is opaque: the optimizer cannot inline it, cannot prove what it
@@ -127,7 +138,7 @@ static void check(const char* name, bool ok) {
 // ---------------------------------------------------------------------------
 //
 // The array counters above cannot see the index: `new compound_index_t<R>(...)`
-// is a SINGLE-object new, and its internal rank_to_tuple / tuple_to_rank / mask
+// is a SINGLE-object new, and its internal tables
 // go through std::allocator, i.e. plain `::operator new` too. So the property
 // "deallocate_compound really ran `delete idx`, and it dispatched to the derived
 // destructor" needs its own witness.
@@ -433,9 +444,9 @@ static void run_pool_cache_tests() {
         blade_pool::flush();
     }
     // std::complex<double> pools are cached too (examples/09's 64 KB spectral
-    // temporaries): a reused complex block comes back ZEROED, as a fresh
-    // new std::complex<double>[] does, and is never handed to a double request
-    // of the same byte size.
+    // temporaries): a reused complex block comes back as it was left, like
+    // one of double (gap G1312), and is never handed to a double request of the
+    // same byte size.
     {
         using C1 = promote<std::complex<double>, 1>::type;
         static const size_t k_c1500[1] = { 1500 };   // 24 KB of complex<double>: eligible
@@ -447,10 +458,10 @@ static void run_pool_cache_tests() {
         bool kept = pool_retained() == t0 + 1;
         double* d = allocate<P1>(k_ext3000);           // same 24 KB, other type: a miss
         std::complex<double>* b = allocate<C1>(k_c1500);
-        bool zeroed = true;
-        for (size_t i = 0; i < 1500; i++) zeroed = zeroed && b[i] == std::complex<double>(0.0, 0.0);
-        check("pool_complex_reused_zeroed_and_typed", kept && b == a && (void*)d != (void*)a
-                                                      && pool_reused() == r0 + 1 && zeroed);
+        bool untouched = true;
+        for (size_t i = 0; i < 1500; i++) untouched = untouched && b[i] == std::complex<double>(double(i) + 1.0, -2.0);
+        check("pool_complex_reused_untouched_and_typed", kept && b == a && (void*)d != (void*)a
+                                                         && pool_reused() == r0 + 1 && untouched);
         deallocate<C1>(b, k_c1500);
         deallocate<P1>(d, k_ext3000);
         blade_pool::flush();
@@ -558,7 +569,201 @@ static void run_pool_cache_tests() {
 }
 #endif
 
+#if defined(BLADE_POOL_SMALL) && BLADE_POOL_SMALL && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF)
+// ---------------------------------------------------------------------------
+// The small-block cache (BLADE_POOL_RETAIN=small, gap G677). A build under it
+// runs these checks ONLY: the balance tests of main() read "every block came
+// back" as "every block was deleted", and here a freed small block is kept.
+// Each part that counts blocks runs on a thread of its own, whose caches start
+// empty and are freed when it ends.
+// ---------------------------------------------------------------------------
+static long long small_reused()   { return blade_pool::g_stats.small_reused.load(); }
+static long long small_retained() { return blade_pool::g_stats.small_retained.load(); }
+
+static void run_small_pool_tests() {
+    using P1 = promote<double, 1>::type;
+    using P2 = promote<double, 2>::type;
+    using I1 = promote<int64_t, 1>::type;
+    using C1 = promote<std::complex<double>, 1>::type;
+    static const size_t e33[2] = { 3, 3 }, e44[2] = { 4, 4 };
+    static const size_t e0[1] = { 0 }, e1[1] = { 1 }, e2[1] = { 2 }, e9[1] = { 9 }, e64[1] = { 64 }, e65[1] = { 65 };
+    check("small_policy_is_compiled_in", blade_pool::kSmallBytes == 512
+          && blade_pool::small_cells<double>() == 64 && blade_pool::small_cells<std::complex<double>>() == 32);
+    const size_t live0 = live_arrays();
+    // A 4 x 4 array released and asked for again: both blocks come back.
+    std::thread([&] {
+        double** a = allocate<P2>(e44);
+        double* cells = pool_base(a);
+        const size_t held = live_arrays();
+        const long long r0 = small_reused();
+        deallocate<P2>(a, e44);
+        const bool kept = live_arrays() == held;
+        double** b = allocate<P2>(e44);
+        check("small_4x4_reuses_cells_and_rows", kept && b == a && pool_base(b) == cells
+              && small_reused() == r0 + 2 && live_arrays() == held);
+        bool rows = true;
+        for (size_t i = 0; i < 4; i++) rows = rows && b[i] == cells + 4 * i;
+        check("small_4x4_row_table_rebuilt", rows);
+        deallocate<P2>(b, e44);
+    }).join();
+    check("small_thread_exit_frees_its_blocks", live_arrays() == live0);
+    // Twenty live at once, all different; at most eight of a length are kept.
+    std::thread([&] {
+        double** m[20];
+        bool distinct = true, values = true;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 0; k < 20; k++) {
+                m[k] = allocate<P2>(e33);
+                for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) m[k][i][j] = 100.0 * k + double(3 * i + j);
+            }
+            for (int k = 0; k < 20; k++) {
+                for (int l = 0; l < k; l++) distinct = distinct && m[k] != m[l] && pool_base(m[k]) != pool_base(m[l]);
+                for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) values = values && m[k][i][j] == 100.0 * k + double(3 * i + j);
+            }
+            for (int k = 0; k < 20; k++) deallocate<P2>(m[k], e33);
+        }
+        check("small_live_blocks_are_never_shared", distinct && values);
+        check("small_keeps_eight_a_length", live_arrays() == live0 + 2 * blade_pool::kSmallDepth);
+    }).join();
+    check("small_thread_exit_frees_a_full_length", live_arrays() == live0);
+    // Another length or another type of the same byte size is a miss.
+    std::thread([&] {
+        double* a = allocate<P1>(e9);
+        deallocate<P1>(a, e9);
+        const long long r0 = small_reused();
+        int64_t* i = allocate<I1>(e9);
+        double* d = allocate<P1>(e2);
+        check("small_miss_on_other_type_or_length", small_reused() == r0 && (void*)i != (void*)a && d != a);
+        deallocate<I1>(i, e9);
+        deallocate<P1>(d, e2);
+    }).join();
+    // A reused complex block is not written, as one of double is not.
+    std::thread([&] {
+        std::complex<double>* a = allocate<C1>(e9);
+        for (size_t k = 0; k < 9; k++) a[k] = std::complex<double>(double(k) + 1.0, -1.0);
+        deallocate<C1>(a, e9);
+        std::complex<double>* b = allocate<C1>(e9);
+        bool untouched = true;
+        for (size_t k = 0; k < 9; k++) untouched = untouched && b[k] == std::complex<double>(double(k) + 1.0, -1.0);
+        check("small_complex_reused_untouched", b == a && untouched);
+        deallocate<C1>(b, e9);
+    }).join();
+    // The band: lengths 2 to 64. An empty array is released as length 1.
+    std::thread([&] {
+        const long long t0 = small_retained();
+        double* z = allocate<P1>(e0);
+        double* o = allocate<P1>(e1);
+        double* over = allocate<P1>(e65);
+        deallocate<P1>(z, e0);
+        deallocate<P1>(o, e1);
+        deallocate<P1>(over, e65);
+        const bool none = small_retained() == t0 && live_arrays() == live0;
+        double* top = allocate<P1>(e64);
+        deallocate<P1>(top, e64);
+        check("small_band_is_2_to_64", none && small_retained() == t0 + 1 && live_arrays() == live0 + 1);
+    }).join();
+    check("small_all_threads_balance", live_arrays() == live0);
+    // LAST, values only: four threads at once (the block counters above are
+    // plain integers and mean nothing after it).
+    {
+        bool ok[4] = { true, true, true, true };
+        std::vector<std::thread> team;
+        for (int w = 0; w < 4; w++)
+            team.emplace_back([w, &ok] {
+                for (int step = 0; step < 2000; step++) {
+                    double** a = allocate<P2>(e33);
+                    double** b = allocate<P2>(e44);
+                    for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) a[i][j] = double(w * 10000 + step);
+                    for (size_t i = 0; i < 4; i++) for (size_t j = 0; j < 4; j++) b[i][j] = -double(w * 10000 + step);
+                    for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) ok[w] = ok[w] && a[i][j] == double(w * 10000 + step);
+                    deallocate<P2>(a, e33);
+                    deallocate<P2>(b, e44);
+                }
+            });
+        for (auto& t : team) t.join();
+        check("small_threads_keep_their_own_blocks", ok[0] && ok[1] && ok[2] && ok[3]);
+    }
+}
+#define BLADE_SMALL_POOL_TESTS_ONLY 1
+#endif
+
+#if defined(BLADE_POOL_TEST_PLACED)
+// ---------------------------------------------------------------------------
+// Where a fresh block lies (gap G1311). Checked on glibc; elsewhere the pool is new[]'s.
+// ---------------------------------------------------------------------------
+template<class T> static bool placed(size_t cells) {
+    const size_t e[1] = { cells };
+    using P = typename promote<T, 1>::type;
+    T* a = allocate<P>(e);
+    const bool line = ((uintptr_t)a & 63) == 0;
+    a[0] = T(1); a[cells - 1] = T(2);
+    const bool held = a[0] == T(1) && a[cells - 1] == T(2);
+    deallocate<P>(a, e);
+    return line && held;
+}
+static void run_placement_tests() {
+#if BLADE_POOL_PLACED
+    check("placed_from_4_KB_on", placed<double>(512) && placed<double>(1003) && placed<float>(1024) && placed<bool>(4096));
+    check("placed_retained_band", placed<double>(5003) && placed<double>(5003) && placed<int64_t>(300007));
+    check("placed_complex", placed<std::complex<double>>(257) && placed<std::complex<float>>(70001));
+    check("placed_huge_and_beyond_the_cache", placed<double>(700001) && placed<double>(6000011));
+    // Every length around the first aligned one, and around the first that asks for huge pages.
+    bool all = true;
+    for (size_t n = 512; n < 640; n++) all = all && placed<double>(n);
+    for (size_t n = 4194304 - 3; n < 4194304 + 4; n++) all = all && placed<unsigned char>(n);
+    check("placed_at_every_length", all);
+    // ... and pools freed by a plain delete[], as emitted code does.
+    for (int k = 0; k < 100; k++) delete[] blade_pool::alloc<double>(3003);
+    // ... as are the raw buffers of emitted code
+    double* raw = new double[5000];
+    check("placed_raw_buffers_too", ((uintptr_t)raw & 63) == 0);
+    delete[] raw;
+#else
+    check("placement_is_new_off_glibc", true);
+#endif
+    // The middle band (gap G1316): 1 KB up to 16 KB, slots of its own.
+    using P1 = promote<double, 1>::type;
+    using I1 = promote<int64_t, 1>::type;
+    auto reused = [] { return blade_pool::g_stats.mid_reused.load(); };
+    auto kept = [] { return blade_pool::g_stats.mid_retained.load(); };
+    std::thread([&] {
+        static const size_t lo[1] = { 128 }, below[1] = { 127 }, hi[1] = { 2047 }, above[1] = { 2048 };
+        const long long k0 = kept(), r0 = reused();
+        double* a = allocate<P1>(lo); deallocate<P1>(a, lo);
+        double* b = allocate<P1>(hi); deallocate<P1>(b, hi);
+        const bool in = kept() == k0 + 2;
+        double* c = allocate<P1>(below); deallocate<P1>(c, below);
+        double* d = allocate<P1>(above); deallocate<P1>(d, above);
+        check("mid_band_is_1_to_16_KB", in && kept() == k0 + 2 && blade_pool::tl_cache.n == 1 && blade_pool::tl_mid.n == 2);
+        double* a2 = allocate<P1>(lo);
+        int64_t* i = allocate<I1>(hi);
+        check("mid_reuses_type_and_length_only", a2 == a && (void*)i != (void*)b && reused() == r0 + 1);
+        deallocate<P1>(a2, lo); deallocate<I1>(i, hi);
+        // forty lengths: sixteen stay, and the large block is not pushed out
+        double* m[40];
+        size_t e[40][1];
+        for (int k = 0; k < 40; k++) { e[k][0] = 200 + size_t(k); m[k] = allocate<P1>(e[k]); m[k][0] = k; m[k][199] = -k; }
+        bool own = true;
+        for (int k = 0; k < 40; k++) { own = own && m[k][0] == k && m[k][199] == -k; deallocate<P1>(m[k], e[k]); }
+        check("mid_keeps_sixteen_and_leaves_the_large_ones", own && blade_pool::tl_mid.n == blade_pool::kSlots && blade_pool::tl_cache.n == 1
+                                                             && blade_pool::tl_mid.bytes <= (size_t(256) << 10));
+        blade_pool::flush();
+        check("mid_flush_empties_both", blade_pool::tl_mid.n == 0 && blade_pool::tl_mid.bytes == 0 && blade_pool::tl_cache.n == 0);
+    }).join();
+}
+#endif
+
 int main() {
+#if defined(BLADE_POOL_TEST_PLACED)
+    printf("Allocation placement tests (blade_pool::fresh_block)\n");
+    run_placement_tests();
+    printf("ALLOC TESTS: %d/%d passed\n", g_pass, g_total);
+    return (g_pass == g_total) ? 0 : 1;
+#elif defined(BLADE_SMALL_POOL_TESTS_ONLY)
+    run_small_pool_tests();
+    printf("ALLOC TESTS: %d/%d passed\n", g_pass, g_total);
+    return (g_pass == g_total) ? 0 : 1;
+#endif
     // ----- Rectangular 3x3x3 -----
     {
         static const size_t ext[3] = {3, 3, 3};
@@ -804,14 +1009,11 @@ int main() {
     //
     // (4) BALANCE -- every block allocate<> made is freed exactly once.
     //
-    // This is the property the layout invariants make non-obvious. The interior
-    // pointer rows that exist are decided by the per-level span formula (each
-    // level's bound depends on the seed threaded from its parent), so a teardown
-    // that does not replay the SAME recurrence either misses rows (leak: counter
-    // ends high) or invents them (heap abort). And the leaf T* rows are pool
-    // slices, not blocks -- the classic error is to free them, so the round-trips
-    // below also write and read back the elements, then reallocate, which is
-    // where an interior/double free shows up.
+    // An array of rank >= 2 is two blocks whatever its extents: the pool, and
+    // every pointer row in one block (gap G1155). Neither a leaf row nor an
+    // interior one is a block of its own -- the classic error is to free them, so
+    // the round-trips below also write and read back the elements, then
+    // reallocate, which is where an interior/double free shows up.
     //
     // Each block: snapshot -> allocate -> write+verify -> deallocate -> the
     // counter is back where it started.
@@ -917,8 +1119,7 @@ int main() {
     }
 
     // ----- Antisymmetric rank 3 n=5: C(5,3)=10, and the interior level ends in
-    // a ZERO-LENGTH row (i=4) -- `new DTYPE[0]` is a real block, so the teardown
-    // has to visit it too.
+    // a ZERO-LENGTH row (i=4), which takes no slot of the block of rows.
     {
         static const size_t ext[3] = {5, 5, 5};
         static constexpr const size_t aMask3[3] = {1, 1, 1};
@@ -971,6 +1172,100 @@ int main() {
         // total_arrays() proves blocks were really allocated, so "leaked <= 1"
         // cannot pass vacuously.
         check("dealloc_degenerate_zero_total", card == 0 && total_arrays() > tsnap && leaked <= 1);
+    }
+
+    // ----- ONE block of pointer rows (gap G1155): from rank 2 an array is two
+    // heap blocks, and that block holds exactly the pointers of the rows, depth
+    // first: a row starts where the previous one ended, and the last ends at
+    // count_rows. `span(d, seed)` is a row's length, `next(d, i, seed)` its
+    // child's seed -- written out here per layout, not read from the header.
+    {
+        size_t blocks = 0;
+        const size_t snap = live_arrays();
+        auto two = [&](const char* name, bool rowsOk) { check(name, rowsOk && blocks == 2 && live_arrays() == snap); };
+        {
+            static const size_t ext[3] = {50, 4, 4};   // 6.4 KB: under what the pool cache keeps
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, nullptr>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 50);
+            bool ok = count_rows<T3, nullptr, nullptr, true>(ext) == 50 + 200;
+            for (size_t i=0;i<50;i++) { if (a[i] != at + 4*i) ok = false; for (size_t j=0;j<4;j++) if (a[i][j] != &a[0][0][0] + 16*i + 4*j) ok = false; }
+            deallocate<T3, nullptr>(a, ext);
+            two("rows_dense3_one_block", ok);
+        }
+        {
+            static const size_t ext[4] = {3, 2, 5, 2};
+            using T4 = promote<int64_t, 4>::type;
+            const size_t t0 = total_arrays();
+            T4 a = allocate<T4, nullptr>(ext);
+            blocks = total_arrays() - t0;
+            bool ok = count_rows<T4, nullptr, nullptr, true>(ext) == 3 + 6 + 30;
+            const char* at = reinterpret_cast<const char*>(a + 3);
+            for (size_t i=0;i<3;i++) {
+                if (reinterpret_cast<const char*>(a[i]) != at) ok = false;
+                at += 2 * sizeof(void*);
+                for (size_t j=0;j<2;j++) { if (reinterpret_cast<const char*>(a[i][j]) != at) ok = false; at += 5 * sizeof(void*); }
+            }
+            deallocate<T4, nullptr>(a, ext);
+            two("rows_dense4_one_block", ok && at == reinterpret_cast<const char*>(a) + 39 * sizeof(void*));
+        }
+        {
+            static const size_t ext[3] = {4, 4, 4};
+            static constexpr const size_t symm[3] = {1, 1, 1};
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, symm>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 4);
+            bool ok = count_rows<T3, symm, nullptr, true>(ext) == 4 + (4 + 3 + 2 + 1);
+            for (size_t i=0;i<4;i++) { if (a[i] != at) ok = false; at += 4 - i; }
+            deallocate<T3, symm>(a, ext);
+            two("rows_sym3_one_block", ok);
+        }
+        {
+            static const size_t ext[3] = {5, 5, 5};
+            static constexpr const size_t mask[3] = {1, 1, 1};
+            using T3 = promote<double, 3>::type;
+            const size_t t0 = total_arrays();
+            T3 a = allocate<T3, mask, false>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 5);
+            bool ok = count_rows<T3, mask, nullptr, false>(ext) == 5 + (4 + 3 + 2 + 1 + 0);
+            for (size_t i=0;i<5;i++) { if (a[i] != at) ok = false; at += 4 - i; }
+            deallocate<T3, mask, false>(a, ext);
+            two("rows_antisym3_one_block", ok);
+        }
+        {
+            // a strict pair, then a dense axis; and a dense axis, then a strict pair
+            static const size_t ext[3] = {4, 4, 3}, ext2[3] = {2, 4, 4};
+            static constexpr const size_t symm[3] = {1, 1, 2}, strict[3] = {1, 1, 0};
+            static constexpr const size_t symm2[3] = {1, 2, 2}, strict2[3] = {0, 1, 1};
+            using T3 = promote<double, 3>::type;
+            size_t t0 = total_arrays();
+            T3 a = allocate_strict<T3, symm, strict>(ext);
+            blocks = total_arrays() - t0;
+            double* const* at = reinterpret_cast<double* const*>(a + 4);
+            bool ok = count_rows<T3, symm, strict, true>(ext) == 4 + (3 + 2 + 1 + 0);
+            for (size_t i=0;i<4;i++) { if (a[i] != at) ok = false; at += 3 - i; }
+            deallocate_strict<T3, symm, strict>(a, ext);
+            two("rows_strict_pair_then_dense_one_block", ok);
+            t0 = total_arrays();
+            T3 b = allocate_strict<T3, symm2, strict2>(ext2);
+            blocks = total_arrays() - t0;
+            ok = count_rows<T3, symm2, strict2, true>(ext2) == 2 + 8
+                 && b[0] == reinterpret_cast<double* const*>(b + 2) && b[1] == b[0] + 4;
+            deallocate_strict<T3, symm2, strict2>(b, ext2);
+            two("rows_dense_then_strict_pair_one_block", ok);
+        }
+        {
+            // an axis of length 0 in the middle, or first, has no rows below it
+            static const size_t mid[3] = {3, 0, 4}, first[3] = {0, 3, 4}, last[3] = {3, 4, 0};
+            using T3 = promote<double, 3>::type;
+            check("rows_empty_axis_counts", count_rows<T3, nullptr, nullptr, true>(mid) == 3
+                  && count_rows<T3, nullptr, nullptr, true>(first) == 0 && count_rows<T3, nullptr, nullptr, true>(last) == 15);
+        }
     }
 
     // ----- Aliasing guard: allocate, free, allocate the SAME shape again. If the

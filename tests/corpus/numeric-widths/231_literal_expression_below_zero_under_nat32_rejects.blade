@@ -1,0 +1,4 @@
+// TEST: Literal Expression Below Zero Under Nat32 (rejects)
+let a: Nat32 = 0 - 5
+// ERROR: BL3020
+// ERROR-CONTAINS: does not fit Nat32

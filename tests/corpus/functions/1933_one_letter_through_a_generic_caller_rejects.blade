@@ -1,0 +1,9 @@
+// TEST: a letter's element types are compared where a generic caller is instantiated (rejects)
+// Gap G1092.
+// ERROR: BL3024
+// ERROR-CONTAINS: one letter for the element type
+function g(x: T^1, y: T) = y
+function h(a: T^1, b: U) = g(a, b)
+let xs: Array<Float64 like Idx<2>> = [2.0, 3.0]
+let ys: Array<Float32 like Idx<2>> = [2.0, 3.0]
+let r = h(xs, ys)

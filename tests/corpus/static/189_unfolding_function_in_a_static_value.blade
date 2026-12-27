@@ -1,0 +1,7 @@
+// TEST: A static function that only unfolds gives a static value
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+let static t = rep(7, 3)
+let y = t
+let z = t[1][0] + 1
+// EXPECT: y = (7, (7, 7))
+// EXPECT: z = 8

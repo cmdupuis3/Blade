@@ -1,0 +1,9 @@
+// TEST: A Compound Assignment Whose Value Rebinds The Field Holding Its Array (rejects)
+// Gap G799, through a struct: `s.v` names another array after `swv`.
+// ERROR: BL6002
+// ERROR-CONTAINS: in the value of a compound assignment to a cell of `s`
+struct S { v: Array<Int64 like Idx<2>>, n: Int64 }
+let mut s = S { v = [1, 2], n = 1 }
+let other: Array<Int64 like Idx<2>> = [10, 20]
+function swv() -> Int64 = { s.v = other; 5 }
+s.v(0) *= swv()

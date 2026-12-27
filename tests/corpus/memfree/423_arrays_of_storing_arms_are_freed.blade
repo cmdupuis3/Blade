@@ -1,0 +1,17 @@
+// TEST: Memfree Arrays Of Storing Arms Are Freed
+// An arm that stores a fold of a choice, a guard or a computed map frees the
+// array at its own end, once a call.
+type Trips = Idx<40>
+type J = Idx<3>
+let w: Array<Float64 like J> = [1.0, 0.0, 3.0]
+let v: Array<Float64 like J> = [5.0, 2.0, 7.0]
+function trip(k: Int64) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    if k > 19 then { acc = acc + reduce(w <|> v, (+)) } else { let g = method_for(w) <@> lambda(x) -> x * 2.0 |> compute; acc = acc + g(2) }
+    if k > 29 then { let g = guard(k > 34, v); acc = acc + reduce(g, (+)) } else { acc = acc }
+    acc
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// 40 ones, 20 folds of 1 + 2 + 3, 20 cells of 6 and 5 folds of 14
+// EXPECT: total = 350.0

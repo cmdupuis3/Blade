@@ -50,6 +50,10 @@ error" in the type checker use the `typed { }` builder (`src/TypedBuilder.fs`).
 match patterns. An analysis that needs those must walk them itself. Missing one has been the optimizer's
 most common bug.
 
+For the lengths inside types (`0..extents(x)[0]` names `x` there and nowhere else) use the walkers of
+`IRLift.fs`: `iterWithTypeChannel` and `existsWithTypeChannel` read them, `mapWithTypeChannel` rewrites. A
+pass that renames variables or redirects calls rewrites with that one, never with `mapIRExpr` alone.
+
 A walker written by hand must pass the cases it does not list to the general one, or carry a comment
 
 ```
@@ -88,9 +92,28 @@ Every pass follows one pattern:
 
 Use the shared proofs: `scheduleMayWriteIn` and `aliasWriteClosure` for "nothing writes",
 `storedArrayProof` for "stored", `IRTotality` for "cannot fail". Do not write a local approximation. A
+declared literal extent does not prove how many cells an array has: `OptimizeStorage.builtToType` does. A
+co-iteration can fail on its lengths (BL8011) whatever its kernel does: ask `OptimizeStorage.coIterationAgrees`. A
 plan that needs separate storage must not assume that a call result, or a computed `if` or block value,
 is new: `OptimizePrivateMemo.isProvedFreshOperandIn` is the proof of that, and
 `OptimizePlans.BorrowJudgmentFacts` publishes what the borrow check found.
+
+**Facts from callers need a closed world.** `OptimizeRanges.fs` drops a range check when every call in the
+program passes a position in range: `function g(m: T^1, k: Int64) = m(k)` that is only called as `g(A, 1)`
+reads without a check. This is sound only because the compiler sees every caller: Blade has no separate
+compilation, no exported function and no foreign caller. A feature that adds one must drop the caller facts of
+the functions it exposes.
+
+- The mechanism is `foreignRefs`, the ids that another module of the program names. Such a function gets no facts
+  from its callers. Without that set the pass proves nothing.
+- A call in a function that nothing reaches does not count. It cannot run.
+- A notebook or REPL lowers every cell again for each new cell, so a later call counts. It keeps finished values
+  only. It must never keep a closure or a waiting map of an earlier cell.
+
+One pass works on the finished text of both compiled lanes: `CodeGenSmallStorage.fs` moves small arrays
+into the frame. Which scope frees a pool is known only when every ownership pass has run, and the free
+lines are what they decided. An emitter that frees or hands on an array in a new way needs no change
+there: a line the pass does not know keeps the array on the heap.
 
 ## Settings from the environment
 
@@ -122,6 +145,9 @@ There are three kinds (`Diagnostics.Codes.kindOf`, `src/Failure.fs`):
   `StackGuard.abstainOnInternal` and says why that is right.
 - An exception out of lowering is reported by `Lowering.funnelDiagnostic`. A failed build or run is a
   `Build.BuildFailure`: decide by its case, never by its text.
+- A driver hands a refusal on as a `Diagnostics.DriverFailure`: the diagnostics with their text. A session
+  (`blade repl`, `ide serve`) turns every exception of an evaluation into the diagnostic it carries, with the
+  lane and the place; an internal failure is shown as BL9001, never taken for "no compiled lane".
 - Codes are pinned by tests. Changing a code or message means changing the pins in the same change. A new
   code needs an entry in `protocol/data/diagnostics.json`.
 
@@ -148,6 +174,23 @@ each one on, or off with its reason. No `#nowarn` and no `NoWarn`.
 Null is checked. A value that can be null has `| null` in its type from the .NET call that returns it to
 the one place that decides what null means. `src/Nullness.fs` has the common cases (`NullOrEmpty`,
 `NonBlank`, `startProcess`, `fileName`, ...) and the only unchecked assertion, `boxed`.
+
+## Who frees an array
+
+The C++ generator frees an array at the end of the statements that made it, as soon as it can prove that no
+name of it is left (`CodeGenLoopNest.computeScopeEscapes`, the owned moves, `CodeGenExpr.blockReleases`).
+Three answers are possible for an array it cannot place:
+
+- The function knows that nothing outlives a call but what it returns (`computeClosedFrames`). Then the array
+  is handed to the call's `frame_pools` (`src/cpp/nested_array_types.hpp`) where it is made. It is freed when
+  the call ends, unless the returned value names it. This covers views, second names, assignments in a branch,
+  and closures that store or return an array of the body.
+- A block written into one of main's loops, whose value is plain data, holds such arrays in the same way.
+- Otherwise it stays allocated: a module variable, a returned closure or a caller's array may name it.
+
+A function tells its caller whether it owns the result (`computeFreshReturnFacts`). To add a form that makes
+an array, register the array (`registerPoolAlloc`); do not write a free by hand. The LLVM back end tracks
+every array of a call and needs only the second fact.
 
 ## Names in generated C++
 

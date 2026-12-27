@@ -1,0 +1,5 @@
+// TEST: a literal arm that a Float32 call cannot hold is refused (G941) (rejects)
+function pick(x: T, k: Int64) = if k > 0 then x else 1e40
+let y: Float32 = 2.0
+let r = pick(y, 0)
+// ERROR: BL3020

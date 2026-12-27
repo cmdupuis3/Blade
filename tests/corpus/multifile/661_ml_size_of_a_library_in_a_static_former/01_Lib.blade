@@ -1,0 +1,7 @@
+// TEST: A library's ml size counts the operands of a static former
+// MODULE: Lib
+module Lib
+import ml as m
+let static S = [(0, 0, 1), (1, 1, 1)]
+let static n = m.total_dim(S)
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))

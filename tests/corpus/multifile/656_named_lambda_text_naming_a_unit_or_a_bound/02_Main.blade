@@ -1,0 +1,33 @@
+// TEST: an importer's kernels take their own instance of a lambda that names a unit, a type or a let rec
+// MODULE: Main
+module Main
+import Lib
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let x32 = [1.0, 2.0, 3.0]
+let ns = [1, 2, 3]
+let M = [[1.0, 2.0], [3.0, 4.0]]
+let N = [[1, 2], [3, 4]]
+let a = reduce(xs, Lib.op)
+let b = Lib.op(1.0, 2.0)
+let c = method_for(xs) <@> Lib.um |> compute
+let c2 = method_for(x32) <@> Lib.um |> compute
+let d = method_for(M) <@> Lib.sq |> compute
+let d2 = method_for(N) <@> Lib.sq |> compute
+let e = method_for(xs) <@> Lib.st |> compute
+let e2 = method_for(ns) <@> Lib.st |> compute
+let f = method_for(xs) <@> Lib.ax |> compute
+let f2 = method_for(ns) <@> Lib.ax |> compute
+let g = method_for(xs) <@> Lib.rc |> compute
+let g2 = method_for(ns) <@> Lib.rc |> compute
+// EXPECT: a = 6.0
+// EXPECT: b = 3.0
+// EXPECT: c = [2.0, 4.0, 6.0]
+// EXPECT: c2 = [2.0, 4.0, 6.0]
+// EXPECT: d = [3.0, 7.0]
+// EXPECT: d2 = [3, 7]
+// EXPECT: e = [2.0, 4.0, 6.0]
+// EXPECT: e2 = [2, 4, 6]
+// EXPECT: f = [2.0, 4.0, 6.0]
+// EXPECT: f2 = [2, 4, 6]
+// EXPECT: g = [2.0, 4.0, 6.0]
+// EXPECT: g2 = [2, 4, 6]

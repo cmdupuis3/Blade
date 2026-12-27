@@ -1,0 +1,16 @@
+// TEST: A generic's result has its own length, not that of the named axis it was handed
+// Found in the merge of G785 with G720: the instance at `I` gave its declared `T^1` the
+// argument's axis, and the length check stopped a correct program (BL8011).
+// EXPECT: b = [10, 20]
+// EXPECT: c = [40, 10]
+// EXPECT: e = 70
+type I = Idx<3>
+let w: Array<Int64 like I> = [10, 20, 40]
+function head(x: T^1, n: Int64) -> T^1 = method_for(0..n) <@> lambda(k) -> x(k) |> compute
+function gather(x: T^1, ix: S^1) -> T^1 = method_for(ix) <@> lambda(k) -> x(k) |> compute
+function pass(x: T^1, k: Int64) -> T^1 = { let c = x(k); x }
+let b = head(w, 2)
+let c = gather(w, [2, 0])
+// (a result that is the argument keeps its axis)
+let d = pass(w, 1)
+let e = reduce(method_for(range<I>) <@> lambda(i) -> d(i), (+))

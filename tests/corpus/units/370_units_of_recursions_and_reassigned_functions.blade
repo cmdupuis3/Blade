@@ -1,0 +1,44 @@
+// TEST: units of a recursion in a block, a bare branch, and a reassigned function
+// ============================================================================
+// Gap G1057: each of these results was a bare number, which took any annotation.
+// ============================================================================
+Unit meters
+Unit seconds
+let q: Float64<meters> = 3.0
+// a function of a block that calls itself
+function grown(y) = {
+    function it(n: Int64, x) = if n <= 0 then x else it(n - 1, x * 2.0)
+    it(2, y)
+}
+let a1: Float64<meters> = grown(q)
+let a2: Array<Float64<meters> like Idx<2>> = method_for(([1.0, 2.0] : Array<Float64<meters> like Idx<2>>)) <@> lambda(z) -> grown(z) |> compute
+// a branch without a unit says nothing of the other one's
+function capped(x, n: Int64) = if n <= 0 then 1.0 else x
+let a3: Float64<meters> = capped(q, 1)
+function power(x, n: Int64) = if n <= 0 then 1.0 else x * power(x, n - 1)
+let a4 = power(Float64(3.0), 2)
+// a name assigned again: the functions it was given agree
+let mut g = lambda(v) -> v * 2.0
+g = lambda(v) -> v * 5.0
+let b1: Float64<meters> = g(q)
+let t = (lambda(v) -> v * 2.0, 1)
+t = (lambda(v) -> v * 4.0, 1)
+let b2: Float64<meters> = t[0](q)
+// a parameter whose unit is written, read in a function
+let mut w = lambda(v: Float64<meters>) -> v * 2.0
+function through(x: Float64<meters>) = w(x)
+w = lambda(v: Float64<meters>) -> v * 3.0
+let b3: Float64<meters> = through(q)
+// functions that reach themselves through such names
+let mut even = lambda(n: Int64, v) -> v
+let mut odd = lambda(n: Int64, v) -> if n <= 0 then v else 2.0 * even(n - 1, v)
+even = lambda(n: Int64, v) -> if n <= 0 then v else odd(n - 1, v)
+let b4: Float64<meters> = even(4, q)
+// EXPECT: a1 = 12.0
+// EXPECT: a2 = [4.0, 8.0]
+// EXPECT: a3 = 3.0
+// EXPECT: a4 = 9.0
+// EXPECT: b1 = 15.0
+// EXPECT: b2 = 12.0
+// EXPECT: b3 = 9.0
+// EXPECT: b4 = 12.0

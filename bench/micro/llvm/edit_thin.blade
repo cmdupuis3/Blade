@@ -1,0 +1,32 @@
+// The edit distance of bench/recurrences/edit_product.blade, 30 by 4000000: four million fronts of at most 30 cells.
+// The edit distance of edit_cells.blade as ONE recurrence over the product key:
+// the compiler derives the fronts i + j, the ring that holds them and the cells
+// of a front that need no test.
+
+let static n = 30
+let static m = 4000000
+
+type I = Idx<n>
+type J = Idx<m>
+type Grid = <I, J>
+
+let a: Array<Int32 like I> = method_for(range<I>) <@> lambda(i) -> Int32((Int64(i) * 7 + Int64(i) / 3) % 4) |> compute
+let b: Array<Int32 like J> = method_for(range<J>) <@> lambda(j) -> Int32((Int64(j) * 5 + Int64(j) / 7) % 4) |> compute
+
+function least(x: Int32, y: Int32) -> Int32 = if x < y then x else y
+
+function distance() -> Int32 = {
+    let rec table: Array<Int32 like Grid> =
+        match table with
+        | zero -> zero
+        | h :: (i, j) -> h :: {
+            let left = if j > 0 then h(i, j - 1) else Int32(i) + 1
+            let up = if i > 0 then h(i - 1, j) else Int32(j) + 1
+            let diag = if i > 0 then (if j > 0 then h(i - 1, j - 1) else Int32(i)) else Int32(j)
+            let cost = if a(i) == b(j) then 0 else 1
+            least(least(left, up) + 1, diag + cost)
+        }
+    table((n - 1 : I), (m - 1 : J))
+}
+
+let checksum = distance()

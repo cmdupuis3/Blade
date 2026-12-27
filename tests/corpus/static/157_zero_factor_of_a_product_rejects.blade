@@ -1,0 +1,5 @@
+// TEST: A zero factor of a product index type is a dimension with no content (rejects)
+// Gap G618: the check read no factor of a product slot.
+type Grid = <Idx<3>, Idx<0>>
+let cells = method_for(range<Grid>) <@> lambda(i, j) -> Float64(i + j) |> compute
+// ERROR: BL3039 @ 2:26-2:27

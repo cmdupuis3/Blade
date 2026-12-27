@@ -1,0 +1,39 @@
+// TEST: a function declared in a block takes an array, a function and a width at each use
+// ============================================================================
+// Gap G538: a named lambda or a `function` in a block is instantiated as a
+// top-level one is: called from another lambda's body, handed an array or a
+// function it applies, and used as a value. (Each was refused, or kept to the
+// type of its first use.)
+// ============================================================================
+let a = {
+    let f = lambda(a) -> a + a
+    let g = lambda(b) -> f(b)
+    (g(2), g(1.5), g([1, 2]))
+}
+// EXPECT: a = (4, 3.0, [2, 4])
+let b = {
+    let add = lambda(x, y) -> x + y
+    let h = lambda(v) -> reduce(v, add)
+    (h([1, 2]), h([0.5, 1.5]))
+}
+// EXPECT: b = (3, 2.0)
+function o(x) = {
+    let first = lambda(v) -> v(0) + v(1)
+    let g = lambda(w) -> first(w)
+    g([x, x])
+}
+let c = o(2)
+let d = o(1.5)
+// EXPECT: c = 4
+// EXPECT: d = 3.0
+let e = {
+    let k = 10
+    let first = lambda(v) -> v(0) + k
+    (first([1, 2]), first(lambda(i) -> i + 5))
+}
+// EXPECT: e = (11, 15)
+let l = {
+    let lg = lambda(v) -> log_base(v, 2.0)
+    (lg(8.0), lg(Float64(4.0)))
+}
+// EXPECT: l = (3.0, 2.0)

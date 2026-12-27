@@ -24,6 +24,7 @@
 // Operands full-mantissa by default (correction 17); -DDYADIC reproduces the
 // blind fixture and every arm then reads yes, which is the trap.
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -319,6 +320,13 @@ static void k_packT##IB##x##N() {                                          \
 MAKEIB(2, 8, QD8(0) QD8(1), L2, QA8(0) QA8(1), QS8(0) QS8(1))
 MAKEIB(4, 4, QD4(0) QD4(1) QD4(2) QD4(3), L4, QA4(0) QA4(1) QA4(2) QA4(3), QS4(0) QS4(1) QS4(2) QS4(3))
 MAKEIB(4, 8, QD8(0) QD8(1) QD8(2) QD8(3), L4, QA8(0) QA8(1) QA8(2) QA8(3), QS8(0) QS8(1) QS8(2) QS8(3))
+// 4 x 16 needs 16 ymm accumulators, so it only fits the 32 registers of AVX-512
+// (as 16 ymm or as 8 zmm).  On AVX2 it spills.
+#define H8(M, ib) M(ib,8) M(ib,9) M(ib,10) M(ib,11) M(ib,12) M(ib,13) M(ib,14) M(ib,15)
+#define QD16(ib) QD8(ib) H8(IBDECL, ib)
+#define QA16(ib) QA8(ib) H8(IBACC, ib)
+#define QS16(ib) QS8(ib) H8(IBSTORE, ib)
+MAKEIB(4, 16, QD16(0) QD16(1) QD16(2) QD16(3), L4, QA16(0) QA16(1) QA16(2) QA16(3), QS16(0) QS16(1) QS16(2) QS16(3))
 
 // ---- the same packed arms with CONTRACTION SUPPRESSED --------------------
 // gcc contracts the packed body to vfmadd231pd at -ffp-contract=fast (verified
@@ -401,11 +409,13 @@ static void k_packTnc##IB##x##N() {                                        \
 }
 MAKEIBNC(2, 8, QD8(0) QD8(1), L2, QA8(0) QA8(1), QS8(0) QS8(1))
 MAKEIBNC(4, 8, QD8(0) QD8(1) QD8(2) QD8(3), L4, QA8(0) QA8(1) QA8(2) QA8(3), QS8(0) QS8(1) QS8(2) QS8(3))
+MAKEIBNC(4, 16, QD16(0) QD16(1) QD16(2) QD16(3), L4, QA16(0) QA16(1) QA16(2) QA16(3), QS16(0) QS16(1) QS16(2) QS16(3))
 
 // -------------------------------------------- intrinsics control (double only)
 #ifndef ELEM_FLOAT
-// 4 YMM accumulators = 16 output cells, explicit vmulpd+vaddpd (NO fma, so the
-// arithmetic matches the reference bit for bit).
+// 4 YMM accumulators = 16 output cells, written as vmulpd + vaddpd.  At
+// -ffp-contract=fast gcc and clang fuse the pair into vfmadd, so this arm reads
+// NO on gcc and is the same machine code as packTi16f.
 static void k_packTi16() {
     packBT();
     const double* BR BT = poolBT;
@@ -492,24 +502,7 @@ static void k_kfold4() {
 }
 
 // ------------------------------------------------------------- calibration
-static double calib_clock() {
-    const long iters = 200000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 8) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 
 // ------------------------------------------------------------------ driver
 struct K { const char* name; void (*fn)(); };
@@ -532,12 +525,14 @@ static K kernels[] = {
     {"packT2x8",   k_packT2x8},
     {"packT4x4",   k_packT4x4},
     {"packT4x8",   k_packT4x8},
+    {"packT4x16",  k_packT4x16},
     {"packTnc4",   k_packTnc4},
     {"packTnc8",   k_packTnc8},
     {"packTnc16",  k_packTnc16},
     {"packTnc24",  k_packTnc24},
     {"packTnc2x8", k_packTnc2x8},
     {"packTnc4x8", k_packTnc4x8},
+    {"packTnc4x16", k_packTnc4x16},
 #ifndef ELEM_FLOAT
     {"packTi16",   k_packTi16},
     {"packTi16f",  k_packTi16_fma},
@@ -583,8 +578,8 @@ int main(int argc, char** argv) {
             }
         }
     double checksum = 0; for (size_t z = 0; z < (size_t)MM * PP; z += 997) checksum += (double)Cpool[z];
-    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz  macs=%.5g  chk=%.6g\n",
-           ELEMNAME, MM, NN, PP, hz / 1e9, (double)MM * NN * PP, checksum);
+    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz  macs=%.5g  chk=%.6g  cc=%s\n",
+           ELEMNAME, MM, NN, PP, hz / 1e9, (double)MM * NN * PP, checksum, __VERSION__);
     printf("%-11s %11s %9s %9s %9s %8s %8s\n", "kernel", "median_s", "cyc/MAC", "GMAC/s", "vs_base", "==base", "==basenc");
     double base = 0;
     for (size_t z = 0; z < sel.size(); z++) {

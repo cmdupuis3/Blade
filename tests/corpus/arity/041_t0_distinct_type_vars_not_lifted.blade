@@ -1,9 +1,6 @@
-// TEST: distinct type variables are not a conflict and are not lifted
-// `T` and `U` are two variables, so an array in one position and a scalar in
-// the other asks neither of them to be two things: there is nothing to
-// reconcile and nothing to lift. The call keeps its existing meaning -- `T`
-// specializes at the array type and the body's own array/scalar broadcast
-// does the work. The negative control for the lift's SHARED-variable trigger.
+// TEST: two letters take an array and a scalar as one letter does
+// `T` and `U` are two variables with two element types, joined by the body's `a + b`. The
+// values meet there as in 036.
 function mix(a: T, b: U) -> T = a + b
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]

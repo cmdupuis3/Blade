@@ -1,0 +1,28 @@
+// TEST: A Constrained Struct Is Checked At The Cell The Assignment Stored
+// Gap G798: `ps(nx()).k = 9` ran `nx` again for the check and looked at another
+// cell. The value runs first, then each subscript once.
+struct P { k: Int64, x: Float64 } where k >= 0
+let mut n: Int64 = 0
+function nx() -> Int64 = { n = n + 1
+    n - 1 }
+let mut ps = [P { k = 1, x = 1.0 }, P { k = 2, x = 1.0 }, P { k = 3, x = 1.0 }]
+ps(nx()).k = 9
+let z1 = n
+ps(nx()).k = nx() * 10
+let z2 = n
+ps(nx() - 1) = P { k = 40, x = 2.5 }
+let z3 = n
+function g(u: mut Array<P like Idx<3>>, i: Int64) -> Int64 = {
+    let mut j = i
+    let step = lambda() -> { j = j + 1
+        j }
+    u(step()).x = Float64(step())
+    j
+}
+let z4 = g(ps, 0 - 1)
+let z = ps
+// EXPECT: z1 = 1
+// EXPECT: z2 = 3
+// EXPECT: z3 = 4
+// EXPECT: z4 = 1
+// EXPECT: z = [P { k = 9, x = 1.0 }, P { k = 2, x = 0.0 }, P { k = 40, x = 2.5 }]

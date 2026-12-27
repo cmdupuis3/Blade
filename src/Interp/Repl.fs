@@ -165,10 +165,21 @@ let evalSession (lowered: LoweredSession) (sessionName: string) : ReplOutcome =
 /// fallback classifications come back with `Run.emptyMemo`, so a session that
 /// dropped to the g++ lane starts its next submission cold rather than
 /// inheriting a half-executed state.
-let evalSessionMemo (lowered: LoweredSession) (sessionName: string)
-                    (memoIn: Run.SessionMemo) (printOnly: Set<string> option) : ReplOutcome * Run.SessionMemo =
-    let (r, memoOut) = Run.runProgramMemo lowered.Ir sessionName Value.defaultLimits memoIn printOnly
+///
+/// `limits` bounds the run. A run that used up `limits.MaxSteps` comes back as
+/// `InterpDone` with `StepBudgetExceeded` set and the BL8005 panic in its
+/// stderr: whether that is a fault to report or an input to hand to the
+/// compiled lane is the caller's decision, since only the caller knows whether
+/// the budget was the interpreter's own ceiling or one it chose.
+let evalSessionMemoWithin (limits: Value.InterpLimits) (lowered: LoweredSession) (sessionName: string)
+                          (memoIn: Run.SessionMemo) (printOnly: Set<string> option) : ReplOutcome * Run.SessionMemo =
+    let (r, memoOut) = Run.runProgramMemo lowered.Ir sessionName limits memoIn printOnly
     if r.ExitCode = Run.ExitUnsupported || r.ExitCode = Run.ExitInterpBug then
         (InterpFellShort (r.Stderr.Trim()), Run.emptyMemo)
     else
         (InterpDone r, memoOut)
+
+/// `evalSessionMemoWithin` under the interpreter's default ceilings.
+let evalSessionMemo (lowered: LoweredSession) (sessionName: string)
+                    (memoIn: Run.SessionMemo) (printOnly: Set<string> option) : ReplOutcome * Run.SessionMemo =
+    evalSessionMemoWithin Value.defaultLimits lowered sessionName memoIn printOnly

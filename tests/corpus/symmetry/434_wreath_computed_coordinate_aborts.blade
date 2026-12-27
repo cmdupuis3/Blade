@@ -1,0 +1,8 @@
+// TEST: A Wreath Read Past Its Axis By A Computed Coordinate (aborts)
+// Gap G787: no coordinate was checked; the read ranked a cell past the pool.
+// ABORT: BL8006
+let v = [1, 2, 3]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(p, q) where comm(p, q) -> p + q |> compute
+let k: Int64 = 2
+let a = W(0, 0, 0, k + 1)

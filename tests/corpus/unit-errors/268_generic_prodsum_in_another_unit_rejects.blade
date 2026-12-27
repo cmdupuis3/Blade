@@ -1,0 +1,8 @@
+// TEST: A Generic Body's prodsum Has The Product's Unit (rejects)
+// ERROR: BL3006
+// Gap G945: `dot(m, m)` was a bare number, which the annotation took.
+Unit meters
+Unit seconds
+function dot(a, b) = prodsum(a, b)
+let m: Array<Float64<meters> like Idx<2>> = [3.0, 4.0]
+let r: Float64<seconds> = dot(m, m)

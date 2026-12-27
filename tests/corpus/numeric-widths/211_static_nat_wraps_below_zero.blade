@@ -1,0 +1,13 @@
+// TEST: Static Nat Wraps Below Zero
+// Gap G825: a static unsigned value wraps as the same expression does at run time,
+// and as a static Int32 does. It was refused.
+let static n: Nat = 4
+let static m: Nat = n - 5
+let static open_type = n - 5
+let run = n - 5
+let same = open_type == run
+// EXPECT: n = 4
+// EXPECT: m = 18446744073709551615
+// EXPECT: open_type = 18446744073709551615
+// EXPECT: run = 18446744073709551615
+// EXPECT: same = true

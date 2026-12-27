@@ -1,0 +1,8 @@
+// TEST: A float row where a generic's result meets an integer (rejects)
+// ERROR: BL3019 @ 7:12
+// `reduce(row, (+)) / extents(row)` was always refused at a Float64 row; through a call of `tot` it was accepted, since
+// the call's result was not known to have the row's element (ledger G454). functions/164 is the accepted twin.
+function tot(row: T^1) -> T^0 = reduce(row, (+))
+function m2(row: T^1) -> T^0 = tot(row) / extents(row)
+let a = m2(Int64([2, 4, 6]))
+let b = m2(Float64([1.5, 2.5]))

@@ -1,0 +1,30 @@
+// TEST: Memfree A Declined Choice Loses No Table
+// Where one arm of an `if` is a name, nobody frees the other arm's array. What is
+// lost is that array alone: the callee's table of lengths is static, or the one the
+// callee made for the array, and is never copied for a caller that cannot free it.
+type J = Idx<4>
+type Row = Idx<6>
+type Trips = Idx<40>
+let w = Float64([4.0, 1.0, 3.0, 2.0])
+let ks: Array<Int64 like Row> = [0, 1, 0, 1, 2, 2]
+let vs: Array<Float64 like Row> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+function g_map(u: T^1) = u + 1.0 |> compute
+function g_tail(u: T^1) = g_map(u)
+function g_lit(u: T^1) -> T^1 = [u(1), u(0)]
+function sums(v: Float64^1, c: Int64^1) = {
+    let gk = group_keys(c)
+    let g = group_by(v, gk)
+    reduce(g, (+))
+}
+let once = sums(vs, ks)
+let alt = Float64([7.0, 8.0])
+function trip(k: Int64) -> Float64 = {
+    let x = if k >= 0 then g_tail(w) else w
+    let y = if k >= 0 then g_lit(w) else alt
+    x(0) + y(0) * Float64(k)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+let first = once(0) + once(2)
+// EXPECT: first = 15.0
+// EXPECT: total = 980.0

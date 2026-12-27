@@ -1,0 +1,41 @@
+// TEST: Two Maps Joined And Computed In A Function Body
+// Gap G821: taken apart, kept under one name, returned, or folded, as at top level.
+type I = Idx<3>
+type A = Array<Float64 like I>
+function parts(x: A) -> A = {
+    let (a, b) = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+    a * b
+}
+function whole(x: A) -> A = {
+    let t = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+    t[0] - t[1]
+}
+function direct(x: A) -> (A, A) = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+function by_name(x: A) -> (A, A, A) = {
+    let t = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) <&!> (method_for(x) <@> lambda(v) -> v - 1.0) |> compute
+    t
+}
+function soft(x: A) -> A = {
+    let t = (method_for(x) <@> lambda(v) -> v * 2.0) <&> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+    t[1]
+}
+function folded(x: A, y: A) -> Float64 = {
+    let (a, b) = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(y) <@> lambda(v) -> v + 1.0) |> compute
+    reduce(a, (+)) + b(1)
+}
+let x: A = [1.0, 2.0, 3.0]
+let r1 = parts(x)
+let r2 = whole(x)
+let r3 = direct(x)
+let r4 = by_name(x)
+let r5 = soft(x)
+let r6 = folded(x, x)
+let r7 = method_for(0..2) <@> lambda(i) -> { let (a, b) = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + Float64(i)) |> compute
+    reduce(a * b, (+)) } |> compute
+// EXPECT: r1 = [4.0, 12.0, 24.0]
+// EXPECT: r2 = [0.0, 1.0, 2.0]
+// EXPECT: r3 = ([2.0, 4.0, 6.0], [2.0, 3.0, 4.0])
+// EXPECT: r4 = ([2.0, 4.0, 6.0], [2.0, 3.0, 4.0], [0.0, 1.0, 2.0])
+// EXPECT: r5 = [2.0, 3.0, 4.0]
+// EXPECT: r6 = 15.0
+// EXPECT: r7 = [28.0, 40.0]

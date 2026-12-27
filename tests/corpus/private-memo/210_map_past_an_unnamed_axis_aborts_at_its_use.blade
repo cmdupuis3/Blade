@@ -1,0 +1,7 @@
+// TEST: private-memo 210: the use of 209 taken (aborts)
+// ABORT: BL8006
+type I = Idx<5>
+let x = Int64([1, 2, 4, 8]) |> compute
+let v = method_for(range<I>) <@> lambda(i) -> x(i) * 10 + 1
+function f(q: Int64) -> Int64 = if q > 0 then v((0 : I)) else -1
+let a = f(1)

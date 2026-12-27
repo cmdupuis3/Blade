@@ -1,0 +1,31 @@
+// TEST: borrow a fold reads the cells its kernel wrote ahead of it
+// Gap G764. The contract of deferred-borrow/020: the cells are read in ascending order
+// and the kernel's writes are ordered side effects. The interpreter folded a snapshot
+// of the cells (it answered 6 for the first).
+type I = Idx<3>
+let mut a: Array<Int64 like I> = [1, 2, 3]
+let ahead = reduce(a, lambda(s, v) -> { a(2) = 100; s + v })
+let mut b: Array<Int64 like I> = [1, 2, 3]
+let seeded = reduce(b, lambda(s, v) -> { b(2) = 100; s + v }, 10)
+let mut c: Array<Int64 like I> = [1, 2, 3]
+let behind = reduce(c, lambda(s, v) -> { c(0) = 50; s + v })
+let c0 = c(0)
+let mut m: Array<Int64 like Idx<2>, I> = [[1, 2, 3], [4, 5, 6]]
+let whole = reduce(m, lambda(s, v) -> { m(1, 2) = 100; s + v }, 0, axes = 2)
+let mut p: Array<Int64 like Idx<2>, I> = [[1, 2, 3], [4, 5, 6]]
+let rows = reduce(p, lambda(s, v) -> { p(1, 2) = 100; s + v })
+let mut q: Array<Int64 like Idx<2>, I> = [[1, 2, 3], [4, 5, 6]]
+let one_row = reduce(q(1), lambda(s, v) -> { q(1, 2) = 100; s + v })
+// a compound's stored cells
+let xs: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let keep = mask(xs, lambda(v) -> v > 1)
+let mut d = compound(xs, keep)
+let packed = reduce(d, lambda(s, v) -> { d(3) = 100; s + v })
+// EXPECT: ahead = 103
+// EXPECT: seeded = 113
+// EXPECT: behind = 6
+// EXPECT: c0 = 50
+// EXPECT: whole = 115
+// EXPECT: rows = [6, 109]
+// EXPECT: one_row = 109
+// EXPECT: packed = 105

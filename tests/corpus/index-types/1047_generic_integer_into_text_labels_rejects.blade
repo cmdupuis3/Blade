@@ -1,0 +1,8 @@
+// TEST: A Generic Subscript That A Call Makes An Integer, Over Text Labels (rejects)
+// Gap G1001, judged at the call as G785 is.
+// ERROR: BL4003
+type P = EnumIdx<["a", "b"]>
+let w: Array<Int64 like P> = [10, 20]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+let k: Int64 = 1
+let z = pick(w, k)

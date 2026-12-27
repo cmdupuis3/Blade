@@ -41,16 +41,16 @@ let r3 = {
 let r4 = {
     let k: Float64 = 10.0
     function addk(x: T) -> T = x + k
-    addk(2.0) + addk(3.0)
+    addk(Float64(2.0)) + addk(Float64(3.0))
 }
 // EXPECT: r4 = 25.0
 
 // Self-recursion, generic.
 let r5 = {
     function count_down(n: T) -> T = if n <= 0 then n else count_down(n - 1)
-    Float64(count_down(Int64(4))) + count_down(Float64(2.5))
+    Float64(count_down(Int64(4))) + Float64(count_down(Int32(3)))
 }
-// EXPECT: r5 = -0.5
+// EXPECT: r5 = 0.0
 
 // Inside a function body.
 function outer(a: Float64, b: Int64) -> Float64 = {

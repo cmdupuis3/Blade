@@ -154,6 +154,20 @@ let parseTypeParams (tokens: Token list) : Ident list * Token list =
         loop [] (advance tokens)
     | _ -> ([], tokens)
 
+/// The parameter list of a `type` or `struct` declaration: always empty,
+/// because generic declared types are not built. A written `<T>` is refused at
+/// the list; it used to parse, `T` was then read as a type NAMED T, and the
+/// report came from the constructor or the struct literal far below (BL3001,
+/// BL3008). `what` is the declaring keyword.
+let private noTypeParams (what: string) (name: string) (afterName: Token list) : ParseResult<Ident list> =
+    match peek afterName with
+    | Some (TokOp "<") ->
+        let _, afterParams = parseTypeParams afterName
+        errorCommitted "BL1004"
+            $"a declared type takes no type parameters: generic `{what}` declarations are not built, and a `T` in the body of '{name}' would only name a type called T. Declare one type for each element type, with the type written out. (A FUNCTION over any type needs no list: `function f(x: T) -> T = x`.)"
+            (rangeSpan afterName afterParams)
+    | _ -> success [] afterName
+
 /// Parse a variant: Name or Name : Type
 let parseVariant (tokens: Token list) : ParseResult<VariantDecl> =
     match peek tokens with
@@ -204,12 +218,12 @@ let parseConjuncts (tokens: Token list) : ParseResult<Expr list> =
         | _ -> success (acc @ [c]) afterC
     loop [] tokens
 
-/// Parse type declaration: type Name<T> = ... (alias or sum type)
+/// Parse type declaration: type Name = ... (alias or sum type)
 let parseTypeDecl (tokens: Token list) : ParseResult<Decl> =
     match peek tokens with
     | Some (TokIdent name) ->
         let afterName = advance tokens
-        let typeParams, afterParams = parseTypeParams afterName
+        noTypeParams "type" name afterName >>= fun typeParams afterParams ->
         expect (TokOp "=") (skipNL afterParams) >>= fun _ afterEq ->
         let afterEq = skipNL afterEq
 
@@ -257,9 +271,6 @@ let parseTypeDecl (tokens: Token list) : ParseResult<Decl> =
                 // Plain alias: hand back the original remainder so trailing
                 // newlines are consumed by the decl loop.
                 success (DeclType (TyDeclAlias (name, typeParams, ty))) remaining
-            elif not typeParams.IsEmpty then
-                let line, col = currentPos tokens
-                error "Mutually constrained type aliases cannot take type parameters" line col
             else
                 let afterMembers' = skipNL afterMembers
                 match peek afterMembers' with
@@ -323,7 +334,7 @@ let parseFieldDecl (tokens: Token list) : ParseResult<FieldDecl> =
         let line, col = currentPos tokens
         error "Expected field name" line col
 
-/// Parse struct declaration: struct Name<T> { field1: T1, field2: T2 }.
+/// Parse struct declaration: struct Name { field1: T1, field2: T2 }.
 /// `isStatic` is set by the `static struct` spelling: the declared
 /// static-eligibility fence, checked at registration (every field type must
 /// be statically evaluable). Otherwise the same declaration form.
@@ -331,7 +342,7 @@ let parseStructDeclWith (isStatic: bool) (tokens: Token list) : ParseResult<Decl
     match peek tokens with
     | Some (TokIdent name) ->
         let afterName = advance tokens
-        let typeParams, afterParams = parseTypeParams afterName
+        noTypeParams "struct" name afterName >>= fun typeParams afterParams ->
         expect TokLBrace (skipNL afterParams) >>= fun _ afterBrace ->
         
         let rec loop fields toks =

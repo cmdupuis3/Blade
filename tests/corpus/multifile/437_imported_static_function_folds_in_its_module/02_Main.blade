@@ -1,0 +1,16 @@
+// TEST: An imported static function folds over the statics of its own module
+// MODULE: Main
+// Gap G617: `rows` reads Lib's `base`, 2, and calls Lib's `twice`. The `base` of
+// this module is another static and changes nothing. A replicate count written
+// as the call folds the same way.
+module Main
+from Lib import rows
+let static base: Int64 = 100
+let static n = rows(1)
+let a: Array<Float64 like Idx<n>> = [1.0, 2.0, 3.0, 4.0]
+let sa = reduce(a, (+))
+let c = replicate(rows(0), 7) |> compute
+let seen = n + base
+// EXPECT: sa = 10.0
+// EXPECT: c = [7, 7]
+// EXPECT: seen = 104

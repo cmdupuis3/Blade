@@ -1,0 +1,9 @@
+// TEST: A Lambda Passed Inside A Kernel Adds The Kernel's Cell (rejects)
+// ERROR: BL3006
+// Gap G1112: 500 meters plus 1 km gave 501.0.
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function ap(f, x) = f(x)
+let s = method_for(d) <@> lambda(w) -> ap(lambda(y) -> y + w, h) |> compute

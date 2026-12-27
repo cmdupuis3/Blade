@@ -1,0 +1,6 @@
+// TEST: Mask By A Predicate Of Two Parameters (rejects)
+// Gap G1051: the C++ lane kept every cell, the interpreter had no rule for it.
+// ERROR: BL3002
+// ERROR-CONTAINS: takes a predicate of ONE parameter
+let xs = Float64([3.0, 1.0, 2.0])
+let r = Int64(mask(xs, lambda(a, b) -> a > b))

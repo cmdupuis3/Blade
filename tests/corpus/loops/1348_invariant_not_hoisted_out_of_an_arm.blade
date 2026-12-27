@@ -1,0 +1,12 @@
+// TEST: A kernel invariant is not hoisted out of the arm that computes the map
+// An `if` arm is no place for the hoist's lets: rewritten there, this valid
+// program was refused with BL7004 (seeded fault F05, plan-test-tiers.md
+// section 8, which the whole suite let through).
+type I = Idx<5>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let s: Float64 = 0.0
+let c = xs(0) > 0.0
+let t = if c then (method_for(xs) <@> lambda(x) -> x * exp(s) |> compute) else xs
+// EXPECT: t = [1.0, 2.0, 3.0, 4.0, 5.0]
+let u = if xs(1) < 0.0 then (method_for(xs) <@> lambda(x) -> x * exp(s) |> compute) else xs
+// EXPECT: u = [1.0, 2.0, 3.0, 4.0, 5.0]

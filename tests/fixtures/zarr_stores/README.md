@@ -1,20 +1,20 @@
 # zarr_stores/
 
-Generated zarr fixture stores for `blade test zarr` (see `tests/ZarrTests.fs`).
+The Zarr stores that tests load from the checkout. They are tracked, and no test
+run writes them:
 
-Every store in here is written on the fly by `ZarrProvider.ZarrWrite` at the
-start of the relevant test section — nothing is committed or hand-maintained,
-and the whole directory is safe to delete (the next `blade test zarr` run
-recreates what it needs).
+- `zarr_segments` (ten cells, chunks of four) and `zarr_strm`, read by the
+  `optimize` and `private-memo` blocks;
+- `zarr_null_dim_v2`, a v2 store whose `_ARRAY_DIMENSIONS` holds a JSON null,
+  read by the `zarr` block.
 
-Two copies of each fixture exist during a test run:
+`blade test zarr` writes every other store it needs, itself, at the start of the
+section that reads it, with `ZarrProvider.ZarrWrite`. Those live outside the
+tracked tree, twice each, because the same relative path string is baked into
+the Blade sources and must resolve from two working directories:
 
-- `tests/fixtures/zarr_stores/<store>` (this directory) — resolved at the
-  **compiler's** cwd for compile-time metadata loads (`z.load("...")`) and
-  static folds.
-- `generated_cpp_tests/tests/fixtures/zarr_stores/<store>` — the mirror resolved at
-  the **test executable's** cwd for runtime reads; `*_out` stores written by
-  the compiled programs land there too.
-
-The same relative path string (`tests/fixtures/zarr_stores/<store>`) is baked into
-the blade sources so it resolves correctly from either working directory.
+- `generated_cpp_tests/zarr_stores/<store>`, from the **compiler's** cwd, for
+  the metadata loads (`z.load("...")`) and static folds;
+- `generated_cpp_tests/generated_cpp_tests/zarr_stores/<store>`, from the **test
+  executable's** cwd, for the run-time reads; the `*_out` stores the compiled
+  programs write land there too.

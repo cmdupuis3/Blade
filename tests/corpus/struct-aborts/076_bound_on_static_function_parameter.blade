@@ -1,0 +1,7 @@
+// TEST: Bounded Static Function Parameter Violated At Run Time (aborts)
+// ABORT: Bound violation in 'parameter p of g' (max)
+// G775: its run-time call checks as any function's.
+type Prob = Float64<min=0.0, max=1.0>
+static function g(p: Prob) -> Float64 = p * 2.0
+let v: Float64 = 1.5
+let q = g(v)

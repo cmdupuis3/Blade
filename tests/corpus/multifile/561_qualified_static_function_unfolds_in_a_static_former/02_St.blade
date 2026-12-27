@@ -1,0 +1,5 @@
+// TEST: A static former reads statics through a qualified import
+// MODULE: St
+module St
+let static depth = 1
+static function rep(x, k) = if k <= depth then x else (x, rep(x, k - 1))

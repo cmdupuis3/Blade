@@ -1,0 +1,9 @@
+// TEST: A Named Sort Key In Another Unit (rejects)
+// ERROR: BL3006
+// Gap G650: a key given by name met the cells with its units stripped, so a key
+// over lengths sorted times; the lambda written in place was refused.
+Unit meters
+Unit seconds
+let ts: Array<Float64<seconds> like Idx<3>> = [3.0, 1.0, 2.0]
+function by_length(x: Float64<meters>) -> Float64<meters> = x
+let bad = sort(ts, by_length)

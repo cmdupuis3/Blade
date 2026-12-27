@@ -1,0 +1,56 @@
+// TEST: Memfree Call Arguments And Rows That Stay
+// Gap G627's controls: the call keeps its argument in a module binding, hands it
+// back, or has an earlier argument that writes what a later one reads (source
+// order); a named row is returned, or stored outside.
+type K = Idx<2>
+type I = Idx<3>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let mut kept: A = [0.0, 0.0, 0.0]
+let mut saved: A = [0.0, 0.0, 0.0]
+function ramp(c: Float64) -> A = method_for(range<I>) <@> lambda(i) -> c + Float64(i) |> compute
+function grid(c: Float64) -> G = method_for(range<K, I>) <@> lambda(k, i) -> c + Float64(k) * 10.0 + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function same(u: A) -> A = u
+function keep(u: A) -> Float64 = {
+    kept = u
+    u(0)
+}
+function bump(u: mut A) -> Float64 = {
+    u(0) = u(0) + 1.0
+    u(0)
+}
+function mix(s: Float64, v: A) -> Float64 = s + reduce(v, (+))
+function keeps() -> Float64 = 1.0 + keep(ramp(4.0))
+function hands() -> Float64 = 1.0 + reduce(same(same(ramp(1.0))), (+))
+function ordered() -> Float64 = {
+    let mut c = ramp(1.0)
+    1.0 + mix(bump(c), half(c))
+}
+function second() -> A = {
+    let v = grid(1.0)(1)
+    v
+}
+function first_row() -> A = grid(2.0)(0)
+function stash() -> Float64 = {
+    let v = grid(3.0)(1)
+    saved = v
+    v(0)
+}
+let a = keeps()
+// EXPECT: a = 5.0
+let b = hands()
+// EXPECT: b = 7.0
+let c = ordered()
+// bump leaves [2, 2, 3] and returns 2: 1 + 2 + 3.5
+// EXPECT: c = 6.5
+let d = second()
+// EXPECT: d = [11.0, 12.0, 13.0]
+let e = first_row()
+// EXPECT: e = [2.0, 3.0, 4.0]
+let s = stash()
+// EXPECT: s = 13.0
+let kept_sum = reduce(kept, (+))
+// EXPECT: kept_sum = 15.0
+let saved_sum = reduce(saved, (+))
+// EXPECT: saved_sum = 42.0

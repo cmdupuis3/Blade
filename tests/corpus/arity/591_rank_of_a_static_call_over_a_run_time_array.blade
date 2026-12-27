@@ -1,0 +1,7 @@
+// TEST: `rank` of a static function's call that reads only its argument's type
+// Gap G864: the call is statically evaluable, so it stands under `rank` (it was refused
+// BL3028, as arity/589 still is, whose function needs the argument's value).
+static function g(x: T^2) -> Int64 = rank(x)
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let r = rank(g(xs)) + g(xs)
+// EXPECT: r = 2

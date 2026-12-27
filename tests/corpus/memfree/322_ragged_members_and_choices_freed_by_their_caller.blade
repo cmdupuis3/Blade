@@ -1,0 +1,46 @@
+// TEST: Memfree Ragged Members And Choices Freed By Their Caller
+// Gap G640: a returned tuple or struct holding two ragged arrays; an `if` between
+// named arrays as a member (the arm taken is copied, and `b` is also handed on
+// beside its copy); such an `if` bound to a name first; and an `if` between a name
+// and a call, whose named arm is copied inside the arm. Each trip frees every one.
+type Trips = Idx<40>
+struct Pair { left: Array<Float64 like Idx<2>, RaggedIdx<_>>, right: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[7.0], [8.0, 9.0]]
+function both() -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let s: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    (r, s)
+}
+function picked(first: Bool, k: Int64) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    (if first then a else b, k)
+}
+function tabled(first: Bool) -> Pair = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    Pair { left = if first then a else b, right = b, tag = 2 }
+}
+function named(first: Bool) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    let r = if first then a else b
+    r
+}
+function mixed(first: Bool) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    if first then a else make()
+}
+function trip(k: Int64) -> Float64 = {
+    let even = k % 2 == 0
+    let (r, s) = both()
+    let (c, j) = picked(even, k)
+    let t = tabled(!even)
+    let x = named(even)
+    let y = mixed(even)
+    r(0, 0) + s(1, 1) + c(1, 0) + Float64(j) + t.left(1, 1) + t.right(0, 0) + x(0, 0) + y(1, 0)
+}
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// an even trip is 7 + 2 + 10 + 1 + 2 + k and an odd one 7 + 5 + 7 + 4 + 8 + k:
+// 20 * 22 + 20 * 31 + 780
+// EXPECT: total_trips = 1840.0

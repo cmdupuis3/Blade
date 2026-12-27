@@ -1,0 +1,10 @@
+// TEST: A Sort Key's Quantity Parameter Over Cells Of The Base Unit (rejects)
+// ERROR: BL3010
+// Gap G650, the twin of 235 for a sort key: the cells have the dimensions and not
+// the quantity.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let xs: Array<Float64<mps> like Idx<3>> = [3.0, 1.0, 2.0]
+let bad = sort(xs, lambda(v: Float64<speed>) -> v)

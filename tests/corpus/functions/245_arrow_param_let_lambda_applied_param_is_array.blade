@@ -5,8 +5,8 @@
 // body used `v` as a VALUE (`v * 2.0`, typed before the call), so it cannot
 // be made one and stays refused. Here the body only APPLIES `v`; those
 // applications were recorded while it was open and are typed as array reads
-// once it is bound, so it is legal. The lambda is one body, so a second call
-// passes an array again (any length: bound at its shape).
+// once it is bound, so it is legal. Each use is an instance of its own, so the
+// second call's array may have any length.
 function ap(f, x) = f(x)
 let g = lambda(v) -> v(0) * 2.0 + v(1)
 let t = ap(g, Float64([1.0, 2.0]))

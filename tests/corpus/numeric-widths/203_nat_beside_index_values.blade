@@ -1,0 +1,27 @@
+// TEST: Nat Beside Index Values
+// Formalism 3.10: an index value is a signed position, `Nat` the unsigned integer. An
+// index value converts with `Nat(i)`, a `Nat` is checked as a subscript, and a
+// `Nat<_>` parameter reads one as an Int64.
+type I = Idx<3>
+Unit charge
+let before = method_for(range<I>) <@> lambda(i) -> i - 1 |> compute
+let unsigned = method_for(range<I>) <@> lambda(i) -> Nat(i) - 1 |> compute
+let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let n: Nat = 2
+let read = xs(n + 1)
+let count = 0..n
+function down(m: Nat<_>) -> Int64 = m - 10
+let q: Nat<charge> = 5
+let from_unit = down(q)
+let from_bare = down(n)
+let cast = (n : I)
+// EXPECT: before = [-1, 0, 1]
+// EXPECT: unsigned = [18446744073709551615, 0, 1]
+// EXPECT: xs = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: n = 2
+// EXPECT: read = 4.0
+// EXPECT: count = [0, 1]
+// EXPECT: q = 5
+// EXPECT: from_unit = -5
+// EXPECT: from_bare = -8
+// EXPECT: cast = 2

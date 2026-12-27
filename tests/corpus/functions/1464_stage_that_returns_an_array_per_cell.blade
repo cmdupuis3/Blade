@@ -1,0 +1,8 @@
+// TEST: A Stage That Returns An Array Per Cell
+// Gap G651 refused it (typed as ONE row before, a shape no lane stores); since
+// gap G671 it is the row map with the same kernel, the row's axis after the
+// operand's.
+let raw: Array<Float64 like Idx<2>> = [2.5, 1.5]
+let xs = sort(raw, lambda(x: Float64) -> x)
+let rows = (lambda(x: Float64) -> [x, x + 1.0]) <$> xs |> compute
+// EXPECT: rows = [[1.5, 2.5], [2.5, 3.5]]

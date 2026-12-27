@@ -1,0 +1,25 @@
+// TEST: A Generic Function May Return Fewer Cells Than It Was Given
+// `T^1 -> T^1` promises an array of that element and rank, not of that length. The C++ lane gave the call its argument's
+// length where it made a copy of the function for that length, so a fold written over the call read six cells of a
+// two-cell array (r was 8.0); so did a map in a function that calls it. A name for the result always gave 5.0.
+type W = Idx<6>
+let v: Array<Float64 like W> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+function part(w: T^1) -> T^1 = {
+    let q = method_for(0..2) <@> lambda(i) -> w(i + 1) |> compute
+    q
+}
+function doubled(w: T^1) -> T^1 = part(w) * 2.0
+function total(w: T^1) -> T^0 = reduce(part(w), (+))
+function whole(w: T^1) -> T^1 = w * 2.0
+let r = reduce(part(v), (+))
+let s = reduce(doubled(v), (+))
+let t = total(v)
+let u = reduce(whole(v), (+))
+let a = method_for(0..2) <@> lambda(i) -> reduce(part(v), (+)) |> compute
+let q = part(v)
+// EXPECT: r = 5.0
+// EXPECT: s = 10.0
+// EXPECT: t = 5.0
+// EXPECT: u = 42.0
+// EXPECT: a = [5.0, 5.0]
+// EXPECT: q = [2.0, 3.0]

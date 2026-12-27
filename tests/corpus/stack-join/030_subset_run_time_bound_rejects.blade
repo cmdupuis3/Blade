@@ -1,0 +1,7 @@
+// TEST: Subset With A Bound Known Only At Run Time (rejects)
+// The bounds are the length of the result's axis, so they fold at compile time.
+// ERROR: BL4004
+// ERROR-CONTAINS: must be known at compile time
+let v = Float64([1.0, 2.0, 3.0])
+let n = Int64(floor(v(0))) + 1
+let w = subset(v, 0, 0..n)

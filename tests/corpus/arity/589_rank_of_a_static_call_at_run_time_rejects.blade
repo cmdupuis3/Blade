@@ -1,0 +1,8 @@
+// TEST: `rank` of a static function's call at a run-time argument is refused (rejects)
+// Gap G796: such a call is a run-time call, which `rank` never runs.
+// ERROR: BL3028
+// ERROR-CONTAINS: bind the call first
+static function next(n: Int64) -> Int64 = n + 1
+let ks: Array<Int64 like Idx<1>> = [5]
+let k = ks(0)
+let r = rank(next(k))

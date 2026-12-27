@@ -1,0 +1,6 @@
+// TEST: A type used above its declaration (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: used above its declaration
+type A = B
+type B = Int64
+let x: A = 3

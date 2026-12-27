@@ -1,0 +1,19 @@
+// TEST: fma Has The Unit Rule Of a * b + c (G774)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+let f1 = fma(d, 1.0, h)
+let f2: Float64<meter> = fma(d, 1.0, h)
+let area: Float64<km^2> = fma(d, d, h * h)
+let plain = fma(2.0, 3.0, 4.0)
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let in_kernel = method_for(xs) <@> lambda(x) -> fma(x, 1.0, h) |> compute
+// EXPECT: f1 = 2.5
+// EXPECT: f2 = 2500.0
+// EXPECT: area = 4.25
+// EXPECT: plain = 10.0
+// EXPECT: in_kernel = [1.5, 2.5]

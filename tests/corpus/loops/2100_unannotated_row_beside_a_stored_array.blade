@@ -1,0 +1,42 @@
+// TEST: An Unannotated Kernel Parameter Beside A Stored Array Of Another Length
+// Gap G1121: `b` took the type `x` gave the letter, its length included, and a row of another length was refused
+// (BL3016). It is `lambda(b: T^1)`: a row, whose length its own operand decides. Every result has the length of the
+// array the callee's body hands back.
+function both(a: T^1, b: T^1) -> T^0 = reduce(a, (+)) + reduce(b, (+))
+function pick(a: T^1, b: T^1) -> T^1 = b
+function plus(a: T^1, b: T^1) = b + 1.0
+function mapped(a: T^1, b: T^1) = method_for(b) <@> lambda(t) -> t + t |> compute
+function third(a: T^1, b: T^1, c: T^1) -> T^1 = c
+let x: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let e: Array<Float64 like Idx<2>, Idx<1>> = [[7.0], [8.0]]
+// a number out
+let sums = method_for(m) <@> lambda(b) -> both(x, b) |> compute
+// a row handed back: of a longer operand, of a shorter one, and the stored array itself
+let second = method_for(m) <@> lambda(b) -> pick(x, b) |> compute
+let shorter = method_for(e) <@> lambda(b) -> pick(x, b) |> compute
+let stored = method_for(m) <@> lambda(b) -> pick(b, x) |> compute
+// a row computed from either
+let one_more = method_for(m) <@> lambda(b) -> plus(x, b) |> compute
+let other_one_more = method_for(m) <@> lambda(b) -> plus(b, x) |> compute
+let doubled = method_for(m) <@> lambda(b) -> mapped(x, b) |> compute
+let folded = method_for(m) <@> lambda(b) -> reduce(pick(x, b) * 2.0, (+)) |> compute
+let cells = method_for(m) <@> lambda(b) -> pick(x, b)(2) + b(0) |> compute
+let named = method_for(m) <@> lambda(b) -> { let q = pick(x, b); q + b } |> compute
+// beside another operand, co-iterated, two rows of two lengths, through a loop object
+let zipped = method_for(zip(m, m)) <@> lambda(b, c) -> pick(x, b) + pick(x, c) |> compute
+let two = method_for(m, e) <@> lambda(b, c) -> reduce(third(x, c, b), (+)) + reduce(third(b, x, c), (+)) |> compute
+let object = object_for(lambda(b) -> pick(x, b)) <@> m |> compute
+// EXPECT: sums = [36.0, 45.0]
+// EXPECT: second = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: shorter = [[7.0], [8.0]]
+// EXPECT: stored = [[10.0, 20.0], [10.0, 20.0]]
+// EXPECT: one_more = [[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]]
+// EXPECT: other_one_more = [[11.0, 21.0], [11.0, 21.0]]
+// EXPECT: doubled = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]
+// EXPECT: folded = [12.0, 30.0]
+// EXPECT: cells = [4.0, 10.0]
+// EXPECT: named = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]
+// EXPECT: zipped = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]
+// EXPECT: two = [[13.0, 14.0], [22.0, 23.0]]
+// EXPECT: object = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]

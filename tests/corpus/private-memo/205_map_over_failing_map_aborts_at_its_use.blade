@@ -1,0 +1,8 @@
+// TEST: private-memo 205: the use of 204 taken (aborts)
+// ABORT: BL8013
+type I = Idx<5>
+let x: Array<Int64 like I> = [1, 2, 4, 8, 0]
+let w = method_for(x) <@> lambda(e) -> 60 / e
+let v = method_for(range<I>) <@> lambda(i) -> w(i) * 10 + 1
+function f(q: Int64) -> Int64 = if q > 0 then v((2 : I)) else -1
+let a = f(1)

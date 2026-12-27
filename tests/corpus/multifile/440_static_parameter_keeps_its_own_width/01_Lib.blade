@@ -1,0 +1,6 @@
+// TEST: A static function's parameter keeps its width beside a static of the same name
+// MODULE: Lib
+module Lib
+let static k = 7
+static function less(k: Int64) -> Int64 = k - 4294967296
+let static mine = less(4294967299)

@@ -20,5 +20,5 @@ let named32 = scale((99 : Int32))
 let lifted = (len * (0..len) * 100000000)(99)
 // A value only Int64 holds fixes an open parameter at Int64.
 let static big = 3000000000
-let fixed = { let f = lambda(x) -> big + x; f(1) }
+let fixed = { let f = lambda(x) -> big + x; f(Int64(1)) }
 // EXPECT: fixed = 3000000001

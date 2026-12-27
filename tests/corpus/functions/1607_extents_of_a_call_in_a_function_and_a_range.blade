@@ -1,0 +1,14 @@
+// TEST: `extents` Of A Call Runs The Call In A Function Body And In A Range Bound
+// Gap G763. In `f` the write of `mk` comes before the read of n; the range evaluates its
+// bound once.
+let mut n: Int64 = 0
+function mk(q: Int64) -> Array<Int64 like Idx<3>> = { n = n + q; [n, n * 2, n * 3] }
+function f(q: Int64) -> Int64 = extents(mk(q)) * 10 + n
+let r = f(2)
+let k = n
+let s = method_for(0..extents(mk(40))) <@> lambda(i) -> i * 2 |> compute
+let k1 = n
+// EXPECT: r = 32
+// EXPECT: k = 2
+// EXPECT: s = [0, 2, 4]
+// EXPECT: k1 = 42

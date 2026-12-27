@@ -1,0 +1,7 @@
+// TEST: An array of tuples with one cell of another width is refused (rejects)
+// Gap G647: `k` is an Int32, so the literal beside `ps` keeps Int32 in all its cells.
+let n: Int64 = 1
+let k: Int32 = 3
+let ps: Array<(Int64, Float64) like Idx<2>> = [(9, 1.0), (8, 2.0)]
+let a = if n > 1 then ps else [(1, 2.0), (k, 4.0)]
+// ERROR: BL3001

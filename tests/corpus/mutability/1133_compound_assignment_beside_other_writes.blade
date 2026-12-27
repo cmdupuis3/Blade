@@ -1,0 +1,28 @@
+// TEST: Compound Assignments Whose Value Writes, But Rebinds Nothing They Update
+// Gap G799's neighbours, all accepted: the value writes the array's cells, rebinds
+// another array, another field, or a scalar; and a written-out assignment, which reads
+// and stores where it says so.
+let mut a: Array<Int64 like Idx<2>> = [1, 2]
+let mut b: Array<Int64 like Idx<2>> = [1, 2]
+function inplace() -> Int64 = { a(0) = 50; b = [7, 8]; 5 }
+a(0) += inplace()
+let a1 = (a(0), a(1))
+function swp() -> Int64 = { a = [10, 20]; 5 }
+b(1) += swp()
+let b1 = (b(0), b(1))
+a = [1, 2]
+a(0) = a(0) + swp()
+let a2 = (a(0), a(1))
+struct S { v: Array<Int64 like Idx<2>>, n: Int64 }
+let mut s = S { v = [1, 2], n = 1 }
+function count() -> Int64 = { s.n = 9; 5 }
+s.v(0) += count()
+let s1 = (s.v(0), s.n)
+let mut x: Int64 = 1
+function setx() -> Int64 = { x = 10; 5 }
+x += setx()
+// EXPECT: a1 = (6, 2)
+// EXPECT: b1 = (7, 13)
+// EXPECT: a2 = (6, 20)
+// EXPECT: s1 = (6, 9)
+// EXPECT: x = 6

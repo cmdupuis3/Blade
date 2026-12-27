@@ -1,0 +1,55 @@
+// TEST: a bare argument adopts the unit it meets, and two cells of one type variable keep theirs
+// ============================================================================
+// Gap G949: `add(2.0, q)` was a bare number, where `add(q, 2.0)` was in q's unit;
+// and a map whose kernel passes its two parameters to a function with one type
+// variable for both was refused over cells of two units, where the call ran.
+// ============================================================================
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let q: Float64<km> = 3.0
+let t: Float64<second> = 1.5
+let h: Float64<meter> = 500.0
+let bare: Float64 = 2.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let s: Array<Float64<second> like Idx<2>> = [3.0, 4.0]
+function add(x, y) = x + y
+function pick(c: Bool, x, y) = if c then x else y * y
+function both(x, y) = (x + y, x)
+let ladd = lambda(x, y) -> x + y
+let a1: Float64<meter> = add(2.0, q)
+let a2: Float64<meter> = add(q, 2.0)
+let a3: Float64<meter> = ladd(2.0, q)
+let a4: Array<Float64<km> like Idx<2>> = add(2.0, d)
+let a5: Float64<km^2> = pick(true, 2.0, q)
+let a6: Float64<meter> = both(2.0, q)[0]
+let a7 = add(2.0, 3.0)
+let a8 = method_for(d) <@> lambda(x) -> add(bare, x) + h |> compute
+let a9 = method_for(d) <@> lambda(x) -> add(x, bare) + h |> compute
+// two units over one type variable
+function td(x, y) = x * y
+function rows(a: T^1, b: T^1) = reduce(a, (+)) * reduce(b, (+))
+let m1: Array<Float64<km * second> like Idx<2>> = method_for(zip(d, s)) <@> lambda(x, y) -> td(x, y) |> compute
+let m2 = method_for(d, s) <@> lambda(x, y) -> td(x, y) |> compute
+let m3 = method_for(d, s) <@> td |> compute
+let m4: Float64<meter * second> = m1(1)
+function paired(a, b) = method_for(zip(a, b)) <@> lambda(x, y) -> td(x, y) |> compute
+let m5: Float64<meter * second> = paired(d, s)(1)
+let A: Array<Float64<meter> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let B: Array<Float64<second> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let m6: Array<Float64<meter * second> like Idx<2>> = method_for(zip(A, B)) <@> lambda(x, y) -> rows(x, y) |> compute
+// EXPECT: a1 = 5000.0
+// EXPECT: a2 = 5000.0
+// EXPECT: a3 = 5000.0
+// EXPECT: a4 = [3.0, 4.0]
+// EXPECT: a5 = 2.0
+// EXPECT: a6 = 5000.0
+// EXPECT: a7 = 5.0
+// EXPECT: a8 = [3.5, 4.5]
+// EXPECT: a9 = [3.5, 4.5]
+// EXPECT: m1 = [3.0, 8.0]
+// EXPECT: m2 = [[3.0, 4.0], [6.0, 8.0]]
+// EXPECT: m3 = [[3.0, 4.0], [6.0, 8.0]]
+// EXPECT: m4 = 8000.0
+// EXPECT: m5 = 8000.0
+// EXPECT: m6 = [9.0, 49.0]

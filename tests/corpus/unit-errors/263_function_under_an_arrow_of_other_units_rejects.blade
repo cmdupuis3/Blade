@@ -1,0 +1,9 @@
+// TEST: A Generic Function Where An Arrow Writes Other Units (rejects)
+// ERROR: BL3006
+// Found with G1054: `sq` of meters is meters^2, not the arrow's meters; the call
+// printed `9.0 meters`.
+Unit meters
+function sq(v) = v * v
+function ap(f: (Float64<meters>) -> Float64<meters>, x: Float64<meters>) = f(x)
+let q: Float64<meters> = 3.0
+let r = ap(sq, q)

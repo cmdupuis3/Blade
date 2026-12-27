@@ -1,0 +1,24 @@
+// TEST: Tuples An Array Operation In A Returned Tuple
+// Gap G1105: `(gram(m, m), k)` as the value of a function was refused by the C++ generator (BL7001), where the same
+// array under a name compiled.
+type J = Idx<3>
+type M = Idx<2>
+type A = Array<Float64 like J>
+struct Box { v: A, s: Float64 }
+let m: Array<Float64 like M, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function squares(k: Float64) = (gram(m, m), k)
+function sorted(x: A) = (1.0, sort(x, lambda(z: Float64) -> 0.0 - z))
+function turned(k: Float64) = (transpose(m, [1, 0]), k)
+function boxed(x: A) -> Box = Box { v = sort(x, lambda(z: Float64) -> z), s = 2.0 }
+let (g, k) = squares(2.0)
+let r = [g(0, 1), g(1, 1), k]
+let (one, down) = sorted([2.0, 3.0, 1.0])
+let (t, l) = turned(3.0)
+let cell = t(2, 1) + l
+let b = boxed([2.0, 3.0, 1.0])
+let first = b.v(0) + b.s
+// EXPECT: r = [32.0, 77.0, 2.0]
+// EXPECT: one = 1.0
+// EXPECT: down = [3.0, 2.0, 1.0]
+// EXPECT: cell = 9.0
+// EXPECT: first = 3.0

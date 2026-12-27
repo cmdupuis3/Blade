@@ -1,0 +1,6 @@
+// TEST: A Generic Subscript By Text Into An Axis Of No Labels (rejects)
+// Gap G785: text indexes an axis of its own labels only.
+// ERROR: BL4003
+let u = [10, 20, 40]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+let a = pick(u, "z")

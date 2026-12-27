@@ -1,0 +1,23 @@
+// TEST: The Rows Of A Filtered Array Handed To A Kernel
+// Found with G990: with one trailing axis too the kernel's row was a bare pointer
+// (BL9002), and the result took the operand's row length for its own.
+type R = Idx<3>
+type J = Idx<2>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J>) <@> lambda(a, b) -> Int64(a) * 100 + Int64(b) * 10 |> compute
+let B = compound(v, g)
+let F = reduce(B, (+))
+let s = reduce(F, (+), 0)
+let G = method_for(B) <@> lambda(row: Array<Int64 like J>) -> row(1) |> compute
+let C = method_for(B) <@> lambda(x) -> x + 1 |> compute
+type K = Idx<3>
+let w = method_for(range<R, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let W = compound(w, g)
+let H = reduce(W, (+))
+let h = H(2, 1)
+// EXPECT: F = [10, 410]
+// EXPECT: s = 420
+// EXPECT: G = [10, 210]
+// EXPECT: C = [[1, 11], [201, 211]]
+// EXPECT: H = [[3, 33], [603, 633]]
+// EXPECT: h = 633

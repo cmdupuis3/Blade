@@ -1,0 +1,6 @@
+saxpy  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Bla: MB: saxpy.cpp.out 50, saxpy.llvm.out 48, saxpy.mt.out 50, saxpy.cpp2.out 50, saxpy.mt2.out 50, saxpy.gfortran 49, saxpy.ifx 49, saxpy.gcc 48, saxpy.clang 48
+dot  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade: MB: dot.cpp.out 50, dot.llvm.out 48, dot.mt.out 50, dot.cpp2.out 50, dot.mt2.out 50, dot.gfortran 49, dot.ifx 49, dot.gcc 48, dot.clang 48
+twofir  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Bl: MB: twofir.cpp.out 50, twofir.llvm.out 48, twofir.mt.out 50, twofir.cpp2.out 50, twofir.mt2.out 50, twofir.gfortran 49, twofir.ifx 49, twofir.gcc 48, twofir.clang 48
+fusedchain  (compiler: /home/user/perf/lanes/main/bin-1f34b5: MB: fusedchain.cpp.out 19, fusedchain.llvm.out 17, fusedchain.mt.out 20, fusedchain.cpp2.out 19, fusedchain.mt2.out 20, fusedchain.gfortran 18, fusedchain.ifx 19, fusedchain.gcc 17, fusedchain.clang 17
+onepass  (compiler: /home/user/perf/lanes/main/bin-1f34b57/B: MB: onepass.cpp.out 42, onepass.llvm.out 40, onepass.mt.out 43, onepass.cpp2.out 42, onepass.mt2.out 43, onepass.gfortran 41, onepass.ifx 41, onepass.gcc 40, onepass.clang 40
+5 groups, 0 too small to judge, 0 arms under 3/4 of their group's largest peak

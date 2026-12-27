@@ -1,0 +1,31 @@
+// TEST: a name assigned another lambda over `T^1` holds the last one
+// Gap G946: BL9002 in C++, BL6001 in a block, and the interpreter called the FIRST
+// lambda (14, 12, 2). `T` of a lambda that is no declaration is open, for its first use.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let ys: Array<Float32 like I> = [1.0, 2.0, 3.0]
+let mut g = lambda(a: T^1) -> prodsum(a, a)
+g = lambda(a: T^1) -> reduce(a, (+))
+let r = g(xs)
+let b = {
+    let mut h = lambda(a: T^1) -> prodsum(a, a)
+    h = lambda(a: T^1) -> reduce(a, (+))
+    h(ys)
+}
+// a literal beside the array takes the array's width: `T` is its element
+let mut s = lambda(a: T^1, k: T) -> reduce(a, (+)) * k
+s = lambda(a: T^1, k: T) -> reduce(a, (+)) + k
+let c = s(xs, 2.0)
+let mut m = lambda(a: T^2) -> a(0, 1)
+m = lambda(a: T^2) -> a(1, 0)
+let d = m([[1.0, 2.0], [3.0, 4.0]])
+// a declared function first
+function sq(a: T^1) -> T^0 = prodsum(a, a)
+let mut k = sq
+k = lambda(a: T^1) -> reduce(a, (+))
+let e = k(xs)
+// EXPECT: r = 6.0
+// EXPECT: b = 6.0
+// EXPECT: c = 8.0
+// EXPECT: d = 3.0
+// EXPECT: e = 6.0

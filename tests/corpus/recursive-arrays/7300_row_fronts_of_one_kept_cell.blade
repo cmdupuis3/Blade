@@ -1,0 +1,51 @@
+// TEST: product recurrences that read earlier rows only, one cell kept (rule rec-front, tau = (1, 0))
+// The front is the row itself: the ring holds rows, and the row's cells are independent. A binomial
+// tree over its triangle, a heat equation that reads forward along the row, a lag of two rows, and a
+// read whose lag is unknown, which keeps the written order.
+let static steps = 40
+let static nodes = steps + 1
+type Node = Idx<nodes>
+static struct Tree { t: Nat<Node>, r: Nat<Node> } where r >= t
+
+function paths() -> Float64 = {
+    let rec tree: Array<Float64 like Tree> =
+        match tree with
+        | zero -> zero
+        | h :: (t, r) -> h :: (if t == 0 then Float64(r) else 0.5 * h((t - 1, r - 1)) + 0.25 * h((t - 1, r)) + 1.0)
+    tree((steps, steps))
+}
+let root = paths()
+
+type Time = Idx<30>
+type Cell = Idx<50>
+type Field = <Time, Cell>
+function heat() -> Float64 = {
+    let rec u: Array<Float64 like Field> =
+        match u with
+        | zero -> zero
+        | h :: (t, x) -> h :: (if t == 0 then Float64(x * x) else 0.25 * h(t - 1, x - 1) + 0.5 * h(t - 1, x) + 0.25 * h(t - 1, x + 1))
+    u(29, 25)
+}
+let middle = heat()
+
+function two_back() -> Int64 = {
+    let rec w: Array<Int64 like Field> =
+        match w with
+        | zero -> zero
+        | h :: (t, x) -> h :: (h(t - 1, x) + h(t - 2, x + 1) + Int64(x + 1)) % 1000003
+    w(29, 3)
+}
+let second = two_back()
+
+function halved() -> Int64 = {
+    let rec w: Array<Int64 like Field> =
+        match w with
+        | zero -> zero
+        | h :: (t, x) -> h :: h(t - 1, x / 2) + Int64(x)
+    w(29, 49)
+}
+let gathered = halved()
+// EXPECT: root = 4.00009386146151
+// EXPECT: middle = 639.499999995755
+// EXPECT: second = 929762
+// EXPECT: gathered = 95

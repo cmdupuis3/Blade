@@ -306,6 +306,7 @@ type private FsPipelineOutcome =
 /// exactly the pinned reject-probes that can least afford it.
 let private runFsharpPipelineLocked (source: string) (testName: string) (outputDir: string) (compileAndRun: bool) (wantDiags: bool) : FsPipelineOutcome * Blade.Diagnostics.Diagnostic list =
     withFsharpPipelineLock (fun () ->
+      let ((outcome, warnings), internalLines) = Blade.Tests.TestHarness.InternalLines.during (fun () ->
         let (irResult, capturedWarnings) = lowerCaptured source
         // The coded EMITTER warnings (BL7005) the generating lane raised join the
         // captured channel, so `// WARN:` pins read them under the same rule.
@@ -385,7 +386,9 @@ let private runFsharpPipelineLocked (source: string) (testName: string) (outputD
                             FpGenError (ir, $"Generation failed: {d.Message}", [ d ])
                         | ex ->
                             FpGenError (ir, $"Generation failed: {ex.Message}", [])
-        outcome, capturedWarnings @ emitterWarnings
+        outcome, capturedWarnings @ emitterWarnings)
+      // An `internal:` line on stderr fails the test, as a warning nobody pinned does.
+      outcome, warnings @ (internalLines |> List.map (Blade.Diagnostics.mkWarning "BL9001" Blade.Diagnostics.PhBackend Blade.Ast.noSpan))
     )
 
 /// Run a full test: IR lowering + C++ generation + compilation + execution
@@ -1263,7 +1266,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
         let (warnPins, warnCodegenPins) =
             let pairs = sources |> List.map (snd >> parseWarnPins)
             (pairs |> List.collect fst, pairs |> List.collect snd)
-        let (lowered, capturedWarnings) = lowerMultiSourceCaptured sources
+        let ((lowered, capturedWarnings), internalLines) =
+            Blade.Tests.TestHarness.InternalLines.during (fun () -> lowerMultiSourceCaptured sources)
         // Pin hygiene, the single-file runner's rules over the UNION of the
         // member files (see runFullTest's malformed-pin policy): malformed
         // ERROR pins, EXPECT lines that cannot be checked, and a value test
@@ -1278,7 +1282,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
         let abortPins = texts |> List.collect parseAbortExpectations
         let unionExpected = texts |> List.collect parseExpectedValues
         let pinProblems =
-            (texts |> List.collect parseMalformedDiagPinLines |> List.map (fun l -> $"{l}  <- malformed ERROR pin"))
+            (internalLines |> List.map (fun l -> $"the compiler printed on stderr: {l}"))
+            @ (texts |> List.collect parseMalformedDiagPinLines |> List.map (fun l -> $"{l}  <- malformed ERROR pin"))
             @ (if isRejects then
                    texts |> List.collect expectLinesVerbatim |> List.filter (fun l -> l.Contains "=")
                    |> List.map (fun l -> $"{l}  <- an EXPECT on a reject-probe is never checked")
@@ -1293,7 +1298,7 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                | None -> [])
         if not pinProblems.IsEmpty then
             Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Fail testName
-                ($"""pin problem(s): {(String.concat " | " pinProblems)}""")
+                ($"""problem(s): {(String.concat " | " pinProblems)}""")
             failed <- failed + 1
             failedNames <- failedNames @ [testName]
         else
@@ -1310,6 +1315,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                 match Blade.Parser.parseMultiSource sources with
                 | Error e -> Some ([], e.Message)
                 | Ok program ->
+                    match Blade.ModuleResolve.unansweredImports program with
+                    | _ :: _ as ds -> Some (ds |> List.map (_.Code), ds |> List.map (_.Message) |> String.concat "\n")
+                    | [] ->
                     match Blade.TypeCheck.typeCheck program with
                     | Error errors ->
                         let ds = errors |> List.map Blade.TypeEnv.diagnosticOfCompileError
@@ -1354,7 +1362,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
             | Ok ir ->
             let safeName = sanitizeFileName testName
             try
-                let (cppCode, codegenWarnings) = CodeGen.genSelfContainedProgramFromIR ir testName
+                let ((cppCode, codegenWarnings), internalLines) =
+                    Blade.Tests.TestHarness.InternalLines.during (fun () -> CodeGen.genSelfContainedProgramFromIR ir testName)
                 // Same backend inference as the single-file pipeline:
                 // .cu + nvcc when device kernels are emitted, else .cpp + g++.
                 let backendReq = inferBackendReq cppCode
@@ -1368,7 +1377,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                 // because an unpinned warning fails the test either way and
                 // saying so costs nothing.
                 let warnMisses =
-                    warningPinMisses warnPins warnCodegenPins capturedWarnings codegenWarnings
+                    (internalLines |> List.map (fun l -> $"the compiler printed on stderr: {l}"))
+                    @ warningPinMisses warnPins warnCodegenPins capturedWarnings codegenWarnings
                 if not warnMisses.IsEmpty then
                     Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Fail testName
                         (String.concat " ; " warnMisses)
@@ -1442,7 +1452,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
     { Block = name; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
 /// Run test category with full C++ compilation and execution
-let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) =
+/// `afterTest` sees each source and its result on the worker that produced it, outside the
+/// pipeline lock (InterpDiff.PinWalks).
+let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: string) (tests: (string * string) list) (outputDir: string) =
     printHeader ($"Blade-DSL: {name} Tests (Full C++ Pipeline)")
     
     // Check g++ availability
@@ -1481,6 +1493,7 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
             let testWatch = System.Diagnostics.Stopwatch.StartNew ()
             let result = runFullTest testName source outputDir gppAvailable
             Blade.Tests.TestHarness.Timings.recordTest testName testWatch.Elapsed.TotalSeconds
+            afterTest source result
             let status =
                 match result.CompileResult with
                 | Ok _ -> "ok"
@@ -1634,6 +1647,9 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
     // the "Verdict:" line above and as every per-test [PASS]/[FAIL]/[SKIP].
     { Block = name; Passed = passed; Failed = failed;
       Skipped = skipped; FailedNames = failedResults |> List.map (_.TestName) }
+
+/// `runTestCategoryWith` and nothing after a test.
+let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) = runTestCategoryWith (fun _ _ -> ()) name tests outputDir
 
 /// Run tests with C++ generation only (no compilation)
 let runTestCategoryGenOnly (name: string) (tests: (string * string) list) (outputDir: string) =

@@ -1,0 +1,20 @@
+// TEST: A Compound Array With Trailing Lengths Only The Run Knows Is Read By Key
+// Beside 1258: the wrapper held the product of the trailing lengths, not each one.
+type R = Idx<3>
+let g: Array<Bool like R> = [true, false, true]
+let ns: Array<Int64 like Idx<2>> = [2, 3]
+let m = ns(0)
+let k = ns(1)
+let v = method_for(range<R>, 0..m, 0..k) <@> lambda(a, b, c) -> Int64(a) * 100 + b * 10 + c |> compute
+let B = compound(v, g)
+let y = B(2, 1, 1)
+let row = B(2, 1)
+let u = method_for(range<R>, 0..k) <@> lambda(a, b) -> Int64(a) * 100 + b |> compute
+let one = compound(u, g)
+let w = one(2, 1)
+let C = method_for(B) <@> lambda(x) -> x + 1 |> compute
+let z = C(0, 1, 2)
+// EXPECT: y = 211
+// EXPECT: row = [210, 211, 212]
+// EXPECT: z = 13
+// EXPECT: w = 201

@@ -1,0 +1,22 @@
+// TEST: Memfree Chosen Ragged And Keyed Arrays Are Freed
+// The ragged and keyed twins of memfree/545: an `if` between calls bound to a name,
+// in a function's body and in a block, yields the taken arm's array, which its
+// scope frees with the rows or the share of the key table it holds.
+type Trips = Idx<40>
+type R = Idx<4>
+type C = Idx<5>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type Keyed = Array<Int64 like Cells>
+function rows(k: Int64) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0 + Float64(k)]]
+function longer(k: Int64) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0, Float64(k)]]
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function trip(k: Int64) -> Float64 = {
+    let up = k % 2 == 0
+    let r = if up then rows(k) else longer(k)
+    let s = if up then make(k) else make(k + 1)
+    let inner = 1.0 + { let z = if up then rows(k + 1) else longer(k + 1); z(1, 1) } + Float64({ let z = if up then make(k + 2) else make(k + 3); z((1, 1)) })
+    r(1, 1) + Float64(s((1, 2))) + inner
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 2860.0

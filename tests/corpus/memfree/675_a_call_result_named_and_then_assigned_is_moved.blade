@@ -1,0 +1,65 @@
+// TEST: Memfree A Call Result Named And Then Assigned Is Moved
+// Gap G971: `let r = f(a); a = r` in a function. The array of r became a's, and
+// neither the array a held nor the one it took was freed, though the plan said so.
+type Trips = Idx<40>
+type J = Idx<4>
+type A = Array<Float64 like J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+function raised(u: A) = u + 1.0 |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function longer(n: Int64, u: Array<Float64 like Idx<n>>) = u + 0.5 |> compute
+function by_call(k: Int64) -> Float64 = {
+    let mut a = w + 0.0 |> compute
+    let r = raised(a)
+    a = r
+    a(1) + Float64(k)
+}
+function by_map(k: Int64) -> Float64 = {
+    let mut a = w + 0.0 |> compute
+    let r = a * 2.0 |> compute
+    a = r
+    let s = a + 1.0 |> compute
+    a = s
+    reduce(a, (+)) + Float64(k)
+}
+function from_a_name(k: Int64) -> Float64 = {
+    let q = raised(w)
+    let mut a = q
+    let r = raised(a)
+    a = r
+    a(0) + Float64(k)
+}
+function returned(k: Int64) = {
+    let mut a = w + Float64(k) |> compute
+    let r = raised(a)
+    a = r
+    a
+}
+function by_length(n: Int64) -> Float64 = {
+    let mut a = counted(n)
+    let r = longer(n, a)
+    a = r
+    a(n - 1)
+}
+function read_after(k: Int64) -> Float64 = {
+    let mut a = w + 0.0 |> compute
+    let r = raised(a)
+    a = r
+    a(0) = 50.0
+    r(0) + a(1) + Float64(k)
+}
+function trip(k: Int64) -> Float64 = {
+    let last = returned(k)
+    by_call(k) + by_map(k) + from_a_name(k) + last(0) + by_length(3 + k % 2)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = trip(0)
+let second = trip(1)
+let shared = read_after(0)
+let total = reduce(cells, (+))
+let still_there = reduce(w, (+))
+// EXPECT: first = 39.5
+// EXPECT: second = 44.5
+// EXPECT: shared = 7.0
+// EXPECT: total = 4720.0
+// EXPECT: still_there = 10.0

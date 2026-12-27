@@ -1,0 +1,5 @@
+// TEST: A struct field of an unknown type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: `Nope`
+struct S { a: Nope }
+let x = 1

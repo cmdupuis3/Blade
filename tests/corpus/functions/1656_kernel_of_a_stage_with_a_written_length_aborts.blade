@@ -1,0 +1,11 @@
+// TEST: A Stage Of `>>@` Whose Kernel States A Length (aborts)
+// Gap G560: the rows of `m` have two cells.
+// ABORT: BL8011
+// ABORT: extent mismatch
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+let m = method_for(Float64([1.0, 2.0]), d) <@> lambda(a, b) -> a * b |> compute
+function f3(v: V3) -> Float64 = reduce(v, (+))
+let r = (object_for(f3) >>@ object_for(lambda(x) -> x + 1.0)) <@> m |> compute

@@ -1,0 +1,4 @@
+// TEST: An EnumIdx Of Floats (rejects)
+// Gap G1001: labels are integers or text. Every value was dropped, so M had no member.
+// ERROR: BL3007
+type M = EnumIdx<[1.5, 2.5]>

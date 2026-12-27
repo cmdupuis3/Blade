@@ -1,0 +1,10 @@
+// TEST: An Unread Member Of A Body's Waiting Tuple Is Not Evaluated
+// Formalism 10.2: binding the tuple evaluates nothing, so the member that would stop
+// the program does not, and the one read does its work.
+type I = Idx<3>
+type A = Array<Int64 like I>
+function safe(a: A, z: Int64) -> Int64 = { let t = (method_for(a) <@> lambda(v) -> v / z, method_for(a) <@> lambda(v) -> v + z)
+    let s = reduce(t[1], (+))
+    s + t[1](0) }
+let r = safe([1, 2, 3], 0)
+// EXPECT: r = 7

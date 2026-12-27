@@ -1,0 +1,7 @@
+// TEST: Nat64 Over An Index Type (rejects)
+// `Nat64` is the unsigned integer and an index value a signed position, so the long
+// name does not stand for `Nat<I>`
+type I = Idx<4>
+let i: Nat64<I> = 2
+// ERROR: BL4003
+// ERROR-CONTAINS: `Nat<I>`

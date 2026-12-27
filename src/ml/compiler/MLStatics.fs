@@ -19,14 +19,14 @@ open Blade.ML.PointSpec
 let specOfStatic (what: string) (v: StaticValue) : Result<Spec, string> =
     let entryOf (e: StaticValue) =
         match e with
-        | SVTuple [ SVInt l; SVInt p; SVInt m ] ->
+        | SVCells [ SVInt l; SVInt p; SVInt m ] ->
             if l < 0L then Error $"{what}: l must be >= 0"
             elif p <> 0L && p <> 1L then Error $"{what}: parity must be 0 (even) or 1 (odd)"
             elif m < 1L then Error $"{what}: multiplicity must be >= 1"
             else Ok ({ L = int l; Parity = int p; Mult = int m } : SpecEntry)
         | _ -> Error $"{what}: spec entries must be (l, parity, mult) int triples"
     match v with
-    | SVTuple entries when not entries.IsEmpty ->
+    | SVCells entries when not entries.IsEmpty ->
         entries |> List.fold (fun acc e ->
             acc |> Result.bind (fun es -> entryOf e |> Result.map (fun x -> es @ [x])))
             (Ok [])
@@ -35,7 +35,7 @@ let specOfStatic (what: string) (v: StaticValue) : Result<Spec, string> =
 /// Convert a static (spec1, spec2, specOut) triple to a TP config.
 let cfgOfStatic (what: string) (v: StaticValue) : Result<TPConfig, string> =
     match v with
-    | SVTuple [ s1; s2; so ] ->
+    | SVCells [ s1; s2; so ] ->
         specOfStatic (what + " spec1") s1 |> Result.bind (fun a ->
         specOfStatic (what + " spec2") s2 |> Result.bind (fun b ->
         specOfStatic (what + " specOut") so |> Result.map (fun c ->
@@ -68,7 +68,7 @@ let pgSpecOfStatic (what: string) (grp: PointGroup) (v: StaticValue) : Result<Pg
     let roster = grp.Irreps |> List.map _.Name |> String.concat ", "
     let entryOf (e: StaticValue) =
         match e with
-        | SVTuple [ SVString label; SVInt m ] ->
+        | SVCells [ SVString label; SVInt m ] ->
             if not (grp.Irreps |> List.exists (fun ir -> ir.Name = label)) then
                 Error $"{what}: '{label}' is not a label of point group {grp.Name} -- its labels are {{{roster}}}"
             elif m < 1L then
@@ -77,7 +77,7 @@ let pgSpecOfStatic (what: string) (grp: PointGroup) (v: StaticValue) : Result<Pg
         | _ ->
             Error $"{what}: spec entries must be (LABEL_NAME, mult) tuples -- a STRING label from {grp.Name}'s table {{{roster}}} and an int multiplicity"
     match v with
-    | SVTuple entries when not entries.IsEmpty ->
+    | SVCells entries when not entries.IsEmpty ->
         entries |> List.fold (fun acc e ->
             acc |> Result.bind (fun es -> entryOf e |> Result.map (fun x -> es @ [x])))
             (Ok [])
@@ -87,10 +87,10 @@ let pgSpecOfStatic (what: string) (grp: PointGroup) (v: StaticValue) : Result<Pg
 /// The pg twin of `specToStatic`: a point-group spec as (LABEL_NAME, mult)
 /// tuples. `SVString` is first-class in StaticEval, so this costs no new static machinery.
 let private pgSpecToStatic (s: PgSpec) : StaticValue =
-    SVTuple (s |> List.map (fun (label, m) -> SVTuple [ SVString label; SVInt (int64 m) ]))
+    SVArray (s |> List.map (fun (label, m) -> SVTuple [ SVString label; SVInt (int64 m) ]))
 
 let private specToStatic (s: Spec) : StaticValue =
-    SVTuple (s |> List.map (fun e ->
+    SVArray (s |> List.map (fun e ->
         SVTuple [ SVInt (int64 e.L); SVInt (int64 e.Parity); SVInt (int64 e.Mult) ]))
 
 let mutable private installed = false

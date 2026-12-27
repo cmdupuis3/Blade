@@ -1,0 +1,6 @@
+// TEST: a library of static functions for unfolding, of which a program uses one
+// MODULE: Lib
+// Gap G1055 across modules: `rep` is unfolded by the importer, `tower` by nobody.
+module Lib
+static function rep(x, k) = if k == 1 then x else (x, rep(x, k - 1))
+static function tower(x, k) = if k == 1 then x else (tower(x, k - 1), x)

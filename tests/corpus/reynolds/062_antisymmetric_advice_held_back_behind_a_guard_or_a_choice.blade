@@ -1,0 +1,22 @@
+// TEST: the anticomm advice is held back for a map a stage or a choice reads through a guard
+// ============================================================================
+// Gap G545 (b). BL4010 advises `where anticomm(x, y)` on a dense antisymmetric
+// map, and is held back where the packed map would be refused: an even `<$>`
+// stage over it, also through a `guard` (BL4015), and a `<|>` with a dense side
+// (BL3001). Each map below is refused with the clause written,
+// so none of the kernels draws the advice.
+// ============================================================================
+let A = Float64([1.0, 2.0, 4.0])
+let D: Array<Float64 like Idx<3>, Idx<3>> = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+let sq = lambda(v: Float64) -> v * v
+let on = extents(A) > 2
+let h1 = lambda(x, y) -> x - 3.0 * y
+let h3 = lambda(x, y) -> x - 5.0 * y
+let M1 = method_for(A, A) <@> reynolds(h1, Antisymmetric)
+let M3 = method_for(A, A) <@> reynolds(h3, Antisymmetric)
+let through_guard = sq <$> guard(on, M1) |> compute
+let beside_dense = M3 <|> (method_for(D) <@> lambda(row) -> row) |> compute
+let g01 = through_guard(0, 1)
+let d00 = beside_dense(0, 0)
+// EXPECT: g01 = 16.0
+// EXPECT: d00 = 1.0

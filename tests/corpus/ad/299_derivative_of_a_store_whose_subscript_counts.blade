@@ -1,0 +1,31 @@
+// TEST: Derivative Of A Store Whose Subscript Counts
+// Gap G799 (b): the subscript of `a(nx()) += ..` runs once in each call of the
+// derivative; it used to run again in the sweeps, so the counter moved four times
+// and the statement read one cell and wrote another.
+import ad as ad
+let mut n = 0
+function nx() -> Int64 = { n = n + 1; Int64(n) % 3 }
+function f(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    a(nx()) += x * x
+    a(0) * 5.0 + a(1) * 7.0 + a(2) * 11.0
+}
+let v = f(3.0)
+let n1 = n + 0
+let g = ad.grad(f)(3.0)
+let n2 = n + 0
+// v: a(1) = 11; g: a(2) = 12, derivative 11 * 2 * 3
+// EXPECT: v = 115.0
+// EXPECT: n1 = 1
+// EXPECT: g = (151.0, 66.0)
+// EXPECT: n2 = 2
+function h(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    a(nx()) = x * x
+    a(0) * 5.0 + a(1) * 7.0 + a(2) * 11.0
+}
+let gh = ad.grad(h)(3.0)
+let n3 = n + 0
+// a(0) = 9: 45 + 14 + 33, derivative 5 * 2 * 3
+// EXPECT: gh = (92.0, 30.0)
+// EXPECT: n3 = 3

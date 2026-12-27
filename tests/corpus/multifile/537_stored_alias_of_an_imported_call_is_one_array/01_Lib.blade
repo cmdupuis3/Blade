@@ -1,0 +1,9 @@
+// TEST: Stored alias of an imported call is one array
+// MODULE: Lib
+module Lib
+let gain: Float64 = 2.0
+function base() -> Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function mk(s: Float64) -> Array<Float64 like Idx<3>> = {
+    let b = base()
+    method_for(b) <@> lambda(x) -> x * s * gain |> compute
+}

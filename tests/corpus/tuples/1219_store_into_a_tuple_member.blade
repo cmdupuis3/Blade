@@ -1,0 +1,25 @@
+// TEST: A Store Into A Tuple's Member
+// Gap G863: `w[0] = 5` was BL7004 in the C++ lane ("invalid assignment target"), while a
+// field of a member (`u[0].k = 9`, structs/1022) was stored. A tuple is a value: the
+// copy `w` changes and `v` does not. Nested members, a tuple in a struct's field, and a
+// function's own tuple, written plain and with `+=`.
+let mut v = (1, 2)
+let mut w = v
+w[0] = 5
+let mut n = ((1.5, 2), 3)
+n[0][1] = 7
+let inner = n[0][1]
+n[0] = (2.5, 8)
+function f(q: Int64) -> Int64 = { let mut t = (q, 2.0); t[0] = t[0] + 1; t[0] += 3; t[0] }
+let r = f(4)
+struct P { k: Int64, t: (Int64, Int64) }
+let mut p = P { k = 1, t = (2, 3) }
+let b = p
+p.t[1] = 9
+let fields = (p.t[1], b.t[1])
+// EXPECT: v = (1, 2)
+// EXPECT: w = (5, 2)
+// EXPECT: inner = 7
+// EXPECT: n = ((2.5, 8), 3)
+// EXPECT: r = 8
+// EXPECT: fields = (9, 3)

@@ -1,0 +1,11 @@
+// TEST: Nested Function's Result Has A Unit (rejects)
+// ERROR: BL3006
+// G769: `x * x` over km is km^2, so adding seconds to it is refused.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let b = { function k(x) = x * x; k(one_d) + t }

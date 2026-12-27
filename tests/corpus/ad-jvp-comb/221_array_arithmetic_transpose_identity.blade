@@ -1,0 +1,43 @@
+// TEST: The two sweeps agree over array arithmetic, and with differences
+// <w, J d> = <J^T w, d> for ad.jvp and ad.vjp of the same function, and
+// J d against a central difference (gaps G832, G834).
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+
+let d: S = [0.3, -1.1, 0.6]
+let w: S = [1.0, -2.0, 0.5]
+let h: Float64 = 0.00001
+function f(x: S, a: Float64) -> S = {
+    let b = sin(x) + a
+    let p = method_for(range<I>, range<I>) <@> lambda(i, j) -> x(i) * b(j) |> compute
+    let r = reduce(p * p, (+))
+    let q = p(1) * p(2) + r / a
+    q - b * (method_for(b) <@> lambda(s) -> exp(-s) |> compute)
+}
+let mut dx: S = [0.0, 0.0, 0.0]
+let (v, da) = ad.vjp(f)(x0, Float64(1.7), w, dx)
+let (v2, t) = ad.jvp(f)(x0, Float64(1.7), d, Float64(0.9))
+let back = reduce(dx * d, (+)) + 0.9 * da
+let agree = abs(reduce(t * w, (+)) - back) < 1e-11 * abs(back)
+// EXPECT: agree = true
+let central = (f(x0 + h * d, 1.7 + 0.9 * h) - f(x0 - h * d, 1.7 - 0.9 * h)) / (2.0 * h)
+let close = reduce(abs(central - t), (+)) < 1e-6 * reduce(abs(t), (+))
+// EXPECT: close = true
+let same_value = reduce(abs(v - v2), (+)) == 0.0
+// EXPECT: same_value = true
+
+// at Float32
+type F = Array<Float32 like I>
+function g(x: F) -> F = {
+    let b = x + 0.5 * x
+    b * b
+}
+let y0: F = [1.0, 2.0, 4.0]
+let mut dy: F = [0.0, 0.0, 0.0]
+let vg = ad.vjp(g)(y0, y0, dy)
+// EXPECT: vg = [2.25, 9.0, 36.0]
+// EXPECT: dy = [4.5, 18.0, 72.0]
+let (vh, th) = ad.jvp(g)(y0, y0)
+// EXPECT: th = [4.5, 18.0, 72.0]

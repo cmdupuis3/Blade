@@ -136,13 +136,24 @@ let private emissionCases : (string * bool * string * string list * string list)
     let covKernel (whereClause: string) (body: string) =
         "lambda(x: Array<Float64 like T>, y: Array<Float64 like T>) where "
         + whereClause + " -> " + body + " |> compute\n"
-    // 20 rows x 8 samples: above the syrk-tile crossover (p >= 16, k >= 4).
+    // 20 rows x 16 samples: above the syrk-tile crossover (packedTriWorth) of
+    // the gram node and of the comm nest.
     let bigCov =
-        "type BV = Idx<20>\ntype BT = Idx<8>\n"
-        + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) * 0.125 |> compute\n"
+        "type BV = Idx<20>\ntype BT = Idx<16>\n"
+        + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 16 + s) * 0.125 |> compute\n"
     let bigCovKernel (whereClause: string) (body: string) =
         "lambda(x: Array<Float64 like BT>, y: Array<Float64 like BT>) where "
         + whereClause + " -> " + body + " |> compute\n"
+    /// The Float32 twin, 20 x 31.
+    let bigCovF32 =
+        "type FV = Idx<20>\ntype FT = Idx<31>\n"
+        + "let CF: Array<Float32 like FV, FT> = method_for(range<FV>, range<FT>) <@> lambda(i, s) -> Float32(i * 7 + s) |> compute\n"
+    // 20 x 31 by 24 x 31: above the packed-gram crossover (packedGramWorth).
+    let gramPairSrc (elem: string) =
+        "type GM = Idx<20>\ntype GP = Idx<24>\ntype GT = Idx<31>\n"
+        + $"let GA: Array<{elem} like GM, GT> = method_for(range<GM>, range<GT>) <@> lambda(i, s) -> {elem}(i * 7 + s) |> compute\n"
+        + $"let GB: Array<{elem} like GP, GT> = method_for(range<GP>, range<GT>) <@> lambda(i, s) -> {elem}(i + s * 3) |> compute\n"
+        + "let H = gram(GA, GB)\n"
     [ // gram(A, A) — the symmetric rank-k update. Blade's result is PACKED
       // upper-triangular storage, which is why the route is its own adapter
       // rather than a bare `blade_syrk` call.
@@ -383,8 +394,8 @@ let y = gram_apply(A, A, v)
       ("gemv_declines_on_per_row_self_dot", true,
        matA
        + "let rowsums = method_for(A) <@> lambda(er: Array<Float64 like N>) -> prodsum(er, er) |> compute\n",
-       // The native per-row self-dot: the explicit K-lane vector form (M9).
-       [ "blade_fold::sq<double, 8>(" ],
+       // The native per-row self-dot: four cells, so the inline chain (G678).
+       [ "blade_fold::chain<double, 4>::sq(" ],
        [ "blade_linalg::"; shimInclude ])
       // ARGUMENT ORDER is not cosmetic: `IRProdSum` takes its loop bound from
       // its FIRST operand, so `prodsum(xv, row)` is bounded by the VECTOR's
@@ -490,7 +501,7 @@ let y = gram_apply(A, A, v)
        covMat
        + "let CB: Array<Float64 like Idx<2>, T> = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0]]\n"
        + "let d1 = method_for(CA, CB) <@> lambda(x: Array<Float64 like T>, y: Array<Float64 like T>) -> prodsum(x, y) |> compute\n",
-       [ "blade_fold::dot<double, 8>("; "CB____i1" ],
+       [ "blade_fold::chain<double, 4>::dot("; "CB____i1" ],
        [ "blade_linalg::"; shimInclude; "cblas_" ])
       // SAME ARRAY BUT NO `comm`: a full rectangular sweep into a DENSE
       // rank-2 output. syrk computes a triangle into packed storage, so the
@@ -498,7 +509,7 @@ let y = gram_apply(A, A, v)
       ("syrk_declines_without_the_comm_licence", true,
        covMat
        + "let d2 = method_for(CA, CA) <@> lambda(x: Array<Float64 like T>, y: Array<Float64 like T>) -> prodsum(x, y) |> compute\n",
-       [ "blade_fold::dot<double, 8>("; "for (size_t __i1 = 0; __i1 < 3;" ],
+       [ "blade_fold::chain<double, 4>::dot("; "for (size_t __i1 = 0; __i1 < 3;" ],
        [ "blade_linalg::"; shimInclude; "cblas_" ])
       // INTEGER elements: `precisionOf` answers None, so there is no routine
       // family and no letter — the same decline every other route makes.
@@ -520,26 +531,21 @@ let y = gram_apply(A, A, v)
        + "let d4 = method_for(CZ, CZ) <@> lambda(x: Array<Complex128 like Idx<2>>, y: Array<Complex128 like Idx<2>>) where comm(x, y) -> prodsum(x, y) |> compute\n",
        [ "__ps = 0" ],
        [ "blade_linalg::blade_gram_same_"; shimInclude; "cblas_" ])
-      // FLOAT32 declines in THIS increment, and the negative is pinned so the
-      // narrowing is a decision on the record rather than an oversight.
-      // `blade_gram_same_s` exists, is layout-identical and is already reached
-      // by the gram NODE route (`f32_gram_same_routes_to_ssyrk` above), so
-      // widening is one conjunct in `(|BlasL3|_|)` plus the positive twin of
-      // this case — deliberately left until it is exercised.
-      ("syrk_declines_on_float32_in_this_increment", true,
+      // FLOAT32 routes like Float64, to the `s` entry; below the tile's
+      // crossover the library has the shape.
+      ("syrk_routes_on_float32", true,
        "type T = Idx<4>\n"
        + "let CF: Array<Float32 like Idx<3>, T> = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]\n"
        + "let d6 = method_for(CF, CF) <@> lambda(x: Array<Float32 like T>, y: Array<Float32 like T>) where comm(x, y) -> prodsum(x, y) |> compute\n",
-       // Float32 has its own vector lanes (8 per 32-byte accumulator).
-       [ "blade_fold::dot<float, 8>(" ],
-       [ "blade_linalg::blade_gram_same_"; shimInclude ])
+       [ shimInclude; "blade_linalg::blade_gram_same_s(" ],
+       [ "blade_gram_same_d("; "ssyrk_tri"; "cblas_" ])
       // REYNOLDS reads PERMUTED coordinates, so the cell value is a SUM over
       // the orbit and not the contraction at all (`2 * prodsum` here). The
       // shared `nestModeOk` gate refuses it for every nest route.
       ("syrk_declines_under_a_reynolds_wrapper", true,
        covMat
        + "let d5 = method_for(CA, CA) <@> reynolds(lambda(x: Array<Float64 like T>, y: Array<Float64 like T>) where comm(x, y) -> prodsum(x, y)) |> compute\n",
-       [ "Reynolds:"; "blade_fold::dot<double, 8>(" ],
+       [ "Reynolds:"; "blade_fold::chain<double, 4>::dot(" ],
        [ "blade_linalg::"; shimInclude; "cblas_" ])
 
       // ============ Phase 5c: the GATE-OFF side (the default build) ============
@@ -590,8 +596,8 @@ let y = gram_apply(A, A, v)
          "__mcrow[__mj] += __ma * __mbrow[__mj];" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__math_matmul"; "blade_pgemm"
          "blade_packed_gemm.hpp" ])
-      // matmul at or above the packed kernel's crossover (M >= 18, K >= 16,
-      // M*N*K >= 32768; here 18 x 16 x 114 = 32832): one call into
+      // matmul above the packed kernel's crossover (packedGemmWorth;
+      // here 18 x 16 x 114): one call into
       // cpp/blade_packed_gemm.hpp, its include, and no i-t-j loop. Same
       // per-cell ascending-t arithmetic -- see the header.
       ("gate_off_matmul_large_emits_packed_kernel", false,
@@ -600,15 +606,15 @@ let y = gram_apply(A, A, v)
        "let A: Array<Float64 like Idx<18>, Idx<16>> = method_for(range<Idx<18>, Idx<16>>) <@> lambda(i, t) -> ua(i, t) |> compute\n" +
        "let B: Array<Float64 like Idx<16>, Idx<114>> = method_for(range<Idx<16>, Idx<114>>) <@> lambda(t, j) -> ub(t, j) |> compute\n" +
        "let C = m.matmul(A, B)\n",
-       [ "blade_pgemm::dgemm_nn((size_t)(18), (size_t)(16), (size_t)(114), (A).data, (B).data, C.data,"
+       [ "blade_pgemm::dgemm_nn<18, 16, 114>((A).data, (B).data, C.data,"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__mcrow" ])
-      // dot: the fused fold -- in its default form since M9 (2026-10-19), ONE
-      // call of the explicit K-lane vector tree over restrict aliases of x
-      // and y (blade_fold_lanes.hpp); no loop is emitted at this site.
+      // dot: the fused fold -- ONE fold expression over restrict aliases of x
+      // and y (blade_fold_lanes.hpp); no loop is emitted at this site. Five
+      // cells take the inline chain (G678), a long fold the K-lane routine.
       ("gate_off_dot_emits_the_fold_nest", false,
        vecX + vecY + deferredProd + "let s = reduce(P, (+))\n",
-       [ "const double* BLADE_RESTRICT __rsrc0 = x.data;"; "blade_fold::dot<double, 8>(__rsrc0, __rsrc1, __rhi)" ],
+       [ "const double* BLADE_RESTRICT __rsrc0 = x.data;"; "blade_fold::chain<double, 5>::dot(__rsrc0, __rsrc1)" ],
        [ shimInclude; "blade_linalg::" ])
       // gemv: the per-row prodsum, emitted as the row-fold jam (all 3 rows in
       // one tile, one accumulator each) plus its scalar remainder.
@@ -625,7 +631,7 @@ let y = gram_apply(A, A, v)
       ("gate_off_syrk_emits_the_triangular_comm_nest", false,
        covMat
        + "let c2 = method_for(CA, CA) <@> " + covKernel "comm(x, y)" "prodsum(x, y) / 4.0",
-       [ "CA____i0"; "for (size_t __i1 = 0; __i1 < 3 - __i0"; "blade_fold::dot<double, 8>("; "/ 4.0)" ],
+       [ "CA____i0"; "for (size_t __i1 = 0; __i1 < 3 - __i0"; "blade_fold::chain<double, 4>::dot("; "/ 4.0)" ],
        [ shimInclude; "blade_linalg::"; "__sy_i" ])
       // ...and with the gate off the `omp` request keeps its pragma, because
       // there is no route to hand the parallelism to. The gate is the ONLY
@@ -636,7 +642,7 @@ let y = gram_apply(A, A, v)
        + "let o2 = method_for(CA, CA) <@> " + covKernel "comm(x, y), omp" "prodsum(x, y)",
        [ "#pragma omp parallel for schedule(dynamic)"; "CA____i0" ],
        [ shimInclude; "blade_linalg::" ])
-      // ...and ABOVE the syrk-tile crossover (p >= 16, k >= 4; here 20 x 8)
+      // ...and ABOVE the syrk-tile crossover (packedTriWorth; here 20 x 16)
       // the gate-off arm is the packed-triangle tile: ONE call into
       // blade_packed_gemm.hpp's dsyrk_tri (6 x 8 register tile over the packed
       // pool, per cell the serial prodsum), its include, the kernel's scalar
@@ -651,34 +657,56 @@ let y = gram_apply(A, A, v)
       // emission knob alone (`true` here: BLADE_OMP_THREADS is pinned unset).
       ("gate_off_gram_same_above_crossover_emits_the_packed_tile", false,
        bigCov + "let G = gram(CB, CB)\n",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, G.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);"
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, G.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);"
          "gram(A, A): packed-triangle syrk tile"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__gacc" ])
       // Units erase at codegen: a `Float64<meter>` operand takes the same tile.
       ("gate_off_gram_same_with_units_takes_the_tile", false,
-       "Unit meter\ntype BV = Idx<20>\ntype BT = Idx<8>\n"
+       "Unit meter\ntype BV = Idx<20>\ntype BT = Idx<16>\n"
        + "let m1: Float64<meter> = 1.0\n"
        + "let CU = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) * m1 |> compute\n"
        + "let GU = gram(CU, CU)\n",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CU.data, GU.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);" ],
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CU.data, GU.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);" ],
        [ shimInclude; "blade_linalg::"; "__gacc" ])
       // gram(A, B) over two arrays is the DENSE m x p product: never the syrk
-      // tile, at any size (its own dense jam).
+      // tile. Below the packed-gram crossover its own dense jam, above it the
+      // tile matmul runs (dgemm_nt; sgemm_nt for Float32).
       ("gate_off_gram_distinct_never_takes_the_syrk_tile", false,
-       bigCov
+       "type BV = Idx<20>\ntype BT = Idx<2>\n"
+       + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) |> compute\n"
        + "let CD: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
        + "let H = gram(CB, CD)\n",
        [ "__gacc" ],
-       [ "dsyrk_tri"; shimInclude; "blade_linalg::" ])
-      // Float32 keeps the triangular jam (the tile is f64), as does a
-      // same-array gram below the crossover.
-      ("gate_off_gram_same_float32_keeps_the_jam", false,
-       "type BV = Idx<20>\ntype BT = Idx<8>\n"
-       + "let CF: Array<Float32 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float32(Float64(i * 8 + s)) |> compute\n"
-       + "let GF = gram(CF, CF)\n",
-       [ "__gacc0" ],
-       [ "dsyrk_tri"; shimInclude ])
+       [ "dsyrk_tri"; "dgemm_nt"; "blade_packed_gemm.hpp"; shimInclude; "blade_linalg::" ])
+      ("gate_off_gram_distinct_above_crossover_takes_the_packed_tile", false,
+       gramPairSrc "Float64",
+       [ "blade_pgemm::dgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
+         "#include \"blade_packed_gemm.hpp\"" ],
+       [ "__gacc"; "dsyrk_tri"; shimInclude; "blade_linalg::" ])
+      ("gate_off_gram_distinct_float32_takes_the_packed_tile", false,
+       gramPairSrc "Float32",
+       [ "blade_pgemm::sgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
+         "#include \"blade_packed_gemm.hpp\"" ],
+       [ "__gacc"; "dgemm_nt"; shimInclude ])
+      ("gate_off_gram_same_float32_takes_the_packed_tile", false,
+       bigCovF32 + "let GF = gram(CF, CF)\n",
+       [ "blade_pgemm::ssyrk_tri((size_t)(20), (size_t)(31), CF.data, GF.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);" ],
+       [ "__gacc"; "dsyrk_tri"; shimInclude ])
+      ("gate_off_syrk_float32_takes_the_packed_tile", false,
+       bigCovF32
+       + "let t5 = method_for(CF, CF) <@> lambda(x: Array<Float32 like FT>, y: Array<Float32 like FT>) where comm(x, y) -> prodsum(x, y) / 8.0 |> compute\n",
+       [ "blade_pgemm::ssyrk_tri((size_t)(20), (size_t)(31), CF.data, t5.data, 0, false, (size_t)336, 1, (float)("; "packed-triangle syrk tile" ],
+       [ "CF____i0"; "dsyrk_tri"; shimInclude ])
+      // A Float32 lane fold over long rows runs as fast as the tile and packs
+      // nothing: 20 rows of 201 samples keep it, and the gram node's jam does not.
+      ("gate_off_syrk_float32_long_rows_keep_the_lane_fold", false,
+       "type LV = Idx<20>\ntype LT = Idx<201>\n"
+       + "let CL: Array<Float32 like LV, LT> = method_for(range<LV>, range<LT>) <@> lambda(i, s) -> Float32(i + s) |> compute\n"
+       + "let t6 = method_for(CL, CL) <@> lambda(x: Array<Float32 like LT>, y: Array<Float32 like LT>) where comm(x, y) -> prodsum(x, y) |> compute\n"
+       + "let GL = gram(CL, CL)\n",
+       [ "blade_fold::dot<float, 8>("; "CL.data, GL.data, 0, true," ],
+       [ "CL.data, t6.data"; "__gacc"; shimInclude ])
       ("gate_off_gram_same_below_crossover_keeps_the_jam", false,
        realMat + "let G = gram(A, A)\n",
        [ "__gacc" ],
@@ -689,8 +717,8 @@ let y = gram_apply(A, A, v)
        // The kernel's `/ 8.0` rides the call (mode 1, the divisor) and is
        // applied by the tile of the last K block as it stores: no post-pass
        // over the triangle (`__sy_i` is the BLAS arm's scaling loop).
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, t2.data, 0, false, (size_t)336, 1, (double)(8.0), (size_t)4, 1);"
-         "packed-triangle syrk tile (blade_packed_gemm.hpp dsyrk_tri, 6x8, KC=8)"
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, t2.data, 0, false, (size_t)336, 1, (double)(8.0), (size_t)4, 1);"
+         "packed-triangle syrk tile (blade_packed_gemm.hpp dsyrk_tri, KC=16)"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "CB____i0"; "__i1 < 20 - __i0"; "__sy_i" ])
       // The omp licence on the kernel threads the tile (cells split across the
@@ -698,42 +726,39 @@ let y = gram_apply(A, A, v)
       ("gate_off_syrk_tile_takes_the_omp_licence", false,
        bigCov
        + "let t3 = method_for(CB, CB) <@> " + bigCovKernel "comm(x, y), omp" "prodsum(x, y)",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, t3.data, 0, true, (size_t)336, 0, (double)(0.0), (size_t)4, 1);" ],
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, t3.data, 0, true, (size_t)336, 0, (double)(0.0), (size_t)4, 1);" ],
        [ shimInclude; "blade_linalg::"; "CB____i0" ])
 
       // ============ BLAS ON: the tile PREEMPTS host ?syrk where eligible ============
-      // (`syrkTilePreferredOverBlas`, bench gap G28.) Above the crossover the
+      // (`syrkTileEligibleShape`, bench gap G28.) Above the crossover the
       // gate-on emission is the gate-off emission, byte for byte at the call:
       // no shim include, no dsyrk staging. The library keeps the rest.
       ("blas_on_syrk_above_crossover_prefers_the_tile", true,
        bigCov
        + "let t2 = method_for(CB, CB) <@> " + bigCovKernel "comm(x, y)" "prodsum(x, y) / 8.0",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, t2.data, 0, false, (size_t)336, 1, (double)(8.0), (size_t)4, 1);" ],
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, t2.data, 0, false, (size_t)336, 1, (double)(8.0), (size_t)4, 1);" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "CB____i0"; "__sy_i" ])
       ("blas_on_syrk_tile_takes_the_omp_licence", true,
        bigCov
        + "let t3 = method_for(CB, CB) <@> " + bigCovKernel "comm(x, y), omp" "prodsum(x, y)",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, t3.data, 0, true, (size_t)336, 0, (double)(0.0), (size_t)4, 1);" ],
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, t3.data, 0, true, (size_t)336, 0, (double)(0.0), (size_t)4, 1);" ],
        [ shimInclude; "blade_linalg::"; "CB____i0" ])
       ("blas_on_gram_same_above_crossover_prefers_the_tile", true,
        bigCov + "let G = gram(CB, CB)\n",
-       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(8), CB.data, G.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);"
+       [ "blade_pgemm::dsyrk_tri((size_t)(20), (size_t)(16), CB.data, G.data, 0, true, (size_t)336, 0, 0.0, (size_t)4, 1);"
          "gram(A, A): packed-triangle syrk tile" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__gacc" ])
-      // The library keeps what the tile does not cover: the distinct gram
-      // (dgemm) and a Float32 same-array gram (ssyrk), at the same size.
+      // The library keeps what the tile does not cover: the distinct gram.
       ("blas_on_gram_distinct_keeps_the_library", true,
        bigCov
        + "let CD: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
        + "let H = gram(CB, CD)\n",
        [ shimInclude; "blade_linalg::blade_gram_distinct_d(" ],
        [ "dsyrk_tri" ])
-      ("blas_on_gram_same_float32_keeps_the_library", true,
-       "type BV = Idx<20>\ntype BT = Idx<8>\n"
-       + "let CF: Array<Float32 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float32(Float64(i * 8 + s)) |> compute\n"
-       + "let GF = gram(CF, CF)\n",
-       [ shimInclude; "blade_linalg::blade_gram_same_s(" ],
-       [ "dsyrk_tri" ])
+      ("blas_on_gram_same_float32_prefers_the_tile", true,
+       bigCovF32 + "let GF = gram(CF, CF)\n",
+       [ "blade_pgemm::ssyrk_tri(" ],
+       [ shimInclude; "blade_linalg::" ])
 
       // ============ UNITS ARE NOT A PRECISION ============
       // A unit annotation must not cost the route. `Float64<meter>` STORES as a
@@ -806,7 +831,7 @@ let runLinAlgEmissionTests () : BlockResult =
     // ---- BLADE_SYRK_TILE=0 keeps the plain per-cell nest (the A/B knob) ----
     let knobName = "syrk_tile_knob_off_keeps_the_per_cell_nest"
     let knobSrc =
-        "type BV = Idx<20>\ntype BT = Idx<8>\n"
+        "type BV = Idx<20>\ntype BT = Idx<16>\n"
         + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) * 0.125 |> compute\n"
         + "let t4 = method_for(CB, CB) <@> lambda(x: Array<Float64 like BT>, y: Array<Float64 like BT>) where comm(x, y) -> prodsum(x, y) |> compute\n"
     (let knobCpp =
@@ -821,10 +846,30 @@ let runLinAlgEmissionTests () : BlockResult =
         else
             passed <- passed + 1
             resultLine Pass knobName "the per-cell nest, no tile call")
+    // BLADE_GEMM_TILE=0: matmul keeps its loop and gram(A, B) its dense jam.
+    let gemmKnobName = "gemm_tile_knob_off_keeps_the_loop_and_the_jam"
+    let gemmKnobSrc =
+        "import math as m\ntype GM = Idx<24>\ntype GT = Idx<64>\n"
+        + "let GA: Array<Float64 like GM, GT> = method_for(range<GM>, range<GT>) <@> lambda(i, s) -> Float64(i * 7 + s) |> compute\n"
+        + "let GB: Array<Float64 like GM, GT> = method_for(range<GM>, range<GT>) <@> lambda(i, s) -> Float64(i + s * 3) |> compute\n"
+        + "let GC: Array<Float64 like GT, GM> = method_for(range<GT>, range<GM>) <@> lambda(s, i) -> Float64(i + s * 3) |> compute\n"
+        + "let H = gram(GA, GB)\nlet P = m.matmul(GA, GC)\n"
+    for knob in ([ null; "0" ]: (string | null) list) do
+        use _tile = pinEnv "BLADE_GEMM_TILE" knob
+        let calls (cpp: string) = cpp.Contains "blade_pgemm::dgemm_nt<", cpp.Contains "blade_pgemm::dgemm_nn<"
+        let label = if isNull knob then gemmKnobName + "_control" else gemmKnobName
+        match cppOf false label gemmKnobSrc with
+        | Error e -> fail label e
+        | Ok cpp ->
+            let want = if isNull knob then (true, true) else (false, false)
+            if calls cpp <> want then fail label ($"tile calls (gram, matmul) = {calls cpp}, wanted {want}")
+            else
+                passed <- passed + 1
+                resultLine Pass label ($"tile calls (gram, matmul) = {calls cpp}")
     // ...and the gram(A, A) node keeps its triangular gram jam under the knob.
     let gramKnobName = "syrk_tile_knob_off_keeps_the_gram_jam"
     let gramKnobSrc =
-        "type BV = Idx<20>\ntype BT = Idx<8>\n"
+        "type BV = Idx<20>\ntype BT = Idx<16>\n"
         + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) * 0.125 |> compute\n"
         + "let G = gram(CB, CB)\n"
     (let gramKnobCpp =
@@ -856,7 +901,7 @@ let runLinAlgEmissionTests () : BlockResult =
 
     // ---- BLADE_BLAS_PREFER: who serves a shape BOTH the tile and ?syrk can ----
     //
-    // `knobSrc` + a gram node: two eligible shapes (20 x 8, above the tile's
+    // `knobSrc` + a gram node: two eligible shapes (20 x 16, above the tile's
     // crossover), so every case counts TWO calls of one kind and none of the
     // other. Counted, not spelled: the tile's argument list is the tri-tiles
     // ABI's business (6016b4f7), and these cases are about the route.
@@ -1238,9 +1283,7 @@ let runLinAlgEmissionTests () : BlockResult =
     /// array, built directly so the classifier is tested without a parse.
     let unitOf (et: ElemType) =
         IRTUnitAnnotated (IRTScalar et,
-                          { Nominal = Some "meter"
-                            Dims = Map.ofList [ ("meter", 1) ]
-                            Scale = scaleOne })
+                          { unitOfDims (Map.ofList [ ("meter", 1) ]) with Nominal = Some "meter" })
     let precisionCases =
         [ "prec_f32_is_s",        IRTScalar ETFloat32,    Some LinAlgPatterns.PrecS
           "prec_f64_is_d",        IRTScalar ETFloat64,    Some LinAlgPatterns.PrecD
@@ -1357,8 +1400,8 @@ let runLinAlgEmissionTests () : BlockResult =
            + "let xv: Array<Float64 like N> = [1.0, 2.0, 3.0, 4.0]\n"
            + "let yv = method_for(A) <@> lambda(row: Array<Float64 like N>) -> prodsum(row, xv) |> compute\n",
            // Blade's own arithmetic: the row-fold jam's per-row chains plus the
-           // lifted kernel's prodsum (the explicit K-lane vector form since M9).
-           [ "blade_fold::dot<double, 8>(" ],
+           // lifted kernel's prodsum (four cells: the inline chain, G678).
+           [ "blade_fold::chain<double, 4>::dot(" ],
            [ cudaShimInclude; "blade_cuda_"; shimInclude; "blade_linalg::" ])
 
           // ---- THE FALLBACK CHAIN, which is the reason `resolveNodeRoute`
@@ -1477,7 +1520,8 @@ let runLinAlgProbeTests () : BlockResult =
           FailedNames = ["linalg_probe_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Blade.Nullness.changeExtension testSrc exeExt
+        use bin = new BinaryDir()
+        let exePath = bin.File("linalg_probe_tests" + exeExt)
         // Compile IN cppDir so the `#include "blade_linalg_views.hpp"` resolves
         // to the shipped header the codegen path deploys — a stale copy would
         // defeat the point of running this at all. No -DBLADE_HAS_BLAS and no
@@ -1734,13 +1778,47 @@ let runLinAlgEmptyTests () : BlockResult =
     { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
 
+/// What the raw-bit tests' assembly censuses count, by instruction set: x86
+/// (AVX and FMA names) or AArch64 (Advanced SIMD and scalar names).
+module private AsmCensus =
+    let private arm64 = RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+    let private any (names: string list) (line: string) = names |> List.exists line.Contains
+    /// A fused multiply-add or -subtract, scalar or packed.
+    let fused : string -> bool =
+        if arm64 then any [ "fmla"; "fmls"; "fmadd"; "fmsub"; "fnmadd"; "fnmsub" ] else any [ "vfmadd"; "vfmsub"; "vfnmadd" ]
+    let packedFusedF64 (line: string) =
+        if arm64 then line.Contains "fmla" && line.Contains ".2d" else any [ "vfmadd231pd"; "vfmadd132pd"; "vfmadd213pd" ] line
+    let packedAddF64 (line: string) = if arm64 then line.Contains "fadd" && line.Contains ".2d" else line.Contains "vaddpd"
+    let packedAddF32 (line: string) = if arm64 then line.Contains "fadd" && line.Contains ".4s" else line.Contains "vaddps"
+
+/// The builds the raw-bit tile tests run: both contraction modes, and on a host
+/// with AVX-512 both shapes of the register tile (blade_tiles.h: 8 x 24, and
+/// 6 x 8 under -DBLADE_TILE_32BYTE). A host without it has the 6 x 8 alone.
+let private tileBuilds (testSrc: string) : (string * string) list =
+    let psi = ProcessStartInfo("g++", $"-std=c++17 -march=native -fopenmp -dM -E \"{testSrc}\"")
+    psi.RedirectStandardOutput <- true
+    psi.RedirectStandardError <- true
+    psi.UseShellExecute <- false
+    psi.CreateNoWindow <- true
+    use p = Blade.Nullness.startProcess psi
+    let macros = Blade.Runtime.readToEndOffPool p.StandardOutput
+    Blade.Runtime.readToEndOffPool p.StandardError |> ignore
+    p.WaitForExit()
+    let wide = macros.Result.Contains "#define __AVX512F__"
+    [ for (shape, define) in (if wide then [ (", 8x24", ""); (", 6x8", " -DBLADE_TILE_32BYTE") ] else [ (", 6x8", "") ]) do
+        yield "off" + shape, "-ffp-contract=off" + define
+        yield "fast" + shape, "-ffp-contract=fast -DBLADE_TEST_FMA_REF" + define ]
+
+let private fileTag (mode: string) : string = mode.Replace(", ", "_")
+
+
 /// RAW-BIT tests of the packed-triangle SYRK tile (cpp/syrk_tile_tests.cpp over
 /// the SHIPPED blade_tiles.h + blade_packed_gemm.hpp): the BLAS-off arm of the
 /// same-array `comm` row contraction must reproduce the per-cell prodsum it
 /// replaces BIT FOR BIT -- no value pin can see a last-ulp drift, and the
 /// differential gates see only the shapes the corpus happens to have.
 ///
-/// Two builds of ONE source, because the claim is per contraction mode:
+/// Builds of ONE source (`tileBuilds`), because the claim is per contraction mode:
 ///   -ffp-contract=off  (the differential gates' mode): the tile vs the emitted
 ///                      serial loop, bitwise by construction;
 ///   -ffp-contract=fast (the user default, -DBLADE_TEST_FMA_REF): the tile vs
@@ -1775,6 +1853,9 @@ let runSyrkTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
@@ -1795,10 +1876,10 @@ let runSyrkTileTests () : BlockResult =
         // -march=native and the same -fno-math-errno -fwrapv the program
         // builds use; -fopenmp so the threaded arm is exercised too.
         let baseFlags = "-std=c++17 -O3 -march=native -fno-math-errno -fwrapv -fopenmp"
-        for (mode, extra) in [ ("off", ""); ("fast", " -DBLADE_TEST_FMA_REF") ] do
-            let exe = Path.Combine(work, $"syrk_tile_{mode}{exeExt}")
-            let asm = Path.Combine(work, $"syrk_tile_{mode}.s")
-            let flags = $"{baseFlags} -ffp-contract={mode}{extra}"
+        for (mode, extra) in tileBuilds testSrc do
+            let exe = Path.Combine(work, $"syrk_tile_{fileTag mode}{exeExt}")
+            let asm = Path.Combine(work, $"syrk_tile_{fileTag mode}.s")
+            let flags = $"{baseFlags} {extra}"
             match runProc "g++" $"{flags} -o \"{exe}\" \"{testSrc}\"" 120000 with
             | Some 0, _, _ ->
                 match runProc exe "" 120000 with
@@ -1827,16 +1908,15 @@ let runSyrkTileTests () : BlockResult =
             match runProc "g++" $"{flags} -S -o \"{asm}\" \"{testSrc}\"" 120000 with
             | Some 0, _, _ ->
                 let lines = File.ReadAllLines asm
-                let count (pat: string) = lines |> Array.filter (fun l -> l.Contains pat) |> Array.length
-                let anyFma = count "vfmadd" + count "vfmsub" + count "vfnmadd"
-                let packedFma = count "vfmadd231pd" + count "vfmadd132pd" + count "vfmadd213pd"
-                if mode = "off" then
-                    if anyFma = 0 then pass "vfmadd census contract=off" "0 fused instructions in the TU (mul + add, as the serial loop)"
-                    else fail "vfmadd census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
+                let anyFma = lines |> Array.filter AsmCensus.fused |> Array.length
+                let packedFma = lines |> Array.filter AsmCensus.packedFusedF64 |> Array.length
+                if mode.StartsWith "off" then
+                    if anyFma = 0 then pass "fused census contract=off" "0 fused instructions in the TU (mul + add, as the serial loop)"
+                    else fail "fused census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
                 else
-                    if packedFma >= 12 then pass "vfmadd census contract=fast" ($"{packedFma} packed vfmadd (tile s loop: 12 per step per variant)")
-                    else fail "vfmadd census contract=fast" ($"only {packedFma} packed vfmadd: the tile did not contract")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    if packedFma >= 12 then pass "fused census contract=fast" ($"{packedFma} packed vfmadd (tile s loop: 12 per step per variant)")
+                    else fail "fused census contract=fast" ($"only {packedFma} packed vfmadd: the tile did not contract")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
         printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
@@ -1976,19 +2056,254 @@ let runFoldLanesTests () : BlockResult =
                     let m = labelRx.Match l
                     if m.Success && not (m.Groups[1].Value.StartsWith ".L") then current <- m.Groups[1].Value
                     elif current.Contains "10blade_fold" then
-                        if l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd" then fmaIn <- fmaIn + 1
-                        if l.Contains "vaddpd" then addPd <- addPd + 1
-                        if l.Contains "vaddps" then addPs <- addPs + 1
+                        if AsmCensus.fused l then fmaIn <- fmaIn + 1
+                        if AsmCensus.packedAddF64 l then addPd <- addPd + 1
+                        if AsmCensus.packedAddF32 l then addPs <- addPs + 1
                 if fmaIn <> 0 then
-                    fail $"vfmadd census contract={mode}" ($"{fmaIn} fused instruction(s) inside blade_fold functions (a product was fused into its add)")
+                    fail $"fused census contract={mode}" ($"{fmaIn} fused instruction(s) inside blade_fold functions (a product was fused into its add)")
                 elif addPd < 8 || addPs < 8 then
-                    fail $"vfmadd census contract={mode}" ($"only {addPd} vaddpd / {addPs} vaddps inside blade_fold functions: the forms did not vectorize")
+                    fail $"fused census contract={mode}" ($"only {addPd} packed double / {addPs} packed float adds inside blade_fold functions: the forms did not vectorize")
                 else
-                    pass $"vfmadd census contract={mode}" ($"0 fused instructions in blade_fold functions; {addPd} vaddpd, {addPs} vaddps (rounded product, then add)")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    pass $"fused census contract={mode}" ($"0 fused instructions in blade_fold functions; {addPd} packed double, {addPs} packed float adds (rounded product, then add)")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
         printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
+
+
+/// RAW-BIT tests of the vector bodies of eleven math functions (cpp/vecmath_tests.c over the SHIPPED
+/// blade_vecmath.h; rule `vector-math`): every entry against the scalar libm, in both contraction modes, as the machine
+/// is and with libm's FMA variants taken away (GLIBC_TUNABLES), where the check at start has to refuse the bodies; then
+/// what the generator includes, and for which program. The bit tests need g++; without it they are Skipped.
+let runVectorMathTests () : BlockResult =
+    let blockName = "Vector Math"
+    printHeader "Vector Math Functions (raw bits vs the scalar libm)"
+    let mutable passed = 0
+    let mutable failed = 0
+    let mutable skipped = 0
+    let mutable names = []
+    let pass (n: string) (detail: string) =
+        passed <- passed + 1
+        resultLine Pass n detail
+    let fail (n: string) (detail: string) =
+        failed <- failed + 1
+        names <- names @ [ n ]
+        resultLine Fail n detail
+    // ---- the generator: which programs include the header
+    (let mapOf (body: string) =
+        "type X = Idx<509>\nlet x: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> Float64(i) * 0.01 + 0.5 |> compute\n"
+        + $"let y = method_for(x) <@> lambda(u) -> {body} |> compute\n"
+     let inc = "#include \"blade_vecmath.h\""
+     let cases : (string * string option * string * string list * string list) list =
+         [ ("vecmath_exp_only", None, mapOf "exp(u)", [ "#define BLADE_VEC_EXP"; inc ], [ "#define BLADE_VEC_LOG"; "#define BLADE_VEC_POW" ])
+           ("vecmath_pow_and_sin", None, mapOf "u ^ 1.5 + sin(u)", [ "#define BLADE_VEC_POW"; "#define BLADE_VEC_SIN"; inc ], [ "#define BLADE_VEC_EXP" ])
+           ("vecmath_no_call", None, mapOf "sqrt(u) + tan(u)", [], [ inc; "#define BLADE_VEC" ])
+           ("vecmath_knob_off", Some "0", mapOf "exp(u)", [ "blade_libm::exp(" ], [ inc; "#define BLADE_VEC" ]) ]
+     // Blade's own functions: the default regime (the cases above are the platform libm's, BLADE_MATH=libm)
+     let own = "#include \"blade_math.h\""
+     let ownCases =
+         [ ("math_own_exp", None, mapOf "exp(u)", [ "#define BLADE_MATH_EXP"; own; "blade_own::exp(" ], [ inc; "#define BLADE_MATH_LOG"; "blade_libm::exp(" ])
+           ("math_own_pow_beside_tanh", None, mapOf "u ^ 1.5 + tanh(u)", [ "#define BLADE_MATH_POW"; own; "blade_own::fpow("; "#define BLADE_VEC_TANH"; inc ], [ "#define BLADE_VEC_POW" ])
+           ("math_own_no_vectors", Some "0", mapOf "exp(u)", [ "#define BLADE_MATH_SCALAR_ONLY"; "#define BLADE_MATH_EXP"; own ], [ inc ])
+           ("math_repro_function", None, mapOf "exp(u)" + "function keep(u: Float64) where repro -> Float64 = log(u) + u ^ 1.5\nlet z = method_for(x) <@> keep |> compute\n",
+            [ "blade_own::exp("; "blade_libm::log("; "blade_arith::fpow("; "#define BLADE_VEC_LOG" ], [ "blade_own::log("; "blade_own::fpow(" ]) ]
+     for (regime, (name, knob, src, must, mustNot)) in (cases |> List.map (fun c -> "libm", c)) @ (ownCases |> List.map (fun c -> "own", c)) do
+         let pin = pinEnv "BLADE_VECTOR_MATH" (match knob with Some v -> v | None -> null)
+         let pinRegime = pinEnv "BLADE_MATH" regime
+         let r = cppOf false name src
+         pinRegime.Dispose()
+         pin.Dispose()
+         match r with
+         | Error e -> fail name e
+         | Ok cpp ->
+             let missing = must |> List.filter (fun s -> not (cpp.Contains s))
+             let present = mustNot |> List.filter (fun s -> cpp.Contains s)
+             if not missing.IsEmpty then fail name ($"""generated C++ lacks: {(String.concat " | " missing)}""")
+             elif not present.IsEmpty then fail name ($"""generated C++ unexpectedly contains: {(String.concat " | " present)}""")
+             else pass name "includes as expected")
+    // ---- the bits
+    let cppDir = Path.Combine(AppContext.BaseDirectory, "cpp")
+    let testSrc = Path.Combine(cppDir, "vecmath_tests.c")
+    if not capabilities.Value.HasGpp then
+        printfn "Skipped: g++ not found (cannot compile the vector math bit tests)."
+        skipped <- 1
+    else
+        let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
+        let work = Path.Combine(Path.GetTempPath(), "blade-vecmath-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(work) |> ignore
+        let runProc (exe: string) (args: string) (tunables: string option) =
+            let psi = ProcessStartInfo(exe, args)
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            psi.WorkingDirectory <- cppDir
+            (match tunables with Some t -> psi.Environment["GLIBC_TUNABLES"] <- t | None -> ())
+            use p = Blade.Nullness.startProcess psi
+            let o = Blade.Runtime.readToEndOffPool p.StandardOutput
+            let e = Blade.Runtime.readToEndOffPool p.StandardError
+            if p.WaitForExit 180000 then (Some p.ExitCode, o.Result, e.Result)
+            else
+                (try p.Kill(true) with _ -> ())
+                (None, o.Result, e.Result)
+        for mode in [ "off"; "fast" ] do
+            let exe = Path.Combine(work, $"vecmath_{mode}{exeExt}")
+            match runProc "g++" $"-x c -std=gnu11 -O3 -march=native -ffp-contract={mode} -fno-math-errno -fno-trapping-math -o \"{exe}\" \"{testSrc}\" -lm" None with
+            | Some 0, _, _ ->
+                for (what, tunables) in [ ("the machine's libm", None); ("libm without FMA", Some "glibc.cpu.hwcaps=-FMA,-AVX2") ] do
+                    let name = $"raw-bit contract={mode}, {what}"
+                    match runProc exe "200000" tunables with
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: no vector bodies" -> pass name "no vector bodies on this target: every call is scalar"
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: 0 differing cells" ->
+                        let accepted = out.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "accepted:") |> Option.defaultValue ""
+                        if tunables.IsSome && accepted.Contains " 1" then
+                            fail name $"the check accepted a libm whose bits are others ({accepted.Trim()})"
+                        else pass name $"every cell has the scalar bits; {accepted.Trim()}"
+                    | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+            | _, o, e -> fail $"raw-bit contract={mode}" $"compile failed: {(o + e).Trim()}"
+        // ---- Blade's own functions (blade_math.h): the lanes against each other, the error against libquadmath, the
+        // exact cases; and the F# twin's hash of the same results. One process a function.
+        let ownSrc = Path.Combine(cppDir, "blade_math_tests.c")
+        let ownDefines = Blade.IR.ownMathNames |> List.map (fun fn -> $" -DBLADE_MATH_{fn.ToUpperInvariant ()}") |> String.concat ""
+        let quad = if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then "" else " -lquadmath"
+        let twinHash (fn: string) (seed: uint64) (lo: float) (hi: float) (exponents: float) (n: int) : uint64 =
+            let mutable state = seed
+            let next () =
+                state <- state + 0x9e3779b97f4a7c15UL
+                let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+                let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+                z ^^^ (z >>> 31)
+            let argument (lo: float) (hi: float) =
+                let z = next ()
+                if lo > hi then BitConverter.UInt64BitsToDouble z
+                else
+                    let t = (hi - lo) * (float (z >>> 11) * (1.0 / 9007199254740992.0))
+                    lo + t
+            let mutable h = 0xcbf29ce484222325UL
+            for _ in 1 .. n do
+                let x = argument lo hi
+                let y =
+                    match Blade.BladeMath.tryFind fn with
+                    | Some f -> f x
+                    | None -> Blade.BladeMath.pow x (argument -exponents exponents)
+                h <- (h ^^^ (if Double.IsNaN y then 0x7ff8000000000000UL else BitConverter.DoubleToUInt64Bits y)) * 0x100000001b3UL
+            h
+        // the F# fused multiply-add in integers against the instruction, where this processor has it
+        (let mutable state = 80UL
+         let next () =
+            state <- state + 0x9e3779b97f4a7c15UL
+            let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+            let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+            z ^^^ (z >>> 31)
+         let any () = BitConverter.UInt64BitsToDouble (next ())
+         let near (e: int) = Math.ScaleB (1.0 + float (next () >>> 12) / 4503599627370496.0, e) * (if next () &&& 1UL = 0UL then 1.0 else -1.0)
+         let mutable other = 0
+         for i in 1 .. 1000000 do
+            let struct (a, b, c) =
+                match i % 3 with
+                | 0 -> struct (any (), any (), any ())
+                | 1 -> (let a, b = near 0, near 0 in struct (a, b, -a * b * (1.0 + near -50)))
+                | _ -> struct (near -500, near (-520 - int (next () % 40UL)), near (-1015 - int (next () % 60UL)))
+            let x, y = Blade.BladeMath.softFma a b c, Math.FusedMultiplyAdd (a, b, c)
+            if not (x.Equals y) || (x = 0.0 && Double.IsNegative x <> Double.IsNegative y) then other <- other + 1
+         if other = 0 then pass "fused multiply-add in integers (F#)" "1000000 triples, the bits of Math.FusedMultiplyAdd"
+         else fail "fused multiply-add in integers (F#)" $"{other} of 1000000 triples differ")
+        let arguments = 4000000
+        for (what, flags) in [ ("this machine", "-march=native -ffp-contract=fast"); ("no fused multiply-add", "-march=x86-64 -ffp-contract=off") ] do
+            // (the second build is for the bits alone: fewer arguments, and the C library's fma is slow)
+            if what = "this machine" || RuntimeInformation.ProcessArchitecture = Architecture.X64 then
+                let n = if what = "this machine" then arguments else arguments / 40
+                let exe = Path.Combine(work, "own_" + (if what = "this machine" then "native" else "plain") + exeExt)
+                match runProc "g++" $"-x c -std=gnu11 -O2 {flags}{ownDefines} -o \"{exe}\" \"{ownSrc}\"{quad} -lm" None with
+                | Some 0, _, _ ->
+                    let results =
+                        Blade.IR.ownMathNames @ [ "special" ] |> List.toArray
+                        |> Array.Parallel.map (fun fn -> fn, runProc exe $"{n} {fn}" None)
+                    for (fn, r) in results do
+                        let name = $"own {fn}, {what}"
+                        match r with
+                        | Some 0, out, _ when out.Contains "BLADE MATH TESTS: all as stated" ->
+                            let rows = out.Split('\n') |> Array.filter (fun l -> l.Contains " hash ")
+                            let after (key: string) (l: string) = ((l.Substring (l.IndexOf (" " + key + " ") + key.Length + 2)).Split(' ')[0]).Trim()
+                            let ofHex (t: string) = UInt64.Parse (t, Globalization.NumberStyles.HexNumber)
+                            let other =
+                                rows |> Array.filter (fun l ->
+                                    let d (k: string) = BitConverter.UInt64BitsToDouble (ofHex (after k l))
+                                    let e = Double.Parse ((after "exponents" l), Globalization.CultureInfo.InvariantCulture)
+                                    twinHash fn (UInt64.Parse ((after "seed" l))) (d "lo") (d "hi") e n <> ofHex (after "hash" l))
+                            if other.Length > 0 then fail name $"the F# twin (src/BladeMath.fs) has other bits: {other[0]}"
+                            else
+                                for l in rows do printfn "      %s" ((l.Split('|')[0]).Trim())
+                                pass name $"the bounds hold over {n} arguments a range, every lane has the same bits, and the F# twin's"
+                        | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+                | _, o, e -> fail $"own functions, {what}" $"compile failed: {(o + e).Trim()}"
+        // ---- the names: g++ picks a variant by the vector mode of a loop, a remainder a narrower one than its
+        // loop. A name the header does not define would come from libmvec, whose values differ, without a word from the
+        // linker. So: every vector name the program calls is defined in its own unit, at every width.
+        let abiName = System.Text.RegularExpressions.Regex @"_ZGV[bcde][NM]\d+v+_(\w+)"
+        let abiLabel = System.Text.RegularExpressions.Regex @"^(_ZGV[bcde][NM]\d+v+_\w+):"
+        let anyLabel = System.Text.RegularExpressions.Regex @"^([A-Za-z_][\w.$]*):"
+        let program =
+            let whole = "exp(u) + log(u) + sin(u) + cos(u) + tanh(u) + sinh(u) + cosh(u) + log10(u) + atan(u) + atan2(u, 0.7) + u ^ 1.7"
+            let arms =
+                [ "exp(u)", "log(u)"; "sin(u)", "cos(u)"; "tanh(u)", "sinh(u)"; "cosh(u)", "log10(u)"; "atan(u)", "atan2(u, 0.7)"; "u ^ 1.7", "u" ]
+                |> List.map (fun (t, f) -> $"(if u > 0.6 then {t} else {f})") |> String.concat " + "
+            // remainders 3, 2 and 1 at four lanes, and a loop that is all remainder
+            [ for n in [ 1003; 1002; 1001; 7 ] do
+                yield $"type X{n} = Idx<{n}>"
+                yield $"let x{n}: Array<Float64 like X{n}> = method_for(range<X{n}>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute"
+                yield $"let w{n} = method_for(x{n}) <@> lambda(u) -> {whole} |> compute"
+                yield $"let a{n} = method_for(x{n}) <@> lambda(u) -> {arms} |> compute" ]
+            @ [ "let f = method_for(Float32(x1002)) <@> lambda(u) -> exp(u) + sin(u) |> compute"
+                "let s = reduce(method_for(x1001) <@> lambda(u) -> log(u) + exp(u), (+))" ]
+            |> String.concat "\n"
+        for regime in [ "own"; "libm" ] do
+            let pin = pinEnv "BLADE_VECTOR_MATH" null
+            let pinRegime = pinEnv "BLADE_MATH" regime
+            let emitted = cppOf false "vecmath_names" (program + "\n")
+            pinRegime.Dispose()
+            pin.Dispose()
+            match emitted with
+            | Error e -> fail "vector names" e
+            | Ok cpp ->
+                let src = Path.Combine(work, "names.cpp")
+                let asm = Path.Combine(work, "names.s")
+                File.WriteAllText(src, cpp)
+                for flags in [ "-march=native"; "-march=native -mprefer-vector-width=512"; "-march=native -mprefer-vector-width=128"
+                               "-march=x86-64-v3"; "-march=x86-64-v4 -mprefer-vector-width=512"; "-march=x86-64-v2" ] do
+                    let name = $"vector names, BLADE_MATH={regime}, {flags}"
+                    match runProc "g++" $"-std=c++17 -O3 {flags} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -I\"{cppDir}\" -S -o \"{asm}\" \"{src}\"" None with
+                    | Some 0, _, _ ->
+                        let lines = File.ReadAllLines asm
+                        let mutable defined = Set.empty
+                        let mutable named = Set.empty
+                        let mutable called = Set.empty
+                        let mutable current = ""
+                        for l in lines do
+                            let label = anyLabel.Match l
+                            if label.Success then
+                                current <- label.Groups[1].Value
+                                if (abiLabel.Match l).Success then defined <- Set.add current defined
+                            elif not (l.TrimStart().StartsWith '.') then
+                                for m in abiName.Matches l |> Seq.cast<System.Text.RegularExpressions.Match> do
+                                    named <- Set.add m.Value named
+                                    if not ((abiName.Match current).Success) then called <- Set.add (m.Groups[1].Value) called
+                        let missing = Set.difference named defined
+                        let expected =
+                            if defined.IsEmpty then Set.empty
+                            else
+                                Blade.CodeGenExprSupport.vectorMathFunctions
+                                |> List.map (fun fn -> if regime = "own" && List.contains fn Blade.IR.ownMathNames then "blade_own_" + fn else fn)
+                                |> Set.ofList
+                        let list (names: Set<string>) = String.concat ", " names
+                        if not missing.IsEmpty then fail name $"called, and left for libmvec to define: {list missing}"
+                        elif called <> expected then fail name $"the loops call the vector forms of [{list called}], expected [{list expected}]"
+                        elif defined.IsEmpty then pass name "no vector bodies on this target: every call is scalar"
+                        else pass name $"{named.Count} vector names called, each defined in the unit ({defined.Count} definitions); all {called.Count} functions reached from the program's loops"
+                    | _, o, e -> fail name $"-S failed: {(o + e).Trim()}"
+        (try Directory.Delete(work, true) with _ -> ())
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
+    { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
 
 /// The antisym-pair tile (review item M7) and the rank-3 simplex tile (M8):
@@ -2026,9 +2341,9 @@ let runRowContractionTileTests () : BlockResult =
         + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 5) - 2.0 |> compute\n"
         + $"let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>, c: Array<Float64 like S>) where {licence} -> {body} |> compute\n"
     let cases : (string * (string * string) list * string * string list * string list) list =
-        [ ("antisym_tile_sequential_6x8_by_default", [],
+        [ ("antisym_tile_blocked_by_default", [],
            antiSrc 29 11 "anticomm(a, b)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 0, 0, (size_t)0, (size_t)1);"
+           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 2, 0, (size_t)0, (size_t)1);"
              "#include \"blade_packed_gemm.hpp\"" ],
            [ "z____i0" ])
           ("antisym_tile_paired_4x4_under_the_knob", [ ("BLADE_ANTISYM_TILE", "4x4") ],
@@ -2039,29 +2354,23 @@ let runRowContractionTileTests () : BlockResult =
            antiSrc 29 11 "anticomm(a, b)" antiBody,
            [ "z____i0"; "__i1 < 29 - __i0 - 1" ], [ "dantisym_tri" ])
           // The licence makes the driver call `threaded` (the argument is the
-          // request, unchanged). anti_g's unset default follows the TILE's
-          // regime (round 3, W2-0b): at 29 x 11 the driver's static work cap
-          // (p * p * n) >> 20 is 0, so no team can ever form and G stays 1;
-          // at 193 x 401 (cap 14) the tile is team-eligible and takes the
-          // cache budget's G = 4; anti_g=1 forces the previous order there.
+          // request, unchanged). The blocked schedule is the default; anti_g and
+          // anti_kc select the whole-chain visit.
           ("antisym_tile_takes_the_omp_licence", [],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)1);"; "row groups of 1, per cell" ], [ "z____i0" ])
+           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_census_under_serial_emission", [ ("BLADE_OMP_THREADS", "1") ],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_takes_the_cache_budget", [],
+           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+          ("antisym_tile_under_the_licence_is_blocked_at_any_size", [],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)4);"; "row groups of 4, per cell" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_serial_emission_keeps_one", [ ("BLADE_OMP_THREADS", "1") ],
-           antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_team_eligible_row_groups_forced_to_one", [ ("BLADE_TILE_TUNE", "anti_g=1") ],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
            [ "(double)(0.0), true, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_scale_divides_the_finished_cell", [],
            antiSrc 29 11 "anticomm(a, b)" ("(" + antiBody + ") / 4.0"),
-           [ "pool_base(l.data), 1, (double)(4.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "pool_base(l.data), 1, (double)(4.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           // BLADE_TILE_TUNE anti_kc: the sample-block cap rides the call
           // (speed only; the bits are pinned by `blade test row-tile`).
           ("antisym_tile_sample_blocks_under_the_tune_knob", [ ("BLADE_TILE_TUNE", "anti_kc=100") ],
@@ -2145,6 +2454,9 @@ let runRowContractionTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
@@ -2153,10 +2465,10 @@ let runRowContractionTileTests () : BlockResult =
                 (try p.Kill(true) with _ -> ())
                 (None, o.Result, e.Result)
         let baseFlags = "-std=c++17 -O3 -march=native -fno-math-errno -fwrapv -fopenmp"
-        for (mode, extra) in [ ("off", ""); ("fast", " -DBLADE_TEST_FMA_REF") ] do
-            let exe = Path.Combine(work, $"row_tile_{mode}{exeExt}")
-            let asm = Path.Combine(work, $"row_tile_{mode}.s")
-            let flags = $"{baseFlags} -ffp-contract={mode}{extra}"
+        for (mode, extra) in tileBuilds testSrc do
+            let exe = Path.Combine(work, $"row_tile_{fileTag mode}{exeExt}")
+            let asm = Path.Combine(work, $"row_tile_{fileTag mode}.s")
+            let flags = $"{baseFlags} {extra}"
             match runProc "g++" $"{flags} -o \"{exe}\" \"{testSrc}\"" 180000 with
             | Some 0, _, _ ->
                 match runProc exe "" 300000 with
@@ -2177,17 +2489,16 @@ let runRowContractionTileTests () : BlockResult =
             match runProc "g++" $"{flags} -S -o \"{asm}\" \"{testSrc}\"" 180000 with
             | Some 0, _, _ ->
                 let lines = File.ReadAllLines asm
-                let count (pat: string) = lines |> Array.filter (fun l -> l.Contains pat) |> Array.length
-                let anyFma = count "vfmadd" + count "vfmsub" + count "vfnmadd"
-                let packedFma = count "vfmadd231pd" + count "vfmadd132pd" + count "vfmadd213pd"
-                if mode = "off" then
-                    if anyFma = 0 then pass "vfmadd census contract=off" "0 fused instructions in the TU (mul + add, as the serial loops)"
-                    else fail "vfmadd census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
+                let anyFma = lines |> Array.filter AsmCensus.fused |> Array.length
+                let packedFma = lines |> Array.filter AsmCensus.packedFusedF64 |> Array.length
+                if mode.StartsWith "off" then
+                    if anyFma = 0 then pass "fused census contract=off" "0 fused instructions in the TU (mul + add, as the serial loops)"
+                    else fail "fused census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
                 else
                     // 12 per step per 6x8 kloop (P, Q, simplex) + 8 per paired 4x4 step
-                    if packedFma >= 20 then pass "vfmadd census contract=fast" ($"{packedFma} packed vfmadd (6x8 kloops: 12 per step; paired 4x4: 8)")
-                    else fail "vfmadd census contract=fast" ($"only {packedFma} packed vfmadd: the tiles did not contract")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    if packedFma >= 20 then pass "fused census contract=fast" ($"{packedFma} packed vfmadd (6x8 kloops: 12 per step; paired 4x4: 8)")
+                    else fail "fused census contract=fast" ($"only {packedFma} packed vfmadd: the tiles did not contract")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
     printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
     { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
@@ -2328,7 +2639,7 @@ let runBlasTierTests () : BlockResult =
             File.WriteAllText(libPath, "")
             let (_, linkHalf2) = LinAlgPatterns.blasBuildFlags true false
             check "OpenBlasDir expansion, lib present -> direct path link"
-                (linkHalf2 = $" \"{libPath}\"")
+                (linkHalf2 = $" \"{libPath}\"" + Platforms.runtimePathArg libPath)
                 "Platforms.findSharedLib hit"
         finally
             try Directory.Delete(tmpPrefix, true) with _ -> ()

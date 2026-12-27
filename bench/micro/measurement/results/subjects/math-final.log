@@ -1,0 +1,22 @@
+z_mul_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+z_conj_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+arms without a store loop: 0
+exp_s           cpp   0.563  llvm   0.608  gcc16   4.961  clang   5.156  mvec   0.903  gfort   0.908  ifxp   4.008  ifx   0.993
+log_s           cpp   1.078  llvm   1.138  gcc16   5.445  clang   5.288  mvec   1.517  gfort   1.508  ifxp   4.685  ifx   1.614
+sin_s           cpp   1.221  llvm   1.375  gcc16   7.320  clang   7.257  mvec   1.035  gfort   1.025  ifxp   5.271  ifx   0.913
+cos_s           cpp   1.172  llvm   1.367  gcc16   7.182  clang   7.431  mvec   1.082  gfort   1.079  ifxp   5.066  ifx   1.108
+pow_s           cpp   2.689  llvm   2.742  gcc16  13.236  clang  13.263  mvec   5.104  gfort   5.103  ifxp  17.457  ifx   3.826
+tanh_s          cpp   4.115  llvm   3.577  gcc16  11.499  clang  11.743  mvec   2.757  gfort   2.872  ifxp   5.709  ifx   3.071
+sinh_s          cpp   4.073  llvm   3.595  gcc16  11.965  clang  12.395  mvec   1.771  gfort   1.774  ifxp   5.087  ifx   1.958
+cosh_s          cpp   3.258  llvm   2.732  gcc16   7.687  clang   7.775  mvec   2.050  gfort   2.012  ifxp   4.994  ifx   2.085
+log10_s         cpp   2.259  llvm   2.027  gcc16   8.720  clang   8.185  mvec   1.820  gfort   1.839  ifxp   4.802  ifx   1.593
+atan_s          cpp   2.897  llvm   2.753  gcc16   5.587  clang   5.928  mvec   1.850  gfort   1.858  ifxp   4.637  ifx   1.801
+atan2_s         cpp   3.551  llvm   4.055  gcc16  15.804  clang  15.671  mvec   2.244  gfort   2.149  ifxp   6.668  ifx   2.372
+magnus_s        cpp   1.420  llvm   1.399  gcc16   6.299  clang   5.341  mvec   1.417  gfort   1.406  ifxp   3.991  ifx   1.591
+if_exp_s        cpp   0.660  llvm   0.655  gcc16   3.608  clang   3.339  mvec   1.078  gfort   1.061  ifxp   3.891  ifx   1.260
+f4_exp_s        cpp   0.873  llvm   0.739  gcc16   2.994  clang   3.171  mvec   0.458  gfort   0.489  ifxp   3.861  ifx   0.358
+i_divvar_s      cpp   0.681  llvm   1.978  gcc16   3.286  clang   1.973  mvec   3.286  gfort   3.287  ifxp   4.656  ifx   4.670
+i4_divvar_s     cpp   0.685  llvm   1.982  gcc16   1.974  clang   1.976  mvec   1.972  gfort   1.976  ifxp   0.531  ifx   0.531
+i4_modinv_s     cpp   0.688  llvm   1.977  gcc16   1.975  clang   1.971  mvec   1.973  gfort   1.971  ifxp   0.556  ifx   0.556
+z_mul_s         cpp   0.606  llvm       -  gcc16   0.506  clang   0.564  mvec   0.511  gfort   0.505  ifxp   0.993  ifx   0.827
+z_conj_s        cpp   0.455  llvm       -  gcc16   0.339  clang   0.338  mvec   0.337  gfort   0.338  ifxp   0.498  ifx   0.497

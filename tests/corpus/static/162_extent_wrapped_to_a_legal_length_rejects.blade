@@ -1,0 +1,5 @@
+// TEST: An extent past its width is refused even where the wrapped length would fit (rejects)
+// Gap G619: 65536 * 65536 + 3 was an extent of 3, and the literal was accepted.
+let static a = 65536
+let v: Array<Float64 like Idx<a * a + 3>> = [1.0, 2.0, 3.0]
+// ERROR: BL4003 @ 3:31-3:40

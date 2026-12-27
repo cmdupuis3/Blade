@@ -1,0 +1,5 @@
+// TEST: A struct that contains itself (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: `Node` contains itself
+struct Node { v: Int64, next: Node }
+let x = 1

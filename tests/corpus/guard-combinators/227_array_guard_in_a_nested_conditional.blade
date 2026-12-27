@@ -1,0 +1,77 @@
+// TEST: Array Guard In A Conditional Inside A Larger Expression
+// Gap G591: an array guard in a conditional that is not the whole statement --
+// an `if` inside arithmetic, a `match` case and its guard, the right operand of
+// `&&`, an `if` a let binds in a function -- was rendered `(p ? a : 0.0)`, which
+// g++ rejects (BL9002). The array is computed inside its arm: the maps of
+// `idle` and `top_idle` divide by zero, and the untaken arm runs none of it.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let xs: Array<Float64 like Idx<2>> = [1.0, -1.0]
+let nil: Int64 = 0
+let one: Int64 = 1
+let two: Int64 = 2
+let yes: Bool = true
+let no: Bool = false
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function dbl(z: Float64) -> Float64 = z * 2.0
+function nested(p: Bool, q: Bool, x: Array<Float64 like I>) -> Float64 =
+    1.0 + (if p then tot(guard(q, x)) else 0.5)
+function bound(p: Bool, q: Bool, x: Array<Float64 like I>) -> Float64 = {
+    let s = if p then tot(guard(q, x)) else x(0)
+    s * 2.0
+}
+function cased(k: Int64, q: Bool, x: Array<Float64 like I>) -> Float64 =
+    match k with
+    | 0 -> tot(guard(q, x))
+    | n if tot(guard(q, x)) > 10.0 -> Float64(n)
+    | n -> Float64(n) + 0.5
+function both(p: Bool, x: Array<Float64 like I>) -> Bool = p && tot(guard(p, x)) > 10.0
+function stage(p: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 =
+    1.0 + (if p then tot(dbl <$> (x <|> y)) else 0.0)
+function added(p: Bool, x: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    acc = acc + (if p then tot(guard(p, x)) else 0.0)
+    acc
+}
+function idle(p: Bool, n: Int64) -> Int64 =
+    1 + (if p then tot(guard(p, method_for(ci) <@> lambda(v: Int64) -> v / n)) else 7)
+let nested_on = nested(yes, yes, b)
+let nested_zero = nested(yes, no, b)
+let nested_else = nested(no, yes, b)
+let bound_on = bound(yes, yes, b)
+let bound_else = bound(no, yes, b)
+let case_zero = cased(nil, yes, b)
+let case_guard = cased(two, yes, b)
+let case_last = cased(two, no, b)
+let both_on = both(yes, b)
+let both_off = both(no, b)
+let stage_on = stage(yes, a, b)
+let added_on = added(yes, b)
+let idle_off = idle(no, nil)
+let idle_on = idle(yes, one)
+let per_cell = method_for(xs) <@> lambda(x) -> x + (if x > 0.0 then tot(guard(yes, b)) else 0.0) |> compute
+let top = 1.0 + (if yes then tot(guard(yes, b)) else 0.0)
+let top_case = match one with
+    | 0 -> 0.0
+    | _ -> tot(guard(yes, b))
+let top_idle = 1 + (if no then tot(guard(yes, method_for(ci) <@> lambda(v: Int64) -> v / nil)) else 7)
+// EXPECT: nested_on = 17.0
+// EXPECT: nested_zero = 1.0
+// EXPECT: nested_else = 1.5
+// EXPECT: bound_on = 32.0
+// EXPECT: bound_else = 18.0
+// EXPECT: case_zero = 16.0
+// EXPECT: case_guard = 2.0
+// EXPECT: case_last = 2.5
+// EXPECT: both_on = true
+// EXPECT: both_off = false
+// EXPECT: stage_on = 8.0
+// EXPECT: added_on = 17.0
+// EXPECT: idle_off = 8
+// EXPECT: idle_on = 16
+// EXPECT: per_cell = [17.0, -1.0]
+// EXPECT: top = 17.0
+// EXPECT: top_case = 16.0
+// EXPECT: top_idle = 8

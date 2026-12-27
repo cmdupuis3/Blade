@@ -1,0 +1,7 @@
+// TEST: An imported struct's constraint fails by its own module (aborts)
+// MODULE: Main
+// ABORT: error[BL8001]
+module Main
+import Lib
+let lo: Float64 = 9.0
+let r = Lib.Range { a = 0.1, b = 0.7 }

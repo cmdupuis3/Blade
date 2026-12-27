@@ -1,0 +1,43 @@
+// TEST: A Row Handed Back In One Arm, Copied In Another
+// Gap G795: the sharing arm is a row of the `mut` parameter at a run-time position,
+// written in place or from a call, which runs once.
+type I = Idx<2>
+type A = Array<Int64 like I>
+type G = Array<Int64 like I, I>
+let mut calls = 0
+function row(m: mut G, k: Int64) -> A = { calls = calls + 1; m((k : I)) }
+function rowcopy(m: mut G, k: Int64) -> A = { m(0, 0) = m(0, 0) + 1; m((k : I)) |> compute }
+function f(k: Int64, m: mut G) -> A = if k >= 0 then m((k : I)) else (m((k + 1 : I)) |> compute)
+function g(k: Int64, m: mut G, y: mut A) -> A = match k with
+    | 0 -> row(m, 1)
+    | 1 -> rowcopy(m, 1)
+    | _ -> { let z = y
+        z(0) = z(0) + 1
+        y }
+let mut m: G = [[1, 2], [3, 4]]
+let mut b: A = [5, 6]
+let mut r1 = f(1, m)
+r1(0) = 10
+let m1 = m |> compute
+let mut r2 = f(0 - 1, m)
+r2(0) = 20
+let m2 = m |> compute
+let mut r3 = g(0, m, b)
+r3(1) = 30
+let m3 = m |> compute
+let mut r4 = g(1, m, b)
+r4(1) = 40
+let m4 = m |> compute
+let mut r5 = g(2, m, b)
+r5(1) = 50
+let b1 = b |> compute
+// EXPECT: calls = 1
+// EXPECT: m1 = [[1, 2], [10, 4]]
+// EXPECT: r2 = [20, 2]
+// EXPECT: m2 = [[1, 2], [10, 4]]
+// EXPECT: r3 = [10, 30]
+// EXPECT: m3 = [[1, 2], [10, 30]]
+// EXPECT: r4 = [10, 40]
+// EXPECT: m4 = [[2, 2], [10, 30]]
+// EXPECT: r5 = [5, 50]
+// EXPECT: b1 = [5, 50]

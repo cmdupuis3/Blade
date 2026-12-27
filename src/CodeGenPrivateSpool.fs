@@ -20,10 +20,12 @@ let record (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence:
 /// certificate, and re-checked against 1..1048576 there).
 let policyProblem (policy: PrivateSpoolPolicy) : string option =
     let root = policy.Root
-    if String.IsNullOrEmpty root || root.Length >= 240 || root.Length < 3
-       || not (Char.IsAsciiLetter (root[0])) || root[1] <> ':' || (root[2] <> '\\' && root[2] <> '/')
-       || (root |> Seq.exists (fun c -> c < ' ' || c > '~')) then
-        Some "the root must be an absolute local-drive ASCII directory path shorter than 240 characters"
+    let absolute =
+        if OperatingSystem.IsWindows() then
+            root.Length >= 3 && Char.IsAsciiLetter (root[0]) && root[1] = ':' && (root[2] = '\\' || root[2] = '/')
+        else root.StartsWith '/'
+    if not absolute || root.Length >= 240 || (root |> Seq.exists (fun c -> c < ' ' || c > '~')) then
+        Some "the root must be an absolute ASCII directory path on a local drive, shorter than 240 characters"
     elif policy.BlockCells > 1048576UL then Some "block cells must be 0 (the source chunk edge) or 1..1048576"
     elif policy.TrackedWorkspaceBytes = 0UL then Some "the tracked workspace allowance (mem) must be positive"
     elif policy.LogicalDiskBytes = 0UL then Some "the serialized disk allowance (disk) must be positive"
@@ -34,7 +36,7 @@ let validatePolicy (policy: PrivateSpoolPolicy) =
     | Some why ->
         // The declared grant (BLADE_PRIVATE_SPOOL, or an API caller's policy) is a
         // setting from outside the compiler: an ENVIRONMENT failure (K17).
-        Blade.Failure.environment (Blade.Diagnostics.ResourceSetting "BLADE_PRIVATE_SPOOL") ("private-spool policy requires an absolute local ASCII drive root, positive tracked workspace/serialized disk allowances and 0 (the chunk edge) or 1..1048576 block cells: " + why)
+        Blade.Failure.environment (Blade.Diagnostics.ResourceSetting "BLADE_PRIVATE_SPOOL") ("private-spool policy requires an absolute ASCII directory on a local drive, positive tracked workspace/serialized disk allowances and 0 (the chunk edge) or 1..1048576 block cells: " + why)
     | None -> ()
 
 /// BLADE_PRIVATE_SPOOL: the DECLARED grant, read per call and ONLY by the

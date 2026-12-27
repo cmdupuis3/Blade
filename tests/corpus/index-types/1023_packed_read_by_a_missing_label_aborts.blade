@@ -1,0 +1,8 @@
+// TEST: A Packed Read By An Integer That Is No Label (aborts)
+// Gap G752: 0 is no label of R; the read answered the cell at position 0, 60.
+// ABORT: BL8006
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [30, 10, 25]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let ks: Array<Int64 like Idx<2>> = [0, 0]
+let f = S(ks(0), ks(1))

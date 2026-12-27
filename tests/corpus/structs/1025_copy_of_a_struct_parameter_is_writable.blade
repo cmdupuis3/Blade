@@ -1,0 +1,24 @@
+// TEST: A Copy Of A Struct Parameter May Be Written
+// Gap G766, the checker's side: `let mut w = z; w.x = ..` was refused BL4005 although it
+// takes the copy that the message asks for. A field that holds an array may be given
+// another array; the array itself is shared (structs/1026, structs/1027).
+type I = Idx<2>
+struct P { x: Float64, y: Float64 }
+struct V { v: Array<Float64 like I>, n: Int64 }
+function moved(z: P, d: Float64) -> P = { let mut w = z; w.x = w.x + d; w }
+let b = P { x = 1.0, y = 2.0 }
+let c = moved(b, 9.0)
+let xs = (b.x, c.x)
+function refit(z: V, u: Array<Float64 like I>) -> V = { let mut w = z; w.v = u; w.n = 5; w }
+let e = V { v = [1.0, 2.0], n = 1 }
+let other: Array<Float64 like I> = [7.0, 8.0]
+let f = refit(e, other)
+let ev = e.v
+let en = e.n
+let fv = f.v
+let fn_ = f.n
+// EXPECT: xs = (1.0, 10.0)
+// EXPECT: ev = [1.0, 2.0]
+// EXPECT: en = 1
+// EXPECT: fv = [7.0, 8.0]
+// EXPECT: fn_ = 5

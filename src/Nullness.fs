@@ -40,8 +40,20 @@ let (|NullOrBlank|NonBlank|) (s: string | null) =
 
 /// Start a process. `Process.Start` returns null only when it hands the start to a running process
 /// (UseShellExecute = true), which no start here asks for.
+///
+/// Linux refuses to run a file some process holds open for writing (ETXTBSY,
+/// errno 26). An executable this process has just copied can be in that state
+/// for a moment after the copy is closed: another thread's start forks, and the
+/// child holds the copy's descriptor until its own exec. So that one error is
+/// retried, for at most a second.
 let startProcess (psi: ProcessStartInfo) : Process =
-    match Process.Start psi with
+    let rec start (retries: int) : Process | null =
+        try Process.Start psi
+        with :? System.ComponentModel.Win32Exception as ex
+                when ex.NativeErrorCode = 26 && retries > 0 && not (OperatingSystem.IsWindows()) ->
+            System.Threading.Thread.Sleep 10
+            start (retries - 1)
+    match start 100 with
     | null -> Blade.Failure.internalErrorWith "process start" "Process.Start started no process" "program" psi.FileName
     | p -> p
 

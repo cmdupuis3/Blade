@@ -1,0 +1,17 @@
+// TEST: Functions: a named fold kernel that reads the row, at two types and three lengths
+// The kernel of one instance was handed the row of another: BL9002.
+function where_largest(row: T^1) = {
+    let n = extents(row)
+    let later = lambda(a, b) -> if row(b[1]) > row(a[1]) then b else a
+    let r = reduce(method_for(0..n) <@> lambda(i) -> (i, i), later, (Int64(0), Int64(0)))
+    r[1]
+}
+let a = where_largest([3, 1])
+let b = where_largest([3, 5, 1])
+let xs: Array<Float64 like Idx<2>> = [0.25, 0.75]
+let c = where_largest(xs)
+let d = where_largest([3, 5, 1, 7])
+// EXPECT: a = 0
+// EXPECT: b = 1
+// EXPECT: c = 1
+// EXPECT: d = 3

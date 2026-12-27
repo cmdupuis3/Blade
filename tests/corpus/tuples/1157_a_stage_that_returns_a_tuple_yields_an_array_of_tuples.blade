@@ -1,0 +1,18 @@
+// TEST: A Stage That Returns A Tuple Yields An Array Of Tuples
+// Gap G651: a sort's result is not fused into a map before type checking, so the
+// stage reached the `<$>` seam, which typed a tuple result as ONE tuple instead
+// of an array of them; `method_for(sorted) <@> swap` was right.
+let ts = [(Int64(3), Float64(4.5)), (Int64(1), Float64(2.5))]
+let sorted = sort(ts, lambda(p: (Int64, Float64)) -> p[0])
+function swap(p: (Int64, Float64)) -> (Float64, Int64) = (p[1], p[0])
+let swapped = swap <$> sorted |> compute
+let mapped = (method_for(sorted) <@> swap) |> compute
+let (x, n) = swapped(0)
+let second = swapped(1)
+let total = reduce(method_for(swapped) <@> lambda(p: (Float64, Int64)) -> p[0], (+))
+// EXPECT: swapped = [(2.5, 1), (4.5, 3)]
+// EXPECT: mapped = [(2.5, 1), (4.5, 3)]
+// EXPECT: x = 2.5
+// EXPECT: n = 1
+// EXPECT: second = (4.5, 3)
+// EXPECT: total = 7.0

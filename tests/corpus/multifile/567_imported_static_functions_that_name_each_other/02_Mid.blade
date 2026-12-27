@@ -1,0 +1,7 @@
+// TEST: Imported static functions unfold through each other
+// MODULE: Mid
+module Mid
+from Lib import n
+let static twice = n * 2
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+static function pairof(x) = rep(x, 2)

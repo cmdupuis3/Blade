@@ -1,0 +1,13 @@
+// TEST: A unit of an imported module has a qualified spelling
+// MODULE: Main
+module Main
+import Lib as L
+Unit pace = L.meter / L.second
+let d: Float64<L.km> = 2.0
+let m: Float64<L.meter> = d
+let a: Float64<L.meter^2> = d * d
+let v: Float64<L.meter / L.second> = 3.0
+let p: Float64<pace> = v
+// EXPECT: m = 2000.0
+// EXPECT: a = 4000000.0
+// EXPECT: p = 3.0

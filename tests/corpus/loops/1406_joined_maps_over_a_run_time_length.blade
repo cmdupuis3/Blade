@@ -1,0 +1,40 @@
+// TEST: joined maps over a length known only at run time
+// Maps joined with `<&!>` or `<&>`, and folds joined in one traversal, share one
+// loop header. Over an array whose length only the run knows the C++ lane read
+// that length at every step (an Int64 store in the body could change it as far
+// as g++ can tell, and the loop stayed scalar); it is read once above the nest,
+// as a map of its own reads it (1153). `unique` and `intersect` make such
+// lengths. Values: a strict and a soft join, leaves of two depths, a triangle
+// beside a triangle, a zero length, and joined folds.
+let A = Int64([3, 1, 4, 1, 5])
+let B = Int64([2, 7, 2])
+let u = unique(A)
+let v = unique(B)
+let nothing = intersect(A, Int64([100, 200]))
+let L = method_for(u)
+let (doubled, next) = (L <@> lambda(x) -> x * 2) <&!> (L <@> lambda(x) -> x + 1) |> compute
+let (squared, before) = (L <@> lambda(x) -> x * x) <&> (L <@> lambda(x) -> x - 1) |> compute
+let (ones, grid) = (L <@> lambda(x) -> x) <&!> (method_for(u, v) <@> lambda(a, b) -> a * 10 + b) |> compute
+let T = method_for(u, u)
+let (prods, sums) = (T <@> lambda(a, b) where comm(a, b) -> a * b) <&!> (T <@> lambda(a, b) where comm(a, b) -> a + b) |> compute
+let p01 = prods(0, 1)
+let p33 = prods(3, 3)
+let s01 = sums(0, 1)
+let s22 = sums(2, 2)
+let N = method_for(nothing)
+let (none_a, none_b) = (N <@> lambda(x) -> x * 2) <&!> (N <@> lambda(x) -> x + 1) |> compute
+let (total, squares) = reduce((L <@> lambda(x) -> x) <&!> (L <@> lambda(x) -> x * x), (+))
+// EXPECT: doubled = [6, 2, 8, 10]
+// EXPECT: next = [4, 2, 5, 6]
+// EXPECT: squared = [9, 1, 16, 25]
+// EXPECT: before = [2, 0, 3, 4]
+// EXPECT: ones = [3, 1, 4, 5]
+// EXPECT: grid = [[32, 37], [12, 17], [42, 47], [52, 57]]
+// EXPECT: p01 = 3
+// EXPECT: p33 = 25
+// EXPECT: s01 = 4
+// EXPECT: s22 = 8
+// EXPECT: none_a = []
+// EXPECT: none_b = []
+// EXPECT: total = 13
+// EXPECT: squares = 51

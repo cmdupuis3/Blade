@@ -1,0 +1,10 @@
+// TEST: A Fused Fold Kernel's Quantity Parameters Over Bare Cells (rejects)
+// ERROR: BL3010
+// Gap G650, the twin of 237 whose operand is a map the fold is fused with.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let xs: Array<Float64 like Idx<3>> = [3.0, 1.0, 2.0]
+let twice = method_for(xs) <@> lambda(v) -> v * 2.0
+let bad = reduce(twice, lambda(a: Float64<speed>, b: Float64<speed>) -> if a > b then a else b, 0.0)

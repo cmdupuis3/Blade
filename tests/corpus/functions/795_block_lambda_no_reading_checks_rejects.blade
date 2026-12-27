@@ -1,11 +1,11 @@
 // TEST: a block lambda that subscripts its parameter refuses a scalar (rejects)
 // ERROR: BL3001 @ 11:17
-// ERROR-CONTAINS: rank mismatch: the parameter expects a rank-1 array
+// ERROR-CONTAINS: the parameter is declared an array of rank 1 or a function of an integer index
 // Design-finding note 3 (formalism 4.3): a block lambda whose body APPLIES an
-// unannotated parameter (an arrow) keeps the one-value reading -- a nested
-// function's array instance of such a parameter is not built (gap row in the
-// note) -- so its first use, an array, decides it, and the scalar is refused.
-// A `function` refuses the scalar too (its array instance takes the array).
+// unannotated parameter (an arrow) takes an array or a function at each call,
+// each its own instance (G538), and refuses a scalar, as a `function` does.
+// (Until G538 it was one value, and the array of the first call decided it: the
+// refusal named that.)
 function f() -> Float32 = {
     let app = lambda(c) -> c(0) + 1.0
     let a = app([5.0, 6.0])

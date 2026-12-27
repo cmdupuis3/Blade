@@ -1,0 +1,15 @@
+// TEST: The integer remainder in every form
+function rem(x, y) = x % y
+let a: Array<Int64 like Idx<3>> = [7, -7, 9]
+let r = rem(7, 4)
+let e = a % 4
+let k = method_for(a) <@> lambda(v) -> v % 5 |> compute
+let f = reduce(a, (%))
+let s = (%)(17, 5)
+let g = 7.5 - 2.0 * floor(7.5 / 2.0)
+// EXPECT: r = 3
+// EXPECT: e = [3, -3, 1]
+// EXPECT: k = [2, -2, 4]
+// EXPECT: f = 0
+// EXPECT: s = 2
+// EXPECT: g = 1.5

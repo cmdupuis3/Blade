@@ -1,0 +1,14 @@
+// TEST: Short Folds Of Unit Cells
+// Ledger G678: a unit is erased before the fold's form is chosen, so a short
+// fold of unit-carrying cells takes the inline chain as a plain one does.
+// The values only: prodsum's result unit is units/067's subject.
+Unit meters
+type T3 = Idx<3>
+let a: Array<Float64<meters> like T3> = [1.0, 2.0, 3.0]
+let b: Array<Float64<meters> like T3> = [4.0, 5.0, 6.0]
+let d = prodsum(a, b)
+let f = reduce(a * b, (+))
+let t = reduce(a, (+))
+// EXPECT: d = 32.0
+// EXPECT: f = 32.0
+// EXPECT: t = 6.0

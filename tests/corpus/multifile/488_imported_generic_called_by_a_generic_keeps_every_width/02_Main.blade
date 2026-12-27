@@ -1,0 +1,22 @@
+// TEST: An imported generic that another generic of its module calls keeps every width
+// MODULE: Main
+// Ledger G454: an ascription of one result fixed `ve`'s width for the importer.
+module Main
+import Lib
+from Lib import ve
+let x: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y: Array<Float64 like Idx<2>> = [7.0, 9.0]
+let a = ve(x)
+let w: Float32 = a
+let b = ve(y)
+let c: Float64 = Lib.sd(y)
+let d: Float32 = Lib.sd(x)
+function both(row: T^1) = Lib.spread(row) + Lib.size(row)
+let e: Float64 = both(y)
+let f: Float32 = both(Float32(y))
+// EXPECT: w = 9.0
+// EXPECT: b = 16.0
+// EXPECT: c = 4.0
+// EXPECT: d = 3.0
+// EXPECT: e = 6.0
+// EXPECT: f = 6.0

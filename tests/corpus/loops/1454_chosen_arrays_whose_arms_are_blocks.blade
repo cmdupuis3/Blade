@@ -1,0 +1,25 @@
+// TEST: loops 1454: an `if` between arrays whose arm is a block, at top level (gap G1060)
+// Only the taken arm's lets run. The C++ lane had no statement to put them in (BL7004, BL9002).
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let y: Array<Float64 like Four> = [5.0, 6.0, 7.0, 8.0]
+let n = Int64(floor(3.5))
+let zs = [1, 0]
+let named = if n > 2 then { let q = 1.0
+    y } else x
+let summed = if n > 1 then (if n > 2 then { let q = y(0)
+    y + q } else x) else x
+let mapped = if n > 2 then { let q = Float64(n)
+    method_for(x) <@> lambda(v) -> v + q |> compute } else x
+let untaken = if n > 200 then { let q = 1 / zs(1)
+    y * Float64(q) } else x
+let mut mine = if n > 2 then { let q = 1.0
+    y } else x
+mine(0) = 99.0
+let still = y(0)
+// EXPECT: named = [5.0, 6.0, 7.0, 8.0]
+// EXPECT: summed = [10.0, 11.0, 12.0, 13.0]
+// EXPECT: mapped = [4.0, 5.0, 6.0, 7.0]
+// EXPECT: untaken = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: mine = [99.0, 6.0, 7.0, 8.0]
+// EXPECT: still = 5.0

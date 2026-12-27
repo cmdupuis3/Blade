@@ -1,0 +1,36 @@
+// TEST: a field of a local copy of a struct parameter may be written
+// `let mut w = z` copies the struct, so `w.x = k` reaches no caller. It was
+// refused BL4005 as a write through an alias of the read-only parameter, with
+// the advice to take the copy it had taken (gap G766). A copy of a captured
+// struct, a tuple member and a nested struct are the same rule. The write of
+// the parameter itself stays refused (986).
+struct P { x: Float64, y: Float64 }
+struct Q { p: P, n: Int64 }
+function upd(z: P, k: Float64) -> P = {
+    let mut w = z
+    w.x = k
+    w
+}
+function deep(q: Q, k: Float64) -> Float64 = {
+    let mut w = q
+    w.p.x = k
+    let mut t = (q.p, k)
+    t[0].y = 9.0
+    w.p.x * 100.0 + t[0].y * 10.0 + q.p.x + q.p.y
+}
+let mut g = P { x = 1.0, y = 2.0 }
+function captured(k: Float64) -> Float64 = {
+    let mut w = g
+    w.x = k
+    w.x * 10.0 + g.x
+}
+let b = P { x = 1.0, y = 2.0 }
+let c = upd(b, 5.0)
+let r = c.x * 10.0 + b.x
+let d = deep(Q { p = b, n = 1 }, 5.0)
+let e = captured(5.0)
+let still = b.x + g.x
+// EXPECT: r = 51.0
+// EXPECT: d = 593.0
+// EXPECT: e = 51.0
+// EXPECT: still = 2.0

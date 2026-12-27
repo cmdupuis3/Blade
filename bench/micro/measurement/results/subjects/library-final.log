@@ -1,0 +1,65 @@
+compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade
+cmpd2 LLVM a rank-2 compound-index initializer (the hashed index is the C++ lane's); falling back to C++
+cmpdkey LLVM a rank-2 compound-index initializer (the hashed index is the C++ lane's); falling back to C++
+tabdom LLVM a range over a key table (a table-enumerated static struct -- its conjuncts are not linear, so it has no closed-form nest -- or a SparseIdx key list); falling back to C++
+band1 LLVM a map over a run-time extent beside an operand that is not a plain array; falling back to C++
+grp2k LLVM multi-key group_keys (compound tuple hashing is not in the llvm lane yet); falling back to C++
+grpmed LLVM the IR node IRSort in array position -- no arm in the llvm lane; falling back to C++
+uniq LLVM the IR node IRUnique in array position -- no arm in the llvm lane; falling back to C++
+lu LLVM the IR node IRLu in pack position -- the llvm lane builds packs from tuples, <&>/<&!> legs and reduction joins only; falling back to C++
+small3 LLVM the IR node IRLu in pack position -- the llvm lane builds packs from tuples, <&>/<&!> legs and reduction joins only; falling back to C++
+smallsolve LLVM the IR node IRSolve in array position -- no arm in the llvm lane; falling back to C++
+gapply LLVM the IR node IRGramApply in array position -- no arm in the llvm lane; falling back to C++
+sort1 LLVM the IR node IRSort in array position -- no arm in the llvm lane; falling back to C++
+selsort LLVM the IR node IRSort in array position -- no arm in the llvm lane; falling back to C++
+cmpd2      .bc:32.41ms(1.03x)[18%] .g16:32.90ms(1.04x)[8%] .cl:31.51ms(1.00x)[12%] .gf:44.77ms(1.42x)[14%] .ifx:51.90ms(1.65x)[15%]
+      chk 6152306.91637739
+      cnt 4204358
+cmpdkey    .bc:7.87ms(1.82x)[12%] .g16:4.42ms(1.02x)[17%] .cl:4.33ms(1.00x)[6%]
+      chk 1858907661.77916
+tabdom     .bc:16.59ms(1.12x)[6%] .g16:14.99ms(1.01x)[2%] .cl:14.86ms(1.00x)[1%]
+      chk 1408506728.79828
+bandmv     .bc:4.17ms(1.21x)[9%] bl~3.99ms(1.16x) .g16:3.91ms(1.13x)[9%] .cl:3.50ms(1.02x)[7%] .gf:3.87ms(1.12x)[9%] .ifx:3.44ms(1.00x)[10%]
+      total 958679.844619332
+band1      .bc:34.27ms(1.13x)[9%] .g16:31.02ms(1.02x)[8%] .cl:30.36ms(1.00x)[7%]
+      chk 6085354.01716921
+grp2k      .bc:113.50ms(3.45x)[56%] .g16:33.40ms(1.02x)[6%] .cl:32.87ms(1.00x)[7%]
+      chk 57.3590486659338
+grpdyn     .bc:89.97ms(2.63x)[21%] bl~111.01ms(3.24x) .g16:37.48ms(1.09x)[17%] .cl:34.26ms(1.00x)[9%]
+      ng 100003
+      chk 7029.21123608766
+grpmed     .bc:73.58ms(2.32x)[4%] .g16:31.77ms(1.00x)[20%] .cl:34.25ms(1.08x)[12%]
+      chk 25622.8344159089
+uniq       .bc:108.00ms(1.01x)[7%] .g16:106.49ms(1.00x)[4%] .cl:121.11ms(1.14x)[6%]
+      n1 100003
+      n2 50003
+      n3 140001
+      s1 5000446132
+lu         .bc:17.15ms(0.35x)[9%] .g16:50.27ms(1.03x)[3%] .cl:49.02ms(1.00x)[2%]
+      chk -0.0679084540506033
+small3     .bc:11.97ms(2.56x)[4%] .g16:4.67ms(1.00x)[7%] .cl:5.25ms(1.12x)[7%]
+      chk 527774.223051532
+smallsolve .bc:24.92ms(0.90x)[1%] .g16:30.91ms(1.12x)[18%] .cl:27.57ms(1.00x)[0%]
+      chk 47637.3561370491
+gapply     .bc:16.30ms(1.98x)[7%] .g16:10.59ms(1.29x)[10%] .cl:9.86ms(1.20x)[10%] .gf:9.01ms(1.09x)[9%] .ifx:8.24ms(1.00x)[13%]
+      chk 6014881.48570193
+sort1      .bc:145.42ms(0.93x)[56%] .g16:155.82ms(1.00x)[7%] .cl:160.14ms(1.03x)[7%]
+      a0 0.0
+      a1 0.0333334777769593
+      a2 0.466664022237207
+selsort    .bc:73.29ms(0.89x)[8%] .g16:82.18ms(1.00x)[13%] .cl:93.92ms(1.14x)[7%]
+      a0 0.999999666668556
+      a1 0.966666188891596
+      a2 0.533335644431348
+      cnt 1500008
+jvplin     .bc:1.30ms(0.88x)[28%] bl~2.49ms(1.69x) .g16:1.61ms(1.09x)[10%] .cl:1.48ms(1.00x)[11%]
+      chk 183583713.380563
+adeleq     .bc:24.00ms(2.08x)[7%] bl~23.91ms(2.07x) .g16:11.53ms(1.00x)[4%] .cl:21.20ms(1.84x)[49%]
+      chk 479575.120266546
+adrec      .bc:11.98ms(1.75x)[9%] bl~12.35ms(1.81x) .g16:6.83ms(1.00x)[3%] .cl:6.84ms(1.00x)[4%]
+      chk 1528315.13839254
+adsten     .bc:11.99ms(0.73x)[10%] bl~11.89ms(0.73x) .g16:17.06ms(1.04x)[7%] .cl:16.33ms(1.00x)[14%]
+      v 834617.0
+      chk -8.0
+symv       .bc:6.63ms(0.89x)[5%] bl~6.59ms(0.89x) .g16:7.61ms(1.03x)[5%] .cl:7.41ms(1.00x)[7%]
+      chk 5524.32003353608

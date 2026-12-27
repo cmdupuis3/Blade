@@ -1,0 +1,6 @@
+// TEST: An unseeded full fold over no cells (aborts)
+// The lengths are known at run time only, and the fold has no value without a cell.
+// ABORT: BL8003
+let n: Int64 = 0
+let m = method_for(0..2, 0..n) <@> lambda(i, j) -> 1.0 |> compute
+let r = reduce(m, (+), axes = 2)

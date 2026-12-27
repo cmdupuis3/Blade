@@ -1,0 +1,40 @@
+// TEST: Kernel With An Unwritten Parameter Converts Magnitudes
+// G769: the parameter has the unit of the cell it receives, so `x + h` in a kernel is what it is
+// with `x: Float64<km>` written: kilometres, with the metres converted. Every kernel position.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let e: Array<Float64<meter> like Idx<2>> = [1500.0, 100.0]
+let M: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+struct P { q: Float64<km>, w: Float64<meter> }
+let ps = [P { q = 1.0, w = 500.0 }, P { q = 2.0, w = 100.0 }]
+let written = method_for(d) <@> lambda(x: Float64<km>) -> x + h |> compute
+let map = method_for(d) <@> lambda(x) -> x + h |> compute
+let compared = method_for(d) <@> lambda(x) -> x > h |> compute
+let masked = mask(d, lambda(x) -> x > h)
+let sorted = sort(d, lambda(x) -> h - x)
+let zipped = method_for(zip(d, e)) <@> lambda(x, y) -> x + y |> compute
+let outer = method_for(d, e) <@> lambda(x, y) -> x - y |> compute
+let stage = (lambda(x) -> x + h) <$> (d <@> lambda(x) -> x) |> compute
+let chained = (object_for(lambda(x) -> x + h) >>@ object_for(lambda(y) -> y + h)) <@> d |> compute
+let rows = method_for(M) <@> lambda(row) -> reduce(row, (+)) + h |> compute
+let row_folds = method_for(M) <@> lambda(row) -> reduce(row, lambda(a, b) -> a + b + h) |> compute
+let folded = reduce(d, lambda(a, b) -> a + b + h)
+let fields = method_for(ps) <@> lambda(p) -> p.q + p.w |> compute
+// EXPECT: written = [1.5, 2.5]
+// EXPECT: map = [1.5, 2.5]
+// EXPECT: compared = [true, true]
+// EXPECT: masked = [true, true]
+// EXPECT: sorted = [2.0, 1.0]
+// EXPECT: zipped = [2.5, 2.1]
+// EXPECT: outer = [[-0.5, 0.9], [0.5, 1.9]]
+// EXPECT: stage = [1.5, 2.5]
+// EXPECT: chained = [2.0, 3.0]
+// EXPECT: rows = [3.5, 7.5]
+// EXPECT: row_folds = [3.5, 7.5]
+// EXPECT: folded = 3.5
+// EXPECT: fields = [1.5, 2.1]

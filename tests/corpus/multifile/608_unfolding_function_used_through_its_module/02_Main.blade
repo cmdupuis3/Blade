@@ -1,0 +1,7 @@
+// TEST: An imported function that only unfolds is used in a static value
+// MODULE: Main
+module Main
+from Lib import rep
+let static t = rep(2, 3)
+let y = t
+// EXPECT: y = (2, (2, 2))

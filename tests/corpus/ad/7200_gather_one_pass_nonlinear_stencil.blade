@@ -1,0 +1,21 @@
+// TEST: AD Gather In One Pass, Nonlinear Stencil Of Two Arrays
+import ad as ad
+// ============================================================================
+// `ad-gather-fuse v2`: the taps read the primal, which v1 declined, and are one
+// pass. Cells 4 .. 4 have every window; the four cells at each end miss some and
+// keep their guards. The buffers hold 10 and 1 before the call: ad.grad adds.
+// ============================================================================
+type H = Idx<9>
+function f(x: Array<Float64 like H>, w: Array<Float64 like H>) -> Float64 = {
+    let d = method_for(halo<H, [-2, -1, 0, 1, 2]>) <@> lambda(q) ->
+        w(q(0)) * (x(q(-1)) * x(q(1)) + x(q(0)) * x(q(0)) * x(q(2)) - 0.5 * x(q(-2)) * x(q(-2))) |> compute
+    reduce(d, (+))
+}
+let x: Array<Float64 like H> = [1.0, 2.0, -1.0, 3.0, 0.5, -2.0, 4.0, 1.0, 2.0]
+let w: Array<Float64 like H> = [1.0, 1.0, 2.0, -1.0, 3.0, 1.0, 0.5, 2.0, 1.0]
+let mut dx: Array<Float64 like H> = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+let mut dw: Array<Float64 like H> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+let fv = ad.grad(f)(x, w, dx, dw)
+// EXPECT: fv = 32.4375
+// EXPECT: dx = [8.0, 18.0, 10.5, 17.0, 28.75, 6.5, 19.25, 13.0, 18.0]
+// EXPECT: dw = [1.0, 1.0, 7.0, -19.5, -4.5, 2.5, 30.875, 1.0, 1.0]

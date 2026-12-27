@@ -35,7 +35,7 @@ let private steer =
 let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (int n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some (SVInt n) -> Ok (int n)
         | Some _ -> Error $"{what}: expected a static int"

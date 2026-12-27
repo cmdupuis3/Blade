@@ -22,6 +22,7 @@
  *                  strides, so the addresses are recoverable with two adds.
  *                  This removes 4 B/element of index traffic that every gather
  *                  form, hardware or hand-rolled, has to pay.
+ *   z32            _mm512_i32gather_pd, 8 lanes (AVX-512 builds only)
  *
  * The index pattern is the REAL one: the canonicalizing mirrored read
  * P[RB[j] + (i-j)] that mirror_transpose.cpp's ref_sym performs.
@@ -34,7 +35,7 @@
 #include <math.h>
 #include <time.h>
 #include <immintrin.h>
-#include "clangtimer.h"
+#include "mk_port.h"
 
 #define OBSERVE(p) __asm__ __volatile__("" : : "r"(p) : "memory")
 #define BARRIER()  __asm__ __volatile__("" : : : "memory")
@@ -102,6 +103,24 @@ static double a_g64(const double* BR P,const int64_t* BR idx,size_t m){
     __m256d z=_mm256_add_pd(_mm256_add_pd(acc[0],acc[1]),_mm256_add_pd(acc[2],acc[3]));
     return hsum256(z);
 }
+#if defined(__AVX512F__)
+__attribute__((noinline))
+static double a_z32(const double* BR P,const int32_t* BR idx,size_t m){
+    __m512d acc[4]; for(int t=0;t<4;t++) acc[t]=_mm512_setzero_pd();
+    size_t i=0;
+    for(;i+32<=m;i+=32)
+        for(int t=0;t<4;t++){
+            __m256i vi=_mm256_loadu_si256((const __m256i*)(idx+i+8*t));
+            acc[t]=_mm512_add_pd(acc[t],_mm512_i32gather_pd(vi,P,8));
+        }
+    if(i<m) acc[0]=_mm512_add_pd(acc[0],_mm512_add_pd(          /* m is a multiple of 16 */
+        _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)(idx+i)),P,8),
+        _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)(idx+i+8)),P,8)));
+    return _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(acc[0],acc[1]),_mm512_add_pd(acc[2],acc[3])));
+}
+#else
+#define a_z32(P,idx,m) NAN
+#endif
 /* index-free: walk the mirror column of row i, j = 0..i-1,
  *   idx(j) = RB[j] + (i-j),   idx(j+1)-idx(j) = n-j-1
  * so the address advances by a linearly decreasing stride: two adds, no loads. */
@@ -127,10 +146,10 @@ int main(int argc,char**argv){
     int reps=(argc>1)?atoi(argv[1]):REPS; if(reps>REPS) reps=REPS;
     printf("=== gather_probe: correction 8 ===\ncompiler %s   median of %d\n",__VERSION__,reps);
     printf("index pattern = packed-triangle mirror column  idx(j)=RB[j]+(i-j)\n\n");
-    printf("%8s %10s %11s %11s %11s %11s %11s %11s %9s\n",
-           "n","P bytes","auto32 ns/e","auto64 ns/e","hand ns/e","g32 ns/e","g64 ns/e","synth ns/e","g32/hand");
-    const size_t ns[4]={61,701,2003,6007};
-    for(int q=0;q<4;q++){
+    printf("%8s %10s %11s %11s %11s %11s %11s %11s %11s %9s\n",
+           "n","P bytes","auto32 ns/e","auto64 ns/e","hand ns/e","g32 ns/e","g64 ns/e","synth ns/e","z32 ns/e","g32/hand");
+    const size_t ns[5]={61,701,2003,6007,401};       /* 401: 0.6 MB */
+    for(int q=0;q<5;q++){
         size_t n=ns[q], cells=n*(n+1)/2;
         double* P=(double*)_mm_malloc(cells*sizeof(double),64);
         if(!P){ printf("alloc fail\n"); continue; }
@@ -152,7 +171,16 @@ int main(int argc,char**argv){
            when it visits the same elements in the same 4-way split */
         double r_hand=a_hand(P,i32,mm), r_g32=a_g32(P,i32,mm), r_g64=a_g64(P,i64,mm);
         int ok = (memcmp(&r_hand,&r_g32,8)==0) && (memcmp(&r_hand,&r_g64,8)==0);
-        double t1[REPS],t2[REPS],t3[REPS],t4[REPS],t5[REPS],t6[REPS];
+        /* the cells are dyadic and the sums exact, so the other arms must agree too */
+        ok = ok && a_auto32(P,i32,mm)==r_hand && a_auto64(P,i64,mm)==r_hand;
+#if defined(__AVX512F__)
+        ok = ok && a_z32(P,i32,mm)==r_hand;
+#endif
+        { double all=r_hand, syn=0;
+          for(size_t t=mm;t<m;t++) all+=P[i32[t]];
+          for(size_t i=1;i<n;i++) syn+=a_synth(P,n,i,i);
+          ok = ok && syn==all; }
+        double t1[REPS],t2[REPS],t3[REPS],t4[REPS],t5[REPS],t6[REPS],t7[REPS];
         double sink=0;
         int inner = (cells*8 < 400000) ? 32 : 1;
         for(int r=0;r<reps;r++){
@@ -165,12 +193,18 @@ int main(int argc,char**argv){
             s=now_s(); for(int u=0;u<inner;u++){ double z=0; OBSERVE(P);
                           for(size_t i=1;i<n;i++) z+=a_synth(P,n,i,i); sink+=z; OBSERVE(&sink); }
                         t6[r]=(now_s()-s)/inner; BARRIER();
+            s=now_s(); for(int u=0;u<inner;u++){ OBSERVE(P);OBSERVE(i32); sink+=a_z32(P,i32,mm); OBSERVE(&sink); }    t7[r]=(now_s()-s)/inner; BARRIER();
         }
         double e=(double)mm;
-        printf("%8zu %10.0f %11.4f %11.4f %11.4f %11.4f %11.4f %11.4f %8.3fx  %s\n",
+        printf("%8zu %10.0f %11.4f %11.4f %11.4f %11.4f %11.4f %11.4f %11.4f %8.3fx  %s\n",
                n,(double)cells*8.0,
                median(t1,reps)*1e9/e, median(t2,reps)*1e9/e, median(t3,reps)*1e9/e,
                median(t4,reps)*1e9/e, median(t5,reps)*1e9/e, median(t6,reps)*1e9/e,
+#if defined(__AVX512F__)
+               median(t7,reps)*1e9/e,
+#else
+               NAN,
+#endif
                median(t4,reps)/median(t3,reps), ok?"bitwise-agree":"*** DISAGREE ***");
         if(sink==1.25) printf("x");
         _mm_free(P);_mm_free(i32);_mm_free(i64);

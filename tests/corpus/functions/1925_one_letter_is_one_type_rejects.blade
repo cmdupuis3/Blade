@@ -1,0 +1,7 @@
+// TEST: `T` and the cells of `T^1` are of one element type (rejects)
+// Gap G1092: accepted, and answered the Int32 1. A bare `T` has any rank, and the
+// letter still names one element type.
+// ERROR: BL3024
+// ERROR-CONTAINS: one letter for the element type
+function g(x: T^1, y: T) = y
+let r = g([2.0, 3.0], 1)

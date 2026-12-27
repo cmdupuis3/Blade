@@ -1,0 +1,15 @@
+// TEST: static method_for parts and operation sizes read through a module's name
+// MODULE: Main
+module Main
+import Lib as L
+import ml as ml
+import rand as r
+let A = [1.0, 2.0]
+let s3 = static method_for(L.rep(A, L.ks)) <@> lambda(x, y, z) -> x + 2.0 * y + 4.0 * z |> compute
+let c011 = s3(0, 1, 1)
+let lout = ml.linear(L.s2, L.s2, Float64([2.0, 1.0, 0.0, 3.0]), Float64([5.0, 7.0]))
+let u = r.uniform(7, [L.n])
+let nu = extents(u)
+// EXPECT: c011 = 13.0
+// EXPECT: lout = [17.0, 21.0]
+// EXPECT: nu = 4

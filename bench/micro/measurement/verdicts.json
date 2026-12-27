@@ -1,0 +1,10 @@
+{
+  "gram": {"default": "fair"},
+  "antisym": {"default": "fair"},
+  "haloadjoint": {"default": "NOT COMPARABLE (final build): y and dx are stored, but the loss tape d, which the spec forbids removing, is not", "stored": "fair, note: Blade stores two arrays (d, dw) more than Fortran, by the spec"},
+  "recur": {"default": "NOT COMPARABLE: checksum-only, Blade keeps 2 of 301 rows (both builds)", "stored": "fair"},
+  "pm50_stride": {"default": "fair, note: no output array; the C++ lane's row table is as large as the data (s = 1)"},
+  "groupagg": {"default": "fair, note: the baseline build gathers the rows, which is its own cost"},
+  "groupagg_dyn": {"default": "fair, note: the baseline build gathers the rows, which is its own cost"},
+  "hashjoin": {"default": "NOT COMPARABLE: the relation `matched` is not stored (both builds)", "stored": "fair, note: the timed region is only about 0.1 ms"}
+}

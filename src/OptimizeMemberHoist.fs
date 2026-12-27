@@ -301,7 +301,7 @@ let planMembershipHoist (programFuncs: IRCallable list) (modul: IRModule) : unit
                     match e with
                     | ETInt32 -> "Int32" | ETFloat32 -> "Float32" | ETFloat64 -> "Float64"
                     | ETComplex64 -> "Complex64" | ETComplex128 -> "Complex128" | ETBool -> "Bool"
-                    | ETString -> "String" | ETUnit -> "Unit" | ETInt64 -> "Int64"
+                    | ETString -> "String" | ETUnit -> "Unit" | ETNat32 -> "Nat32" | ETNat64 -> "Nat64" | ETInt64 -> "Int64"
                 Error $"the set's elements are {shown} (v1 hoists Int64 keys; Int32 and float keys -- a canonical -0.0, a never-matching NaN -- are v1.1)"
             | None -> Error "the set's elements are not scalars (v1 hoists Int64 keys)"
         | _ -> Error "the set is not an array"

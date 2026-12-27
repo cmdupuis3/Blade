@@ -1,0 +1,6 @@
+// TEST: Static Function's Bound Broken At Compile Time (rejects)
+// ERROR: BL4002
+// G775: a static function checks its bounded parameters when it is folded, too.
+type Prob = Float64<min=0.0, max=1.0>
+static function g(p: Prob) -> Float64 = p * 2.0
+let static q = g(1.5)

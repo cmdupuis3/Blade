@@ -296,8 +296,19 @@ Colorscales: **Viridis** (default, GR 44) · **Plasma** (GR 46) · **Cividis**, 
 **RdBu** (installed from plotly's own RGB anchor tables via `gr_setcolormapfromrgb`, since GR
 has no equivalent). Unknown names fall back to Viridis, matching `plot.blade`.
 
+An **inline colorscale** (plotly's `[[pos, "colour"], ...]` array, which is how `plot.blade`
+spells its Depth map, a scale with no plotly name) is installed the same way, from its own
+stops. Colours may be `#rgb`, `#rrggbb`, `rgb(r, g, b)` or `rgba(r, g, b, a)` (alpha is
+dropped). An array that cannot be read whole (a named colour, positions out of order) is
+ignored and the trace is painted Viridis: a colormap is presentation, not data.
+
 Multiple traces per figure are supported: grid traces draw first, then line/scatter traces
 in plotly's default qualitative palette (installed at colour indices 980+).
+
+A scatter trace's `name` is its **legend** entry, a sample of its line or marker and the name,
+in a box at the top right of the plot area. The legend follows plotly's rule: drawn when
+`layout.showlegend` is true, hidden when it is false, and otherwise drawn once the figure has
+two series to tell apart.
 
 A grid trace carrying a finite `zmin`/`zmax` pair with `zmax > zmin` (what `plot.blade`'s
 `zmin`/`zmax` slots emit, alongside `"zauto":false`) fixes the color range: colors, contour
@@ -334,8 +345,8 @@ pair wins, mirroring colorbar ownership.
   canvas. Same primitives, tick phase snapped to a round multiple. Either way, a colorbar
   paints into the *current* viewport and must be bracketed by
   `gr_savestate()` / `gr_restorestate()` around a strip viewport, or it repaints the plot.
-* **Log axes, legends, per-trace colours/markers/widths, annotations, subplots, secondary
-  axes** are not implemented (`plot.blade` cannot express them yet).
+* **Log axes, per-trace colours/markers/widths, annotations, subplots, secondary axes** are
+  not implemented (`plot.blade` cannot express them yet). The legend has one position.
 * Contour grids larger than 2× the output pixel size are **stride-decimated** before
   contouring (`gr_contourf` is O(grid): 2000² costs ~1.1 s). `gr_cellarray` is O(output
   pixels) and is never decimated.
@@ -370,7 +381,7 @@ file.
 | `json.hpp` | strict hand-rolled JSON reader (+ `NaN`/`Infinity` tokens), string escaper |
 | `figure.hpp` | the accepted plotly-figure subset and its reader |
 | `render.hpp` | sizing recipe, layout, and every GR drawing call |
-| `colormaps.hpp` | the five colorscales and the trace palette |
+| `colormaps.hpp` | the five named colorscales and the trace palette |
 | `base64.hpp` | base64 encoder for serve responses |
 | `build.ps1` | compiles `gr-render[.exe]` from source against a GR install |
 | `package.ps1` | wraps `build.ps1`; stamps the result into `dist/gr-render-<platform>-<arch>[.exe]` + sha256 |

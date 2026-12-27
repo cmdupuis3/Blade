@@ -1,0 +1,9 @@
+// TEST: A generic subscript by the cells of an array of another axis's values (rejects)
+// Gap G788: the cells are judged at the call as `w(k)` over them is; equal lengths do not make J an I.
+// ERROR: BL4003
+type I = Idx<3>
+type J = Idx<3>
+let w: Array<Int64 like I> = [10, 20, 40]
+let ls: Array<J like Idx<2>> = [2, 0]
+function gather(x: T^1, ix: S^1) = method_for(ix) <@> lambda(k) -> x(k) |> compute
+let b = gather(w, ls)

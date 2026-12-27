@@ -1,0 +1,28 @@
+// TEST: a map over a zip of generic rows takes each instance's elements (G943)
+// The operands of a zip were read before their `T^1` had a shape, as Float64
+// arrays: BL9002 at a Float32 call.
+function dot(a: T^1, b: T^1) = reduce(method_for(zip(a, b)) <@> lambda(x, y) -> x * y, (+))
+function products(a: T^1, b: T^1) = method_for(zip(a, b)) <@> lambda(x, y) -> x * y |> compute
+function bound(a: T^1, b: T^1) = { let z = zip(a, b); method_for(z) <@> lambda(x, y) -> x + y |> compute }
+function tupled(a: T^1, b: T^1) = method_for((a, b)) <@> lambda(x, y) -> x * y |> compute
+function counts(a: T^1, b: U^1) = reduce(method_for(zip(a, b)) <@> lambda(x, y) -> Float64(x) * Float64(y), (+))
+function grids(a: T^2, b: T^2) = method_for(zip(a, b)) <@> lambda(x, y) -> x - y |> compute
+let f32: Array<Float32 like Idx<2>> = [1.0, 2.0]
+let f64: Array<Float64 like Idx<2>> = [3.0, 4.0]
+let i64: Array<Int64 like Idx<2>> = [5, 6]
+let c64: Array<Complex64 like Idx<2>> = [complex(1.0, 1.0), complex(0.0, 2.0)]
+let g: Array<Float32 like Idx<1>, Idx<2>> = [[1.0, 2.0]]
+let dots = (dot(f32, f32), dot(f64, f64), dot(i64, i64), dot(c64, c64))
+let r32 = products(f32, f32)
+let r64 = products(i64, i64)
+let sums = (bound(f32, f32), bound(i64, i64))
+let outer = tupled(f32, f32)
+let mixed = counts(f32, i64)
+let zeros = grids(g, g)
+// EXPECT: dots = (5.0, 25.0, 61, (-4.0,2.0))
+// EXPECT: r32 = [1.0, 4.0]
+// EXPECT: r64 = [25, 36]
+// EXPECT: sums = ([2.0, 4.0], [10, 12])
+// EXPECT: outer = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: mixed = 17.0
+// EXPECT: zeros = [[0.0, 0.0]]

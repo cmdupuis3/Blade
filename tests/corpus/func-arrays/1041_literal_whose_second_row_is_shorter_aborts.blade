@@ -1,0 +1,10 @@
+// TEST: The second computed row of a literal is shorter than its type states (aborts)
+// Each row is compared by its own length, not by the first row's.
+// ABORT: BL8006
+// ABORT: row [1] of 'q' has extent 3
+let n = reduce(Int64([1, 2]), (+))
+let short = Float64(0..n) |> compute
+let full = Float64(0..(n + 1)) |> compute
+
+let q: Array<Float64 like Idx<2>, Idx<4>> = [full, short]
+let r = q(0, 0)

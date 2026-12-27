@@ -6,7 +6,7 @@
 #include <time.h>
 #include <stdint.h>
 #include <immintrin.h>
-#include <malloc.h>
+#include "mk_port.h"
 
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -22,8 +22,8 @@ int main(int argc, char **argv)
 {
     size_t nd = (argc > 1) ? (size_t)strtoull(argv[1], NULL, 10) : (18045028u);
     int reps = (argc > 2) ? atoi(argv[2]) : 4;
-    double *a = (double *)_aligned_malloc(nd * sizeof(double), 64);
-    double *b = (double *)_aligned_malloc(nd * sizeof(double), 64);
+    double *a = (double *)mk_aligned_malloc(nd * sizeof(double), 64);
+    double *b = (double *)mk_aligned_malloc(nd * sizeof(double), 64);
     if (!a || !b) { printf("alloc failed\n"); return 2; }
     for (size_t i = 0; i < nd; ++i) { a[i] = (double)(i & 7); b[i] = 0.0; }
     double bytes = (double)nd * 8.0;
@@ -64,6 +64,6 @@ int main(int argc, char **argv)
     printf("  READ + RMW (3 streams): %8.3f ms  %8.2f GB/s\n", best * 1e3,
            3.0 * bytes / best / 1e9);
     printf("  (sink %.1f)\n", s == 1.5 ? s : 0.0);
-    _aligned_free(a); _aligned_free(b);
+    mk_aligned_free(a); mk_aligned_free(b);
     return 0;
 }

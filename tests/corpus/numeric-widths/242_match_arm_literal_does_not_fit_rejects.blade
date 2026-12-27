@@ -1,0 +1,9 @@
+// TEST: An array literal that does not fit another match arm's width is refused (rejects)
+// Gap G647: the array in the first arm fixes Int32.
+let n: Int64 = 1
+let ks: Array<Int32 like Idx<2>> = [7, 8]
+let a = match n with
+    | 0 -> ks
+    | _ -> [1, 5000000000]
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

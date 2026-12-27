@@ -1,0 +1,19 @@
+// TEST: Memfree Arrays Computed In An Arm Are Freed
+// An `if` arm that computes an array in a body, beside one that names a stored array: the choice owns a pool on
+// either side, dropped with the body (gap G1058).
+type Trips = Idx<400>
+type Four = Idx<4>
+type A = Array<Float64 like Four>
+let x: A = [1.0, 2.0, 3.0, 4.0]
+function named(k: Int64, a: A) -> Float64 = {
+    let w = if k % 2 == 0 then a * 2.0 else a
+    reduce(w, (+))
+}
+function returned(k: Int64, a: A) -> A = if k % 2 == 0 then a * Float64(k) else a
+let s = reduce(method_for(range<Trips>) <@> lambda(i) -> named(i, x), (+))
+let t = reduce(method_for(range<Trips>) <@> lambda(i) -> reduce(returned(i, x), (+)), (+))
+let u = method_for(range<Trips>) <@> lambda(i) -> reduce(if i % 2 == 0 then x * 2.0 else x, (+)) |> compute
+let v = reduce(u, (+))
+// EXPECT: s = 6000.0
+// EXPECT: t = 400000.0
+// EXPECT: v = 6000.0

@@ -1,0 +1,49 @@
+// TEST: A scalar operand of array arithmetic collects from every cell
+// The number `a` meets every cell of `a * x + a`, so its derivative is the sum
+// of theirs (gap G834). At x = [1, 2, 3], a = 2.
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+
+function affine(x: S, a: Float64) -> Float64 = {
+    let y = a * x + a
+    reduce(y, (+))
+}
+let mut d1: S = [0.0, 0.0, 0.0]
+let g1 = ad.grad(affine)(x0, Float64(2.0), d1)
+// EXPECT: g1 = (18.0, 9.0)
+// EXPECT: d1 = [2.0, 2.0, 2.0]
+
+// an array filled from a number
+function filled(x: S, a: Float64) -> Float64 = {
+    let y: S = a * x(1)
+    y(0) * y(2)
+}
+let mut d2: S = [0.0, 0.0, 0.0]
+let g2 = ad.grad(filled)(x0, Float64(2.0), d2)
+// (2 a)^2 at x1 = 2
+// EXPECT: g2 = (16.0, 16.0)
+// EXPECT: d2 = [0.0, 16.0, 0.0]
+
+// a fold written over the arithmetic itself, and one used as an operand
+function centred(x: S, a: Float64) -> Float64 = {
+    let y = x - reduce(x, (+)) / 3.0
+    a * reduce(y * y, (+)) + reduce(x * x * a, (+))
+}
+let mut d3: S = [0.0, 0.0, 0.0]
+let g3 = ad.grad(centred)(x0, Float64(2.0), d3)
+// EXPECT: g3 = (32.0, 16.0)
+// EXPECT: d3 = [0.0, 8.0, 16.0]
+
+// an array of the module is a constant beside it
+let table: S = [1.0, -1.0, 2.0]
+function against(x: S, a: Float64) -> Float64 = {
+    let y = table * x + a
+    y(0) * y(1) + y(2)
+}
+let mut d4: S = [0.0, 0.0, 0.0]
+let g4 = ad.grad(against)(x0, Float64(2.0), d4)
+// y = [3, 0, 8]
+// EXPECT: g4 = (8.0, 4.0)
+// EXPECT: d4 = [0.0, -3.0, 2.0]

@@ -1,0 +1,14 @@
+// TEST: private-memo 233: an arm that computes an array and assigns a variable outside it (rejects)
+// Gap G1058: such an arm is a function of its own, which cannot assign the caller's `hits`.
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let n = Int64(floor(3.5))
+function f(k: Int64) -> Float64 = {
+    let mut hits: Int64 = 0
+    let a = if k > 2 then { hits = hits + 1
+        x * 2.0 } else x
+    reduce(a, (+)) + Float64(hits)
+}
+let r = f(n)
+// ERROR: BL6002
+// ERROR-CONTAINS: computes an array and assigns a variable of the enclosing scope

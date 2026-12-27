@@ -1,0 +1,39 @@
+// TEST: Static Unsigned Values
+// Gap G825: a `let static` of an unsigned type holds every value of the type, 2^64 - 1
+// included, and wraps as the same expression does at run time.
+let static n: Nat32 = 4
+let static next = n * 2 + 1
+let static size: Nat64 = n
+let static top: Nat64 = 18446744073709551615
+let static third = top / 3
+let static high: Nat64 = 2 ^ 63
+let static is_high = high > 9223372036854775807
+let static cut = Nat32(top)
+let static wrapped = Nat32(-1)
+let static signed = Int64(n) - 9
+let static as_float = Float64(top)
+static function double(x: Nat32) -> Nat32 = x * 2
+let static folded = double(7)
+let run = double(4000000000)
+let static static_below = n - 5
+let below = n - 5
+let over = top + 1
+type I = Idx<n>
+let row = method_for(range<I>) <@> lambda(i) -> Nat32(i) + 1 |> compute
+// EXPECT: n = 4
+// EXPECT: next = 9
+// EXPECT: size = 4
+// EXPECT: top = 18446744073709551615
+// EXPECT: third = 6148914691236517205
+// EXPECT: high = 9223372036854775808
+// EXPECT: is_high = true
+// EXPECT: cut = 4294967295
+// EXPECT: wrapped = 4294967295
+// EXPECT: signed = -5
+// EXPECT: as_float = 1.84467440737096e+19
+// EXPECT: folded = 14
+// EXPECT: run = 3705032704
+// EXPECT: static_below = 4294967295
+// EXPECT: below = 4294967295
+// EXPECT: over = 0
+// EXPECT: row = [1, 2, 3, 4]

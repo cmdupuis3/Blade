@@ -1,0 +1,14 @@
+// TEST: An imported index alias reads the names of its own module
+// MODULE: Lib
+// Gap G931: a dependent or product alias, and an alias of an alias, is lowered
+// from its body at each use; the names in it were looked up in the importer.
+module Lib
+let static n = 4
+type I = Idx<n>
+static function ext(i: Int64) -> Int64 = n - i
+type Dp = DepIdx<I, lambda(i) -> Idx<n - i>>
+type De = DepIdx<I, ext>
+type Pr = <I, Idx<2>>
+type Sy = SymIdx<2, n>
+let lens = [1, 2, 3]
+type Rg = RaggedIdx<lens>

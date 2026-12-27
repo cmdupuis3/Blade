@@ -1,0 +1,21 @@
+// TEST: Waiting Tuples In Kernels, Blocks And Conditionals
+// Gap G961: the same reads where a body is a map kernel, a top-level block, or an arm of an `if`.
+type A = Array<Float64 like Idx<3>>
+function f(v: Float64) -> Float64 = v * 2.0
+function h(v: Float64) -> Float64 = v + 1.0
+let a: A = [1.0, 2.0, 3.0]
+let k = method_for(a) <@> lambda(x) -> { let t = (method_for(a) <@> f, method_for(a) <@> lambda(v) -> v + x)
+    let c = t[1] |> compute
+    reduce(t[0], (+)) + c(0) + t[1](1) } |> compute
+let blk = { let t = (method_for(a) <@> f, method_for(a) <@> h)
+    let p = t[0]
+    reduce(p, (+)) + t[1](1) }
+function guarded(b: A, n: Int64) -> Float64 = { let t = (method_for(b) <@> f, method_for(b) <@> h)
+    let s = if n > 0 then t[0](n) else reduce(t[1], (+))
+    s * 2.0 + (if n > 1 then reduce(t[0], (+)) else t[1](0)) }
+let y1 = guarded(a, 0)
+let y2 = guarded(a, 2)
+// EXPECT: k = [17.0, 19.0, 21.0]
+// EXPECT: blk = 15.0
+// EXPECT: y1 = 20.0
+// EXPECT: y2 = 24.0

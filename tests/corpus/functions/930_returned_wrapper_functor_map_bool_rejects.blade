@@ -1,10 +1,10 @@
 // TEST: A Returned Function Used As A Functor-Map Wrapper Over Bool Cells Is Refused (rejects)
-// ERROR: BL3001 @ 16:1
-// ERROR-CONTAINS: (a `<$>` wrapper, given each cell)
+// ERROR: BL3001 @ 11:5
+// ERROR-CONTAINS: 'f' applies `*` to a value of its generic parameter type, and this call makes that type Bool
 // ============================================================================
-// R11: the wrapper is a function value a call returned, so no definition
-// resolves: its own function type is the signature judged. Base accepted it
-// and printed `r = [true, false]` (both lanes).
+// R11: the wrapper is a function value a call returned: the instance of `f` that
+// `make` returned, whose type the cells decide (G538). It is refused where `make`
+// names it. (Once accepted, `r = [true, false]`, both lanes.)
 // ============================================================================
 function make() = {
     let f = lambda(x) -> x * 2.0

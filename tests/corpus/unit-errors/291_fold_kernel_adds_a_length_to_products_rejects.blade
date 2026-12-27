@@ -1,0 +1,11 @@
+// TEST: A Fold Kernel Adds A Length To Areas (rejects)
+// ERROR: BL3006
+// Gap G817: the unit of this form inside a kernel was not judged.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let ms: Array<Float64<meter> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [3.0, 4.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 2.0
+let r = ms <@> lambda(x) -> reduce(ms <@> lambda(y) -> x * y |> compute, lambda(a, b) -> a + (b + h)) |> compute

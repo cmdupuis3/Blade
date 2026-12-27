@@ -1,0 +1,42 @@
+// TEST: Guards And Choices Folded And Read In Place
+// Gap G791: a fold over a guard or a choice written in place was refused by the
+// C++ lane alone (BL7004), and gap G1004: a cell read off one written in place,
+// `(a <|> b)(2)`, was a g++ error (BL9002). Both are computed ahead of the read, once.
+type I = Idx<4>
+let y: Array<Int64 like I> = [0, 2, 0, 4]
+let a = method_for(y) <@> lambda(v) -> v
+let b = method_for(y) <@> lambda(v) -> v * 10 + 1
+let g1 = (a <|> b)(2)
+let g2 = guard(y(1) > 0, a)(3)
+let g3 = guard(y(1) > 0, b)(0) + (a <|> b)(1)
+let g4 = ((a <|> b) |> compute)(0)
+let g5 = (guard(y(1) > 9, b) |> compute)(0)
+function h(k: Int64) -> Int64 = {
+    let p = method_for(y) <@> lambda(v) -> v + k
+    (p <|> y)(1) + guard(k > 0, p)(3) + reduce(p <|> y, (+)) + prodsum(guard(k > 0, y), y)
+}
+let r0 = h(0)
+let r1 = h(1)
+let s = reduce(a <|> b, (+))
+let t = reduce(guard(y(1) > 0, a) <|> b, (+))
+let u = extents(guard(y(1) > 0, a))
+let w = y + guard(y(1) > 0, y) |> compute
+let mut n: Int64 = 0
+function first() -> Bool = { n = n + 1; n == 1 }
+let once = reduce(guard(first(), method_for(y) <@> lambda(v) -> v + n), (+))
+let twice = reduce(guard(first(), method_for(y) <@> lambda(v) -> v + n) |> compute, (+))
+// EXPECT: y = [0, 2, 0, 4]
+// EXPECT: g1 = 1
+// EXPECT: g2 = 4
+// EXPECT: g3 = 3
+// EXPECT: g4 = 1
+// EXPECT: g5 = 0
+// EXPECT: r0 = 8
+// EXPECT: r1 = 38
+// EXPECT: s = 8
+// EXPECT: t = 8
+// EXPECT: u = 4
+// EXPECT: w = [0, 4, 0, 8]
+// EXPECT: n = 2
+// EXPECT: once = 10
+// EXPECT: twice = 0

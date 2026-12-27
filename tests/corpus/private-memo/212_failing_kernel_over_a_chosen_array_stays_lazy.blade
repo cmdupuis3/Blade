@@ -1,0 +1,12 @@
+// TEST: private-memo 212: a kernel that can fail over an array an `if` chose
+// The negative twin of 211: the operand is stored, the kernel divides by a zero
+// of it. The use is not reached, so nothing fails.
+type I = Idx<4>
+let p: Array<Int64 like I> = [1, 2, 4, 0]
+let q: Array<Int64 like I> = [1, 1, 1, 1]
+let n: Int64 = 3
+let chosen = if n > 2 then p else q
+let v = method_for(chosen) <@> lambda(e) -> 60 / e
+function f(q: Int64) -> Int64 = if q > 0 then v((0 : I)) else -1
+let a = f(0)
+// EXPECT: a = -1

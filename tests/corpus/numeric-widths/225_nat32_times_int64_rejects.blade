@@ -1,0 +1,6 @@
+// TEST: Nat32 Times Int64 (rejects)
+let a: Nat32 = 5
+let k: Int64 = 7
+let c = k * a
+// ERROR: BL3020
+// ERROR-CONTAINS: Nat32(k)

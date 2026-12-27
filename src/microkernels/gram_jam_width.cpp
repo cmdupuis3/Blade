@@ -4,11 +4,12 @@
 // CodeGenExpr.fs's materializeGramForm emits (row-pointer skeleton into one
 // pool, contracted axis contiguous, conj_scalar() on the b operand), so the
 // kernels below are what g++ actually sees in a Blade program -- only the tile
-// width R and the accumulator form vary.
+// width R, the element type and the accumulator form vary.
 //
-// Also calibrates the effective core clock with a dependent vaddsd chain
-// (Zen 3 FADD latency = 3 cycles), so every result can be quoted in cycles.
+// Also calibrates the effective core clock with a dependent imul chain
+// (mk_port.h), so every result can be quoted in cycles.
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,9 +29,18 @@
 #define PP 303
 #endif
 
+// Element type: double, or float with -DELEM_FLOAT.
+#ifdef ELEM_FLOAT
+typedef float ELEM;
+#define ELEMNAME "float"
+#else
+typedef double ELEM;
+#define ELEMNAME "double"
+#endif
+
 #define BR __restrict__
 
-static inline double conj_scalar(double x) { return x; }
+static inline ELEM conj_scalar(ELEM x) { return x; }
 
 typedef std::chrono::high_resolution_clock clk;
 static double secs(clk::time_point a, clk::time_point b) {
@@ -38,20 +48,20 @@ static double secs(clk::time_point a, clk::time_point b) {
 }
 
 // ---------------------------------------------------------------- operands
-static double* poolA;
-static double* poolB;
-static double** A;   // MM rows of NN
-static double** B;   // PP rows of NN
-static double* Cpool;
-static double** C;   // MM rows of PP
+static ELEM* poolA;
+static ELEM* poolB;
+static ELEM** A;   // MM rows of NN
+static ELEM** B;   // PP rows of NN
+static ELEM* Cpool;
+static ELEM** C;   // MM rows of PP
 
 static void setup() {
-    poolA = (double*)malloc(sizeof(double) * (size_t)MM * NN);
-    poolB = (double*)malloc(sizeof(double) * (size_t)PP * NN);
-    Cpool = (double*)malloc(sizeof(double) * (size_t)MM * PP);
-    A = (double**)malloc(sizeof(double*) * MM);
-    B = (double**)malloc(sizeof(double*) * PP);
-    C = (double**)malloc(sizeof(double*) * MM);
+    poolA = (ELEM*)malloc(sizeof(ELEM) * (size_t)MM * NN);
+    poolB = (ELEM*)malloc(sizeof(ELEM) * (size_t)PP * NN);
+    Cpool = (ELEM*)malloc(sizeof(ELEM) * (size_t)MM * PP);
+    A = (ELEM**)malloc(sizeof(ELEM*) * MM);
+    B = (ELEM**)malloc(sizeof(ELEM*) * PP);
+    C = (ELEM**)malloc(sizeof(ELEM*) * MM);
     // OPERANDS: full-mantissa by DEFAULT, because the bitwise column is only
     // meaningful if the operands can actually round.  `-DDYADIC` reproduces the
     // gramdense.blade fixture
@@ -63,7 +73,7 @@ static void setup() {
     // stricter test.  Run the default first; use -DDYADIC only to demonstrate the
     // blindness.  The self-check for that: base_fma MUST read NO by default.
     unsigned long long s = 0x243F6A8885A308D3ULL;
-#define RND ((s ^= s << 13, s ^= s >> 7, s ^= s << 17), (double)(s >> 11) * (1.0 / 9007199254740992.0) + 0.5)
+#define RND ((s ^= s << 13, s ^= s >> 7, s ^= s << 17), (ELEM)((double)(s >> 11) * (1.0 / 9007199254740992.0) + 0.5))
     for (long i = 0; i < MM; i++) { A[i] = poolA + (size_t)i * NN;
         for (long k = 0; k < NN; k++)
 #ifdef DYADIC
@@ -81,7 +91,7 @@ static void setup() {
 #endif
     }
     for (long i = 0; i < MM; i++) { C[i] = Cpool + (size_t)i * PP; }
-    memset(Cpool, 0, sizeof(double) * (size_t)MM * PP);
+    memset(Cpool, 0, sizeof(ELEM) * (size_t)MM * PP);
 }
 
 // ------------------------------------------------------------- the kernels
@@ -89,10 +99,10 @@ static void setup() {
 // exactly what the pre-jam emitter produced
 static void k_base() {
     for (size_t __gi = 0; __gi < MM; __gi++) {
-        const double* BR __growi = &A[__gi][0];
+        const ELEM* BR __growi = &A[__gi][0];
         for (size_t __gj = 0; __gj < PP; __gj++) {
-            const double* BR __growj = &B[__gj][0];
-            double __gacc = double();
+            const ELEM* BR __growj = &B[__gj][0];
+            ELEM __gacc = ELEM();
             for (size_t __gk = 0; __gk < NN; __gk++) {
                 __gacc += __growi[__gk] * conj_scalar(__growj[__gk]);
             }
@@ -105,10 +115,10 @@ static void k_base() {
 // 4-cycle dependent chain a "naive serial accumulator" baseline would be
 static void k_base_fma() {
     for (size_t __gi = 0; __gi < MM; __gi++) {
-        const double* BR __growi = &A[__gi][0];
+        const ELEM* BR __growi = &A[__gi][0];
         for (size_t __gj = 0; __gj < PP; __gj++) {
-            const double* BR __growj = &B[__gj][0];
-            double __gacc = double();
+            const ELEM* BR __growj = &B[__gj][0];
+            ELEM __gacc = ELEM();
             for (size_t __gk = 0; __gk < NN; __gk++) {
                 __gacc = std::fma(__growi[__gk], conj_scalar(__growj[__gk]), __gacc);
             }
@@ -122,15 +132,15 @@ static void k_base_fma() {
 // which is 0.0 for every finite prev -- same arithmetic, same bits, but a real
 // data dependency that forbids the out-of-order window from overlapping
 // adjacent cells.  If the baseline's sub-3-cycle/MAC behaviour at short folds
-// really is cross-cell overlap, THIS kernel should sit at exactly 3.00
-// cyc/MAC (the Zen 3 vaddsd latency) at every n.
+// really is cross-cell overlap, THIS kernel should sit at one FADD latency per
+// MAC at every n: 3.0 cycles on Zen 3, 2.0 on Golden Cove and Raptor Cove.
 static void k_base_serial() {
     for (size_t __gi = 0; __gi < MM; __gi++) {
-        const double* BR __growi = &A[__gi][0];
-        double prev = 0.0;
+        const ELEM* BR __growi = &A[__gi][0];
+        ELEM prev = 0.0;
         for (size_t __gj = 0; __gj < PP; __gj++) {
-            const double* BR __growj = &B[__gj][0];
-            double __gacc = prev - prev;
+            const ELEM* BR __growj = &B[__gj][0];
+            ELEM __gacc = prev - prev;
             for (size_t __gk = 0; __gk < NN; __gk++) {
                 __gacc += __growi[__gk] * conj_scalar(__growj[__gk]);
             }
@@ -141,14 +151,14 @@ static void k_base_serial() {
 }
 
 // R-wide jam, written the way materializeGramForm writes it
-#define JAMDECL(r)  const double* BR __growj##r = &B[__gj + r][0]; double __gacc##r = double();
+#define JAMDECL(r)  const ELEM* BR __growj##r = &B[__gj + r][0]; ELEM __gacc##r = ELEM();
 #define JAMACC(r)   __gacc##r += __growi[__gk] * conj_scalar(__growj##r[__gk]);
 #define JAMSTORE(r) C[__gi][__gj + r] = __gacc##r;
 
 #define MAKEJAM(R, DECLS, ACCS, STORES)                                    \
 static void k_jam##R() {                                                   \
     for (size_t __gi = 0; __gi < MM; __gi++) {                             \
-        const double* BR __growi = &A[__gi][0];                            \
+        const ELEM* BR __growi = &A[__gi][0];                            \
         size_t __gj = 0;                                                   \
         for (; __gj + R <= PP; __gj += R) {                                \
             DECLS                                                          \
@@ -156,8 +166,8 @@ static void k_jam##R() {                                                   \
             STORES                                                         \
         }                                                                  \
         for (; __gj < PP; __gj++) {                                        \
-            const double* BR __growj = &B[__gj][0];                        \
-            double __gacc = double();                                      \
+            const ELEM* BR __growj = &B[__gj][0];                        \
+            ELEM __gacc = ELEM();                                      \
             for (size_t __gk = 0; __gk < NN; __gk++) {                     \
                 __gacc += __growi[__gk] * conj_scalar(__growj[__gk]);      \
             }                                                              \
@@ -181,34 +191,25 @@ MAKEJAM(5, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4),
 MAKEJAM(6, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5),
            JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5),
            JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5))
+MAKEJAM(7, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5) JAMDECL(6),
+           JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5) JAMACC(6),
+           JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5) JAMSTORE(6))
 MAKEJAM(8, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5) JAMDECL(6) JAMDECL(7),
            JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5) JAMACC(6) JAMACC(7),
            JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5) JAMSTORE(6) JAMSTORE(7))
+MAKEJAM(9, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5) JAMDECL(6) JAMDECL(7) JAMDECL(8),
+           JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5) JAMACC(6) JAMACC(7) JAMACC(8),
+           JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5) JAMSTORE(6) JAMSTORE(7) JAMSTORE(8))
+MAKEJAM(10, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5) JAMDECL(6) JAMDECL(7) JAMDECL(8) JAMDECL(9),
+           JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5) JAMACC(6) JAMACC(7) JAMACC(8) JAMACC(9),
+           JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5) JAMSTORE(6) JAMSTORE(7) JAMSTORE(8) JAMSTORE(9))
 MAKEJAM(12, JAMDECL(0) JAMDECL(1) JAMDECL(2) JAMDECL(3) JAMDECL(4) JAMDECL(5) JAMDECL(6) JAMDECL(7) JAMDECL(8) JAMDECL(9) JAMDECL(10) JAMDECL(11),
            JAMACC(0) JAMACC(1) JAMACC(2) JAMACC(3) JAMACC(4) JAMACC(5) JAMACC(6) JAMACC(7) JAMACC(8) JAMACC(9) JAMACC(10) JAMACC(11),
            JAMSTORE(0) JAMSTORE(1) JAMSTORE(2) JAMSTORE(3) JAMSTORE(4) JAMSTORE(5) JAMSTORE(6) JAMSTORE(7) JAMSTORE(8) JAMSTORE(9) JAMSTORE(10) JAMSTORE(11))
 
 // ------------------------------------------------------------- calibration
-// A strictly dependent chain of vaddsd.  Zen 3 FADD latency is 3 cycles, so
-// seconds/op * 3 = seconds/cycle.
-static double calib_clock() {
-    const long iters = 200000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 8) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);   // Hz
-}
+// mk_port.h: a dependent imul chain, 3 cycles on Zen and on Intel alike.
+static double calib_clock() { return mk_clock_hz(); }
 
 // ------------------------------------------------------------------ driver
 struct K { const char* name; void (*fn)(); };
@@ -221,7 +222,10 @@ static K kernels[] = {
     {"jam4",     k_jam4},
     {"jam5",     k_jam5},
     {"jam6",     k_jam6},
+    {"jam7",     k_jam7},
     {"jam8",     k_jam8},
+    {"jam9",     k_jam9},
+    {"jam10",    k_jam10},
     {"jam12",    k_jam12},
 };
 static const int NK = sizeof(kernels) / sizeof(kernels[0]);
@@ -232,8 +236,8 @@ int main(int argc, char** argv) {
     setup();
     double hz = calib_clock();
     std::vector<std::vector<double>> t(NK);
-    size_t bytes = sizeof(double) * (size_t)MM * PP;
-    double* ref = (double*)malloc(bytes);
+    size_t bytes = sizeof(ELEM) * (size_t)MM * PP;
+    ELEM* ref = (ELEM*)malloc(bytes);
     int bitok[NK];
     for (int i = 0; i < NK; i++) {
         memset(Cpool, 0xA5, bytes);
@@ -244,11 +248,11 @@ int main(int argc, char** argv) {
     for (int r = 0; r < rounds; r++)
         for (int i = 0; i < NK; i++)
             for (int q = 0; q < reps; q++) {
-                auto t0 = clk::now(); kernels[i].fn(); auto t1 = clk::now();
+                auto t0 = clk::now(); kernels[i].fn(); asm volatile("" ::: "memory"); auto t1 = clk::now();
                 t[i].push_back(secs(t0, t1));
             }
-    printf("# m=%d n=%d p=%d   clock=%.3f GHz   macs=%.4g\n", MM, NN, PP, hz / 1e9,
-           (double)MM * NN * PP);
+    printf("# elem=%s m=%d n=%d p=%d   clock=%.3f GHz   macs=%.4g  cc=%s\n", ELEMNAME, MM, NN, PP, hz / 1e9,
+           (double)MM * NN * PP, __VERSION__);
     printf("%-9s %11s %9s %9s %9s %9s\n", "kernel", "median_s", "cyc/MAC", "GMAC/s", "vs_base", "bitwise");
     double base = 0;
     for (int i = 0; i < NK; i++) {

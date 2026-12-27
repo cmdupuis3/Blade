@@ -1,0 +1,7 @@
+// TEST: a fold over a map of a map over an empty run-time range (aborts)
+// Gap G982: the test for an empty fold reads the length of the map the fold walks.
+let n = Int64(floor(0.5))
+let p = method_for(0..n) <@> lambda(k) -> k * 2
+let q = method_for(p) <@> lambda(k) -> k + 1
+let t = reduce(q, (+))
+// ABORT: BL8003

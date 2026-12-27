@@ -1,0 +1,30 @@
+// TEST: A static array has the rank, the lengths and the cells of an array
+// Gap G865: it was typed as the tuple of its cells, so `rank` answered 0 and `extents` refused it.
+let static arr = [1, 2, 3]
+let static m = [[1, 2, 3], [4, 5, 6]]
+let static n = 4
+let static mixed = [n, n + 1]
+let r = rank(arr)
+let e = extents(arr)
+let rm = rank(m)
+let em = extents(m)
+let total = reduce(arr, (+))
+let up = arr + 1
+let row = m(1)
+let cell = m(1, 2)
+let copy = arr
+type I = Idx<3>
+let doubled = method_for(range<I>) <@> lambda(i) -> arr(i) * 2 |> compute
+function sum(x: T^1) -> T^0 = reduce(x, (+))
+let through = sum(mixed)
+// EXPECT: r = 1
+// EXPECT: e = 3
+// EXPECT: rm = 2
+// EXPECT: em = (2, 3)
+// EXPECT: total = 6
+// EXPECT: up = [2, 3, 4]
+// EXPECT: row = [4, 5, 6]
+// EXPECT: cell = 6
+// EXPECT: copy = [1, 2, 3]
+// EXPECT: doubled = [2, 4, 6]
+// EXPECT: through = 9

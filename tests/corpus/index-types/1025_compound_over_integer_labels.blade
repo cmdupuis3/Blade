@@ -1,0 +1,22 @@
+// TEST: A Compound Over An Integer EnumIdx Is Read By Labels
+// Gap G753: a compound array kept positions, so `B(2)` read the cell at position 2 and the
+// range walks handed the kernel positions typed as plain integers.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let m = mask(v, lambda(x) -> x > 0)
+let B = compound(v, m)
+let two = B(2)
+let none = B(0)
+let k: Int64 = 1
+let one = B(k)
+let by_range = method_for(range<R>) <@> lambda(r) -> B(r) |> compute
+let kept_cells = method_for(range<CompoundIdx<m>>) <@> lambda(r) -> v(r) |> compute
+let kept_labels = method_for(range<CompoundIdx<m>>) <@> lambda(r) -> r |> compute
+let kept_sum = reduce(method_for(range<CompoundIdx<m>>) <@> lambda(r) -> v(r) * Int64(r) |> compute, (+))
+// EXPECT: two = 10
+// EXPECT: none = 20
+// EXPECT: one = 40
+// EXPECT: by_range = [10, 20, 40]
+// EXPECT: kept_cells = [10, 20, 40]
+// EXPECT: kept_labels = [2, 0, 1]
+// EXPECT: kept_sum = 60

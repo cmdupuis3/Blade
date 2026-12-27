@@ -1,0 +1,36 @@
+// TEST: Memfree Chosen Ragged And Keyed Arrays Somebody Else Holds Stay
+// The neighbours of memfree/552 that must not be freed: an arm that is a name, or a
+// call that hands its argument back, makes the choice somebody else's array, which
+// is read again after the scope that chose it.
+type R = Idx<4>
+type C = Idx<5>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type Keyed = Array<Int64 like Cells>
+type Rows = Array<Float64 like Idx<2>, RaggedIdx<_>>
+function rows(k: Int64) -> Rows = [[1.0], [2.0, 3.0 + Float64(k)]]
+function given(u: Rows) = u
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function given_keyed(u: Keyed) = u
+let kept_rows = rows(5)
+let kept_cells = make(5)
+function trip(k: Int64) -> Float64 = {
+    let up = k % 2 == 0
+    let mine = rows(k)
+    let cells = make(k)
+    let t = if up then given(mine) else rows(k + 1)
+    let u = if up then given_keyed(cells) else make(k + 1)
+    let v = if up then given(kept_rows) else kept_rows
+    let w = if up then given_keyed(kept_cells) else kept_cells
+    let inner = { let z = if up then given(mine) else kept_rows; z(1, 1) }
+    t(1, 1) + Float64(u((1, 2))) + v(1, 1) + Float64(w((1, 2))) + inner + mine(1, 1) + Float64(cells((1, 2)))
+}
+let first = trip(2)
+let second = trip(3)
+let third = trip(2)
+let still_rows = kept_rows(1, 1)
+let still_cells = kept_cells((1, 2))
+// EXPECT: first = 38.0
+// EXPECT: second = 47.0
+// EXPECT: third = 38.0
+// EXPECT: still_rows = 8.0
+// EXPECT: still_cells = 7

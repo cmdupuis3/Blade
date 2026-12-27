@@ -1,0 +1,8 @@
+// TEST: A module member used as a kernel is reported the same way (rejects)
+// ERROR: BL2002 @ 7:9-7:19
+// ERROR-CONTAINS: module 'stats' has no member named 'meen'. Did you mean `stats.mean`?
+// ERROR-CONTAINS: It exports: mean, stddev, variance.
+// ============================================================================
+// The read `stats.meen`, with no call around it, takes the same report.
+import stats
+let m = stats.meen

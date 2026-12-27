@@ -1,0 +1,28 @@
+// TEST: private-memo 215: maps that walk arrays of different run-time lengths, in branches not taken
+// The lengths are compared when the walk starts (BL8011), so such a map can fail
+// whatever its kernel does (gap G984). Each use is in a branch that is not
+// taken: a cell, a whole-array argument, a kernel, a lambda, an alias, a range
+// as the second operand, and a map local to a block. Nothing is compared and
+// nothing fails, with the memo or without it.
+let n = Int64(floor(4.5))
+let a = Float64(0..n) |> compute
+let b = Float64(0..n - 2) |> compute
+let m = method_for(zip(a, b)) <@> lambda(p, q) -> p - q
+let w = method_for(zip(b, 0..n)) <@> lambda(p, q) -> p - Float64(q)
+let m2 = m
+type I = Idx<2>
+function total(x: T^1) -> T^0 = reduce(x, (+))
+function cell(k: Int64) -> Float64 = if k > 100 then m(0) else 1.0
+function whole(k: Int64) -> Float64 = if k > 100 then total(m) else 2.0
+function kernel(k: Int64) -> Float64 = if k > 100 then reduce(method_for(range<I>) <@> lambda(i) -> m(Int64(i)), (+)) else 3.0
+function alias(k: Int64) -> Float64 = if k > 100 then m2(1) else 4.0
+function ranged(k: Int64) -> Float64 = if k > 100 then w(0) else 5.0
+let closure = lambda(k: Int64) -> if k > 100 then m(0) else 6.0
+let r = cell(n) + whole(n) + kernel(n) + alias(n) + ranged(n) + closure(n)
+let t = {
+    let g = method_for(zip(a, b)) <@> lambda(p, q) -> p * q
+    let h = lambda(k: Int64) -> if k > 100 then g(0) else 7.0
+    h(n)
+}
+// EXPECT: r = 21.0
+// EXPECT: t = 7.0

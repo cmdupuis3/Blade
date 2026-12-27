@@ -1,0 +1,51 @@
+// TEST: a returned tuple or struct keeps every array and closure it hands out
+// Gap G54, the controls: beside a number that reads the same array, an array that leaves by name, by a second name or
+// under a closure stays alive, and so does what a callee stored.
+type I = Idx<4>
+type One = Idx<1>
+type A = Array<Float64 like I>
+type F = Float64 -> Float64
+struct Held { v: A, s: Float64 }
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let mut out: Array<F like One> = [lambda(z: Float64) -> z]
+function stash(o: mut Array<F like One>, f: F) -> Float64 = {
+    o(0) = f
+    0.5
+}
+function forward(o: mut Array<F like One>, f: F) -> Float64 = stash(o, f) + 1.0
+function pair(u: A) -> (A, Float64) = {
+    let w = u * 2.0 |> compute
+    (w, reduce(w, (+)))
+}
+function renamed(u: A) -> Held = {
+    let w = u * 3.0 |> compute
+    let v = w
+    Held { v = v, s = w(1) }
+}
+function closed(u: A) -> (F, Float64) = {
+    let w = u * 4.0 |> compute
+    (lambda(z: Float64) -> z + w(1), w(2))
+}
+function stored(u: A) -> (Float64, Float64) = {
+    let w = u * 5.0 |> compute
+    (forward(out, lambda(z: Float64) -> z * w(3)), w(0))
+}
+let (p, ps) = pair(a)
+let h = renamed(a)
+let c = closed(a)
+let st = stored(a)
+let churn = reduce(method_for(range<I>) <@> lambda(i) -> reduce(a * Float64(i) |> compute, (+)), (+))
+let hv = reduce(h.v, (+)) + h.s
+let cv = (c[0])(1.0) + c[1]
+let ov = out(0)(2.0)
+let sv = st[0] + st[1]
+// EXPECT: a = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: p = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: ps = 20.0
+// EXPECT: h = Held { v = [3.0, 6.0, 9.0, 12.0], s = 6.0 }
+// EXPECT: st = (1.5, 5.0)
+// EXPECT: churn = 60.0
+// EXPECT: hv = 36.0
+// EXPECT: cv = 21.0
+// EXPECT: ov = 40.0
+// EXPECT: sv = 6.5

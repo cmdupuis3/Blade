@@ -1,0 +1,6 @@
+// TEST: A misspelled type has a suggestion (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: Did you mean: Point?
+struct Point { x: Float64 }
+type Q = Pont
+let x = 1

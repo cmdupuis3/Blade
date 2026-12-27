@@ -60,7 +60,7 @@ let internal isHostBackend = function BkSerial | BkOmp -> true | _ -> false
 let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (pragmaIndent: string) : string =
     match bindings with
     | [] -> ""
-    | _ :: rest ->
+    | outer :: rest ->
         // BUILD KNOB, same rule as genNestPragma (which the non-staggered arm
         // defers to and which is gated on its own): both spellings below open a
         // team, so a serial-emission build returns "" and the caller's marker
@@ -72,7 +72,7 @@ let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (prag
                 b.BoundDependencies.IsEmpty && b.StrictOffset = 0
             let hasTriangularBelow = rest |> List.exists (fun b -> not (isRectangular b))
             if hasTriangularBelow then
-                $"BLADE_OMP_PARALLEL_FOR_DYNAMIC\n{pragmaIndent}"
+                $"{dynamicRowsPragma outer}\n{pragmaIndent}"
             else
                 $"BLADE_OMP_PARALLEL_FOR\n{pragmaIndent}"
 
@@ -237,6 +237,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 
     let compoundArrays = compoundArrayNamesOf primary.Bindings
     let mutable atOuterLevel = true
+    let mutable blockScopes = 0
 
     // G7 prologue: ONE team around the whole shared traversal. Rank-1 real
     // operands of the swept level are read through per-worker restrict pool
@@ -303,7 +304,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
     // the other the wrapper, the codes would differ and both would be emitted
     // (a g++ redeclaration). So a (level, ArrayName, RankComponent) key is
     // blocked unless EVERY leaf touching it agrees on the raw peel.
-    let leafRestrictSites = leafCgs |> List.map (fun cg -> restrictPeelSites cg.Bindings) |> List.toArray
+    let leafRestrictSites = leafCgs |> List.map (fun cg -> rawRowPeelSites cg.Bindings) |> List.toArray
     let blockedRawKeys =
         seq {
             for lk in 0 .. leafCgs.Length - 1 do
@@ -313,6 +314,23 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                         if not (Set.contains (jj, e2.ArrayPosition) (leafRestrictSites[lk])) then
                             yield (jj, e2.ArrayName, e2.RankComponent)
         } |> Set.ofSeq
+
+    // The shared levels' run-time bounds, once, above the outermost header and
+    // its pragma, as a nest of its own reads them (hoistNestBounds): no leaf's
+    // kernel, and no leg's fold kernel, may write.
+    let (boundDecls, boundNames) = hoistNestBounds primary leafCgs compoundArrays (mpiSlabVar.IsSome || joined.IsSome)
+    for d in boundDecls do lines <- lines @ [ind depth + d]
+
+    // The level whose operands' rows are read as runs of their pools (CodeGenLoopNest.directRowPeel).
+    let directRowLevel =
+        if mpiSlabVar.IsSome || not (Map.isEmpty streamed) then None else Some (primary.Bindings.Length - 1)
+    let directRowNames =
+        leafCgs
+        |> List.collect (fun cg ->
+            cg.Bindings |> List.indexed
+            |> List.collect (fun (j, b) -> if directRowLevel = Some j then b.Elements |> List.filter (directRowCandidate b) |> List.map _.ArrayName else []))
+        |> List.distinct
+    recordDirectRows primary.OutputName directRowNames
 
     for j in 0 .. primary.Bindings.Length - 1 do
         let pBinding = primary.Bindings[j]
@@ -368,7 +386,23 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
             | _ when j = 0 && joined.IsSome ->
                 // G7: the worker's chunk of the one shared level
                 $"for (size_t {pBinding.IndexName} = __rlo; {pBinding.IndexName} < __rhi; {pBinding.IndexName}++) {{"
-            | _ -> genForLoopHeader compoundArrays pBinding
+            | _ ->
+                match Map.tryFind j boundNames with
+                | Some bound -> genForLoopHeaderTo bound pBinding
+                | None -> genForLoopHeader compoundArrays pBinding
+        // A blocked sweep: the maps' blocks ahead of this loop's (one level, blockedRides)
+        let riders = if j = 0 && primary.Bindings.Length = 1 then blockedRiders () else None
+        let header =
+            match riders with
+            | Some _ -> $"for (size_t {pBinding.IndexName} = __bk; {pBinding.IndexName} < __be; {pBinding.IndexName}++) {{"
+            | None -> header
+        (match riders with
+         | Some st ->
+            let (lo, hi) = if joined.IsSome then ("__rlo", "__rhi") else ("0", $"{st.Plan.Cells}UL")
+            lines <- lines @ blockedOpen st depth lo hi
+            depth <- depth + 1
+            blockScopes <- blockScopes + 1
+         | None -> ())
         let simdLine =
             match joined, simdFold with
             | Some plan, _ when j = 0 ->
@@ -426,7 +460,11 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                         let rawRow =
                             Set.contains (j, elem.ArrayPosition) (leafRestrictSites[li])
                             && not (Set.contains (j, elem.ArrayName, elem.RankComponent) blockedRawKeys)
-                        let (code0, name0) = genElementBindingPeel rawRow binding elem cur
+                        // One text for every leaf that peels this array here: the choice asks the level and the
+                        // operand only, never the leaf.
+                        let direct = directRowLevel = Some j && directRowPeel binding elem
+                        let (code0, name0) =
+                            if direct then genDirectRowPeel binding elem cur else genElementBindingPeel rawRow binding elem cur
                         let (code, newName) =
                             match Map.tryFind name0 declaredNames with
                             | Some prior when prior <> code0 ->
@@ -477,7 +515,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                 lines <- lines @ [ind depth + assign]
 
     // Close all loops
-    for _ in primary.Bindings do
+    for _ in 1 .. primary.Bindings.Length + blockScopes do
         depth <- depth - 1
         lines <- lines @ [ind depth + "}"]
 
@@ -517,6 +555,12 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 /// G503: a joined traversal pays for every leaf, each at its own depth.
 /// Do not multiply a shallow leaf by the deepest leaf's trip count.
 let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
+    blockedRides leafCgs (match joinThread with Some (Ok _) -> true | _ -> false)
+        (streamed.IsEmpty && mpiSlabVar.IsNone && not hostParallel && not (ompTestModeEnabled ()) && not (workspaceCensusEnabled ()))
+        (match joinThread, simdFold with
+         | Some (Ok _), _ -> "one team, a chunk a thread"
+         | _, Some _ -> "simd reduction"
+         | _ -> "a serial chain per leg")
     let test =
         if not streamed.IsEmpty || mpiSlabVar.IsSome || ompTestModeEnabled () || workspaceCensusEnabled ()
            || not (hostParallel || (match joinThread with Some (Ok _) -> true | _ -> false))
@@ -663,6 +707,104 @@ let joinedFoldForm (plan: JoinedFoldChunkPlan) : string =
     else
         $"threaded(Path B joined chunks, {plan.Legs.Length} builtin {plan.Op} legs, serial within each chunk: BLADE_FOLD_LANES=0/off (A/B knob))"
 
+/// A REDUCTION JOIN IN INTERLEAVED CHAINS (blade_fold::sum_leg / pick_leg): one level, every leg a licensed (+) or (*)
+/// or a maximum / minimum. The legs' terms are computed once per index, as in the serial nest (whose body this is, each
+/// accumulation turned into a local), then every leg puts its term into its own 32 chains. A maximum's value is the
+/// serial chain's, so a join of them alone runs so in every build.
+/// `legs`: accumulator, fold kernel, its C++ type, the wrapper that combines the seed with a sum. None keeps the caller's
+/// form: another shape, a leg without either form, under 64 cells, BLADE_FOLD_TERMS=0.
+let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCodeGen list) (legs: (string * IRCallable * string * string) list)
+                 (outerNames: Map<int, string>) (indent: int) : (string * string list) option =
+    let ind n = String.replicate n "    "
+    let chains = 32
+    let levelOf (cg: LoopNestCodeGen) = match cg.Bindings with [ lvl ] when laneableFoldLevel cg lvl && (domainPlanOfLevel lvl).IsNone -> Some lvl | _ -> None
+    let formOf (_, callable, elemStr, _) =
+        match pickFoldOf callable elemStr "n" with
+        | Some kind -> Some (Choice2Of2 kind)
+        | None ->
+            if fpReassocEnabled () && foldReorderLicensed callable then fpReassocSimdOp callable elemStr |> Option.map Choice1Of2
+            else None
+    let forms = legs |> List.map formOf
+    match allCgs with
+    | first :: _ when Blade.OptimizeGates.foldTermsEnabled () && foldLanesMode () <> FoldLanesOff && Map.isEmpty streamed
+                      && not (ompTestModeEnabled ()) && forms |> List.forall Option.isSome
+                      && allCgs |> List.forall (fun cg -> (levelOf cg).IsSome && not cg.OmpRequested) ->
+        let lvl = (levelOf first).Value
+        let bound = genLoopBoundExpr (compoundArrayNamesOf first.Bindings) lvl
+        (match System.Int64.TryParse bound with
+         | true, n when n < 64L -> None
+         | _ ->
+            // the serial nest with every leg's term a constant of the iteration, its loop header and end taken off
+            let termOf (cg: LoopNestCodeGen) =
+                match legs |> List.tryFindIndex (fun (acc, _, _, _) -> acc = cg.OutputName) with
+                | Some i when cg.ShareDecl.IsNone ->
+                    let (_, _, elemStr, _) = legs[i]
+                    { cg with FoldWrapper = None; ShareDecl = Some elemStr; OutputName = $"__jt{i}" }
+                | _ -> cg
+            let nest = genFusedLoopNestStreamedJoinedCore None None streamed (allCgs |> List.map termOf) outerNames 0 false None |> List.map _.Trim()
+            match nest |> List.tryFindIndex (fun l -> l.StartsWith "for (size_t ") with
+            | Some h when List.last nest = "}" && (nest |> List.filter (fun l -> l.StartsWith "for (")).Length = 1 ->
+                let body = nest |> List.skip (h + 1) |> List.take (nest.Length - h - 2)
+                let bodyLine = String.concat " " body
+                if body |> List.exists (fun l -> l.Contains "//") then None
+                else
+                let narrowest = if legs |> List.exists (fun (_, _, t, _) -> t = "double" || t = "int64_t") then "double" else "float"
+                let decl i (acc: string, _, elemStr: string, _) =
+                    match forms[i] with
+                    | Some (Choice1Of2 op) -> $"blade_fold::sum_leg<'{op}', {chains}, {elemStr}> __jc{i};"
+                    | Some (Choice2Of2 kind) -> $"blade_fold::pick_leg<{kind}, {chains}, {elemStr}> __jc{i}({acc});"
+                    | None -> ""
+                let last i (acc: string, _, elemStr: string, wrapper: string) =
+                    match forms[i] with
+                    | Some (Choice1Of2 _) -> $"{acc} = {wrapper}({acc}, __jr{i});"
+                    | _ -> $"{acc} = __jc{i}.finish(__jr{i}, __jn, [&](size_t {lvl.IndexName}) -> {elemStr} {{ {bodyLine} return __jt{i}; }});"
+                let tail i (_, _, _, _) =
+                    match forms[i] with
+                    | Some (Choice1Of2 op) -> $"__jr{i} = __jr{i} {op} __jt{i};"
+                    | _ -> $"__jr{i} = __jc{i}.step(__jr{i}, __jt{i});"
+                let label =
+                    let names =
+                        forms |> List.map (function
+                            | Some (Choice1Of2 op) -> op
+                            | Some (Choice2Of2 kind) -> (if kind < 4 then "maximum" else "minimum")
+                            | None -> "?")
+                    $"""chains({chains}) for each of {legs.Length} legs ({String.concat ", " names})"""
+                (foldLanesUsedCell ()).Value <- true
+                let i0, i1, i2, i3 = ind indent, ind (indent + 1), ind (indent + 2), ind (indent + 3)
+                // A blocked sweep (OptimizeBlockedSweep) opens this loop over blocks and computes the maps' cells
+                // of each ahead of it. The chains see the same cells in the same order, so no bit moves; `finish`
+                // may read every cell again, and may: the maps are stored whole.
+                blockedRides allCgs false (not (workspaceCensusEnabled ())) label
+                let riders = blockedRiders ()
+                let upTo, inner = match riders with Some _ -> "__be", "    " | None -> "__jn", ""
+                let simd = if chains > 16 then "BLADE_FOLD_JOIN_SIMD" else "BLADE_FOLD_SHORT_SIMD"
+                Some (label,
+                      [ $"{i0}/* reduction join: {label} */"
+                        $"{i0}{{"
+                        $"{i1}const size_t __jn = {bound};" ]
+                      @ (legs |> List.mapi (fun i l -> i1 + decl i l))
+                      @ [ $"{i1}size_t __jb = 0;" ]
+                      @ (match riders with Some st -> blockedOpen st (indent + 1) "0" "__jn" | None -> [])
+                      @ ([ $"{i1}for (; {upTo} - __jb >= {chains}; __jb += {chains}) {{"
+                           $"{i2}{simd}({narrowest})"
+                           $"{i2}for (int __jk = 0; __jk < {chains}; __jk++) {{"
+                           $"{i3}const size_t {lvl.IndexName} = __jb + (size_t)__jk;" ]
+                         @ (body |> List.map (fun l -> i3 + l))
+                         @ (legs |> List.mapi (fun i _ -> $"{i3}__jc{i}.put(__jk, __jt{i});"))
+                         @ [ $"{i2}}}"
+                             $"{i1}}}" ]
+                         |> List.map (fun l -> inner + l))
+                      @ (if riders.IsSome then [ $"{i1}}}" ] else [])
+                      @ (legs |> List.mapi (fun i (_, _, t, _) -> $"{i1}{t} __jr{i} = __jc{i}.total();"))
+                      @ [ $"{i1}for (size_t {lvl.IndexName} = __jb; {lvl.IndexName} < __jn; {lvl.IndexName}++) {{" ]
+                      @ (body |> List.map (fun l -> i2 + l))
+                      @ (legs |> List.mapi (fun i l -> i2 + tail i l))
+                      @ [ $"{i1}}}" ]
+                      @ (legs |> List.mapi (fun i l -> i1 + last i l))
+                      @ [ $"{i0}}}" ])
+            | _ -> None)
+    | _ -> None
+
 /// The ordinary (no streamed sources) fused-nest emitter.
 let genFusedLoopNest (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
     genFusedLoopNestStreamed Map.empty leafCgs outerNames indent hostParallel mpiSlabVar
@@ -722,22 +864,48 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
         let operandTypes = arrays |> List.map inferExprType
         let extentAt (pos: int) (dim: int) : string * bool =
             let nm = List.item pos arrayNames
-            match List.tryItem pos operandTypes with
-            | Some (ArrayElem at) ->
+            match List.tryItem pos operandTypes, List.item pos arrays with
+            | _, IRRange (ixs, _) ->
+                let ext = ixs[dim].Extent
+                (match ext with
+                 | IRLit (IRLitInt n) -> (string n, true)
+                 | _ -> ($"(size_t)({exprToCppCtx ctx ext})", false))
+            | Some (ArrayElem at), _ ->
                 (literalOrRuntimeExtentOfArray at nm dim, (literalExtentOfArray at dim).IsSome)
             | _ -> ($"{nm}.extents[{dim}]", false)
+        // An operand's cell. A RANGE written in place (`(0..3) [*] (1..4)`, gap G835) has no storage: its cell is
+        // the loop's own index.
+        let cellAt (pos: int) (iv: string) : string =
+            match List.item pos arrays with
+            | IRRange (_, None) -> $"(int64_t){iv}"
+            | IRRange (_, Some offset) -> $"((int64_t)({exprToCppCtx ctx offset}) + (int64_t){iv})"
+            | _ -> $"{(List.item pos arrayNames)}[{iv}]"
+        let (row, column) = ("__i0", "__i1")
+        let enumerated =
+            arrays |> List.exists (function
+                | IRRange ([ ix ], _) -> ix.IxKind <> IxKPlain || ix.Symmetry <> SymNone || ix.Rank <> 1
+                | IRRange _ -> true
+                | _ -> false)
+        // the loop's bounds, read once above it
+        let readOnce (bounds: string list) =
+            let (decls, names) = readBoundsOnce (callableMayWrite callable) bounds
+            (decls |> List.map (fun d -> ind + d), names)
         match objInfo.InputRanks, arrayNames with
-        | [1; 1], [arrA; arrB] ->
+        | _ when enumerated ->
+            codegenError ctx ind $"an array operator over a range that enumerates cells ('{name}'): iterate it with method_for(range<...>)"
+        | [1; 1], [_; _] ->
             // Outer product: result[i][j] = kernel(A[i], B[j])
+            let cell = $"{wname}({cellAt 0 row}, {cellAt 1 column})"
             let a0 = extentAt 0 0
             let b0 = extentAt 1 0
-            let (aExt, bExt) = (fst a0, fst b0)
+            let (boundDecls, bounds) = readOnce [ fst a0; fst b0 ]
+            let (aExt, bExt) = (bounds[0], bounds[1])
             let (extentsDecl, ownedExtents) = retExtents 2 [a0; b0]
             let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 2> {{name}} = { allocate<promote<{{elemTypeStr}}, 2>::type>({{name}}_extents), {{name}}_extents };"""
             let loopCode = [
                 $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{aExt}}; __i0++) {"""
                 $$"""{{ind}}    for (size_t __i1 = 0; __i1 < {{bExt}}; __i1++) {"""
-                $"{ind}        {name}[__i0][__i1] = {wname}({arrA}[__i0], {arrB}[__i1]);"
+                $"{ind}        {name}[__i0][__i1] = {cell};"
                 $$"""{{ind}}    }"""
                 $"{ind}}}"
             ]
@@ -748,37 +916,39 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             // Dense/nullptr mirrors the allocate<> above.
             registerPoolAlloc AllocDense elemTypeStr 2 "nullptr"
                 (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
+            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
-        | [0; 0], [arrA; arrB] ->
-            // Elementwise: result[i] = kernel(A[i], B[i])
-            let a0 = extentAt 0 0
-            let (extentsDecl, ownedExtents) = retExtents 1 [a0]
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
-            let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{(fst a0)}}; __i0++) {"""
-                $"{ind}    {name}[__i0] = {wname}({arrA}[__i0], {arrB}[__i0]);"
-                $"{ind}}}"
-            ]
-            registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
+        | ([0; 0] | [0]), _ ->
+            // Elementwise: result[i, j, ..] = kernel(A[i, j, ..], B[i, j, ..]), or the
+            // array<->scalar broadcast result[i, j, ..] = kernel(A[i, j, ..]), whose
+            // scalar is held by the 1-param kernel.
+            let rank =
+                match List.head operandTypes |> stripUnits with
+                | ArrayElem at -> at.IndexTypes |> List.sumBy _.Rank
+                | _ -> 1
+            let plain =
+                operandTypes |> List.forall (fun t ->
+                    match stripUnits t with
+                    | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                    | _ -> true)
+            if rank > 1 && not plain then
+                codegenError ctx ind $"an array operator over compact or keyed storage written in place ('{name}'): bind the array to a name first"
+            else
+            let ivs = List.init rank (fun d -> $"__i{d}")
+            let at (pos: int) = cellAt pos ivs.Head + (ivs.Tail |> List.map (fun iv -> $"[{iv}]") |> String.concat "")
+            let argList = arrays |> List.mapi (fun pos _ -> at pos) |> String.concat ", "
+            let dims = List.init rank (extentAt 0)
+            let (boundDecls, bounds) = readOnce (dims |> List.map fst)
+            let (extentsDecl, ownedExtents) = retExtents rank dims
+            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, {{rank}}> {{name}} = { allocate<promote<{{elemTypeStr}}, {{rank}}>::type>({{name}}_extents), {{name}}_extents };"""
+            let pad d = ind + String.replicate d "    "
+            let loopCode =
+                (List.zip ivs bounds |> List.mapi (fun d (iv, b) -> $$"""{{pad d}}for (size_t {{iv}} = 0; {{iv}} < {{b}}; {{iv}}++) {"""))
+                @ [ $"""{pad rank}{name}{ivs |> List.map (fun iv -> $"[{iv}]") |> String.concat ""} = {wname}({argList});""" ]
+                @ (List.init rank (fun d -> pad (rank - 1 - d) + "}"))
+            registerPoolAlloc AllocDense elemTypeStr rank "nullptr"
                 (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
-
-        | [0], [arrA] ->
-            // Single-array elementwise map (array<->scalar broadcast):
-            // result[i] = kernel(A[i]). The scalar is baked into the 1-param
-            // kernel, so only the array is iterated.
-            let a0 = extentAt 0 0
-            let (extentsDecl, ownedExtents) = retExtents 1 [a0]
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
-            let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{(fst a0)}}; __i0++) {"""
-                $"{ind}    {name}[__i0] = {wname}({arrA}[__i0]);"
-                $"{ind}}}"
-            ]
-            registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
-                (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
+            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
         | _ ->
             // Unsupported configuration
@@ -911,7 +1081,7 @@ let genComposeApply
     let namedStage (k: IRExpr) = match k with IRVar (id, _) -> Map.containsKey id ctx.VarNames | _ -> false
     let stage2Prelude : IRId list =
         match stageForce, resolvedComposition, info.InputArrays with
-        | Some _, IRComposeObj (o1, o2), [ _ ] ->
+        | Some _, IRComposeObj (o1, o2), [ _ ] when not (isRaggedPipeline info) ->
             let k1 = stageKernelOf o1
             let k2 = stageKernelOf o2
             if namedStage k1 && namedStage k2
@@ -993,8 +1163,17 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
         // materializeComposeApply builds too (buildComposeStageApplyInfo).
         let r1 = composeStageInputRank kernel1
         let r2 = composeStageInputRank kernel2
+        // Two scalar stages over a RAGGED array (gap G628) are two applies as
+        // well: the sweeps below walk an `Array<T, 2>` by its extents, and a
+        // `Ragged<T>` has neither an inner extent nor a dense pool.
+        let raggedInput = isRaggedPipeline info && r1 = 0 && r2 = 0
+        let unaryStage (k: IRExpr) = match resolveCallable k with Some c -> c.Params.Length = 1 | None -> false
         match arrays with
-        | [ src ] when r1 > 0 || r2 > 0 ->
+        | [ _ ] when raggedInput && not (unaryStage kernel1 && unaryStage kernel2) ->
+            (codegenError ctx ind
+                "a pipeline over a ragged array is built from two one-argument stages: force the stages separately \
+(`let s = (o1 >>@ o2) <@> A |> compute` then `object_for(k3) <@> s |> compute`)", ctx)
+        | [ src ] when r1 > 0 || r2 > 0 || raggedInput ->
             let s1Name = $"{name}__s1"
             let s1Id = builder.FreshId()
             let finalOut = match outputType with ArrayElem _ -> Some outputType | _ -> None
@@ -1011,7 +1190,13 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 | _ -> Error "a pipeline over a non-array input"
             match stages with
             | Ok (i1, i2) ->
+                // the first stage's ragged array stays this scope's where the
+                // result leaves it: the result takes no storage of it, only the
+                // operand's static length tables, so it owns itself (setAllocOwner)
+                let owner = currentAllocScope () |> Option.bind _.CurrentOwner
+                if raggedInput then setAllocOwner (Some s1Id)
                 let code1 = genApplyCombinator ctx s1Name i1 builder
+                if raggedInput then setAllocOwner owner
                 let ctx1 = addVarName s1Id s1Name ctx
                 let code2 = genApplyCombinator ctx1 name i2 builder
                 (code1 @ [""] @ code2, ctx1)
@@ -1044,16 +1229,23 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
             // Codex diff review 5f64f352 round 2: `__lambda_20(backing[__i0])`
             // called a two-argument lifted kernel with one argument)
             let directName (varNames: Map<IRId, string>) (kn: string) (k: IRExpr) : string * string list =
-                let withCaps (name: string) (callee: IRCallable) = (name, captureForwardArgs varNames callee.Captures)
+                // (a `let` naming a lambda that captures is a closure over the captures, `[=](double v) { .. }`: the
+                // callable itself is called, so that the captures are forwarded once -- gap G718)
+                let withCaps (id: IRId) (name: string) (callee: IRCallable) =
+                    match Map.tryFind callee.Id varNames with
+                    | _ when id = callee.Id || callee.Captures.IsEmpty -> (name, captureForwardArgs varNames callee.Captures)
+                    | Some own -> (own, captureForwardArgs varNames callee.Captures)
+                    | None -> (name, [])
+                let stageId = match k with IRVar (id, _) -> id | _ -> -1
                 match resolveCallable k with
                 | Some c ->
                     (match c.Params, c.Body with
                      | [ p ], IRApp ((IRVar (fid, _) as f), [ IRVar (pid, _) ], _) when pid = p.VarId ->
                          (match Map.tryFind fid ctx.VarNames, resolveCallable f with
-                          | Some fname, Some callee -> withCaps fname callee
+                          | Some fname, Some callee -> withCaps fid fname callee
                           | Some fname, None -> (fname, [])
-                          | None, _ -> withCaps kn c)
-                     | _ -> withCaps kn c)
+                          | None, _ -> withCaps stageId kn c)
+                     | _ -> withCaps stageId kn c)
                 | None -> (kn, [])
             //
             // EACH STAGE'S STORE CARRIES THAT STAGE'S RESULT TYPE, and the
@@ -1081,15 +1273,19 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
             let s2Elem = stageElemOf kernel2 s1Elem
             /// `for` over every axis of `src`, applying `kn` cell by cell into
             /// `dst`. Axis 0 takes the shared literal-or-runtime bound; the
-            /// inner axes read the source's own runtime extents.
-            let stageSweep (src: string) (dst: string) (kn: string, caps: string list) : string list =
+            /// inner axes read the source's own runtime extents. Each is read
+            /// once above the sweep unless the stage may write.
+            let stageSweep (kernel: IRExpr) (src: string) (dst: string) (kn: string, caps: string list) : string list =
                 let pad (d: int) = String.replicate d "    "
                 let subs = [ for d in 0 .. arrRank - 1 -> $"[__i{d}]" ] |> String.concat ""
+                let (boundDecls, bounds) =
+                    readBoundsOnce (kernelMayWrite kernel)
+                        [ for d in 0 .. arrRank - 1 -> if d = 0 then stageBoundOf src else $"{src}.extents[{d}]" ]
                 let opens =
-                    [ for d in 0 .. arrRank - 1 ->
+                    (boundDecls |> List.map (fun l -> ind + l))
+                    @ [ for d in 0 .. arrRank - 1 ->
                         let p = pad d
-                        let bound = if d = 0 then stageBoundOf src else $"{src}.extents[{d}]"
-                        $"{ind}{p}for (size_t __i{d} = 0; __i{d} < {bound}; __i{d}++) {{" ]
+                        $"{ind}{p}for (size_t __i{d} = 0; __i{d} < {bounds[d]}; __i{d}++) {{" ]
                 let bodyPad = pad arrRank
                 let closes =
                     [ for d in arrRank - 1 .. -1 .. 0 ->
@@ -1102,16 +1298,19 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 [ $"{ind}const size_t* {s1Name}_extents = {arrName}.extents;"
                   arrayAlloc { Ind = ind; Elem = s1Elem; Rank = arrRank; Name = s1Name
                                Symm = "nullptr"; Strict = None; Extents = s1Name + "_extents" } ]
-                @ stageSweep arrName s1Name (directName ctx.VarNames k1 kernel1)
+                @ stageSweep kernel1 arrName s1Name (directName ctx.VarNames k1 kernel1)
             // Deterministic deallocation, site 5e: the `>>@` two-stage pipeline.
-            // Both stages allocate dense/nullptr under a borrowed extents pointer
-            // (`s1` aliases the input's, `name` aliases `s1`'s), so neither owns
-            // extents, and reverse-registration order frees `name` before `s1` --
-            // the pointer `name.extents` borrows is still live at that moment.
+            // `s1` borrows the input's extents and stays this scope's. The result
+            // has a table of its own: a returned one is a fresh pool
+            // (isFreshPoolFormWith), so the scope frees the input, table included,
+            // and a borrowed pointer would be read after that free (gap G717).
             // `arrRank`/`arrName` are only meaningful for the single-array case.
             let singleArray = match arrays with [_] -> true | _ -> false
             if singleArray then
+                let owner = currentAllocScope () |> Option.bind _.CurrentOwner
+                setAllocOwner (Some (builder.FreshId()))
                 registerPoolAlloc AllocDense s1Elem arrRank "nullptr" (s1Name + "_extents") s1Name None
+                setAllocOwner owner
             // stage 2's deferred captures, forced here: after stage 1's sweep,
             // before stage 2's first cell (G242, the per-stage prelude)
             // (the context the force returns goes back to the caller: the forced
@@ -1121,14 +1320,20 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 match stageForce with
                 | Some force when not stage2Prelude.IsEmpty -> force ctx $"{name}__s2cap" stage2Prelude
                 | _ -> ([], ctx)
+            let (extentsDecl, ownedExtents) =
+                emitExtentsTable ind (name + "_extents") arrRank
+                    [ for d in 0 .. arrRank - 1 ->
+                        match arrays |> List.map inferExprType with
+                        | ArrayElem at :: _ -> extentDimOfArray at s1Name d
+                        | _ -> ($"{s1Name}.extents[{d}]", false) ]
             let s2Code =
                 s2Force @
-                [ $"{ind}const size_t* {name}_extents = {s1Name}.extents;"
-                  arrayAlloc { Ind = ind; Elem = s2Elem; Rank = arrRank; Name = name
+                extentsDecl @
+                [ arrayAlloc { Ind = ind; Elem = s2Elem; Rank = arrRank; Name = name
                                Symm = "nullptr"; Strict = None; Extents = name + "_extents" } ]
-                @ stageSweep s1Name name (directName s2Ctx.VarNames k2 kernel2)
+                @ stageSweep kernel2 s1Name name (directName s2Ctx.VarNames k2 kernel2)
             if singleArray then
-                registerPoolAlloc AllocDense s2Elem arrRank "nullptr" (name + "_extents") name None
+                registerPoolAlloc AllocDense s2Elem arrRank "nullptr" (name + "_extents") name ownedExtents
             (elemTypeErrCode @ s1Code @ [""] @ s2Code, s2Ctx)
         | _ when not (stageEmittable kernelName1 kernel1 && stageEmittable kernelName2 kernel2) ->
             // STAGED EMISSION IS TWO-STAGE (v1), and `IRComposeObj` NESTS. A
@@ -1770,16 +1975,32 @@ let genPackedPoolCopy (arrTy: IRArrayType) (arrayCpp: string) (flatBase: string)
 /// name joins the print list); the LLVM lane already stores a folded named
 /// choice and prints it. A named GUARD is such a wrapper too (lane x3: `let g =
 /// guard(p, m)`, of a map or of a stored array, then `reduce(g, (+))` read an
-/// undeclared `g`): no fold form reads a guard cell by cell either.
+/// undeclared `g`): no fold form reads a guard cell by cell either. So is a named
+/// `<$>` stage over a stored array (`let e = f <$> sorted`), which no fold fuses
+/// with a map. A MAP under a plain fold is a tuple's member (`reduce(t[1], (+))`):
+/// the fold of a map the program names is an IRReduceCompute, which fuses, or a
+/// planned compaction, which reads the map's compact buffer.
 let isDeferredWrapperOperand (ctx: CodeGenContext) (e: IRExpr) : bool =
-    // WALKER: spine -- follows deferred aliases to a named choice / fallback / guard; default false = "not a named wrapper": a non-IRVar operand is folded where it stands and a name bound to anything else is a map the fold resolves or a stored array
+    // WALKER: spine -- follows deferred aliases to a named choice / fallback / guard / map; default false = "not a named wrapper": a non-IRVar operand is folded where it stands and a name bound to anything else is a stored array
     let rec go (seen: Set<IRId>) (e: IRExpr) =
         match e with
         | IRVar (id, _) when not (Set.contains id seen) ->
             (match Map.tryFind id ctx.DeferredComputations with
              | Some (IRChoice _ | IRFallback _ | IRGuard _) -> true
+             | Some (IRApplyCombinator _ | IRComposeApply _) -> (Blade.Optimize.CompactionTable.tryFoldMap id).IsNone
              | Some (IRVar _ as inner) -> go (Set.add id seen) inner
+             | Some (IRFunctorMap (_, c)) -> overStoredArray (Set.add id seen) c
              | _ -> false)
+        | _ -> false
+    // WALKER: spine -- the computation under a stack of stages; default = "an array the stage reads by name" when it is one, else false: the fold resolves a map itself
+    and overStoredArray (seen: Set<IRId>) (c: IRExpr) =
+        match c with
+        | IRCompute x | IRFunctorMap (_, x) -> overStoredArray seen x
+        | IRVar (id, ty) when not (Map.containsKey id ctx.DeferredComputations) -> (match stripUnits ty with ArrayElem _ -> true | _ -> false)
+        | IRVar (id, _) when not (Set.contains id seen) ->
+            (match Map.tryFind id ctx.DeferredComputations with
+             | Some (IRFunctorMap (_, x)) -> overStoredArray (Set.add id seen) x
+             | _ -> go seen c)
         | _ -> false
     go Set.empty e
 

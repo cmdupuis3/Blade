@@ -1,0 +1,55 @@
+// TEST: let static Computes With Units
+// G770: the compile-time evaluator worked on bare numbers. A static value now has the unit and the
+// magnitude the same `let` gives it, also as a length and through a static function.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+Unit percent = 1 / 100
+let static d: Float64<km> = 2.0
+let static h: Float64<meter> = 500.0
+let static s1 = d + h
+let static s2: Float64<meter> = d
+let static s3 = d > h
+let static s4: Float64<meter> = d + h
+let static s5: Float64<meter> = if s3 then d else h
+let static s6 = d * h
+let static s7 = exp(d / d)
+let static half: Float64<percent> = 50.0
+let static s8 = exp(half)
+let run1 = (2.0 : Float64<km>) + (500.0 : Float64<meter>)
+let static n: Int64<km> = 1
+let static m: Int64<meter> = n
+let len = extents(0..m)
+let static both = m + n
+let len2 = extents(0..both)
+type Metres = Float64<meter>
+let static s9: Metres = d
+static function g(a: Float64<meter>) -> Float64<meter> = { let b: Float64<km> = a; let c: Float64<meter> = b + h; c }
+let static s10 = g(h)
+let run10 = g(h)
+static function twice(x) = x + x
+let static s11: Float64<meter> = twice(d)
+let static (p, q) = (d, h)
+let pq = p + q
+struct Leg { a: Float64<km>, b: Float64 }
+let static leg = Leg { a = d, b = 1.0 }
+let static s12: Float64<meter> = leg.a
+// EXPECT: s1 = 2.5
+// EXPECT: s2 = 2000.0
+// EXPECT: s3 = true
+// EXPECT: s4 = 2500.0
+// EXPECT: s5 = 2000.0
+// EXPECT: s6 = 1000.0
+// EXPECT: s7 = 2.71828182845905
+// EXPECT: s8 = 1.64872127070013
+// EXPECT: run1 = 2.5
+// EXPECT: m = 1000
+// EXPECT: len = 1000
+// EXPECT: both = 2000
+// EXPECT: len2 = 2000
+// EXPECT: s9 = 2000.0
+// EXPECT: s10 = 1000.0
+// EXPECT: run10 = 1000.0
+// EXPECT: s11 = 4000.0
+// EXPECT: pq = 2.5
+// EXPECT: s12 = 2000.0

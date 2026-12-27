@@ -1,0 +1,8 @@
+// TEST: a fold over a zip of an unforced map of run-time length and a stored array
+// Gap G982: as 090, for a map that walks its operands together; the lengths are compared where the fold runs.
+let n = Int64(floor(4.5))
+let p = method_for(0..n) <@> lambda(k) -> k * 2
+let ys: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let z = method_for(zip(p, ys)) <@> lambda(a, b) -> a * b
+let u = reduce(z, (+))
+// EXPECT: u = 40

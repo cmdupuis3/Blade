@@ -1,0 +1,9 @@
+// TEST: A static function folds when it is called through a qualified import
+// MODULE: Main
+// Gap G617: the call names the function through its module, renamed.
+module Main
+import Lib as L
+let static n = L.after(1) - 1
+let a: Array<Float64 like Idx<n>> = [1.0, 2.0, 3.0]
+let sa = reduce(a, (+))
+// EXPECT: sa = 6.0

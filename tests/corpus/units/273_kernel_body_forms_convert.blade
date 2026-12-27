@@ -1,0 +1,34 @@
+// TEST: Kernel Bodies Of Every Form Convert Magnitudes
+// G769: blocks, written lets, tuples, inner maps, fma and complex.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let M: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let block = method_for(d) <@> lambda(x) -> { let y = x; y + h } |> compute
+let written = method_for(d) <@> lambda(x) -> { let y: Float64<meter> = x; y + h } |> compute
+let dropped = method_for(d) <@> lambda(x) -> { let y: Float64 = x; y + h } |> compute
+let pairs = method_for(d) <@> lambda(x) -> (x, x + h) |> compute
+let first = pairs(0)
+let second: Float64<meter> = first[1]
+let taken = method_for(d) <@> lambda(x) -> { let (a, b) = (x, h); a + b } |> compute
+let inner = method_for(M) <@> lambda(row) -> reduce(row <@> lambda(x) -> x + h, (+)) |> compute
+let products = method_for(M) <@> lambda(row) -> prodsum(row, row) |> compute
+let area: Float64<meter^2> = products(0)
+let fused = method_for(d) <@> lambda(x) -> fma(x, 1.0, h) |> compute
+let cplx = method_for(d) <@> lambda(x) -> complex(x, h) |> compute
+let applied = (lambda(x) -> x + h)(one_d)
+// EXPECT: block = [1.5, 2.5]
+// EXPECT: written = [1500.0, 2500.0]
+// EXPECT: dropped = [501.0, 502.0]
+// EXPECT: second = 1500.0
+// EXPECT: taken = [1.5, 2.5]
+// EXPECT: inner = [4.0, 8.0]
+// EXPECT: products = [5.0, 25.0]
+// EXPECT: area = 5000000.0
+// EXPECT: fused = [1.5, 2.5]
+// EXPECT: cplx = [(1.0,0.5), (2.0,0.5)]
+// EXPECT: applied = 2.5

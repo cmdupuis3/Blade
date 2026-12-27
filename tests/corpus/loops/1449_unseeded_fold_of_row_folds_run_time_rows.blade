@@ -1,0 +1,16 @@
+// TEST: an unseeded fold over row folds, the number of rows known only at run time
+// `sq` is folded row by row behind the loop that makes it, and the outer fold
+// has no starting value: whether there is a row to start from is known only when
+// the program runs. The test for it (BL8003) stands where the fold is written,
+// and the fold then takes the row values already made (gaps G536, G602; the
+// zero-row twin is 1450).
+// Over ax = 0 .. 6 and b in {1, 2}: 4 * sum of (b - ax)^2 = 364, and sq(0, 0) = 2.
+function rowfold(g: Array<Float64 like Idx<nr>, Idx<nc>>) -> Float64 = {
+    let sq = method_for(g) <@> lambda(v) -> 2.0 * v |> compute
+    let s = reduce(method_for(sq) <@> lambda(row) -> prodsum(row, row), (+))
+    s + sq(0, 0)
+}
+function rows(ax: Float64^1) -> Float64^2 =
+    (method_for(ax, Float64([1.0, 2.0])) <@> lambda(a, b) -> b - a) |> compute
+let a = rowfold(rows(Float64(0..7)))
+// EXPECT: a = 366.0

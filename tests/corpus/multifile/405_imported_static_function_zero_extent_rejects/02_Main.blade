@@ -1,0 +1,9 @@
+// TEST: A zero that an imported static function answers is a dimension with no content (rejects)
+// MODULE: Main
+// Gap G617: an imported static function did not fold, so `n` was refused as a
+// static with no compile-time value (BL4002). It is Lib's own past_three(3), 0.
+module Main
+from Lib import past_three
+let static n = past_three(3)
+type Rows = Idx<n>
+// ERROR: BL3039 @ 8:17-8:18

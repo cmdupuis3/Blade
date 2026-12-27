@@ -1,0 +1,54 @@
+// TEST: Copied Arms Beside Arms That Pass The `mut` Parameter Through A Call
+// Gap G795: the sharing arm is a call that hands its parameter back, a call that
+// may do either, or an arm of a nested `if`; and a function whose arms all copy.
+type I = Idx<2>
+type A = Array<Int64 like I>
+function snap(x: mut A) -> A = { x(0) = x(0) + 1; x |> compute }
+function bump(x: mut A) -> A = { x(1) = x(1) + 100; x }
+function calls(k: Int64, x: mut A) -> A = if k > 0 then bump(x) else snap(x)
+function deep(k: Int64, x: mut A) -> A = if k > 1 then x else calls(k, x)
+function nest(k: Int64, x: mut A) -> A = {
+    let t = x(0)
+    if t > 100 then x else if k > 0 then { let z = snap(x)
+        z } else { x(0) = 7
+        x }
+}
+function same(k: Int64, x: mut A) -> A = if k > 0 then snap(x) else snap(x)
+let mut a: A = [1, 2]
+let mut r1 = calls(1, a)
+r1(0) = 10
+let a1 = a |> compute
+let mut r2 = calls(0, a)
+r2(0) = 20
+let a2 = a |> compute
+let mut r3 = deep(2, a)
+r3(0) = 30
+let a3 = a |> compute
+let mut r4 = deep(1, a)
+r4(0) = 40
+let a4 = a |> compute
+let mut r5 = deep(0, a)
+r5(0) = 50
+let a5 = a |> compute
+let mut r6 = nest(1, a)
+r6(0) = 60
+let a6 = a |> compute
+let mut r7 = nest(0, a)
+r7(1) = 70
+let a7 = a |> compute
+let mut r8 = same(0, a)
+r8(1) = 80
+let a8 = a |> compute
+// EXPECT: a1 = [10, 102]
+// EXPECT: r2 = [20, 102]
+// EXPECT: a2 = [11, 102]
+// EXPECT: a3 = [30, 102]
+// EXPECT: a4 = [40, 202]
+// EXPECT: r5 = [50, 202]
+// EXPECT: a5 = [41, 202]
+// EXPECT: r6 = [60, 202]
+// EXPECT: a6 = [42, 202]
+// EXPECT: a7 = [7, 70]
+// EXPECT: r7 = [8, 70]
+// EXPECT: r8 = [8, 80]
+// EXPECT: a = [8, 70]

@@ -18,7 +18,8 @@ The native matmul arm now calls a packed 6x8-tile kernel
 `-ffp-contract` modes because the tile is vector extensions, not FMA
 intrinsics; 2-3.9x single-threaded, 1.4-2.4x at 8 threads, from ~30^3 up
 (2026-09-24). Allocation was again the mid-size cost: reusing the pack
-buffers moved 65^3 from 0.60x to 1.68x.
+buffers moved 65^3 from 0.60x to 1.68x. Since 2026-12-24 the tile is 8x24 on AVX-512,
+serves `gram` too, and has a Float32 form, 6x16 and 8x48 (`bench/RESULTS.md` §21 D and F).
 
 This document has survived **two rounds of contact**: kernels built to test the
 design, then a second pass built to attack the kernels. Corrections overturned in
@@ -41,6 +42,16 @@ register-blocked numerator INFLATES the ratio under contention, and one headline
 (13.2x, really 3.14x) was produced exactly that way (correction 19). The 08-22
 batch ran idle, under a mutex, clock-calibrated in-process, quoted in **cyc/MAC**
 — prefer that form; it survives clock drift and other machines.
+
+**A second machine (2026-12-24).** All of it was re-run on an Emerald Rapids VM (AVX-512, FADD 2 cycles, 2 MB L2).
+The tables and corrections below remain the Zen 3 record. `bench/RESULTS.md` §21 has the comparison. What does NOT carry over:
+
+- **Correction 11 (the width rule) is Zen 3's.** There R = 3 is best for double, and the rule is up to 1.8x slower than it.
+- **Correction 8 (never the gather) is Zen 3's.** There the gather beats scalar loads by up to 1.26x. The recurrence
+  still beats both at n = 701 and 2003.
+- `mirror_transpose.cpp` for `decompact`: 2.0x slower there, not 1.3x faster.
+- `syrk_orientation.c`: the blocked bitwise form beats the jam at n = 61 too.
+- `stream_compaction.c`: branchless scalar reaches 71-76% of SIMD on doubles, not 95.6%.
 
 ## The kernels
 
@@ -319,15 +330,26 @@ the contrast is the thing to notice.
 
 # Building and running
 
+`campaign.py` builds, checks and times everything, on Linux. Jobs and parsers are in `jobs_*.py`. The compiled runtime
+tiles are covered too (`shipped_tiles.cpp`, `gram_tile.cpp`, `shipped_folds.cpp`).
+`-DBENCH_FLOAT` builds the first two in Float32 (jobs `shipped_*32/*`).
+
 ```
-export PATH="/c/msys64/ucrt64/bin:$PATH"
-gcc -O3 -march=native -ffp-contract=fast -o krs.exe krs_former.c -lm
-g++ -O3 -march=native -ffp-contract=fast -std=c++17 -o gjw.exe gram_jam_width.cpp
-./gjw.exe 5 3
+python3 campaign.py check --builds gcc14-native              # g++ on PATH; every job once, values checked
+python3 campaign.py run --label mine --builds gcc14-native   # timed, one process at a time, 5 passes
+python3 campaign.py report --label mine
+```
+
+gcc 15.2 and clang 22 builds need `MK_TOOLCHAIN` (a conda-forge prefix; the driver prints the recipe). One file by hand:
+
+```
+g++ -O3 -march=native -ffp-contract=fast -std=c++17 -o gjw gram_jam_width.cpp
+./gjw 5 3
 ```
 
 Each file documents its arms and CLI in its header; `.cpp` needs `-std=c++17`.
-`clangtimer.h` papers over clang64's missing `clock_gettime64`. Shapes are
+`mk_port.h` holds the timer, aligned memory and the core clock (an `imul` chain: `vaddsd` is
+3 cycles on Zen 3 but 2 on Golden Cove). Shapes are
 compile-time (`-DMM=301 -DNN=257 -DPP=303`); sweep `NN` for correction 15, `PP`
 for correction 11, and keep extents non-power-of-two — correction 3 is what
 ignoring that discipline looks like.

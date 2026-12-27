@@ -1,0 +1,7 @@
+// TEST: A Subscript By An Open Function's Float (rejects)
+// Gap G786: the answer's class is known once the call hands the function over.
+// ERROR: BL4003
+let u = [10, 20, 40]
+function half(k: Int64) -> Float64 = 0.5
+function f(x: T^1, c) = x(c(0))
+let a = f(u, half)

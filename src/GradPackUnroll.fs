@@ -335,6 +335,7 @@ and internal unrollPackExpr (ctx: Ctx) (fname: string) (budget: int ref)
     | ExprKind.ExprSequence es -> gList es |> Result.map (fun es' -> re (ExprSequence es'))
     | ExprKind.ExprMethodFor es -> gList es |> Result.map (fun es' -> re (ExprMethodFor es'))
     | ExprKind.ExprJoin (es, d) -> gList es |> Result.map (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> g2 (fun x y -> ExprSubset (x, d, y)) a rng
     | ExprKind.ExprAlign (es, sp) -> gList es |> Result.map (fun es' -> re (ExprAlign (es', sp)))
     | ExprKind.ExprObjectFor k -> g1 (fun a -> ExprObjectFor a) k
     // A nested lambda (the kernel of a pack FORMER, `method_for(range<Idx<
@@ -496,7 +497,7 @@ let internal groupRegimeOf (ctx: Ctx) (fd: FunctionDecl) (letTys: Map<string, Ty
         match annot |> Option.map (resolveArrayTy ctx) with
         | Some (TyArray (elem, _)) ->
             (match resolveTy ctx elem with
-             | TyInt64 | TyNamed (("Int" | "Int32" | "Int64"), []) -> GRDynamic
+             | TyInt64 | TyNamed (("Int" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), []) -> GRDynamic
              | TyIdx { Kind = ExprKind.ExprLit (LitInt n) } -> GRStatic (int n)
              | TyEnumIdx { Kind = ExprKind.ExprArrayLit es } -> GRStatic es.Length
              | _ -> GRUnknown)
@@ -507,7 +508,7 @@ let internal groupRegimeOf (ctx: Ctx) (fd: FunctionDecl) (letTys: Map<string, Ty
             // round-6 migration gives an unannotated table) is still that literal table.
             let rec litInts (x: Expr) =
                 match x.Kind with
-                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32") }, [ inner ]) -> litInts inner
+                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" | "Nat" | "Nat32" | "Nat64") }, [ inner ]) -> litInts inner
                 | ExprKind.ExprArrayLit es ->
                     not es.IsEmpty
                     && es |> List.forall (fun el ->

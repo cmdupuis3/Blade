@@ -1,6 +1,6 @@
 // TEST: Gram Node Syrk Tile With Units
-// A unit-carrying operand (Float64<meter>) takes the same tile at 24 x 8 (the
-// crossover is p >= 16, k >= 4): units erase at codegen, the stored doubles are
+// A unit-carrying operand (Float64<meter>) takes the same tile at 24 x 8 (above
+// the crossover, `packedTriWorth`): units erase at codegen, the stored doubles are
 // contracted exactly as without them, and the result's unit (meter^2) is the type
 // system's. Values read back through a dimensionless ratio.
 /// X(i, s) = ((7 i + 3 s) mod 5) - 2: small integers, so every product and partial sum

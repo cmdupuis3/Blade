@@ -1,0 +1,16 @@
+// TEST: Mask By A Predicate That Is A Parameter
+// Gap G1051: as a sort's key. A mask written in place with such a predicate kept EVERY cell in the C++ lane.
+let xs: Array<Float64 like Idx<4>> = [3.0, 1.0, 2.0, 0.5]
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[3.0, 1.0], [2.0, 0.5]]
+let z = Float64(1.5)
+function where_is(p, v: T^1) = mask(v, p)
+function count(p, v: T^1) = reduce(Int64(mask(v, p)), (+))
+function grid(p, v: T^2) = mask(v, p)
+let a = where_is(lambda(a) -> a > z, xs)
+let b = where_is(lambda(a) -> a < 1.0, xs)
+let n = count(lambda(a) -> a > z, xs)
+let g = grid(lambda(a) -> a > z, m)
+// EXPECT: a = [true, false, true, false]
+// EXPECT: b = [false, false, false, true]
+// EXPECT: n = 2
+// EXPECT: g = [[true, false], [true, false]]

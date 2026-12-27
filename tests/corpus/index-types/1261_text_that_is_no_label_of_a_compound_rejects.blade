@@ -1,0 +1,6 @@
+// TEST: Text That Is No Label Of A Compound Array's Axis Is Refused (rejects)
+type P = EnumIdx<["a", "b", "c"]>
+let v: Array<Int64 like P> = [5, 20, 30]
+let B = compound(v, mask(v, lambda(x) -> x > 10))
+let x = B("d")
+// ERROR: BL3007

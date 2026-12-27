@@ -1,0 +1,28 @@
+// TEST: joined extremes and sums
+// Several folds in one pass, a sum beside a maximum and a minimum: each leg keeps its own chains, and the extremes
+// are the serial chain's, a NaN and the sign of a zero included.
+type I = Idx<203>
+type V = Array<Float64 like I>
+let nan: Float64 = sqrt(Float64(-1.0))
+let x: V = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 31) % 97) |> compute
+let hurt: V = method_for(range<I>) <@> lambda(i) -> if Int64(i) == 100 then nan else if Int64(i) == 3 then Float64(900.0) else Float64(Int64(i) % 50) |> compute
+
+function summary(v: V) = {
+    let s = reduce(v, (+))
+    let lo = reduce(v, lambda(a, b) -> if a < b then a else b)
+    let hi = reduce(v, lambda(a, b) -> if a > b then a else b)
+    (s, lo, hi)
+}
+let (s, lo, hi) = summary(x)
+let (bad, lo2, hi2) = summary(hurt)
+let lost = bad != bad
+let power, count, top = reduce((method_for(x) <@> lambda(v) -> v * v) <&!> (method_for(x) <@> lambda(v) -> Float64(1.0)) <&!> (method_for(x) <@> lambda(v) -> v), (+))
+// EXPECT: s = 9749.0
+// EXPECT: lo = 0.0
+// EXPECT: hi = 96.0
+// EXPECT: lost = true
+// EXPECT: lo2 = 0.0
+// EXPECT: hi2 = 49.0
+// EXPECT: count = 203.0
+// EXPECT: power = 627985.0
+// EXPECT: top = 9749.0

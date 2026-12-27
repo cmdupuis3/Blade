@@ -1,0 +1,6 @@
+// TEST: A qualified name of a module that is not imported says to import it (rejects)
+// ERROR: BL2001 @ 5:9-5:14
+// ERROR-CONTAINS: Unbound variable: stats.
+// ERROR-CONTAINS: import it first: `import stats`
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = stats.mean(xs)

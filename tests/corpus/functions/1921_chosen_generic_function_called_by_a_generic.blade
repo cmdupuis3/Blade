@@ -1,0 +1,21 @@
+// TEST: a generic function held outside another generic function has one type there
+// Gap G927: BL6001, "unresolved type variable". The held instance is one value; a
+// generic function's call of it decides nothing, so it has its default, Float64.
+function dbl(x) = x + x
+function pick(k: Int64) = if k == 0 then dbl else dbl
+function outer(x) = pick(0)(x)
+let a = outer(Float64(2.5))
+let t = (dbl, 1)
+function through(x) = t[0](x)
+let b = through(Float64(1.5))
+// where the function stands in the generic one, each instance has its own
+function own(x) = {
+    let h = if true then dbl else dbl
+    h(x)
+}
+let c = own(2)
+let d = own(2.5)
+// EXPECT: a = 5.0
+// EXPECT: b = 3.0
+// EXPECT: c = 4
+// EXPECT: d = 5.0

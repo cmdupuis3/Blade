@@ -1,0 +1,6 @@
+// TEST: a static function with no one run-time type, called at run time (rejects)
+// ERROR: BL4002
+// Gap G1055: the refusal names the function and the uses it does have.
+static function rep(x, k) = if k == 1 then x else (x, rep(x, k - 1))
+static function twice(x) = rep(x, 2)
+let r = twice(1.0)

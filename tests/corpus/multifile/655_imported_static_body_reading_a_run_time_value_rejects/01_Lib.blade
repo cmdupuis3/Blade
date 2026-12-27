@@ -1,0 +1,5 @@
+// TEST: an imported static function whose body names a run-time value, unfolded here (rejects)
+// MODULE: Lib
+module Lib
+let w = [1.0, 2.0]
+static function pair(x) = (x, w)

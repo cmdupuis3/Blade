@@ -1,0 +1,24 @@
+// TEST: Short Folds In Function Bodies
+// Ledger G678: the short inline fold inside function bodies. `loose` takes it
+// (blade_fold::chain); `strict` is `where repro`, whose folds are the serial
+// chain already; `sweep` folds a short producer it has just stored (the cell
+// epilogue). Exact values: every build and lane agrees.
+type T4 = Idx<4>
+type N5 = Idx<5>
+function loose(a: Array<Float64 like T4>, b: Array<Float64 like T4>) -> Float64 = prodsum(a, b)
+function strict(a: Array<Float64 like T4>, b: Array<Float64 like T4>) where repro -> Float64 = prodsum(a, b)
+function sweep(x: Array<Float64 like N5>, y: Array<Float64 like N5>) -> Float64 = {
+    let y2 = method_for(zip(x, y)) <@> lambda(u, v) where omp(u: 1) -> 1.5 * u + v |> compute
+    let s = reduce(method_for(y2) <@> lambda(w) -> w * w, lambda(p, q) where omp -> p + q, 0.0)
+    s
+}
+let v4: Array<Float64 like T4> = [1.0, 2.0, 3.0, 4.0]
+let w4: Array<Float64 like T4> = [2.0, -1.0, 3.0, 1.0]
+let x5: Array<Float64 like N5> = [0.0, 1.0, 2.0, 0.0, 1.0]
+let y5: Array<Float64 like N5> = [0.0, 1.0, 2.0, 3.0, 4.0]
+let l = loose(v4, w4)
+let r = strict(v4, w4)
+let s = sweep(x5, y5)
+// EXPECT: l = 13.0
+// EXPECT: r = 13.0
+// EXPECT: s = 70.5

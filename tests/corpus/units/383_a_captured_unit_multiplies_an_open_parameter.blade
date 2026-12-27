@@ -1,0 +1,29 @@
+// TEST: A Captured Unit Multiplies A Parameter With No Annotation (G838)
+// The result's unit follows the argument of each call: it was the captured unit alone.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let t: Float64<second> = 3.0
+let two: Float64 = 2.0
+let h: Float64<meter> = 500.0
+let f = lambda(x) -> x * h
+function g(x) = x * h
+function root(x) = sqrt(x * h)
+let named: Float64<meter^2> = f(d)
+let declared: Float64<meter * second> = g(t)
+let at_once: Float64<meter^2> = (lambda(x) -> x * h)(d)
+let in_block: Float64<meter * second> = { let k = lambda(x) -> x * h
+    k(t) }
+let one_value: Float64<meter^2> = { let mut k = lambda(x) -> h * x
+    k(h) }
+let rooted: Float64<meter> = root(h)
+// A bare argument is a plain number.
+let bare: Float64<meter> = f(two)
+// EXPECT: named = 1000000.0
+// EXPECT: declared = 1500.0
+// EXPECT: at_once = 1000000.0
+// EXPECT: in_block = 1500.0
+// EXPECT: one_value = 250000.0
+// EXPECT: rooted = 500.0
+// EXPECT: bare = 1000.0

@@ -1,0 +1,12 @@
+// TEST: A Call Of A Function Of Open Length Bound At A Written Length (aborts)
+// Gap G720. The checker types the compared call at the stated type, so the call's own
+// type must not settle its own check.
+// ABORT: BL8011
+// ABORT: extent mismatch: 'a' is declared with length 3 on axis 1, and this array has another length
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+function sq(v: Float64^1) -> Float64^1 = v * v
+let a: V3 = sq(d)
+let r = a(2)

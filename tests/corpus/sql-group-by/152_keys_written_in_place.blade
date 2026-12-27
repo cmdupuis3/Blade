@@ -1,0 +1,27 @@
+// TEST: Group Keys Written In Place
+// Gap G1051: a literal, a computed array or a call as the key array of `group_keys` is bound first; the
+// back ends knew a name only (BL7001, BL7004).
+// EXPECT: lit = [4.0, 6.0]
+// EXPECT: comp = [4.0, 6.0]
+// EXPECT: made = [4.0, 6.0]
+// EXPECT: at = [0, 1, 0, 1]
+// EXPECT: two = [4.0, 2.0, 4.0]
+// EXPECT: local = 46.0
+let v = Float64([1.0, 2.0, 3.0, 4.0])
+let xs = Int64([1, 0, 1, 0])
+function keys(n: Int64) -> Array<Int64 like Idx<4>> = Int64([n, 1, n, 1])
+function inside(v: Array<Float64 like Idx<4>>) -> Float64 = {
+    let g = group_keys(Int64([0, 1, 0, 1]))
+    let s = method_for(group_by(v, g)) <@> lambda(w) -> reduce(w, (+)) |> compute
+    s(0) * 10.0 + s(1)
+}
+let a = group_keys(Int64([0, 1, 0, 1]))
+let lit = method_for(group_by(v, a)) <@> lambda(w) -> reduce(w, (+)) |> compute
+let b = group_keys(1 - xs)
+let comp = method_for(group_by(v, b)) <@> lambda(w) -> reduce(w, (+)) |> compute
+let c = group_keys(keys(0))
+let made = method_for(group_by(v, c)) <@> lambda(w) -> reduce(w, (+)) |> compute
+let at = group_bucket(c)
+let e = group_keys(xs, Int64([5, 6, 5, 7]))
+let two = method_for(group_by(v, e)) <@> lambda(w) -> reduce(w, (+)) |> compute
+let local = inside(v)

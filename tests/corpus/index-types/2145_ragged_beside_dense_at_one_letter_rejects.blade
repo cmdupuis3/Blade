@@ -1,0 +1,8 @@
+// TEST: A ragged and a dense array at one letter (rejects)
+// Gap G1080: `T^2` is one type at both parameters, and the ragged instance's rows are no
+// rectangle's. Two letters (`r: T^2, s: U^2`) take the two.
+// ERROR: BL3001 @ 7:18
+// ERROR-CONTAINS: rows of their own lengths
+let rg = [[1, 2], [3], [4, 5, 6]]
+function both(r: T^2, s: T^2) = reduce(r, (+)) + reduce(s, (+))
+let r = both(rg, [[1, 1], [2, 2], [3, 3]])

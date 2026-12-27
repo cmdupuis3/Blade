@@ -1,0 +1,20 @@
+// TEST: an array in a returned tuple read by two folds in one loop, or made by a call, is freed
+// Gap G980: the caller frees a member however a fold walks it, and a member the return makes by a call has one owner too.
+// The owned-move test counts the blocks at 40 and at 4 trips.
+type I = Idx<4>
+type Trips = Idx<40>
+type V = Array<Float64 like I>
+let a: V = [1.0, 2.0, 3.0, 4.0]
+function fresh(u: V) -> V = u * 0.5 + 1.0
+function scaled(u: V, k: Float64) = { let b = u * k |> compute; (b, k + 1.0) }
+function shifted(u: V, k: Float64) = { let b = u - k |> compute; (b, k * 2.0) }
+function made(u: V, k: Float64) = (fresh(u), k)
+function visit(k: Float64) -> Float64 = {
+    let (b, s) = scaled(a, k)
+    let (r, t) = shifted(a, k)
+    let (c, z) = made(a, k)
+    let mapped = reduce(method_for(c) <@> lambda(x) -> x * z, (+))
+    reduce(b, (+)) + reduce(r, (+)) + s + t + mapped
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> visit(Float64(t)), (+))
+// EXPECT: total = 14480.0

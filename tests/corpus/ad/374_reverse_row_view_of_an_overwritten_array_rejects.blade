@@ -1,0 +1,15 @@
+// TEST: A Row Of An Array Overwritten Later Has No Reverse Sweep (rejects)
+// Gap G869. A number, a cell and a whole array are kept ahead of the store that
+// overwrites them; a row is not.
+// ERROR: BL5500
+// ERROR-CONTAINS: 'a' is read here but written again later
+import ad
+function f(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(0, 0) = x
+    let r = a(0)
+    let y = r(0) * r(0)
+    a(0, 0) = 5.0
+    y * a(0, 0)
+}
+let g = ad.grad(f)(3.0)

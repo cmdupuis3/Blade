@@ -1,0 +1,11 @@
+// TEST: Math det and inv: a 5 x 5 integer matrix against exact fractions
+// The expected determinant and inverse come from Gauss-Jordan elimination over
+// Python's `fractions.Fraction`, rounded once to Float64 at the end.
+import math as m
+let A: Array<Float64 like Idx<5>, Idx<5>> = [[8.0, 2.0, 3.0, 8.0, 1.0], [5.0, 6.0, -5.0, -8.0, -4.0], [-4.0, 7.0, 8.0, -9.0, 0.0], [6.0, -7.0, 6.0, -7.0, -1.0], [6.0, -4.0, -3.0, -4.0, 4.0]]
+let exact: Array<Float64 like Idx<5>, Idx<5>> = [[0.06044725367044045, 0.03564427731327759, -0.008521022522702724, 0.024122894747369686, 0.0265631875825099], [0.04223840194156632, 0.032297208998413145, 0.05007934285447587, -0.05726687202464296, 0.007420890506860824], [0.03629768905602006, -0.03507087517168727, 0.044298649171233884, 0.04360523262791535, -0.03324398927871344], [0.038251256817484765, -0.021895960848635168, -0.02899681295088744, -0.016501980237628517, -0.03558427011241349], [0.01704204504540545, -0.06936832419890387, 0.06708805056606792, -0.07724926991238949, 0.1570588470616474]]
+let det_ok = abs(m.det(A) + 149982.0) < 1e-9
+let V = m.inv(A)
+let inv_ok = reduce(abs(V - exact), lambda(p, q) -> if p > q then p else q, 0.0, axes = 2) < 1e-15
+// EXPECT: det_ok = true
+// EXPECT: inv_ok = true

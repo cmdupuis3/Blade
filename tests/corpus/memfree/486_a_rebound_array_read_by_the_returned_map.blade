@@ -1,0 +1,28 @@
+// TEST: a rebound array read by the returned map frees every pool
+// Gap G78: `return w + u` builds its result before the function's frees, so the rebindings of `w` are owned moves as
+// they are when the map is bound to a name first. The owned-move test counts the blocks at 40 and at 4 trips.
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function fresh(u: A) -> A = u * 0.5 + 1.0
+function direct(u: A, k: Float64) -> A = {
+    let mut w: A = [k, 2.0, 3.0, 4.0]
+    w = fresh(w)
+    w = fresh(w)
+    w + u |> compute
+}
+function captured(u: A, k: Float64) -> A = {
+    let mut w: A = [k, 1.0, 0.5, 0.25]
+    w = fresh(w)
+    method_for(range<I>) <@> lambda(i) -> w(i) * u(i) |> compute
+}
+let one = direct(a, 2.0)
+let two = captured(a, 2.0)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(direct(a, Float64(k)), (+)), (+))
+let total2 = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(captured(a, Float64(k)), (+)), (+))
+// EXPECT: a = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: one = [3.0, 4.0, 5.25, 6.5]
+// EXPECT: two = [2.0, 3.0, 3.75, 4.5]
+// EXPECT: total = 925.0
+// EXPECT: total2 = 880.0

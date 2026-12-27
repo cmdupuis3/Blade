@@ -1,0 +1,9 @@
+// TEST: An Integer Coordinate Into Sparse Keys Of Text (rejects)
+// Beside gaps G891, G1007: the position behind a label is no key.
+type P = EnumIdx<["a", "b", "c"]>
+let vals: Array<Int64 like Idx<2>> = [7, 9]
+let keys: Array<(Nat<P>, Nat<P>) like Idx<2>> = [("a", "b"), ("c", "a")]
+let S = sparse(vals, keys)
+let s = S((0, "b"))
+// ERROR: BL4003
+// ERROR-CONTAINS: one of its values, text

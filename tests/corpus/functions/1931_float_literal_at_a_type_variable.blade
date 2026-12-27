@@ -1,0 +1,16 @@
+// TEST: `let s: T = 0.5` in a generic body takes the instance's width
+// Gap G1116: BL9002, "conversion from 'double' to 'float'", at a Float32 call.
+function f(x: T) = {
+    let s: T = 0.1
+    s + x
+}
+function g(x: T^1) = {
+    let s: T = 0.5
+    method_for(x) <@> lambda(a) -> s + a |> compute
+}
+let c = g([1.5, 2.5])
+let a = f(1.5)
+let b = f(Float64(1.5))
+// EXPECT: a = 1.6
+// EXPECT: b = 1.6
+// EXPECT: c = [2.0, 3.0]

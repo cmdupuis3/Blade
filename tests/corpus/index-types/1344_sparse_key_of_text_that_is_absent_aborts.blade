@@ -1,0 +1,8 @@
+// TEST: Labels That Are No Key Of The Sparse Array (aborts)
+// Beside gap G891: both are labels of P, and the table has no such pair.
+type P = EnumIdx<["a", "b", "c"]>
+let vals: Array<Int64 like Idx<2>> = [7, 9]
+let keys: Array<(Nat<P>, Nat<P>) like Idx<2>> = [("a", "b"), ("c", "a")]
+let S = sparse(vals, keys)
+let s = S(("b", "a"))
+// ABORT: BL8006

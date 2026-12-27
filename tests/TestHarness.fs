@@ -320,6 +320,18 @@ let lineDetail (outcome: Outcome) (detail: string) : string =
         if flat.Length <= passDetailWidth then flat
         else $"{flat.Substring(0, passDetailWidth)} ... ({flat.Length - passDetailWidth} more characters)"
 
+/// A fresh directory for the binaries a block builds from a deployed test
+/// source, removed on disposal. Built beside the source, two runs of one
+/// compiler build overwrote each other's binary: "Permission denied", or a raw
+/// error that ended the whole run without a total.
+type BinaryDir() =
+    let dir = System.IO.Directory.CreateTempSubdirectory("blade-test-bin-").FullName
+    member _.File(name: string) : string = System.IO.Path.Combine(dir, name)
+    interface System.IDisposable with
+        member _.Dispose() =
+            try System.IO.Directory.Delete(dir, true)
+            with :? System.IO.IOException | :? System.UnauthorizedAccessException -> ()
+
 /// Render a single per-test line. `detail` "" means no trailing detail.
 /// Uses " -- " (ASCII) as the separator to avoid any console-encoding risk
 /// with an em-dash on Windows code pages.
@@ -346,12 +358,103 @@ type BlockResult =
       Skipped: int
       FailedNames: string list }
 
+// ============================================================================
+// What the compiler prints about itself
+// ============================================================================
+//
+// A line `internal: ...` on the compiler's stderr says that two of its phases
+// disagree. The program may still run and print the right values, so every pin
+// holds, and one such line was printed 18 times in a run that passed. The line
+// is a failure here: of the test whose compile printed it (`during`, the corpus
+// runners), or of the run (`strays`: any other block, an emission worker).
+module InternalLines =
+    let private marker = "internal:"
+    let private gate = obj ()
+    /// The lines of the test this flow runs; a thread the test starts inherits it.
+    let private ofTest = System.Threading.AsyncLocal<ResizeArray<string> option>()
+    let private strayLines = ResizeArray<string>()
+    let mutable private anyStray = false
+
+    /// stderr, line by line: an `internal:` line goes to its test, which prints it
+    /// in its verdict, or to the strays; every other line passes.
+    type private Watch(inner: System.IO.TextWriter) =
+        inherit System.IO.TextWriter()
+        // the unfinished line of each thread, so that two writers never mix
+        let partial = System.Collections.Concurrent.ConcurrentDictionary<int, System.Text.StringBuilder>()
+        let lineOf () = partial.GetOrAdd(System.Environment.CurrentManagedThreadId, fun _ -> System.Text.StringBuilder())
+        let finish (line: string) =
+            if line.StartsWith(marker, System.StringComparison.Ordinal) then
+                lock gate (fun () ->
+                    match ofTest.Value with
+                    | Some lines -> lines.Add line
+                    | None -> strayLines.Add line)
+            else inner.WriteLine line
+        override _.Encoding = inner.Encoding
+        override _.Write(c: char) =
+            let line = lineOf ()
+            if c = '\n' then
+                let text = line.ToString().TrimEnd '\r'
+                line.Clear() |> ignore
+                finish text
+            else line.Append c |> ignore
+        override _.Flush() =
+            let line = lineOf ()
+            if line.Length > 0 && not (line.ToString().StartsWith marker) then
+                inner.Write(line.ToString())
+                line.Clear() |> ignore
+            inner.Flush()
+
+    /// Run `f` with stderr watched.
+    let watching (f: unit -> 'a) : 'a =
+        let prior = System.Console.Error
+        use watch = new Watch(prior)
+        System.Console.SetError watch
+        try f ()
+        finally
+            System.Console.Error.Flush()
+            System.Console.SetError prior
+
+    /// Run a test's compile: its result, and the `internal:` lines it printed.
+    let during (f: unit -> 'a) : 'a * string list =
+        let prior = ofTest.Value
+        let lines = ResizeArray<string>()
+        ofTest.Value <- Some lines
+        try
+            let r = f ()
+            (r, lock gate (fun () -> List.ofSeq lines |> List.distinct))
+        finally ofTest.Value <- prior
+
+    /// The lines no test took, and forget them.
+    let strays () : string list =
+        lock gate (fun () ->
+            let found = List.ofSeq strayLines
+            strayLines.Clear()
+            anyStray <- anyStray || not found.IsEmpty
+            found)
+
+    /// Has `strays` found any in this process? A run's exit code is 1 then.
+    let reportedStrays () : bool = anyStray
+
 /// How many failed-test names the grand-total roll-up lists before summarizing
 /// the rest as a count. One constant so the cap is tunable in one place.
 let failedRollUpCap = 40
 
+/// The `internal:` lines that belong to no test, as a block of their own: one
+/// failure for each distinct line. None when there are none.
+let internalLinesBlock () : BlockResult option =
+    match InternalLines.strays () |> List.countBy id with
+    | [] -> None
+    | lines ->
+        let block = "Compiler stderr"
+        printHeader "Compiler stderr (an `internal:` line is a failure)"
+        for (line, times) in lines do
+            resultLine Fail line (if times = 1 then "printed once" else $"printed {times} times")
+        printFooter block [ $"{lines.Length} failed" ]
+        Some { Block = block; Passed = 0; Failed = lines.Length; Skipped = 0; FailedNames = lines |> List.map fst }
+
 /// Print the final grand-total report across all blocks.
 let printGrandTotal (blocks: BlockResult list) =
+    let blocks = blocks @ Option.toList (internalLinesBlock ())
     let rule = String.replicate ruleWidth "="
     printfn "\n%s" rule
     if version <> "" then printfn "  Grand Total (v%s)" version
@@ -404,7 +507,7 @@ let printGrandTotal (blocks: BlockResult list) =
 
 let private ompMacroRx =
     System.Text.RegularExpressions.Regex(
-        @"\bBLADE_OMP_(?:PARALLEL_NUM_THREADS\((?<nt>[^)]*)\)|PARALLEL_FOR_SIMD_REDUCTION\((?<red>[^)]*)\)|PARALLEL_FOR_COLLAPSE\((?<n>\d+)\)|(?<k>PARALLEL_FOR_DYNAMIC|PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)\b)")
+        @"\bBLADE_OMP_(?:PARALLEL_NUM_THREADS\((?<nt>[^)]*)\)|PARALLEL_FOR_SIMD_REDUCTION\((?<red>[^)]*)\)|PARALLEL_FOR_COLLAPSE\((?<n>\d+)\)|PARALLEL_FOR_DYNAMIC_ROWS\((?<rows>[^)]*)\)|(?<wk>PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)_WIDE\((?<w>\d+)\)|(?<k>PARALLEL_FOR_DYNAMIC|PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)\b)")
 
 /// The emitted text with each BLADE_OMP_* loop-construct macro replaced by
 /// the `#pragma omp ...` line it expands to under OpenMP 4.0+.
@@ -416,6 +519,11 @@ let ompConstructView (cpp: string) : string =
         if nt.Success then $"#pragma omp parallel num_threads({nt.Value})"
         elif red.Success then $"#pragma omp parallel for simd reduction({red.Value})"
         elif n.Success then $"#pragma omp parallel for collapse({n.Value})"
+        // the 512-bit forms (blade_portability.hpp), as an AVX512-BF16 target expands them
+        elif m.Groups["wk"].Success then
+            (if m.Groups["wk"].Value = "SIMD" then "#pragma omp simd" else "#pragma omp parallel for simd") + " simdlen(" + m.Groups["w"].Value + ")"
+        // (the run of rows a claim takes is a header function of the row count)
+        elif m.Groups["rows"].Success then "#pragma omp parallel for schedule(dynamic)"
         else
             match m.Groups["k"].Value with
             | "PARALLEL_FOR_DYNAMIC" -> "#pragma omp parallel for schedule(dynamic)"

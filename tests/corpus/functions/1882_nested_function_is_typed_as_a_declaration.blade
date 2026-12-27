@@ -1,0 +1,31 @@
+// TEST: a cast, a floor and a comparison in a nested function keep the argument's shape (G933)
+// A function of a block, and a block's lambda, were typed as a kernel is: the
+// result of `Int64(z > 1)` was one integer whatever `z` became (BL9002 at an array).
+let k: Float64 = 2.0
+let counted = { let m = lambda(z) -> Int64(z > 1); m([1, 2, 3]) }
+let as_function = { function m(z) = Int64(z > 1); m([1, 2, 3]) }
+let named_type = { let m = lambda(z: T) -> Int64(z > 1); (m([1, 2, 3]), m(2)) }
+let widened = { let m = lambda(z) -> Float64(z) * 0.5; (m([1, 2]), m(3)) }
+let floored = { let m = lambda(z) -> floor(z * 1.5); (m([1.0, 2.0]), m(3.0)) }
+let rounded = { let m = lambda(z) -> Int64(floor(z)); (m([1.5, 2.5]), m(3.5)) }
+let summed = { let m = lambda(z) -> Int32(z > 1) + 1; m([1, 2, 3]) }
+let rooted = { let m = lambda(z) -> sqrt(z) + 1.0; (m([1.0, 4.0]), m(9.0)) }
+let beside = { let m = lambda(z) -> z * k; m([1.0, 2.0] : Array<Float64 like Idx<2>>) }
+let matrix = { let m = lambda(z) -> Int64(z > 1); m([[1, 2], [3, 0]]) }
+let in_kernel = [1.0, 2.0] <@> lambda(u) -> { let m = lambda(z) -> Int64(z > u); m([1.5, 3.0])(0) } |> compute
+let test_in_kernel = [1.0, 2.0] <@> lambda(u) -> { let m = lambda(z) -> z > u; m([1.5, 3.0])(0) } |> compute
+function outer(b) = { let m = lambda(z) -> Int64(z > b); (m([b, b + b]), m(b)) }
+let in_function = (outer(1.0), outer(3))
+// EXPECT: counted = [0, 1, 1]
+// EXPECT: as_function = [0, 1, 1]
+// EXPECT: named_type = ([0, 1, 1], 1)
+// EXPECT: widened = ([0.5, 1.0], 1.5)
+// EXPECT: floored = ([1.0, 3.0], 4.0)
+// EXPECT: rounded = ([1, 2], 3)
+// EXPECT: summed = [1, 2, 2]
+// EXPECT: rooted = ([2.0, 3.0], 4.0)
+// EXPECT: beside = [2.0, 4.0]
+// EXPECT: matrix = [[0, 1], [1, 0]]
+// EXPECT: in_kernel = [1, 0]
+// EXPECT: test_in_kernel = [true, false]
+// EXPECT: in_function = (([0, 1], 0), ([0, 1], 0))

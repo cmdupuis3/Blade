@@ -1,0 +1,11 @@
+// TEST: A struct field that states a length aborts for a run-time array of another (aborts)
+// Gap G720: the field kept 4 cells under a type of 3.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+struct S { a: V3 }
+let s = S { a = d }
+let r = reduce(s.a, (+))

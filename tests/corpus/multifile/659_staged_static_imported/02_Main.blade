@@ -1,0 +1,15 @@
+// TEST: A static tuple of functions imported from a library is selected in a static former
+// MODULE: Main
+// Gap G737: it was BL4002 at its declaration in the library. What it holds takes the library's statics
+// along, under a name the program may use for something else.
+module Main
+from Lib import kernels, unused_width
+import Lib as L
+let k = Float32(100.0)
+let A = [1.0, 2.0]
+let r = static method_for(A) <@> kernels[1] |> compute
+let s = static method_for(A) <@> L.kernels[0] |> compute
+let w = unused_width
+// EXPECT: r = [3.0, 6.0]
+// EXPECT: s = [2.0, 3.0]
+// EXPECT: w = 2

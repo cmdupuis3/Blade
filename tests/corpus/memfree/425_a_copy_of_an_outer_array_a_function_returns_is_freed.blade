@@ -1,0 +1,27 @@
+// TEST: a copy a function returns of an array from outside it is the caller's to free
+// Gap G1050: `let a = d; a` copies d. The copy is freed by the caller, or by the name it is assigned to, and d and
+// a parameter copied the same way stay. The owned-move test counts the blocks at 40 and at 4 trips, in both back ends.
+type Trips = Idx<40>
+type V = Array<Float64 like Idx<4>>
+let d: V = [1.0, 2.0, 3.0, 4.0]
+function copy(k: Float64) -> V = {
+    let a = d
+    a
+}
+function changed(e: V, k: Float64) -> V = {
+    let a = e
+    a(1) = k
+    a
+}
+function step(k: Float64) -> Float64 = {
+    let mut s: V = [k, 0.0, 0.0, 0.0]
+    s = copy(k)
+    s(0) = k
+    let t = changed(s, k)
+    let u = changed(d, k)
+    reduce(s, (+)) + 10.0 * reduce(t, (+)) + 100.0 * reduce(u, (+))
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(i) -> step(Float64(i)), (+))
+let kept = d + 0.0 |> compute
+// EXPECT: total = 129540.0
+// EXPECT: kept = [1.0, 2.0, 3.0, 4.0]

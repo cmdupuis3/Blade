@@ -1,0 +1,5 @@
+// TEST: A named seed of reduce says which argument may be named (rejects)
+// ERROR: BL2001 @ 4:25-4:29
+// ERROR-CONTAINS: has one named argument, the final `axes = n`
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let s = reduce(xs, (+), init = 0.0)

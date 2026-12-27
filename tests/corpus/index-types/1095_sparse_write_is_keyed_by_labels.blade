@@ -1,0 +1,11 @@
+// TEST: A Write To A Sparse Array Is Keyed By Labels
+// Gap G754: `W((0, 1)) = 5` wrote the entry of (2, 0).
+type R = EnumIdx<[2, 0, 1]>
+let keys: Array<(Nat<R>, Nat<R>) like Idx<3>> = [(2, 0), (0, 1), (0, 0)]
+let vals: Array<Int64 like Idx<3>> = [77, 88, 99]
+let mut W = sparse(vals, keys)
+W((0, 1)) = 5
+let q = 2
+W((q, 0)) = 6
+let written = (W((0, 1)), W((2, 0)), W((0, 0)))
+// EXPECT: written = (5, 6, 99)

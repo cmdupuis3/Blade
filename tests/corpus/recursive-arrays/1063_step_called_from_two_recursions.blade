@@ -1,0 +1,78 @@
+// TEST: A function with several callers writes its result in place for each of them
+// G686, card RV8, plan rules row-dest and stack-cells. The step `mix` is called by
+// two recursions, by a plain call and as a value: the recursions write its result
+// into their own rows, through a second body, and `mix` itself stays as it is.
+let static n = 90
+let static steps = 7
+type I = Idx<n>
+type S = Idx<steps>
+type K = Idx<3>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, K>
+type Z = Array<Complex128 like K>
+let start: A = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+
+// gathers, so no cell of the row may be the one it reads; `w` dies inside, and
+// its storage would hold the result of a call that has no row to write
+function mix(u: A, t: Float64) -> A = {
+    let w = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 + t |> compute
+    method_for(range<I>) <@> lambda(i) -> w((89 - Int64(i) : I)) + u((89 - Int64(i) : I)) |> compute
+}
+function first() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: start
+        | prefix :: t -> prefix :: mix(prefix(t - 1), 1.0)
+    w((steps - 1 : S))
+}
+function second() -> A = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: mix(prefix(t - 1), Float64(t))
+    w((steps - 1 : S)) + w((1 : S))
+}
+function apply(f: A -> A, u: A) -> A = f(u)
+let a = first()
+let b = second()
+let c = mix(start, 2.0)
+let d = apply(lambda(u: A) -> mix(u, 0.0), start)
+let a_ends = (a(0), a(89))
+let b_ends = (b(0), b(89))
+let c_ends = (c(0), c(89))
+let d_ends = (d(0), d(89))
+
+// small results: two recursions, a chain of calls that hand one result on, and a
+// closure over a module array
+let shift: G = [[0.5, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 0.125]]
+function eye(k: Float64) -> G = (range<K, K> <@> lambda(i, j) -> if Int64(i) == Int64(j) then k else k * 0.0) |> compute
+function turn(g: G) -> G = (range<K, K> <@> lambda(i, j) -> g(j, i) * 0.5 + shift(i, j)) |> compute
+function twice(g: G) -> G = turn(turn(g))
+function run(k: Float64) -> Float64 = {
+    let rec p: Array<Float64 like S, K, K> =
+        match p with
+        | zero -> zero
+        | zero :: t -> zero :: eye(k)
+        | prefix :: t -> prefix :: twice(prefix(t - 1))
+    let rec q: Array<Float64 like S, K, K> =
+        match q with
+        | zero -> zero
+        | zero :: t -> zero :: eye(k)
+        | prefix :: t -> prefix :: twice(prefix(t - 1))
+    let e = twice(eye(k))
+    p(6, 0, 0) + 100.0 * q(6, 1, 1) + 10000.0 * e(2, 2)
+}
+let r = run(1.0)
+function spun(z: Complex128) -> Z = (range<K> <@> lambda(i) -> z * Float64(Int64(i))) |> compute
+function norm(z: Complex128) -> Complex128 = {
+    let s = spun(z)
+    s(2) + s(1)
+}
+let x = norm(Complex128(complex(1.0, 2.0)))
+// EXPECT: a_ends = (20.78125, 1034.546875)
+// EXPECT: b_ends = (51.34375, 51.34375)
+// EXPECT: c_ends = (135.5, 2.0)
+// EXPECT: d_ends = (133.5, 0.0)
+// EXPECT: r = 4426.01220703125
+// EXPECT: x = (3.0,6.0)

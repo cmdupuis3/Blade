@@ -1,0 +1,24 @@
+// TEST: gram over two arrays at shapes that reach the packed tile's edges and K blocks
+// H1 is 19 x 13 over 300 samples: ragged row and column panels in both tile
+// shapes (6 x 8, 8 x 24), and a K block split at 256 whose partial is stored
+// and reloaded. H2 is 25 x 25 over 31. Entries are small integers, so every
+// sum is exact; each cell is compared with its own dot product.
+type M1 = Idx<19>
+type P1 = Idx<13>
+type K1 = Idx<300>
+type M2 = Idx<25>
+type K2 = Idx<31>
+let A1 = method_for(range<M1>, range<K1>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 11) - 5.0 |> compute
+let B1 = method_for(range<P1>, range<K1>) <@> lambda(j, s) -> Float64((j * 5 + s * 2) % 13) - 6.0 |> compute
+let A2 = method_for(range<M2>, range<K2>) <@> lambda(i, s) -> Float64((i * 3 + s * 5) % 7) - 3.0 |> compute
+let B2 = method_for(range<M2>, range<K2>) <@> lambda(j, s) -> Float64((j * 2 + s) % 9) - 4.0 |> compute
+let H1 = gram(A1, B1)
+let H2 = gram(A2, B2)
+let bad1 = reduce(Int64(method_for(range<M1>, range<P1>) <@> lambda(i, j) -> H1(i, j) != prodsum(A1(i), B1(j)) |> compute), (+), axes = 2)
+let bad2 = reduce(Int64(method_for(range<M2>, range<M2>) <@> lambda(i, j) -> H2(i, j) != prodsum(A2(i), B2(j)) |> compute), (+), axes = 2)
+let corner = H1(18, 12)
+let edge = H2(24, 0)
+// EXPECT: bad1 = 0
+// EXPECT: bad2 = 0
+// EXPECT: corner = -40.0
+// EXPECT: edge = 0.0

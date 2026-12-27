@@ -1,0 +1,6 @@
+// TEST: `rank` of a static function's call that fails is refused where it is evaluated (rejects)
+// Gap G796: the call runs in the compiler, so its failure is reported, not dropped.
+// ERROR: BL3028
+// ERROR-CONTAINS: the call of the static function `inverse` could not be evaluated there
+static function inverse(n: Int64) -> Int64 = 1 / n
+let r = rank(inverse(0))

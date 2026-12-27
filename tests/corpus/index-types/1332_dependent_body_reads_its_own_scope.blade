@@ -1,0 +1,11 @@
+// TEST: A Dependent Index Alias Reads The Names Of Its Declaration
+// Beside multifile/648, in one file: the parameter `n` is not the alias's `n` (BL7004).
+let static n = 4
+type I = Idx<n>
+type Dp = DepIdx<I, lambda(i) -> Idx<n - i>>
+function row(n: Int64) = {
+    let a: Array<Float64 like Dp> = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0], [8.0, 9.0], [10.0]]
+    reduce(a(n), (+))
+}
+let r = row(1)
+// EXPECT: r = 18.0

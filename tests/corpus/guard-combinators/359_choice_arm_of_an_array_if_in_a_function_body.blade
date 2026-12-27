@@ -1,0 +1,8 @@
+// TEST: Choice Arm Of An Array If In A Function Body
+// Gap G592: an array choice as such an arm, as 161: first non-zero, cell by cell. The C++ lane answered the
+// choice's left array whole, then it was refused (BL6002); it runs since G1058.
+let cf: Array<Float64 like Idx<3>> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like Idx<3>> = [9.0, 4.0, 3.0]
+function f(p: Bool) -> Array<Float64 like Idx<3>> = if p then (cf <|> cf2) |> compute else cf2
+let r = f(true)
+// EXPECT: r = [1.5, 4.0, -2.0]

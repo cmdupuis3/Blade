@@ -1,0 +1,21 @@
+// TEST: Copied Arm In A Returned Tuple Or Struct
+// Gap G795: the same select as a member of a returned tuple or struct literal.
+type I = Idx<2>
+struct B { v: Array<Int64 like I>, n: Int64 }
+function snap(x: mut Array<Int64 like I>) -> Array<Int64 like I> = { x(0) = x(0) + 1; x |> compute }
+function tp(x: mut Array<Int64 like I>, k: Int64) -> (Array<Int64 like I>, Int64) = { x(0) = x(0) + 1; ((if k > 0 then x else snap(x)), k) }
+function st(x: mut Array<Int64 like I>, k: Int64) -> B = { x(0) = x(0) + 1; B { v = if k > 0 then x else (x |> compute), n = k } }
+let mut a: Array<Int64 like I> = [1, 2]
+let (t, i) = tp(a, 0)
+let (t1, i1) = tp(a, 1)
+let s = st(a, 0)
+let s1 = st(a, 1)
+let e = snap(a)
+// EXPECT: a = [7, 2]
+// EXPECT: t = [3, 2]
+// EXPECT: i = 0
+// EXPECT: t1 = [7, 2]
+// EXPECT: i1 = 1
+// EXPECT: s = B { v = [5, 2], n = 0 }
+// EXPECT: s1 = B { v = [7, 2], n = 1 }
+// EXPECT: e = [7, 2]

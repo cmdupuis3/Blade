@@ -1,0 +1,7 @@
+// TEST: `extents` of a call as a static (rejects)
+// Gap G864: `extents` evaluates its operand once, and the compiler does not run `f`.
+// ERROR: BL4002
+// ERROR-CONTAINS: it holds a call that only the run makes
+let mut n: Int64 = 0
+function f(q: Int64) -> Array<Float64 like Idx<3>> = { n = n + q; [1.0, 2.0, 3.0] }
+let static q = extents(f(1))

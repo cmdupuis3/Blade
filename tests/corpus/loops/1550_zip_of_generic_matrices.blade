@@ -1,0 +1,14 @@
+// TEST: a zip of two generic matrices, by cell and by row (G943)
+// Neither compiled (BL9002); lengths a call brings are compared when it runs.
+function cells(a: T^2, b: U^2) = method_for(zip(a, b)) <@> lambda(x, y) -> Float64(x) * Float64(y) |> compute
+function dots(a: T^2, b: T^2) = method_for(zip(a, b)) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
+function sums(a: T^2, b: U^2) = method_for(zip(a, b)) <@> lambda(p: T^1, q: U^1) -> reduce(p, (+)) * reduce(q, (+)) |> compute
+let a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let b: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let wide: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 1.0], [3.0, 4.0, 1.0]]
+let r1 = cells(a, b)
+let r2 = (dots(a, a), dots(b, b))
+let r3 = sums(a, wide)
+// EXPECT: r1 = [[1.0, 4.0], [9.0, 16.0]]
+// EXPECT: r2 = ([5.0, 25.0], [5.0, 25.0])
+// EXPECT: r3 = [12.0, 56.0]

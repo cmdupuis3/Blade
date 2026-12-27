@@ -1,0 +1,65 @@
+// TEST: What the kernel of a recursion's step reads is freed with the function
+// RV6, gap G675: a step whose value is a map reads `w` and the earlier rows in
+// its kernel. The time loop is one statement of the function, so that kernel
+// was no slot of the function's scope and both arrays were pinned: two arrays
+// leaked a call.
+type T = Idx<6>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+// the map is the whole step; only the last row is read, so the rows are a ring
+function mapped(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    reduce(x((5 : T)), (+))
+}
+// two maps in a block step, the second reads the first
+function blocked(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let p = prefix(t - 1)
+            let m = method_for(range<I>) <@> lambda(i) -> p((3 - i : I)) + w(i) |> compute
+            method_for(range<I>) <@> lambda(i) -> m(i) * 0.5 + w(i) |> compute
+        }
+    reduce(x((5 : T)), (+))
+}
+// a scalar step that folds a map
+function folded(u: A) -> Array<Float64 like T> = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: reduce(method_for(range<I>) <@> lambda(i) -> w(i) * prefix(t - 1), (+)) * 0.125 + 1.0
+    x
+}
+// the seed is a map too, and the whole trajectory is handed back
+function whole(u: A) -> Array<Float64 like T, I> = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: ((method_for(range<I>) <@> lambda(i) -> w((3 - i : I)) + 1.0) |> compute)
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    x
+}
+let m = mapped(a)
+let b = blocked(a)
+let f = folded(a)
+let h = whole(a)
+let h5 = h((5 : T))
+let visits = method_for(range<Trips>) <@> lambda(k) ->
+    mapped(a) + blocked(a) + reduce(folded(a), (+)) + reduce(whole(a), (+), axes = 2) + Float64(k) |> compute
+let total = reduce(visits, (+))
+// EXPECT: m = 9.84375
+// EXPECT: b = 14.84375
+// EXPECT: f = [1.0, 1.625, 2.015625, 2.259765625, 2.412353515625, 2.507720947265625]
+// EXPECT: h5 = [1.0625, 2.015625, 2.96875, 3.921875]
+// EXPECT: total = 4561.568603515625

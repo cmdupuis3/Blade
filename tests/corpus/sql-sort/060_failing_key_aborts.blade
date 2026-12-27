@@ -1,0 +1,6 @@
+// TEST: A Failing Sort Key Is The Program's Failure (aborts)
+// ABORT: integer division by zero
+// G844: the interpreter called the key inside the comparer, so its failure came
+// back as the library's "Failed to compare two elements in the array".
+let xs: Array<Int64 like Idx<3>> = [5, 0, 2]
+let r = sort(xs, lambda(v) -> 10 / v)

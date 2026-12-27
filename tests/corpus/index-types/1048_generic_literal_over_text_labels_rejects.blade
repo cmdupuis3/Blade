@@ -1,0 +1,7 @@
+// TEST: A Literal In A Generic Body, Called Over Text Labels (rejects)
+// Gap G1001: the instance's axis has text labels, and 0 is none.
+// ERROR: BL4003
+type P = EnumIdx<["a", "b"]>
+let w: Array<Int64 like P> = [10, 20]
+function first(x: T^1) -> T^0 = x(0)
+let z = first(w)

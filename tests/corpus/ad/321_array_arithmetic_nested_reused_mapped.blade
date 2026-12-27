@@ -1,0 +1,64 @@
+// TEST: Array arithmetic nested, reused, mapped, folded and in inlined helpers
+// Each function on the left has a twin on the right written as maps over
+// `range`, the spelling that was right before gap G834, and the two gradients
+// must agree. The first also meets central differences.
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+
+let a0: Float64 = 1.5
+function same(p: S, q: S) -> Bool = reduce(abs(p - q), (+)) < 1e-11 * (1.0 + reduce(abs(p), (+)))
+
+function nested(x: S, a: Float64) -> Float64 = {
+    let y = (a * x - 1.0 / x) * (x + a) ^ 2 / (1.0 + a)
+    let z = sin(y) + y
+    reduce(z * y, (+)) + y(1)
+}
+function nested_map(x: S, a: Float64) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i: I) -> (a * x(i) - 1.0 / x(i)) * (x(i) + a) ^ 2 / (1.0 + a) |> compute
+    let z = method_for(range<I>) <@> lambda(i: I) -> (sin(y(i)) + y(i)) * y(i) |> compute
+    reduce(z, (+)) + y(1)
+}
+let mut p1: S = [0.0, 0.0, 0.0]
+let mut q1: S = [0.0, 0.0, 0.0]
+let (v1, da1) = ad.grad(nested)(x0, a0, p1)
+let (w1, db1) = ad.grad(nested_map)(x0, a0, q1)
+let nested_ok = same(p1, q1) && abs(da1 - db1) < 1e-10 * abs(da1) && abs(v1 - w1) < 1e-12 * abs(v1)
+// EXPECT: nested_ok = true
+let h: Float64 = 0.00001
+let e1: S = [0.0, 1.0, 0.0]
+let diff1 = (nested(x0 + h * e1, a0) - nested(x0 - h * e1, a0)) / (2.0 * h)
+let diffa = (nested(x0, a0 + h) - nested(x0, a0 - h)) / (2.0 * h)
+let difference_ok = abs(p1(1) - diff1) < 1e-6 * abs(diff1) && abs(da1 - diffa) < 1e-6 * abs(diffa)
+// EXPECT: difference_ok = true
+
+// a map over the arithmetic, over a zip of it, and as an operand of it
+function mapped(x: S, a: Float64) -> Float64 = {
+    let y = a * x + x
+    let p = method_for(zip(x, y)) <@> lambda(s, t) -> s * t |> compute
+    let q = a * (method_for(2.0 * x) <@> lambda(s) -> s * s |> compute) + p
+    reduce(q, (+))
+}
+// p = (a + 1) x^2, q = 4 a x^2 + p: value (5 a + 1) 14, da = 5 * 14, dx = 2 (5 a + 1) x
+let mut p2: S = [0.0, 0.0, 0.0]
+let g2 = ad.grad(mapped)(x0, a0, p2)
+// EXPECT: g2 = (119.0, 70.0)
+// EXPECT: p2 = [17.0, 34.0, 51.0]
+
+// helpers: one with a full signature, one generic
+function scale(v: S, s: Float64) -> S = s * v + v * v
+function bump(v: T^1) -> T^1 = {
+    let t = v * v
+    t + v
+}
+function through(x: S, a: Float64) -> Float64 = {
+    let y = scale(x, a)
+    let z = bump(x)
+    y(0) * z(1) + reduce(z, (+)) + reduce(scale(x + y, 2.0), (+)) * 0.0
+}
+// y0 z1 = (a x0 + x0^2)(x1^2 + x1) = 2.5 * 6; sum z = 20
+let mut p3: S = [0.0, 0.0, 0.0]
+let g3 = ad.grad(through)(x0, a0, p3)
+// EXPECT: g3 = (35.0, 6.0)
+// EXPECT: p3 = [24.0, 17.5, 7.0]

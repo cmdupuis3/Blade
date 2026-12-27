@@ -1,0 +1,17 @@
+// TEST: The checked read of a returned ragged array calls the function once
+// Gap G642: the array and the coordinate are each evaluated once, by the read
+// and its check together.
+let mut calls: Int64 = 0
+function counted() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    calls = calls + 1
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    r
+}
+function counted_position() -> Int64 = {
+    calls = calls + 100
+    1
+}
+let v = counted()(1, counted_position())
+// EXPECT: v = 3.0
+let seen = calls
+// EXPECT: seen = 101

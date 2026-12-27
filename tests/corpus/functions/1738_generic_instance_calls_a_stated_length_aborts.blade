@@ -1,0 +1,8 @@
+// TEST: A generic instance that hands a longer array to a stated length aborts (aborts)
+// Gap G720: both lengths are literals, one of them only in the instance.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+type V3 = Array<Float64 like Idx<3>>
+function f3(v: V3) -> Float64 = reduce(v, (+))
+function g(w: T^1) -> Float64 = f3(w)
+let r = g(xs)

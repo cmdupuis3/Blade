@@ -1,0 +1,10 @@
+// TEST: A run-time array longer than the length its let states aborts (aborts)
+// Gap G720: the let kept 4 cells under a type of 3, and the fold read 3 of them.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+let a: V3 = d
+let r = reduce(a, (+))

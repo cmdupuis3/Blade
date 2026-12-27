@@ -61,9 +61,8 @@ function mean(row: T^1) = reduce(row, (+)) / T(extents(row))
 
 /// Population variance of a row: the mean squared distance from the mean, |x - mean|^2 (so a complex row's variance
 /// is real). Divides by n, not n-1 (see the module note). Written as one centering pass plus one fold rather than as
-/// `mean(abs(row - mean(row)) ^ 2)` so it does not depend on cross-module monomorphization of a generic calling a
-/// generic. `abs` is exact on a real row (|c| * |c| is c * c bit for bit) and the magnitude on a complex one, at the
-/// component width; the count divides as `abs(n)`, the same real width.
+/// `mean(abs(row - mean(row)) ^ 2)`. `abs` is exact on a real row (|c| * |c| is c * c bit for bit) and the magnitude on
+/// a complex one, at the component width; the count divides as `abs(n)`, the same real width.
 function variance(row: T^1) = {
     let n = T(extents(row))
     let m = reduce(row, (+)) / n
@@ -81,12 +80,4 @@ function variance(row: T^1) = {
 /// would be refused outright rather than silently unconstrained (`sqrt` no
 /// longer answers "no signature" on the way through -- see
 /// tests/corpus/unit-errors/038).
-///
-/// The body repeats variance's instead of calling it: a generic that another generic of its module calls is
-/// pinned to the first width a caller's annotation gives it (ledger G454), so the three stay independent.
-function stddev(row: T^1) = {
-    let n = T(extents(row))
-    let m = reduce(row, (+)) / n
-    let c = row - m
-    sqrt(abs(reduce(c * conj(c), (+))) / abs(n))
-}
+function stddev(row: T^1) = sqrt(variance(row))

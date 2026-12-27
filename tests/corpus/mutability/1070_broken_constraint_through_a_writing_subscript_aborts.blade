@@ -1,0 +1,10 @@
+// TEST: A Constraint Broken Through A Subscript That Writes Aborts (aborts)
+// Gap G798: the check read the next cell, so the store went through.
+// ABORT: BL8001
+struct P { k: Int64 } where k >= 0
+let mut n: Int64 = 0
+function nx() -> Int64 = { n = n + 1
+    n - 1 }
+let mut ps = [P { k = 1 }, P { k = 2 }, P { k = 3 }]
+ps(nx()).k = 0 - 5
+let z = ps(0).k

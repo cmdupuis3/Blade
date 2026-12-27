@@ -1,0 +1,19 @@
+// TEST: A static the module declares is the one its name means
+// MODULE: Main
+// Gap G737 (c): the import took the name of the module's own static function for the
+// static evaluator, and the program was BL9002, "redefinition of f". `n` is declared
+// before the import and `f` after it.
+module Main
+let static n: Int64 = 9
+from Lib import n, f, g
+static function f(k: Int64) -> Int64 = k + 10
+let static at_compile = f(1)
+let at_run = f(Int64(1))
+// EXPECT: at_compile = 11
+// EXPECT: at_run = 11
+let read = n
+let span = Int64(extents(Float64(0..n)))
+// EXPECT: read = 9
+// EXPECT: span = 9
+let theirs = g(Int64(1))
+// EXPECT: theirs = 101

@@ -1,0 +1,8 @@
+// TEST: `rank` of a function's call is refused (rejects)
+// Gap G796, the owner's ruling: `rank` is a compile-time question, so the call would not
+// run and its writes and failure would vanish. Bind it first.
+// ERROR: BL3028
+// ERROR-CONTAINS: bind the call first: `let t = ...`, then `rank(t)`
+let mut n: Int64 = 0
+function f(q: Int64) -> Array<Float64 like Idx<3>> = { n = n + q; [1.0, 2.0, 3.0] }
+let r = rank(f(1))

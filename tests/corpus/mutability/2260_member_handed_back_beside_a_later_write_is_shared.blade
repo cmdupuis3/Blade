@@ -1,0 +1,86 @@
+// TEST: A Member Handed Back Beside A Later Member That Writes Is Shared
+// Gap G829: `((if k == 0 then x else snap(x)), { x(1) = 5; k })` was a copy of the caller's array in the
+// arm that hands the `mut` parameter back, where the plain `(x, { x(1) = 5; k })` shares it (formalism 2.7).
+// The members run in written order: an arm that copies has the cells of its own turn, before the later write.
+type I = Idx<2>
+type A = Array<Int64 like I>
+type M = Array<Int64 like Idx<2>, I>
+struct B { v: A, n: Int64 }
+function snap(x: mut A) -> A = { x(0) = x(0) + 1; x |> compute }
+function bump(x: mut A) -> Int64 = { x(1) = x(1) + 5; x(1) }
+function plain(k: Int64, x: mut A) -> (A, Int64) = (x, { x(1) = 5; k })
+function beside(k: Int64, x: mut A) -> (A, Int64) = ((if k == 0 then x else snap(x)), { x(1) = 5; k })
+function literal(k: Int64, x: mut A) -> (A, Int64) = ((if k == 0 then x else [7, 8]), { x(1) = 5; k })
+function computed(k: Int64, x: mut A) -> (A, Int64) = ((if k == 0 then x else x |> compute), { x(1) = 5; k })
+function in_struct(k: Int64, x: mut A) -> B = B { v = match k with
+    | 0 -> x
+    | _ -> snap(x), n = { x(1) = 5; k } }
+function nested(k: Int64, x: mut A) -> (Int64, (A, Int64)) = (k, ((if k == 0 then x else snap(x)), { x(1) = 5; k }))
+function in_order(x: mut A) -> (Int64, A, Int64, Int64) = (x(1), (if x(1) == 2 then x else snap(x)), bump(x), x(1))
+function beside_a_local(k: Int64, x: mut A) -> (A, Int64) = { let mut y = x |> compute
+    ((match k with
+      | 0 -> x
+      | 1 -> [7, 8]
+      | _ -> y), { y(1) = 9; x(1) = 8; k }) }
+function two(k: Int64, x: mut A, z: mut A) -> (A, A, Int64) = ((if k == 0 then x else snap(z)), (if k == 0 then z else x |> compute), bump(x) + bump(z))
+function by_block(k: Int64, x: mut A) -> (A, Int64) = ({ let j = k + 1; if j == 1 then x else snap(x) }, bump(x))
+function beside_another(k: Int64, x: mut A, w: A) -> (A, Int64) = ((if k == 0 then x else w), bump(x))
+function in_an_arm(k: Int64, x: mut A) -> B = if k > 3 then B { v = [1, 1], n = 3 } else B { v = if k == 0 then x else snap(x), n = bump(x) }
+function row(k: Int64, m: mut M) -> (A, Int64) = ((if k == 0 then m(1) else (m(0) |> compute)), { m(1, 0) = 70; m(0, 0) = 60; k })
+
+let mut a: A = [1, 2]
+let p0 = plain(0, a)
+let b0 = beside(0, a)
+let l0 = literal(0, a)
+let c0 = computed(0, a)
+let s0 = in_struct(0, a)
+let n0 = nested(0, a)
+let o0 = beside_a_local(0, a)
+a(0) = 50
+a(1) = 2
+let shared = [p0[0](0), b0[0](0), l0[0](0), c0[0](0), s0.v(0), n0[1][0](0), o0[0](0), b0[0](1), l0[0](1), s0.v(1)]
+// EXPECT: shared = [50, 50, 50, 50, 50, 50, 50, 2, 2, 2]
+let b1 = beside(1, a)
+a(1) = 2
+let c1 = computed(1, a)
+a(1) = 2
+let s1 = in_struct(1, a)
+a(1) = 2
+let n1 = nested(1, a)
+a(1) = 2
+let o1 = beside_a_local(2, a)
+let l1 = beside_a_local(1, a)
+a(0) = 99
+let copies = [b1[0], c1[0], s1.v, n1[1][0], o1[0], l1[0]]
+// EXPECT: copies = [[51, 2], [51, 2], [52, 2], [53, 2], [53, 2], [7, 8]]
+let mut b: A = [1, 2]
+let r1 = in_order(b)
+let r2 = in_order(b)
+b(0) = 100
+let order = [r1[0], r1[1](0), r1[1](1), r1[2], r1[3], r2[0], r2[1](0), r2[1](1), r2[2], r2[3]]
+// EXPECT: order = [2, 100, 12, 7, 7, 7, 2, 7, 12, 12]
+let mut y: A = [10, 20]
+let mut z: A = [30, 40]
+let t0 = two(0, y, z)
+let t1 = two(1, y, z)
+y(0) = 11
+z(0) = 33
+let both = [t0[0], t0[1], t1[0], t1[1]]
+// EXPECT: both = [[11, 30], [33, 50], [31, 45], [10, 25]]
+let k0 = by_block(0, y)
+let k1 = by_block(1, y)
+let w1 = beside_another(1, y, z)
+let i0 = in_an_arm(0, y)
+let i1 = in_an_arm(1, y)
+let i5 = in_an_arm(5, y)
+y(0) = 12
+z(0) = 34
+let rest = [k0[0], k1[0], w1[0], i0.v, i1.v, i5.v]
+// EXPECT: rest = [[12, 55], [12, 35], [33, 50], [12, 55], [13, 50], [1, 1]]
+let mut m: M = [[1, 2], [3, 4]]
+let m0 = row(0, m)
+let m1 = row(1, m)
+m(1, 1) = 71
+m(0, 1) = 61
+let rows = [m0[0], m1[0]]
+// EXPECT: rows = [[70, 71], [60, 2]]

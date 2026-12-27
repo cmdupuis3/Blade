@@ -1316,7 +1316,7 @@ let private fingerprint (op: string) (parts: objnull) : string =
 let private staticArg (statics: StaticEnv) (what: string) (e: Expr) : Result<StaticValue, ElabError> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (SVInt n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some sv -> Ok sv
         | None -> Error (err5000 $"{what}: '{name}' is not a `let static` binding (ML op configs must be static)")
@@ -1339,7 +1339,7 @@ let private pgGroupArg (statics: StaticEnv) (what: string) (e: Expr)
         Blade.ML.Statics.pgGroupByName what n |> Result.mapError err5000
     match e.Kind with
     | ExprKind.ExprLit (LitString s) -> byName s
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some (SVString s) -> byName s
         | Some _ ->
@@ -1942,6 +1942,7 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->
@@ -2032,7 +2033,7 @@ let private mlAliasesOf (decls: Located<Decl> list) : Result<Set<string>, ElabEr
 /// the equiv judgment (expression-precise).
 type private ExpandFailure = Choice<ElabError, Blade.Diagnostics.Diagnostic list>
 
-let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list, ExpandFailure> =
+let private expandModule (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<Located<Decl> list, ExpandFailure> =
     (mlAliasesOf decls |> Result.mapError Choice1Of2) |> Result.bind (fun aliases ->
     // Import-gated: with no `import ml`, this pass is a no-op -- bare op
     // names are left unbound (a normal type error) and never rewritten.
@@ -2059,10 +2060,7 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                     { d with Value = DeclFunction { fd with WhereClause = w' } }
                 | _ -> d)
         let st = { Counter = 0; Made = Map.empty; Decls = []; SigmoidName = None }
-        let emptyStatics : StaticEnv =
-            { Values = Map.empty; Globals = Map.empty; Functions = Map.empty
-              CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
-              Structs = Map.empty; Segments = Map.empty; Widths = Map.empty }
+        let emptyStatics : StaticEnv = emptyStaticEnv ()
         // Run rewriteExpr over every expression-bearing decl.
         let mapDecls (statics: StaticEnv) (opsEnabled: bool) (envOpt: Blade.ElabShapes.Env option) (ds: Located<Decl> list) =
             ds |> List.fold (fun acc d ->
@@ -2078,13 +2076,13 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                     let mapped =
                         match d.Value with
                         | DeclFunction fd ->
-                            rewriteExpr st statics aliases opsEnabled (wcOf fd.Params) fd.Body
+                            rewriteExpr st (Blade.Unfold.hideLocalStatics statics fd.Params fd.Body) aliases opsEnabled (wcOf fd.Params) fd.Body
                             |> Result.map (fun b -> DeclFunction { fd with Body = b })
                         | DeclLet binding ->
-                            rewriteExpr st statics aliases opsEnabled (wcOf []) binding.Value
+                            rewriteExpr st (Blade.Unfold.hideLocalStatics statics [] binding.Value) aliases opsEnabled (wcOf []) binding.Value
                             |> Result.map (fun v' -> DeclLet { binding with Value = v' })
                         | DeclStatic binding ->
-                            rewriteExpr st statics aliases opsEnabled (wcOf []) binding.Value
+                            rewriteExpr st (Blade.Unfold.hideLocalStatics statics [] binding.Value) aliases opsEnabled (wcOf []) binding.Value
                             |> Result.map (fun v' -> DeclStatic { binding with Value = v' })
                         | other -> Ok other
                     mapped |> Result.map (fun value -> out @ [{ d with Value = value }])))
@@ -2095,9 +2093,9 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
         (mapDecls emptyStatics false None declsNoImport |> Result.mapError Choice1Of2) |> Result.bind (fun decls1 ->
         // Fold failures are the type-checker's to report; elaboration only
         // needs the successfully folded environment.
-        match Blade.StaticEval.resolveStatics decls1 with
+        match Blade.ElabShapes.elaborationStatics modules decls1 with
         | Error e -> Error (Choice1Of2 (err5000 $"ML elaboration: static resolution failed: {e}"))
-        | Ok (statics, _) ->
+        | Ok statics ->
             // The equiv judgment runs HERE, at the pass-1/pass-2 seam: `ml.*`
             // op calls are still surface-visible, and specs resolve through
             // the identical static machinery pass 2 uses, so judgment and
@@ -2232,7 +2230,8 @@ let private expandStr (program: Program) : Result<Program, ExpandFailure> =
     program.Modules
     |> List.fold (fun acc m ->
         acc |> Result.bind (fun ms ->
-            expandModule m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
+            // (`ms`: the modules before this one, their `ml.*` sizes already spelled for the evaluator)
+            expandModule ms m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
         (Ok [])
     |> Result.map (fun ms -> { program with Modules = ms })
 

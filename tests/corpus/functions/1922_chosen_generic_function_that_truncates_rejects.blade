@@ -1,0 +1,7 @@
+// TEST: a generic cast held by a choice is judged at the type it is compiled at (rejects)
+// Gap G927: BL6001. `toint` is held as one value, at Float64, and `Int64(x)` truncates.
+// ERROR: BL3019
+function toint(x: T^0) -> Int64 = Int64(x)
+function pick(k: Int64) = if k == 0 then toint else toint
+function outer(x: T^0) -> Int64 = pick(0)(x)
+let r = outer(Float64(2.5))

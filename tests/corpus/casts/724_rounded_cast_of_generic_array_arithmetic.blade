@@ -1,0 +1,10 @@
+// TEST: Int64(floor(x * 1.5)) in a generic body, called with an array
+// The rounding was lifted on its own when its operand was arithmetic, and the cast
+// of its cells was then refused as a truncation (BL3019).
+function up(x) = Int64(ceil(x * 1.5))
+let a = up([1.0, 2.0, 3.0])
+let b = up(1.0)
+let c = { let m = lambda(z) -> Int64(floor(z * 1.5 + 0.5)); (m([1.0, 2.0]), m(3.0)) }
+// EXPECT: a = [2, 3, 5]
+// EXPECT: b = 2
+// EXPECT: c = ([2, 3], 5)

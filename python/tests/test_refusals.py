@@ -175,3 +175,38 @@ def test_ten_thousand_failures_leave_nothing_behind(lib):
     seen, grown, live = map(int, done.stdout.split())
     assert seen == 10000 and live == 0
     assert grown < 8 * 2**20, f"{grown} bytes"
+
+
+_KEPT_BLOCKS = """
+import numpy as np
+import blade
+
+lib = blade.source("type Station = Idx<n>\\n"
+                   "function smooth(x: Array<Float64 like Station>) -> Float64 = {\\n"
+                   "    let t = (method_for(x) <@> lambda(v) -> v * 2.0) |> compute\\n"
+                   "    let u = (method_for(t) <@> lambda(v) -> v + 1.0) |> compute\\n"
+                   "    reduce(u, (+)) + reduce(t, (+))\\n"
+                   "}\\n"
+                   "function doubled(x: Array<Float64 like Station>) = {\\n"
+                   "    let t = (method_for(x) <@> lambda(v) -> v * 2.0) |> compute\\n"
+                   "    (method_for(t) <@> lambda(v) -> v + 1.0) |> compute\\n"
+                   "}\\n")
+wrong, held = 0, []
+for i in range(3000):
+    x = np.arange(300 + (i % 7) * 100, dtype=float) + i
+    wrong += lib.smooth(x) != float((2 * x + 1).sum() + (2 * x).sum())
+    held = held[-5:] + [(lib.doubled(x), 2 * x + 1)]
+    wrong += not all(np.array_equal(got, want) for got, want in held)
+    wrong += lib._library().dll.blade_live_blocks() != 0
+print(wrong)
+"""
+
+
+def test_blocks_the_runtime_keeps_between_calls():
+    """A temporary of 2 to 8 kB is freed inside its call, and the runtime keeps such a block for the next call to
+    use. It has left the call's ledger by then, or the end of the call would free it a second time. In a child,
+    since that ends the process."""
+    done = subprocess.run([sys.executable, "-c", _KEPT_BLOCKS], cwd=Path(__file__).parents[1], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["0"]

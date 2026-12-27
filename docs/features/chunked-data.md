@@ -47,7 +47,7 @@ when its content is rewritten. With `BLADE_TILE_CACHE` set, a program keeps the 
 on disk and, on a later snapshot, recomputes only what a changed chunk feeds.
 
 ```
-BLADE_TILE_CACHE=1                  %LOCALAPPDATA%\Blade\tile-cache
+BLADE_TILE_CACHE=1                  %LOCALAPPDATA%\Blade\tile-cache (~/.cache/blade/tile-cache off Windows)
 BLADE_TILE_CACHE=<absolute path>    that directory
 BLADE_TILE_CACHE_VERBOSE=1          what was admitted, and the hits and reads of the run
 ```

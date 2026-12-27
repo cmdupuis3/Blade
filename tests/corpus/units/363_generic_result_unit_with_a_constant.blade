@@ -1,0 +1,20 @@
+// TEST: a generic function's result has its argument's unit times its constants'
+// ============================================================================
+// Found with G730: `x * q` with `q` in metres and an open `x` was typed in
+// metres whatever unit the argument had, so the right annotation was refused
+// (BL3006) and a wrong one accepted.
+// ============================================================================
+Unit m
+Unit s
+let km: Float64<m> = 2.0
+let q: Float64<s> = 3.0
+let ts: Array<Float64<s> like Idx<2>> = [1.0, 2.0]
+function area(x) = x * km
+function rate(x) = km / x
+let half = lambda(x) -> { let c = 2.0 : m; x * c }
+let a: Float64<s * m> = area(q)
+let b: Float64<m / s> = rate(q)
+let c: Float64<s * m> = half(q)
+let d: Array<Float64<s * m> like Idx<2>> = method_for(ts) <@> half |> compute
+let e: Float64<m> = area(Float64(1.0))
+// EXPECT: d = [2.0, 4.0]

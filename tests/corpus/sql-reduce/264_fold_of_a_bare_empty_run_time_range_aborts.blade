@@ -1,0 +1,5 @@
+// TEST: An unseeded fold of a bare run-time range with no cell fails (aborts)
+// Gap G601: the length is tested before the first cell, BL8003.
+// ABORT: BL8003
+let n = Int64(floor(0.5))
+let a = reduce(0..n, (+))

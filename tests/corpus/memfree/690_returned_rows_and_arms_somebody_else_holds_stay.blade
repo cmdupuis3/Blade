@@ -1,0 +1,38 @@
+// TEST: Memfree Returned Rows And Arms Somebody Else Holds Stay
+// The controls of memfree/689: a row or an arm that is a `mut` parameter's storage is
+// handed back as the caller's own (formalism 2.7), a module array the body stored lives
+// on, and the array an arm names is not freed under its owner.
+type J = Idx<4>
+type A = Array<Float64 like J>
+type M = Array<Float64 like J, J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+let mut saved: M = method_for(range<J>, range<J>) <@> lambda(i, j) -> 0.0 |> compute
+function dbl(x: A) -> A = x * 2.0
+function table(k: Int64) -> M = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+function lent_row(m: mut Array<Float64 like J, J>) -> A = { let s = m(1); s }
+function lent_or_new(m: mut Array<Float64 like J, J>, x: A, k: Int64) -> A = { let c = dbl(x); if k > 2 then m(1) else c }
+function argument_row(m: M) -> A = { let s = m(1); s }
+function stored(k: Int64) -> A = { let r = table(k); saved = r; let s = r(1); s }
+function first_or(x: A, k: Int64) -> A = match k with | 0 -> x | _ -> dbl(dbl(x))
+let mut m = table(0)
+let mut r = lent_row(m)
+r(0) = 100.0
+let through = m(1, 0)
+let mut q = lent_or_new(m, w, 3)
+q(1) = 50.0
+let through_an_arm = m(1, 1)
+let mut n = lent_or_new(m, w, 1)
+n(1) = 60.0
+let not_through = m(1, 1)
+let seen = argument_row(table(5))
+let s = stored(7)
+let kept = s(0) + saved(2, 2)
+let y = first_or(w, 0)
+let z = first_or(w, 1)
+let whole = reduce(w, (+)) + y(0) + z(0)
+// EXPECT: through = 100.0
+// EXPECT: through_an_arm = 50.0
+// EXPECT: not_through = 50.0
+// EXPECT: seen = [9.0, 10.0, 11.0, 12.0]
+// EXPECT: kept = 28.0
+// EXPECT: whole = 30.0

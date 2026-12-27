@@ -1,0 +1,40 @@
+// TEST: Ragged cells read through calls, fields, members and called coordinates
+// Gap G642: every read below is checked against its row's own length, and what
+// the check would evaluate a second time is bound first.
+type Two = Idx<2>
+struct Table { rows: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function tabled(k: Int64) -> Table = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[10.0], [20.0, 30.0]]
+    Table { rows = r, tag = k }
+}
+function paired(k: Int64) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[100.0], [200.0, 300.0]]
+    (r, k)
+}
+function next(k: Int64) -> Int64 = k + 1
+function in_a_body(k: Int64) -> Float64 = make()(k, 0) + tabled(k).rows(k, 1)
+let i: Int64 = 0 + 1
+let t = tabled(7)
+let p = paired(5)
+let u = Float64([[4.0], [5.0, 6.0]])
+let flat = make()(i, 1)
+// EXPECT: flat = 3.0
+let curried = make()(i)(0)
+// EXPECT: curried = 2.0
+let field = t.rows(i, 1)
+// EXPECT: field = 30.0
+let called_field = tabled(1).rows(i, 0)
+// EXPECT: called_field = 20.0
+let member = p[0](i, 1)
+// EXPECT: member = 300.0
+let called_member = paired(1)[0](i, 0)
+// EXPECT: called_member = 200.0
+let called_inner = u(i, next(0))
+// EXPECT: called_inner = 6.0
+let called_both = make()(next(0), next(0))
+// EXPECT: called_both = 3.0
+let body = in_a_body(1)
+// EXPECT: body = 32.0
+let mapped = method_for(range<Two>) <@> lambda(k) -> make()(k, 0) |> compute
+// EXPECT: mapped = [1.0, 2.0]

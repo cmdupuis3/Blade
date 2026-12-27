@@ -1,0 +1,8 @@
+// TEST: A Branch Beside A Literal Has The Other Branch's Unit (rejects)
+// ERROR: BL3006
+// Gap G1118: with the literal bare the choice is in meter^2, not in the cells' meters.
+Unit meter
+let d: Array<Float64<meter> like Idx<2>> = [1.0, 2.0]
+let near: Float64<meter> = 1.0
+let r = method_for(d) <@> lambda(t) -> if t > near then t * t else 0.0 |> compute
+let s: Float64<meter> = r(1)

@@ -1,0 +1,44 @@
+// TEST: private-memo: a fold of an uncomputed array in an operand that is evaluated only sometimes (gap G1110)
+// BL7004 in the C++ lane at top level, and in a body below a statement's root. `bad` divides by zero.
+type Three = Idx<3>
+let xs: Array<Float64 like Three> = [1.0, 2.0, 3.0]
+let zs: Array<Int64 like Three> = [1, 0, 2]
+let s = reduce(xs, (+))
+let bad = method_for(zs) <@> lambda(v) -> 6 / v
+let h = method_for(xs) <@> lambda(v) -> v * 2.0
+let arm = if s > 0.0 then reduce(xs + 1.0, (+)) else 2.0
+let untaken = if s > 0.0 then 5 else reduce(bad, (+))
+let named = if s > 0.0 then reduce(h, (+)) else 2.0
+let cased = match s > 0.0 with | true -> reduce(xs * 2.0, (+)) + 1.0 | _ -> 2.0
+let right = s > 0.0 && reduce(xs + 1.0, (+)) > 2.0
+let skipped = s > 100.0 && reduce(bad, (+)) > 2
+let guarded = guard(s > 0.0, reduce(xs + 1.0, (+)))
+let inside = 1.0 + (if s > 0.0 then reduce(xs + 1.0, (+)) else 2.0)
+let of_a_guard = if s > 0.0 then reduce(guard(s > 1.0, xs), (+)) else 2.0
+function root(k: Float64) -> Float64 = if k > 0.0 then reduce(xs + k, (+)) else 2.0
+function below(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then reduce(xs * k, (+)) else 2.0)
+function by_case(k: Int64, a: Array<Float64 like Three>) -> Float64 = {
+    let z = Float64(k)
+    1.0 + (match k with | 1 -> reduce(a + z, (+)) | j -> reduce(a * Float64(j), (+)))
+}
+let r = root(1.0)
+let b = below(2.0)
+let b0 = below(0.0)
+let c1 = by_case(1, xs)
+let c3 = by_case(3, xs)
+let cells = method_for(xs) <@> lambda(v) -> v * (if v > 1.0 then reduce(xs * v, (+)) else 2.0) |> compute
+// EXPECT: arm = 9.0
+// EXPECT: untaken = 5
+// EXPECT: named = 12.0
+// EXPECT: cased = 13.0
+// EXPECT: right = true
+// EXPECT: skipped = false
+// EXPECT: guarded = 9.0
+// EXPECT: inside = 10.0
+// EXPECT: of_a_guard = 6.0
+// EXPECT: r = 9.0
+// EXPECT: b = 13.0
+// EXPECT: b0 = 3.0
+// EXPECT: c1 = 10.0
+// EXPECT: c3 = 19.0
+// EXPECT: cells = [2.0, 24.0, 54.0]

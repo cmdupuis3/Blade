@@ -135,6 +135,11 @@ let private ompDepthCases : (string * string * string) list =
       // Both arguments licensed: collapse(2) is now permitted.
       ("depth_1_1_collapses_2", kern "omp(a: 1, b: 1)" + arrays + apply,
        "#pragma omp parallel for collapse(2)")
+      // The outer level alone has 131 iterations: it is threaded and b's level
+      // stays an ordinary, vectorized loop (BLADE_COLLAPSE_ROWS).
+      ("depth_1_1_spares_the_innermost_level",
+       kern "omp(a: 1, b: 1)" + "let A = Float64(0..131)\nlet B = Float64([4.0, 5.0, 6.0])\n" + apply,
+       "#pragma omp parallel for")
       // Per-argument counting: `a` is rank-1 and owns exactly one level, so a
       // depth of 2 cannot reach into b's level. (Under a whole-nest "budget"
       // reading this would collapse(2) — that reading is NOT what is
@@ -530,6 +535,20 @@ let private emissionShapeCases : (string * string * string list * string list) l
         "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
         "let B: M57 = [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]]\n" +
         "let P = m.matmul(A, B)\n"
+    // 3 x 5 x 2 is 30 multiply-adds, under the 48 from which the register tile
+    // takes a product (packedGemmWorth): the i-t-j loop is emitted for these.
+    let smallMatmulSrc =
+        "import math as m\n" +
+        "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
+        "type M52 = Array<Float64 like Idx<5>, Idx<2>>\n" +
+        "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
+        "let B: M52 = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]\n" +
+        "let P = m.matmul(A, B)\n"
+    // the same product as matmulSrc, written as a map that asks for threads
+    let productMapSrc =
+        "let A = Float64([[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]])\n" +
+        "let B = Float64([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]])\n" +
+        "let P = method_for(range<Idx<3>, Idx<7>>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<Idx<5>>) <@> lambda(t) -> A(i, t) * B(t, j), (+), 0.0) |> compute\n"
     let gramSrc =
         "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
         "type M45 = Array<Float64 like Idx<4>, Idx<5>>\n" +
@@ -558,7 +577,7 @@ let private emissionShapeCases : (string * string * string list * string list) l
         "let k = lambda(x, y, z) where comm(x, y, z), omp(x: 1) -> x * y * z + x + y + z\n" +
         "let R = L <@> k |> compute\n"
     [ // ---- matmul: i-t-j, in-place row accumulation, threaded outer ----------
-      ("matmul_native_arm_reordered_i_t_j", matmulSrc,
+      ("matmul_native_arm_reordered_i_t_j", smallMatmulSrc,
        [ // outer level threaded (via the portable macro -- see
          // cpp/blade_portability.hpp for why this is not a `#pragma` line:
          // these emitters' output can be space-joined into a one-line IIFE).
@@ -568,7 +587,7 @@ let private emissionShapeCases : (string * string * string list * string list) l
          // the accumulator is the output row itself, hoisted and restrict-qualified
          "double* BLADE_RESTRICT __mcrow = &P[__mi][0];"
          // ... which therefore has to be zeroed first, at the literal n
-         "for (size_t __mj = 0; __mj < 7; __mj++) { __mcrow[__mj] = double(); }"
+         "for (size_t __mj = 0; __mj < 2; __mj++) { __mcrow[__mj] = double(); }"
          // t OUTSIDE j: this ordering IS the change. Literal `5` = A's trailing
          // extent, baked from A's own index record rather than read at runtime.
          "for (size_t __mt = 0; __mt < 5; __mt++) {"
@@ -584,6 +603,15 @@ let private emissionShapeCases : (string * string * string list * string list) l
          // runtime extent reads for bounds the operand types already pin
          "__mt < A.extents[1]"
          "__mj < B.extents[1]" ])
+      // ---- the register tile: extents in the type, the last argument asks for a team
+      // (the driver opens one from 2^18 multiply-adds a thread on) --------------
+      ("matmul_tile_arm_typed_and_threaded", matmulSrc,
+       [ "blade_pgemm::dgemm_nn<3, 5, 7>((A).data, (B).data, P.data, true);" ],
+       [ "__mcrow"; "__ma = " ])
+      ("product_map_tile_keeps_its_omp_licence", productMapSrc,
+       [ "blade_pgemm::contract<3, 5, 7, false, false, false, double>("
+         "0, (double)(0.0), true);" ],
+       [ "requested but emitted serial" ])
       // ---- gram: both arms threaded, rows hoisted, order UNCHANGED -----------
       ("gram_native_arms_threaded_and_hoisted", gramSrc,
        [ // same-array arm is triangular (inner span `3 - __gi`), so dynamic
@@ -615,6 +643,17 @@ let private emissionShapeCases : (string * string * string list * string list) l
       ("ivdep_kept_on_loop_free_body", loopFreeSrc,
        [ "BLADE_IVDEP" ],
        [ "// [ivdep] declined" ])
+      // ---- the 512-bit forms (CodeGenLoopNest.wideLanesFor): a long map at unit
+      // stride asks for them, a short one and a walk across rows do not --------
+      ("wide_ivdep_on_a_long_unit_stride_map",
+       "type L = Idx<1003>\nlet x = method_for(range<L>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet s = reduce(x, (+))\n",
+       [ "BLADE_IVDEP_WIDE(8)\n" ], [ "BLADE_IVDEP\n" ])
+      ("wide_ivdep_declined_under_64_cells",
+       "type S = Idx<61>\nlet x = method_for(range<S>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet s = reduce(x, (+))\n",
+       [ "BLADE_IVDEP\n" ], [ "_WIDE(" ])
+      ("wide_ivdep_declined_across_rows",
+       "type R = Idx<67>\ntype C = Idx<101>\nlet g = method_for(range<R, C>) <@> lambda(r, c) -> Float64(Int64(r) + Int64(c)) |> compute\nlet t = method_for(range<C, R>) <@> lambda(c, r) -> g(r, c) |> compute\nlet s = t(0, 0)\n",
+       [ "BLADE_IVDEP_WIDE(8)\n"; "BLADE_IVDEP\n" ], [])
       // ---- G41 (Codex re-re-review, finding 15): `ivdep` asserts NO
       // loop-carried dependence, so a producer whose kernel WRITES captured
       // storage (a running counter) never gets it -- the plain flat loop, the
@@ -922,8 +961,8 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
       // form: this arm's lines may be space-joined into a kernel-body IIFE).
       ("knob_map_licensed_fold_simd_and_census",
        arr + "let s = reduce(method_for(A) <@> lambda(a) where omp(a: 1) -> a * a, (+))\n",
-       // A self-dot body: the vector form since M9; the census line stays.
-       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::sq<double, 8>(" ],
+       // A self-dot body over seven cells: the inline chain (G678); the census line stays.
+       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::chain<double, 7>::sq(" ],
        [ "#pragma omp parallel"; "omp_get_"; "outer level chunked" ])
       // `axes = 2` for the reason spelled out at `reduce_over_computation_chunked`:
       // without it this is a partial fold that never had a chunk plan to drop,
@@ -959,9 +998,9 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
       ("knob_native_matmul_gram_macros_suppressed",
        "import math as m\n" +
        "type M35 = Array<Float64 like Idx<3>, Idx<5>>\n" +
-       "type M57 = Array<Float64 like Idx<5>, Idx<7>>\n" +
+       "type M52 = Array<Float64 like Idx<5>, Idx<2>>\n" +
        "let A: M35 = [[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]]\n" +
-       "let B: M57 = [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]]\n" +
+       "let B: M52 = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]\n" +
        "let P = m.matmul(A, B)\nlet G = gram(A, A)\n",
        [ "/* [omp] thread pragma suppressed: BLADE_OMP_THREADS=1"
          // the loops themselves are untouched -- only the macro line moved
@@ -971,6 +1010,15 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
          "BLADE_IVDEP" ],
        [ "BLADE_OMP_PARALLEL_FOR"; "#pragma omp parallel"; "omp_get_" ]) ]
 
+/// The register tile under BLADE_OMP_THREADS=1: its team is a run-time argument, false here.
+let private tileThreadsOffCases : (string * string * string) list =
+    let rows = "let A = Float64([[1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0], [11.0, 12.0, 13.0, 14.0, 15.0]])\nlet B = Float64([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0], [15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0], [22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0], [29.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0]])\n"
+    [ ("tile_threads_off_matmul", "import math as m\n" + rows + "let P = m.matmul(A, B)\n",
+       "blade_pgemm::dgemm_nn<3, 5, 7>((A).data, (B).data, P.data, false);")
+      ("tile_threads_off_product_map",
+       rows + "let P = method_for(range<Idx<3>, Idx<7>>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<Idx<5>>) <@> lambda(t) -> A(i, t) * B(t, j), (+), 0.0) |> compute\n",
+       "0, (double)(0.0), false);") ]
+
 /// The length cutoff (BLADE_OMP_MIN_LENGTH, ledger G430): (name, cutoff, source, must contain, must not contain).
 let private ompMinLengthCases : (string * string * string * string list * string list) list =
     let vec n = $"type I = Idx<{n}>\nlet x: Array<Float64 like I> = Float64(range<I>)\n"
@@ -979,7 +1027,14 @@ let private ompMinLengthCases : (string * string * string * string list * string
     [ ("min_length_ragged_metadata_guard", "5000",
        "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
        + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> v * 2.0 |> compute\n",
-       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF("; ".offsets["; ">= 5000.0" ], [])
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(r.extents[0], ("; ".offsets["; ">= 5000.0" ], [])
+      ("dynamic_rows_ragged", "0",
+       "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
+       + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> reduce(v, (+)) |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(r.extents[0])" ], [])
+      ("dynamic_rows_triangle", "0",
+       vec 7 + "let z = method_for(x, x) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(7)" ], [])
       ("min_length_runtime_triangle", "5000",
        vec 7 + "let u = unique(x)\nlet z = method_for(u, u) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
        [ "? 0.0 :"; " / 2.0)"; team ], [])
@@ -1012,7 +1067,8 @@ let private ompMinLengthCases : (string * string * string * string list * string
        + "let g = method_for(a, b) <@> lambda(u, v) where omp(v: 1) -> u * v |> compute\n",
        [ "a team would open on every pass of the loops outside this level" ], [ team ])
       // a length only the run knows is tested there; both forms are emitted
-      ("min_length_run_time_map", "5000", "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
+      // (a declared element: a generic `half` is emitted only at its instances, whose length is known)
+      ("min_length_run_time_map", "5000", "function half(a: Float64^1) -> Float64^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
        [ "if ((size_t)(a.extents[0]) >= 4445UL) {"; team; "[omp] requested but emitted serial: chosen at run time" ], [])
       ("min_length_run_time_fold", "5000",
        vec 4001 + "let m = compound(x, mask(x, lambda(v) -> v > 3.0))\nlet s = reduce(m, lambda(u, v) where omp, comm(u, v) -> u + v, 0.0)\n",
@@ -1084,6 +1140,15 @@ let private rowSlotSym2 (p: int) (outer: string) (body: string) =
     + $"let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> {body}, (+)), {outer}, 0.25)\n"
 
 let private rowSlotOmpOuter = "lambda(u, v) where omp -> u + v"
+
+/// The same walk over no row: the axis is a store's dimension of length 0 (gap
+/// G535; zero may not be written in source, BL3039). The inner fold carries its
+/// seed, so no emptiness test stands in the row body.
+let private rowSlotSym2ZeroRows (outer: string) (body: string) =
+    (rowSlotSym2 1 outer body)
+        .Replace("type Var = Idx<1>\n",
+                 "import zarr as z\nlet store = z.load(\"tests/fixtures/zarr_stores/zarr_empty\")\ntype Var = store.index.none\n")
+        .Replace("(+)), ", "(+), 0.0), ")
 
 /// The outer-kernel-write counterexample (Codex diff review, blocker 1): the
 /// MAP carries the thread request, the fold kernel is a serial `comm` kernel
@@ -1287,6 +1352,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
       ("row_slots_float_division_admitted", reproPrefer,
        rowSlotSym2 521 rowSlotOmpOuter "g(i, j) / (1.0 + abs(g(i, j)))",
        applied, "fold-form applied with a float `/` body",
+       [ "__rslot_s[__i0] = " ], [ reproCensus ])
+      // ...and so is float `%`, which is fmod: NaN for a zero divisor, no panic
+      // (G843; integer `%` is the refusal above).
+      ("row_slots_float_remainder_admitted", reproPrefer,
+       rowSlotSym2 521 rowSlotOmpOuter "g(i, j) % (1.0 + abs(g(i, j)))",
+       applied, "fold-form applied with a float `%` body",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER FOLD KERNEL is audited too (Codex diff review, blocker 1):
       // a `comm`-declared serial kernel may write a captured array the rows
@@ -1499,7 +1570,13 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        [ "const double __rv = __rrow[0];" ], [ "blade_fold::sum<"; "BLADE_OMP_SIMD_REDUCTION" ])
       ("row_view_licensed_singleton_rows_seeded", [],
        rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
-       rowViewLicensed, "fold-form applied: a seeded one-cell row is seed + sum(row, 1)",
+       (fun d -> d.Rule = "fold-form" && d.Outcome = Blade.Effects.Applied
+                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: threaded(Path B chunks, blade_fold::chain<double, 1> per row: licensed row-view folds")),
+       "fold-form applied: a seeded one-cell row is seed + sum(row, 1), the inline chain (G678)",
+       [ "const double __rv = (0.25) + blade_fold::chain<double, 1>::sum(__rrow);" ], [ "blade_fold::sum<" ])
+      ("row_view_licensed_singleton_rows_seeded_short_folds_off", [ ("BLADE_SHORT_FOLDS", "0") ],
+       rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
+       rowViewLicensed, "BLADE_SHORT_FOLDS=0: the same row through the lane routine",
        [ "const double __rv = (0.25) + blade_fold::sum<double, 8>(__rrow, (size_t)1);" ], [])
       ("row_view_licensed_lanes_knob_k4", [ ("BLADE_FOLD_LANES", "4") ],
        rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter,
@@ -1528,8 +1605,8 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
       ("row_view_licensed_threads_suppressed_unchanged", [ ("BLADE_OMP_THREADS", "1") ],
        rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter,
        (fun d -> d.Rule = "fold-form" && d.Outcome = Blade.Effects.Applied
-                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: simd-reduction")),
-       "threads off: the serial licensed form is unchanged (the helper arm is the Path B team's)",
+                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: chains(32) over terms")),
+       "threads off: the serial licensed form (the helper arm is the Path B team's)",
        [ "[omp] requested but emitted serial: BLADE_OMP_THREADS=1" ], [ "blade_fold::sum<"; "BLADE_OMP_PARALLEL_NUM_THREADS" ])
       // ---- admission edges (Codex diff review of W1-A2, findings 1 and 4) ----
       // A row body with a LEADING LET holding the seed: the repro row slots
@@ -1838,6 +1915,16 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
             else
                 passed <- passed + 1
                 resultLine Pass name "serial emission as expected"
+    for (name, src, call) in tileThreadsOffCases do
+        let emitted =
+            use _knob = pinEnv "BLADE_OMP_THREADS" "1"
+            cppOf name src
+        match emitted with
+        | Error e -> fail name e
+        | Ok cpp when not (cpp.Contains call) -> fail name $"knob-on C++ lacks: {call}"
+        | Ok _ ->
+            passed <- passed + 1
+            resultLine Pass name "the tile is told to stay on one thread"
     // ---- and the same programs with the knob OFF still get their pragma ----
     // Without this pair the arms above could pass by the SOURCE having lost its
     // licence rather than by the knob suppressing it.
@@ -2181,7 +2268,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
               ("mixed_partial_comm", mixedSrc)
               ("comm_licensed_fold", foldSrc)
               ("function_body_scalar_fold_let", fnBodyFoldSrc) ]
-        let outputDir = "./generated_omp_coverage"
+        let outputDir = "./generated_cpp_tests/omp_coverage"
         Directory.CreateDirectory(outputDir) |> ignore
         // Write runtime headers into the output dir so the generated programs'
         // #include "nested_array_utilities.hpp" / "nested_array_types.hpp"
@@ -2324,9 +2411,8 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // one and make the identity checks vacuous): at T = 4 and 7 the team
         // must have > 1 member and > 1 thread must have done rows. A small rn
         // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
-        // checksum line must equal the T = 1 run's. (The rn = 0 case, the
-        // empty guard, is gone: it wrote a static row count of zero, BL3039,
-        // design-finding note 4. The guard is still reachable -- gap G535.)
+        // checksum line must equal the T = 1 run's. The rn = 0 case pins the
+        // empty guard: no team opens and the seed is the value.
         // -------------------------------------------------------------------
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks
@@ -2337,6 +2423,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         let rowSlotCoverage : (string * string * (string | null) * (string | null) * int * string) list =
             [ ("row_slots_team_rank2", rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)", null, "prefer", 64, "")
               ("row_slots_team_small_rn_clamped", rowSlotSym2 3 rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=1", "prefer", 3, "")
+              ("row_slots_zero_rows_keeps_seed", rowSlotSym2ZeroRows rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=0", "prefer", 0, "s = 0.25")
               // G51: the stencil checksum shape -- row-view folds -- observed too
               // (quarter-integer data: the value is exact, 66298.5 = 0.5 + sum u)
               ("row_slots_team_row_view", rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter, null, null, 64, "s = 66298.5") ]
@@ -3369,8 +3456,8 @@ let private g7EmitCases : (string * (string * string) list * string * (Blade.Eff
         if cpp.Contains team then Error "a team was emitted"
         elif not (cpp.Contains ("[omp] requested but emitted serial: " + why) || cpp.Contains why) then Error ($"no census line naming `{why}`")
         elif not (declinedOmp ds why) then Error ($"no declined omp record naming `{why}`")
-        elif simd && not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(") then Error "the serial join lost its vectorized form"
-        elif not simd && cpp.Contains "BLADE_OMP_SIMD_REDUCTION(" then Error "a simd clause appeared (the serial chains must stay ordered)"
+        elif simd && not (cpp.Contains "blade_fold::sum_leg<'+', 32, double>") then Error "the serial join lost its vectorized form (interleaved chains per leg)"
+        elif not simd && (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(" || cpp.Contains "blade_fold::sum_leg<") then Error "a reordered form appeared (the serial chains must stay ordered)"
         else Ok ($"no team; census + record name `{why}`")
     [ ("g7_fused_join_team_shape", [], g7FusedSrc omp, fusedTeam)
       ("g7_pack_join_team_shared_producer", [], g7PackSrc "lambda(p, q) where omp -> p + q" "", packTeam)
@@ -3391,7 +3478,7 @@ let private g7EmitCases : (string * (string * string) list * string * (Blade.Eff
        (fun _ cpp ->
             if cpp.Contains team then Error "a builtin-+ join without a request opened a team"
             elif cpp.Contains "requested but emitted serial" then Error "a census line without a request"
-            elif not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(") then Error "the serial vectorized join was lost"
+            elif not (cpp.Contains "blade_fold::sum_leg<'+', 32, double>") then Error "the serial vectorized join was lost"
             else Ok "no request: one vectorized sweep, no team, no census"))
       // a leaf map's request covering the outer level selects the traversal
       ("g7_fused_join_leaf_map_request", [],
@@ -3476,7 +3563,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         printfn "Skipped: g++ not found (cannot compile the -fopenmp reduction programs)."
         { Block = "OpenMP Reduce"; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     else
-        let outputDir = "./generated_omp_reduce"
+        let outputDir = "./generated_cpp_tests/omp_reduce"
         Directory.CreateDirectory(outputDir) |> ignore
         CodeGen.deployRuntimeHeaders outputDir
         let forcedThreads = "4"
@@ -4103,7 +4190,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             |> Seq.distinct |> Seq.length
         let fprLaneCountCases : (string * string * string * int) list =
             // (label, source, lane-local prefix, expected distinct lanes)
-            [ ("reduce_one_stream", fprSrcReduce (laneLit 33 awkward), "__rlane", 8)
+            // (under 24 cells: from there a builtin `+` takes blade_fold::terms' chains)
+            [ ("reduce_one_stream", fprSrcReduce (laneLit 21 awkward), "__rlane", 8)
               ("comm_reduce_one_stream", fprSrcCommReduce (laneLit 33 awkward), "__rlane", 8)
               ("comm_dot_two_streams",
                fprSrcCommDot (laneLit 33 awkward) (laneLit 33 (fun i -> awkward (i + 3))), "__rlane", 8)
@@ -4120,6 +4208,36 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                 if got <> expected then
                     fail name ($"expected {expected} lanes ({prefix}0..{prefix}{(expected - 1)}), emitted {got}")
                 else pass name ($"{got} lanes")
+
+        // ---- The row tile's MACHINE CODE -------------------------------------
+        // Its emitted text and its plan line stayed the same while a pragma of blade_fold_lanes.hpp asked for vectors of one
+        // lane, and the sums ran 3 to 5 times slower. So count the additions of the assembly: nearly all are packed.
+        if RuntimeInformation.ProcessArchitecture = Architecture.X64 then
+            CodeGen.deployRuntimeHeaders outputDir
+            let head = "type R = Idx<403>\ntype C = Idx<251>\ntype M = Array<Float64 like R, C>\ntype V = Array<Float64 like C>\nlet m: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(Int64(i) * 3) |> compute\n"
+            for (label, fold) in
+                [ ("rowsum", "function f(a: M) -> Array<Float64 like R> = reduce(a, (+))\nlet s = f(m)\n")
+                  ("matvec", "function f(a: M, u: V) -> Array<Float64 like R> = method_for(a) <@> lambda(r) -> prodsum(r, u) |> compute\nlet v: V = method_for(range<C>) <@> lambda(j) -> Float64(Int64(j)) |> compute\nlet s = f(m, v)\n") ] do
+                match withReassoc true (fun () -> withBlasOff (fun () -> emitOnly ("row_fold_machine_code_" + label) (head + fold))) with
+                | Error e -> fail ("row_fold_machine_code_" + label) e
+                | Ok cpp ->
+                    for march in [ "x86-64-v3"; "sapphirerapids" ] do
+                        let name = $"row_fold_machine_code_{label}_{march}"
+                        let src = Path.GetFullPath(Path.Combine(outputDir, name + ".cpp"))
+                        File.WriteAllText(src, cpp)
+                        let psi = ProcessStartInfo("g++", $"-std=c++17 -O3 -march={march} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -S -o - \"{src}\"")
+                        psi.RedirectStandardOutput <- true
+                        psi.RedirectStandardError <- true
+                        psi.UseShellExecute <- false
+                        use proc = Blade.Nullness.startProcess psi
+                        let err = Blade.Runtime.readToEndOffPool proc.StandardError
+                        let asm = proc.StandardOutput.ReadToEnd()
+                        proc.WaitForExit()
+                        let count (pattern: string) = System.Text.RegularExpressions.Regex.Matches(asm, pattern).Count
+                        let packed, scalar = count @"\bv(addpd|fmadd\d+pd)\b", count @"\bv(addsd|fmadd\d+sd)\b"
+                        if proc.ExitCode <> 0 then fail name $"-S failed: {err.Result.Trim()}"
+                        elif packed >= 16 && scalar <= 60 then pass name $"{packed} packed additions, {scalar} scalar"
+                        else fail name $"{packed} packed additions, {scalar} scalar: the row tile is not in vectors"
 
         // ---- Phase 1 regression: ivdep must not land inside collapse(2) ----
         // Text-only assertions cannot see this; only g++ can.
@@ -4341,7 +4459,9 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         // sign bit set) -- read raw and through arithmetic (s5). Every scalar's
         // exact uint64 representation is captured, and five builds under
         // BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off must print the SAME bits at
-        // every team size: the DEFAULT (the scatter, by precedence), `prefer`
+        // every team size (a sum that meets BOTH payloads -- s4, s5, s6 --
+        // must print one of the two, G1159: see `canon` below):
+        // the DEFAULT (the scatter, by precedence), `prefer`
         // (the row slots), BLADE_FOLD_ROW_SLOTS=0 (the scatter), threads off
         // (the serial scatter) and the true serial walk (threads off,
         // BLADE_ORBIT_SCATTER=0). Each binding's ROUTE is asserted per build.
@@ -4419,12 +4539,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _o = pinEnv "BLADE_ORBIT_SCATTER" scatter
              use _g = pinEnv "BLADE_TILE_TUNE" null
              use _t = pinEnv "BLADE_OMP_THREADS" threads
-             // The reference walk is compiled without inlining: which of two NaN
-             // operands survives an addition is g++'s choice (payloads are
-             // outside the contract, formalism 2.4), and it swaps them in an
-             // inlined walk. Uninlined, the payload is the first one met.
-             let asWritten cpp = if tag = "walk" then "#pragma GCC optimize (\"no-inline\")\n" + cpp else cpp
-             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars >> Result.map asWritten) outputDir (name + "_" + tag) src
+             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars) outputDir (name + "_" + tag) src
          let routeOf (cpp: string) (s: string) =
              let scattered = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"\b{s} = blade_scatter::scatter[23]<")
              let slotted = cpp.Contains $"__rslot_{s}[__i0] = "
@@ -4456,11 +4571,25 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              let reference = snd walkRuns.Head
              let bitsOf (s: string) =
                  reference |> List.tryPick (fun l -> if l.StartsWith ($"RAW {s} ") then Some (System.Convert.ToUInt64(l.Substring(5 + s.Length).Trim(), 16)) else None)
-             let isNaN (b: uint64) = (b &&& 0x7FF0000000000000UL) = 0x7FF0000000000000UL && (b &&& 0x000FFFFFFFFFFFFFUL) <> 0UL
              let isFinite (b: uint64) = (b &&& 0x7FF0000000000000UL) <> 0x7FF0000000000000UL
+             // G1159: which of two NaN operands an addition keeps is g++'s choice
+             // (x86 keeps its FIRST operand's, and g++ orders the operands of a
+             // commutative addition as it likes: by build, by inlining, by
+             // release), and payloads are outside the contract (formalism 2.4).
+             // So a sum that meets BOTH poked payloads (s4, s5, s6) is compared
+             // as "one of the pool's two NaNs" -- never a fresh NaN, an inf or a
+             // number --; every other scalar is compared by its exact bits, s8
+             // included (it meets one payload only, and no choice can change it).
+             let twoPayloads = [ "s4"; "s5"; "s6" ]
+             let poked (b: uint64) = b = rawNaNA || b = rawNaNB
+             let canon (lines: string list) =
+                 lines |> List.map (fun l ->
+                     match twoPayloads |> List.tryFind (fun s -> l.TrimEnd() = $"RAW {s} {rawNaNA:x16}" || l.TrimEnd() = $"RAW {s} {rawNaNB:x16}") with
+                     | Some s -> $"RAW {s} <one of the pool's two NaNs>"
+                     | None -> l)
              let differ =
                  ok |> List.collect (fun (tag, runs, _) ->
-                     runs |> List.choose (fun (t, lines) -> if lines <> reference then Some ($"""{tag} T={t} [{String.concat "; " lines}]""") else None))
+                     runs |> List.choose (fun (t, lines) -> if canon lines <> canon reference then Some ($"""{tag} T={t} [{String.concat "; " lines}]""") else None))
              if reference.Length <> rawScalars.Length then
                  fail name ($"the walk printed {reference.Length} RAW line(s), wanted {rawScalars.Length}")
              elif bitsOf "s2" <> Some 0x8000000000000000UL then
@@ -4471,15 +4600,12 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  fail name ($"""s8 (SEEDLESS rows, row 0's FIRST cell carrying payload 0x{rawNaNA:X16}) must carry that payload as the head in the walk, got {bitsOf "s8"}""")
              elif not ([ "s1"; "s3" ] |> List.forall (fun s -> bitsOf s |> Option.exists isFinite)) then
                  fail name ($"""s1 / s3 must be finite in the walk: {String.concat "; " reference}""")
-             elif not ([ "s4"; "s5"; "s6" ] |> List.forall (fun s -> bitsOf s |> Option.exists isNaN)) then
+             elif not (twoPayloads |> List.forall (fun s -> bitsOf s |> Option.exists poked)) then
                  fail name ($"""the poked NaN payloads did not reach s4 / s5 / s6 (the probe would not test them): {String.concat "; " reference}""")
-             elif bitsOf "s4" = bitsOf "s6" then
-                 fail name ($"""s4 and s6 (the same two payloads, met in opposite orders) carry the SAME bits in the walk: the payload probe would not distinguish an order change: {String.concat "; " reference}""")
              elif not differ.IsEmpty then
-                 fail name ($"""raw bits differ from the true serial walk [{String.concat "; " reference}]: {String.concat " | " differ}""")
+                 fail name ($"""raw bits differ from the true serial walk (s4 / s5 / s6: not one of the pool's two NaNs) [{String.concat "; " reference}]: {String.concat " | " differ}""")
              else
-                 let nanTxt = [ "s4"; "s5"; "s6" ] |> List.map (fun s -> $"{s} = 0x{(bitsOf s).Value:X16}") |> String.concat ", "
-                 pass name ($"""every binding's route as wanted in each build (default / slots=0 / threads-off: the scatter; prefer: the row slots; the walk), and the SAME uint64 bits at T = 1, 4, 7: cancellation (s1, s3), -0.0 (s2), poked NaN payloads 0x{rawNaNA:X16} / 0x{rawNaNB:X16} -> {nanTxt}; seedless rows (G74): s7 = -0.0, s8 = the first cell's 0x{rawNaNA:X16}""")
+                 pass name ($"""every binding's route as wanted in each build (default / slots=0 / threads-off: the scatter; prefer: the row slots; the walk), and the SAME uint64 bits at T = 1, 4, 7: cancellation (s1, s3), -0.0 (s2); the sums that meet both poked NaNs (s4, s5, s6) print one of 0x{rawNaNA:X16} / 0x{rawNaNB:X16} in every build (which one is g++'s choice, G1159); seedless rows (G74): s7 = -0.0, s8 = the first cell's 0x{rawNaNA:X16}""")
 
         // ---- G51 IDENTITY: row-view folds in threaded complete rows -------
         // The stencil input-checksum shape `reduce(u(i), op[, s])` under an

@@ -1,0 +1,8 @@
+// TEST: A computed coordinate of a wreath array outside its base aborts (aborts)
+// Gap G787: the compiled read died in an assertion of the C++ runtime.
+// ABORT: BL8006
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let k = reduce(Int64(mask(A, lambda(x) -> x > 0.0)), (+))
+let r = W(0, k, 0, 0)

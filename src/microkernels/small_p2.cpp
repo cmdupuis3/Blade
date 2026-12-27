@@ -11,6 +11,7 @@
 // m and n are large so the nest is what is timed, not the call.  Accumulators
 // are separate named locals (the array form spills -- the emitter's own rule).
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +27,11 @@
 #endif
 #define PMAX 64
 #define BR __restrict__
+#ifdef ELEM_FLOAT
+typedef float ELEM;
+#else
 typedef double ELEM;
+#endif
 static inline ELEM conj_scalar(ELEM x) { return x; }
 typedef std::chrono::high_resolution_clock clk;
 static double secs(clk::time_point a, clk::time_point b) {
@@ -505,20 +510,7 @@ static void a_jam16() {
     }
 }
 
-static double calib_clock() {
-    const long iters = 100000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 4) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 static int ROUNDS = 5, REPS = 3;
 static double HZ;
 static ELEM* refbuf; static size_t cbytes;
@@ -1104,7 +1096,7 @@ int main(int argc, char** argv) {
     setup(); HZ = calib_clock();
     cbytes = sizeof(ELEM) * (size_t)MM * PMAX;
     refbuf = (ELEM*)malloc(cbytes);
-    printf("# m=%d n=%d  clock=%.3f GHz\n", MM, NN, HZ / 1e9);
+    printf("# m=%d n=%d  elem=%d bytes  clock=%.3f GHz  cc=%s\n", MM, NN, (int)sizeof(ELEM), HZ / 1e9, __VERSION__);
     printf("%-6s %-7s %10s %8s %8s %6s\n", "p", "kernel", "median_s", "cyc/MAC", "vs_base", "bitwise");
     sweep_p<3>();
     sweep_p<5>();

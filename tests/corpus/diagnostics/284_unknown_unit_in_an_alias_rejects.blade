@@ -1,0 +1,6 @@
+// TEST: An unknown unit in an alias (rejects)
+// ERROR: BL3015
+// The alias dropped the unit in silence.
+Unit second
+type S = Float64<secnd>
+let x: S = 1.0

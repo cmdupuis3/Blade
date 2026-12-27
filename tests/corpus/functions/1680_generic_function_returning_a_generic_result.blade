@@ -1,0 +1,36 @@
+// TEST: A generic function that returns another one's Bool, cast or absolute value
+// Gap G860. The result of `!z`, `z > 1.0`, `Float64(z)` and `abs(z)` is "the operand's
+// shape with another element". Returned through a second generic function the relation
+// was lost and the result fell to one Float64: `f(true)` printed 0.0, and the others did
+// not compile.
+function neg(z) = !z
+function not_of(x) = neg(x)
+let a = not_of([true, false])
+let b = not_of(true)
+function gt(z) = z > 1.0
+function big(x) = gt(x)
+let c = big([1.0, 2.0])
+let d = big(3.0)
+function wide(z) = Float64(z)
+function as_float(x) = wide(x)
+let e = as_float([1, 2])
+let f = as_float(3)
+function mag(z) = abs(z)
+function size_of(x) = mag(x)
+let g = size_of([1.5, -2.0])
+let h = size_of(-3)
+// three deep, and over a caret parameter
+function not_again(x) = not_of(x)
+let i = not_again([true, false])
+function row_not(x: T^1) = not_of(x)
+let j = row_not([false, false])
+// EXPECT: a = [false, true]
+// EXPECT: b = false
+// EXPECT: c = [false, true]
+// EXPECT: d = true
+// EXPECT: e = [1.0, 2.0]
+// EXPECT: f = 3.0
+// EXPECT: g = [1.5, 2.0]
+// EXPECT: h = 3
+// EXPECT: i = [false, true]
+// EXPECT: j = [true, true]

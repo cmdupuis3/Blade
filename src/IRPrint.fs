@@ -23,6 +23,8 @@ let withQualifiedTypeNames (f: unit -> 'a) : 'a =
 let rec ppIRType = function
     | IRTScalar ETInt32 -> "Int32"
     | IRTScalar ETInt64 -> "Int64"
+    | IRTScalar ETNat32 -> "Nat32"
+    | IRTScalar ETNat64 -> "Nat64"
     | IRTScalar ETFloat32 -> "Float32"
     | IRTScalar ETFloat64 -> "Float64"
     | IRTScalar ETComplex64 -> "Complex64"
@@ -86,6 +88,7 @@ let rec ppIRType = function
     // as its dims, and a dims-cancelled structural signature (`speed/speed`,
     // `m/m`) as `<Unitless>` — display provenance only, distinct from a bare
     // type that never had units.
+    | IRTUnitAnnotated (inner, units) when units.Open -> ppIRType inner
     | IRTUnitAnnotated (inner, units) -> $"{ppIRType inner}<{ppUnitSigType units}>"
     | IRTGroupKeys (outerIdx, sourceIdx, _) -> $"GroupKeys<{ppIndexType outerIdx}, {ppIndexType sourceIdx}>"
     | IRTArrow (slots, result, identity) ->

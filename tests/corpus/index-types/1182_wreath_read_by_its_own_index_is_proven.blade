@@ -1,0 +1,8 @@
+// TEST: An index of the base axis reads a wreath array
+// Gap G787:
+// EXPECT: r = [2.0, 8.0, 18.0]
+type I = Idx<3>
+let A: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let r = method_for(range<I>) <@> lambda(i) -> W(i, i, i, i) |> compute

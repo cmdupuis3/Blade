@@ -1,0 +1,20 @@
+// TEST: let static Reads Its Width Through An Alias And A Bound
+// G841: the fold saw a width only in a type written out, so a literal under an
+// alias or a bounded type folded at the literal's default: 0.1 at Float32,
+// 65536 * 65536 at Int32.
+type P = Float64
+type Prob = Float64<min=0.0, max=1.0>
+type I = Int64
+let plain: P = 0.1
+let static a: P = 0.1
+let static b: Prob = 0.1
+let static c: Float64<min=0.0, max=1.0> = 0.1
+let same = a == plain && b == plain && c == plain
+let static k: I = 65536
+let static k2 = k * 65536
+static function g(p: Prob) -> Float64 = p
+let static d = g(0.1)
+// EXPECT: a = 0.1
+// EXPECT: same = true
+// EXPECT: k2 = 4294967296
+// EXPECT: d = 0.1

@@ -1,0 +1,3 @@
+// TEST: a nested function's cast is judged at each call (rejects)
+let r = { let m = lambda(z) -> Int64(z); (m(1), m(2.5)) }
+// ERROR: BL3019 @ 1:51

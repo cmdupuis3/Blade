@@ -1,0 +1,8 @@
+// TEST: A named argument at a call is reported as one (rejects)
+// ERROR: BL2001 @ 7:11-7:12
+// ERROR-CONTAINS: `x = ...` among the arguments of `f`: a call takes its arguments by position
+// ============================================================================
+// Deep review 2, card L7. `x = 1.0` parses as an assignment, so the report was
+// `Unbound variable: x`, about a name the reader knows is a parameter of f.
+function f(x: Float64) -> Float64 = x + 1.0
+let y = f(x = 1.0)

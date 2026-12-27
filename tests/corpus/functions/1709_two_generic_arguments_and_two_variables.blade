@@ -1,0 +1,19 @@
+// TEST: two generic functions at one call, and one beside a second type variable (G804)
+from stats import mean, variance
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let w: Array<Float64 like Idx<4>> = [4.0, 5.0, 6.0, 9.0]
+function dbl(x: T) = x + x
+function ap(f: (T^1) -> T^0, x: T^1) = f(x)
+function two(f: (T^1) -> T^0, g: (T^1) -> T^0, x: T^1) = f(x) + g(x)
+function pair(f: (T^1) -> T^0, x: T^1, k: (U) -> U, z: U) = (f(x), k(z))
+let a = ap(mean, y)
+let b = two(mean, variance, w)
+let c = pair(mean, y, dbl, 3)
+let d = {
+    let g = mean
+    ap(g, w)
+}
+// EXPECT: a = 2.0
+// EXPECT: b = 9.5
+// EXPECT: c = (2.0, 6)
+// EXPECT: d = 6.0

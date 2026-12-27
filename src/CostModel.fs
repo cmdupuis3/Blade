@@ -304,7 +304,7 @@ let rec private exprOps (resolve: IRExpr -> IRCallable option) (visiting: Set<IR
         | IRNeg | IRNot | IRCast _ -> all [ a ] (opsOne 1L [])
         | IRMath ("abs" | "floor" | "ceil") -> all [ a ] (opsOne 1L [])
         | IRMath "sqrt" -> all [ a ] (opsOne divisionOps [ "division-class `sqrt`" ])
-        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{f}`" ])
+        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{mathBaseName f}`" ])
         | _ -> Error "a complex accessor (model v1 prices real scalar arithmetic only)"
     | IRFma (a, b, c) -> all [ a; b; c ] (opsOne 2L [])
     | IRIf (c, a, b) ->
@@ -587,7 +587,7 @@ let bandwidthWeight (n: Poly) (elem: IRType) : int64 * string =
     let bytes =
         match stripUnits elem with
         | IRTScalar (ETFloat64 | ETInt64) -> Some 8L
-        | IRTScalar (ETFloat32 | ETInt32) -> Some 4L
+        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
         | _ -> None
     match Poly.tryConst n, bytes with
     | Some cells, Some b when Checked.(*) cells b > cacheBudgetBytes ->

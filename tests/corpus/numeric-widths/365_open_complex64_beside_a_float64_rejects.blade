@@ -1,0 +1,5 @@
+// TEST: Complex64 cells beside a Float64 are refused by the mixing rule (rejects)
+let k: Float64 = 2.0
+let w: Array<Complex64 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let r = (w + w) <@> lambda(v) -> real(v * k) |> compute
+// ERROR: BL3020

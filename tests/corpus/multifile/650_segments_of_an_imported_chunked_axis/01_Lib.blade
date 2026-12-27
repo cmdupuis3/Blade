@@ -1,0 +1,9 @@
+// TEST: Segments of an imported chunked axis
+// MODULE: Lib
+module Lib
+type I = Idx<5>
+type Ch = Chunked<I, 2>
+let xs: Array<Float64 like Ch> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let runs = segments(Ch)
+let own = method_for(group_by(xs, runs)) <@> lambda(g) -> reduce(g, (+)) |> compute
+let steps = lambda(x) -> x + reduce(method_for(halo<Ch, [-1, 0]>) <@> lambda(w) -> xs(w(0)) - xs(w(-1)), (+))

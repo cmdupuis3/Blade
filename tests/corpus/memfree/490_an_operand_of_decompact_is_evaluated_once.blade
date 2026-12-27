@@ -1,0 +1,24 @@
+// TEST: a call that decompact reads is made once, and its array is freed
+// Gap G985: the C++ lane made the call again for every cell it copied, so a call that writes wrote ten times, and dropped
+// each packed array. A negated call's array was dropped too. The owned-move test counts the blocks at 40 and at 4 trips.
+type I = Idx<4>
+type Trips = Idx<40>
+type V = Array<Float64 like I>
+type S = Array<Float64 like SymIdx<2, 4>>
+let a: V = [1.0, 2.0, 3.0, 4.0]
+function sym(k: Float64) -> S = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y + k |> compute
+function scaled(k: Float64) -> V = a * k
+function visit(k: Float64) -> Float64 = {
+    let d = decompact(sym(k), 0)
+    let m = -scaled(k)
+    d(1, 0) + m(1) + reduce(sym(k), (+), axes = 2)
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> visit(Float64(t)), (+))
+let mut calls: Int64 = 0
+function counted(k: Float64) -> S = {
+    calls = calls + 1
+    sym(k)
+}
+let once = decompact(counted(1.0), 0)
+// EXPECT: total = 15780.0
+// EXPECT: calls = 1

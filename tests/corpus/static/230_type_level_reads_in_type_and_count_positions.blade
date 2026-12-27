@@ -1,0 +1,24 @@
+// TEST: a static read off a type sizes axes and counts copies
+// Gap G864: in a type alias, a parameter's axis, a `replicate` count (a function's too,
+// where the parameter's declared rank answers), and under `rank`.
+static function g(x: T^2) -> Int64 = rank(x)
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let static m = rank(xs)
+let static n = extents(xs)[1] + 1
+type Axis = Idx<m>
+type Wide = Idx<n>
+let row: Array<Float64 like Axis> = [0.5, 1.5]
+let wide = method_for(range<Wide>) <@> lambda(i) -> Float64(i) |> compute
+function total(a: Array<Float64 like Idx<m>>) -> Float64 = reduce(a, (+))
+let t = total(row)
+let copies = replicate(rank(xs), 1.0) |> compute
+let copies_g = replicate(g(xs) + 1, 2.0) |> compute
+function ones(x: T^2) = replicate(rank(x), 1.0) |> compute
+let of_param = ones(xs)
+let under = rank(g(xs))
+// EXPECT: wide = [0.0, 1.0, 2.0, 3.0]
+// EXPECT: t = 2.0
+// EXPECT: copies = [1.0, 1.0]
+// EXPECT: copies_g = [2.0, 2.0, 2.0]
+// EXPECT: of_param = [1.0, 1.0]
+// EXPECT: under = 0

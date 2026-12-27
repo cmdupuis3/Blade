@@ -1,0 +1,12 @@
+// TEST: a cell of an array in a copied struct parameter is the caller's (rejects)
+// Copying a struct copies its fields, and an array field still names the
+// caller's array: `w.a(0) = 9.0` writes that array, so it stays refused where
+// the scalar field write of 985 is allowed.
+struct R { a: Array<Float64 like Idx<2>>, n: Int64 }
+function poke(z: R) -> Float64 = {
+    let mut w = z
+    w.a(0) = 9.0
+    w.a(0)
+}
+let r = poke(R { a = [1.0, 2.0], n = 1 })
+// ERROR: BL4005

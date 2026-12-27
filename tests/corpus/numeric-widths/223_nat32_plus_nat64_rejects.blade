@@ -1,0 +1,6 @@
+// TEST: Nat32 Plus Nat64 (rejects)
+let a: Nat32 = 5
+let b: Nat64 = 7
+let c = a + b
+// ERROR: BL3020
+// ERROR-CONTAINS: Nat64(a)

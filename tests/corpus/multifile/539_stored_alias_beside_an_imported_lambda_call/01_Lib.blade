@@ -1,0 +1,5 @@
+// TEST: Stored alias beside a call of an imported lambda
+// MODULE: Lib
+module Lib
+let half = lambda(x: Float64) -> x * 0.5
+function ends(a: Array<Float64 like Idx<3>>) -> Float64 = a(0) + a(2)

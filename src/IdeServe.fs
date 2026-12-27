@@ -342,6 +342,17 @@ let evalResponse (id: int) (r: Blade.ReplSession.EvalResult) : string =
             if i > 0 then sb.Append ',' |> ignore
             sb.Append f |> ignore)
         sb.Append ']' |> ignore
+        // Which of those frames this submission's own statements emitted, one
+        // boolean per entry of `display`, when the evaluator can tell (the
+        // interpreter lane). Absent otherwise, and absent with `display`.
+        match r.DisplayOwn with
+        | Some own when own.Length = r.Display.Length ->
+            sb.Append ",\"displayOwn\":[" |> ignore
+            own |> List.iteri (fun i o ->
+                if i > 0 then sb.Append ',' |> ignore
+                sb.Append (if o then "true" else "false") |> ignore)
+            sb.Append ']' |> ignore
+        | _ -> ()
     sb.Append '}' |> ignore
     sb.ToString()
 

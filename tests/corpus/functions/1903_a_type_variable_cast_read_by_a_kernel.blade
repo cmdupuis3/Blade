@@ -1,0 +1,13 @@
+// TEST: Functions: a type-variable cast ahead of a map over the row
+// `T(0)` was the first thing to give the parameter its array shape, and the name
+// it minted for the length (`T(x)`) went into the C++ name of the instance: BL9002.
+function shifted(row: T^1) = {
+    let start = T(1)
+    let r = method_for(row) <@> lambda(x) -> x + start |> compute
+    r
+}
+let a = shifted([2.0, 3.0])
+let xs: Array<Float64 like Idx<2>> = [0.5, 1.5]
+let b: Array<Float64 like Idx<2>> = shifted(xs)
+// EXPECT: a = [3.0, 4.0]
+// EXPECT: b = [1.5, 2.5]

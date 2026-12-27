@@ -1,0 +1,26 @@
+// TEST: Memfree Rows And Lengths Of Call Arrays Are Freed
+// A row named in a block, a length and a product each read an array a call made
+// for them alone. So does an argument beside one that writes: every argument is
+// evaluated in written order, so `half` sees what `bump` wrote.
+type Trips = Idx<40>
+type J = Idx<4>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+function table(k: Int64) = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function half(u: Array<Float64 like J>) = u * 0.5 |> compute
+function bump(u: mut Array<Float64 like J>) -> Float64 = { u(0) = u(0) + 1.0; u(0) }
+function mix(a: Float64, u: Array<Float64 like J>) = method_for(range<Idx<2>>) <@> lambda(i) -> a + u(i) |> compute
+function mixed(u: Array<Float64 like J>, a: Float64) = method_for(range<Idx<2>>) <@> lambda(i) -> a + u(i) |> compute
+function trip(k: Int64) -> Float64 = {
+    let mut u: Array<Float64 like J> = method_for(range<J>) <@> lambda(i) -> 1.0 |> compute
+    let q = if k > 9 then { let q = 1.0 + { let z = table(k)(1); z(0) }; q } else 0.0
+    let n = if k > 9 then { let n = 1 + extents(counted(k)); n } else 0
+    let p = if k > 9 then 1.0 + prodsum(half(w), w) else 0.0
+    let r = if k > 19 then [1.0, 2.0] else mix(bump(u), half(u))
+    let s = if k > 19 then [1.0, 2.0] else mixed(half(u), bump(u))
+    q + Float64(n) + p + r(0) + r(1) + s(0) + s(1)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 2510.0
+// WARN: BL4003

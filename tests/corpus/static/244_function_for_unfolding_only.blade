@@ -1,0 +1,13 @@
+// TEST: a static function made to be unfolded, in a program that does not
+// ============================================================================
+// Gap G1055: `rep` has no one run-time type (its result grows with each call of
+// itself), so the declaration was refused, "Infinite type detected", unless a
+// static former had consumed it. It is refused only where it is used at run time.
+// ============================================================================
+static function rep(x, k) = if k == 1 then x else (x, rep(x, k - 1))
+static function twice(x) = rep(x, 2)
+let static t = rep(2, 3)
+let a = t
+let b = 1
+// EXPECT: a = (2, (2, 2))
+// EXPECT: b = 1

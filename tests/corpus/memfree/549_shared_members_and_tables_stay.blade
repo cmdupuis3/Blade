@@ -1,0 +1,37 @@
+// TEST: Memfree Shared Members And Tables Stay
+// Two members that may be one array, a member handed in, and a returned array
+// whose table is an operand's: each is freed once, or not at all.
+type J = Idx<4>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+struct Pair { left: Array<Float64 like J>, right: Array<Float64 like J> }
+function same(u: Array<Float64 like J>) = u
+function raised(u: Array<Float64 like J>) = u + 1.0 |> compute
+function counted(n: Int64) = Float64(0..n) |> compute
+function twice() = { let r = raised(w); (r, r) }
+function twice_by_call() = { let r = raised(w); (r, same(r)) }
+function two_names() = { let r = raised(w); let s = r; (r, s) }
+function given(u: Array<Float64 like J>) = (raised(u), u)
+function given_struct(u: Array<Float64 like J>) = Pair{left = raised(u), right = same(u)}
+function chosen_twice(up: Bool) = { let a = raised(w); let b = raised(a); (if up then a else b, a) }
+function mapped(n: Int64) = { let r = counted(n); let s = method_for(r) <@> lambda(x) -> x + 1.0 |> compute; (s, reduce(r, (+))) }
+function rebound(up: Bool) = { let mut r = raised(w); let s = raised(r); if up then { r = s } else { r(0) = 0.0 }; r }
+function rebound_length(n: Int64) = { let mut r = counted(n); r = counted(n + 1); r }
+function sum_all() -> Float64 = {
+    let (a, b) = twice()
+    let (c, d) = twice_by_call()
+    let (e, f) = two_names()
+    let (g, h) = given(w)
+    let p = given_struct(w)
+    let (i, j) = chosen_twice(true)
+    let (k, l) = chosen_twice(false)
+    let (m, n) = mapped(3)
+    let o = rebound(true)
+    let q = rebound(false)
+    a(0) + b(0) + c(0) + d(1) + e(2) + f(0) + g(0) + h(0) + p.left(0) + p.right(0) + i(0) + j(1) + k(0) + l(1) + m(2) + n + o(0) + q(0) + rebound_length(3)(3)
+}
+let first = sum_all()
+let second = sum_all()
+let still_there = reduce(w, (+))
+// EXPECT: first = 74.0
+// EXPECT: second = 74.0
+// EXPECT: still_there = 10.0

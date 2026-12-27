@@ -1,0 +1,24 @@
+// TEST: `extents` Of A Row Whose Position Is Known At Run Time
+// Gap G797's other side: inside the array the answer is the row's length, in a range
+// bound, a kernel, a tuple's member and a function, dense and ragged.
+let G: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let H: Array<Int64 like Idx<2>, Idx<3>, Idx<2>> = [[[1, 2], [3, 4], [5, 6]], [[1, 2], [3, 4], [5, 6]]]
+let lens = [2, 3]
+let R: Array<Int64 like Idx<2>, RaggedIdx<lens>> = [[1, 2], [4, 5, 6]]
+let ks: Array<Int64 like Idx<1>> = [1]
+let k = ks(0)
+let n = extents(G(k))
+let two = extents(H(k))
+let lead = extents(H(k))[0]
+let ragged = extents(R(k))
+let z = method_for(0..extents(G(k))) <@> lambda(i) -> i * 2 |> compute
+function of_row(A: T^2, q: Int64) = extents(A(q))
+let m = of_row(G, k)
+let untaken = if k > 100 then extents(G(k)) else 7
+// EXPECT: n = 3
+// EXPECT: two = (3, 2)
+// EXPECT: lead = 3
+// EXPECT: ragged = 3
+// EXPECT: z = [0, 2, 4]
+// EXPECT: m = 3
+// EXPECT: untaken = 7

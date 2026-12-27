@@ -1,0 +1,16 @@
+// TEST: The Captured Row Of A Nested Kernel, Handed Back By A Generic Function
+// Gap G1052: `pick(b, a)` returns the outer row, whose length is not b's. Refused as a row (BL7004); folded, it
+// was cut to b's length in every lane (`sums = [[6.0, 6.0], [18.0, 18.0]]`).
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let e: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [4.0, 5.0]]
+function pick(a: T^1, b: T^1) -> T^1 = b
+let rows = method_for(m) <@> lambda(a: T^1) -> (method_for(e) <@> lambda(b: T^1) -> pick(b, a) * 2.0) |> compute
+let own = method_for(m) <@> lambda(a: T^1) -> (method_for(e) <@> lambda(b: T^1) -> pick(a, b) * 2.0) |> compute
+let bare = method_for(m) <@> lambda(a: T^1) -> (method_for(e) <@> lambda(b: T^1) -> pick(b, a)) |> compute
+let unwritten = method_for(m) <@> lambda(a) -> (method_for(e) <@> lambda(b) -> pick(b, a) * 2.0) |> compute
+let sums = method_for(m) <@> lambda(a: T^1) -> (method_for(e) <@> lambda(b: T^1) -> reduce(pick(b, a) * 2.0, (+))) |> compute
+// EXPECT: rows = [2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 8.0, 10.0, 12.0]
+// EXPECT: own = [2.0, 4.0, 8.0, 10.0, 2.0, 4.0, 8.0, 10.0]
+// EXPECT: bare = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 4.0, 5.0, 6.0]
+// EXPECT: unwritten = [2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 8.0, 10.0, 12.0]
+// EXPECT: sums = [[12.0, 12.0], [30.0, 30.0]]

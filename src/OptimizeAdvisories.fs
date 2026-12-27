@@ -55,7 +55,7 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
             let elem =
                 match stripUnits s.VarType.ElemType with
                 | IRTScalar (ETFloat64 | ETInt64) -> Some 8L
-                | IRTScalar (ETFloat32 | ETInt32) -> Some 4L
+                | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
                 | IRTScalar ETComplex128 -> Some 16L
                 | IRTScalar ETComplex64 -> Some 8L
                 | IRTScalar ETBool -> Some 1L

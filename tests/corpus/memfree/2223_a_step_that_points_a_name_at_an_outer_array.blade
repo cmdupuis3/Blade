@@ -1,0 +1,57 @@
+// TEST: Memfree A Step That Points A Name At An Outer Array
+// Gap G1161: in a recursion's step a `let mut` is pointed at an array from outside the step, at once, on some steps, in
+// a branch, or in a block inside the step's block. The step freed whatever the name held at its end, the outer array
+// with it, and later reads of that printed garbage. The outer array outlives the steps, at top level and in a function.
+type Four = Idx<4>
+type Trips = Idx<12>
+type A = Array<Float64 like Four>
+type S = Array<Float64 like Trips, Four>
+let x: A = [1.0, 2.0, 3.0, 4.0]
+let y: A = [5.0, 6.0, 7.0, 8.0]
+let z: A = [9.0, 1.0, 2.0, 3.0]
+function sc(v: A, c: Float64) -> A = v * c |> compute
+let rec at_once: S =
+    match at_once with
+    | zero -> zero
+    | zero :: h -> zero :: x
+    | p :: n -> p :: { let mut t = sc(p(n - 1), 0.5)
+        t = x
+        t + x }
+let rec sometimes: S =
+    match sometimes with
+    | zero -> zero
+    | zero :: h -> zero :: y
+    | p :: n -> p :: { let mut t = sc(p(n - 1), 0.5)
+        t = if n % 3 == 0 then y else sc(t, 2.0)
+        if n > 8 then { t = y } else { t = sc(t, 0.5) }
+        t + y }
+let rec nested: S =
+    match nested with
+    | zero -> zero
+    | zero :: h -> zero :: z
+    | p :: n -> p :: { let r = { let mut t = sc(p(n - 1), 0.5)
+            t = if n > 3 then z else t
+            t }
+        r + z }
+let rec own: S =
+    match own with
+    | zero -> zero
+    | zero :: h -> zero :: z
+    | p :: n -> p :: { let mut t = sc(p(n - 1), 0.5)
+        t = if n > 3 then sc(t, 0.25) else t
+        t + z }
+function run(v: A) -> Float64 = {
+    let rec s: S =
+        match s with
+        | zero -> zero
+        | zero :: h -> zero :: v
+        | p :: n -> p :: { let mut t = sc(p(n - 1), 0.5)
+            t = if n > 3 then v else t
+            t + v }
+    s(3, 1) + s(11, 0) + v(0) }
+let rows = [at_once(11, 1), sometimes(7, 0), sometimes(11, 3), nested(5, 0), nested(3, 1), own(11, 0)]
+let runs = run(x) + run(y) + run(z)
+let after = [x(0), x(3), y(0), y(3), z(0), z(3)]
+// EXPECT: rows = [4.0, 8.75, 16.0, 18.0, 1.875, 10.2857146784663]
+// EXPECT: runs = 61.875
+// EXPECT: after = [1.0, 4.0, 5.0, 8.0, 9.0, 3.0]

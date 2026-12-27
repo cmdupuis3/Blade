@@ -1,0 +1,37 @@
+// TEST: Guarded Bodies That Fail Where Not Taken
+// Gap G790: a body that would fail is not evaluated where the condition is false:
+// a division by zero in a call, in a choice and in a stage, and a row past the
+// array's end. Each stopped the program (BL8013, BL8006).
+type I = Idx<4>
+let xs: Array<Int64 like I> = [1, 0, 3, 4]
+let G: Array<Int64 like Idx<2>, I> = [[1, 2, 3, 4], [5, 6, 7, 8]]
+let mut n: Int64 = 0
+function part(x: Array<Int64 like I>, k: Int64) -> Array<Int64 like I> = x * (10 / k)
+let k = n
+let a1 = guard(k > 0, part(xs, k)) |> compute
+let a2 = guard(k > 0, method_for(part(xs, k)) <@> lambda(v) -> v) |> compute
+let a3 = guard(k > 0, G(k + 7)) |> compute
+let a4 = guard(k > 0, (method_for(xs) <@> lambda(v) -> 1 / v) <|> xs) |> compute
+let a5 = (lambda(v) -> 10 * v) <$> guard(k > 0, part(xs, k)) |> compute
+let a6 = reduce(guard(k > 0, part(xs, k)), (+))
+function ret(k: Int64) -> Array<Int64 like I> = guard(k > 0, part(xs, k)) |> compute
+let q0 = ret(0)
+let q1 = ret(2)
+let f32 = guard(k > 0, method_for(part(xs, k)) <@> lambda(v) -> Float32(v)) |> compute
+let bo = guard(k > 0, part(xs, k) > xs) |> compute
+let r2 = guard(k > 0, G * (1 / k)) |> compute
+// EXPECT: xs = [1, 0, 3, 4]
+// EXPECT: G = [[1, 2, 3, 4], [5, 6, 7, 8]]
+// EXPECT: n = 0
+// EXPECT: k = 0
+// EXPECT: a1 = [0, 0, 0, 0]
+// EXPECT: a2 = [0, 0, 0, 0]
+// EXPECT: a3 = [0, 0, 0, 0]
+// EXPECT: a4 = [0, 0, 0, 0]
+// EXPECT: a5 = [0, 0, 0, 0]
+// EXPECT: a6 = 0
+// EXPECT: q0 = [0, 0, 0, 0]
+// EXPECT: q1 = [5, 0, 15, 20]
+// EXPECT: f32 = [0.0, 0.0, 0.0, 0.0]
+// EXPECT: bo = [false, false, false, false]
+// EXPECT: r2 = [[0, 0, 0, 0], [0, 0, 0, 0]]

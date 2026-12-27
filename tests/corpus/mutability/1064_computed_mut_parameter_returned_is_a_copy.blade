@@ -1,0 +1,34 @@
+// TEST: A Computed `mut` Parameter Handed Back Is A Copy
+// Gap G758. `x |> compute` as the value of a function shared the caller's array, as `x`
+// does by design: s1, s2 and s3 were all [4, 2]. A view and a wrapper are the same class.
+type I = Idx<2>
+let mut a: Array<Int64 like I> = [1, 2]
+function snap(x: mut Array<Int64 like I>) -> Array<Int64 like I> = {
+    x(0) = x(0) + 1
+    x |> compute
+}
+let s1 = snap(a)
+let s2 = snap(a)
+let s3 = snap(a)
+let mut b: Array<Int64 like I> = [1, 2]
+let mut v = snap(b)
+v(1) = 77
+let mut g: Array<Int64 like I, I> = [[1, 2], [3, 4]]
+function row(x: mut Array<Int64 like I, I>) -> Array<Int64 like I> = x(1) |> compute
+let mut w = row(g)
+w(0) = 30
+let mut c: Array<Int64 like I> = [1, 2]
+function via(x: mut Array<Int64 like I>) -> Array<Int64 like I> = snap(x)
+let t1 = via(c)
+let t2 = via(c)
+// EXPECT: a = [4, 2]
+// EXPECT: s1 = [2, 2]
+// EXPECT: s2 = [3, 2]
+// EXPECT: s3 = [4, 2]
+// EXPECT: b = [2, 2]
+// EXPECT: v = [2, 77]
+// EXPECT: g = [[1, 2], [3, 4]]
+// EXPECT: w = [30, 4]
+// EXPECT: c = [3, 2]
+// EXPECT: t1 = [2, 2]
+// EXPECT: t2 = [3, 2]

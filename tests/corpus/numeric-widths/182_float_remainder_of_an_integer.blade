@@ -1,0 +1,6 @@
+// TEST: Float remainder of an integer (rejects)
+// ERROR: BL3020
+// G843: an integer beside a float converts nothing, for `%` as for `-`.
+let a: Float64 = 7.5
+let n: Int64 = 2
+let r = a % n

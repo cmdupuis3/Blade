@@ -1,0 +1,18 @@
+// TEST: the variable that gave a length changes after the map is stored; blocks and kernels have lengths of their own
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let mut n: Int64 = 4
+let mut c = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
+c(1) = 7.0
+n = 2
+let d = method_for(0..n) <@> lambda(i) -> Float64(i) * 3.0 |> compute
+let s1 = reduce(c, (+))
+let p = { let t = method_for(0..n + 1) <@> lambda(i) -> i * i
+          reduce(t, (+)) }
+let q = method_for(0..3) <@> lambda(j) -> { let t = method_for(0..j + 1) <@> lambda(i) -> i * i |> compute
+                                            reduce(t, (+)) } |> compute
+// EXPECT: n = 2
+// EXPECT: c = [0.0, 7.0, 2.0, 3.0]
+// EXPECT: d = [0.0, 3.0]
+// EXPECT: s1 = 12.0
+// EXPECT: p = 5
+// EXPECT: q = [0, 1, 5]

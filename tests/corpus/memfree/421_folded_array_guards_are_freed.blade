@@ -1,0 +1,11 @@
+// TEST: Memfree Folded Array Guards Are Freed
+// Gap G667: an array guard written in place as a fold's operand is one array,
+// freed by the body that folds it, and by the arm that folds it.
+type Trips = Idx<40>
+type J = Idx<3>
+let w: Array<Float64 like J> = [1.0, 2.0, 3.0]
+function trip(k: Int64) -> Float64 = 1.0 + reduce(guard(k > 19, w), (+))
+function armed(k: Int64) -> Float64 = if k > 29 then 0.5 + reduce(guard(k > 34, w), (+)) else 0.0
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k) + armed(k), (+))
+// trip: 40 of 1 and 20 of 6; armed: 10 of 0.5 and 5 of 6
+// EXPECT: total = 195.0

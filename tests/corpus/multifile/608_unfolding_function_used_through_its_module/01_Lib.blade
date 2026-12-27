@@ -1,0 +1,4 @@
+// TEST: An imported function that only unfolds is used in a static value
+// MODULE: Lib
+module Lib
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))

@@ -1,0 +1,10 @@
+// TEST: An imported static struct is an index type
+// MODULE: Main
+module Main
+import Lib
+from Lib import Pair
+let static n = 9
+let a = reduce(method_for(range<Pair>) <@> lambda(i, j) -> i * 10 + j, (+))
+let b = reduce(method_for(range<Lib.Pair>) <@> lambda(i, j) -> i * j, (+))
+// EXPECT: a = 33
+// EXPECT: b = 1

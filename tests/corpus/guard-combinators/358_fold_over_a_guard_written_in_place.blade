@@ -1,0 +1,35 @@
+// TEST: Fold Over A Guard Written In Place
+// Gap G791: the guard is computed into an array the fold reads, as a bound one is:
+// of a map, of a stored array, under `|> compute`, under a stage, as a side of a
+// choice; in a function, in a kernel, in an arm and behind `&&`.
+let y: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let dbl = lambda(v: Float64) -> v * 2.0
+function first(t: Float64) -> Bool = y(0) > t
+let s = reduce(guard(first(0.0), method_for(y) <@> lambda(v) -> v), (+))
+let off = reduce(guard(first(9.0), method_for(y) <@> lambda(v) -> v), (+))
+let stored = reduce(guard(first(0.0), y), (+))
+let computed = reduce(guard(first(0.0), method_for(y) <@> dbl) |> compute, (+))
+let seeded = reduce(guard(first(9.0), y), (+), 10.0)
+let staged = reduce(dbl <$> guard(first(0.0), y), (+))
+let chosen = reduce(guard(first(9.0), y) <|> y, (+))
+let maxed = reduce(guard(first(0.0), y), lambda(a, b) -> if a > b then a else b)
+function inside(p: Bool, x: Array<Float64 like Idx<3>>) -> Float64 = reduce(guard(p, method_for(x) <@> lambda(v) -> v + 1.0), (+)) + 1.0
+let f1 = inside(true, y)
+let f0 = inside(false, y)
+let m = method_for(range<Idx<2>>, range<Idx<3>>) <@> lambda(i, j) -> Float64(i) * 10.0 + Float64(j) |> compute
+let rows = method_for(m) <@> lambda(w) -> reduce(guard(w(0) > 5.0, w), (+)) |> compute
+let arm = if first(0.0) then reduce(guard(first(0.0), y), (+)) else 0.0
+let both = first(0.0) && reduce(guard(first(0.0), y), (+)) > 1.0
+// EXPECT: s = 6.0
+// EXPECT: off = 0.0
+// EXPECT: stored = 6.0
+// EXPECT: computed = 12.0
+// EXPECT: seeded = 10.0
+// EXPECT: staged = 12.0
+// EXPECT: chosen = 6.0
+// EXPECT: maxed = 3.0
+// EXPECT: f1 = 10.0
+// EXPECT: f0 = 1.0
+// EXPECT: rows = [0.0, 33.0]
+// EXPECT: arm = 6.0
+// EXPECT: both = true

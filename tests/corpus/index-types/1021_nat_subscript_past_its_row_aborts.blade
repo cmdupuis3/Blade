@@ -1,0 +1,6 @@
+// TEST: A Subscript Annotated With A Bare Nat Is Checked (aborts)
+// Gap G750: `Nat` names no index type, and a parameter of it was never checked.
+// ABORT: BL8006
+let t: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+function pick(x: T^2, i: Nat, j: Nat) -> T^0 = x(i, j)
+let a = pick(t, 0, 3)

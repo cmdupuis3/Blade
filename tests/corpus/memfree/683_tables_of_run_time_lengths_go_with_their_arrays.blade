@@ -1,0 +1,68 @@
+// TEST: Memfree Tables Of Run Time Lengths Go With Their Arrays
+// Gap G1050: an array whose length only the run knows has its lengths in a table of their own. The table is freed
+// with the array when it is assigned over (to the same length and to another, straight, in an arm and in a step),
+// when it leaves as one member of a returned tuple, and when a call may hand it back.
+type Trips = Idx<40>
+type J = Idx<3>
+type Steps = Idx<5>
+function ramp(n: Int64, k: Float64) = Float64(0..n) + k |> compute
+function doubled(x: T^1) = x * 2.0 |> compute
+function grid(n: Int64) = method_for(range<J>, 0..n) <@> lambda(i, j) -> Float64(i) + Float64(j) |> compute
+function pick(k: Int64, n: Int64, x: mut Array<Float64 like Idx<n>>) = { let b = x * 0.5 |> compute; if k > 1 then x else b }
+function moved(n: Int64) = {
+    let mut x = ramp(n, 1.0)
+    x = doubled(x)
+    x = ramp(n + 2, 1.0)
+    let y = x + 0.5 |> compute
+    x = doubled(x)
+    x(0) = y(0)
+    x
+}
+function in_arms(n: Int64) -> Float64 = {
+    let mut x = ramp(n, 1.0)
+    if n > 4 then { x = ramp(n + 1, 2.0) } else { x = doubled(x) }
+    x(1) + Float64(extents(x))
+}
+function from_arms(n: Int64) = {
+    let mut x = ramp(n, 1.0)
+    if n > 4 then { x = ramp(n + 1, 2.0) } else { x = doubled(x) }
+    x
+}
+function in_steps(n: Int64) -> Float64 = {
+    let mut x = ramp(n, 1.0)
+    let rec s: Array<Float64 like Steps> =
+        match s with
+        | zero -> zero
+        | prefix :: i -> prefix :: {
+            x = doubled(x)
+            x(1) }
+    reduce(s, (+))
+}
+function with_number(n: Int64) = {
+    let mut x = ramp(n, 1.0)
+    x = doubled(x)
+    (x, Float64(n))
+}
+function pair(n: Int64) = (ramp(n, 1.0), ramp(n + 1, 2.0))
+function first(n: Int64) = { let (a, b) = pair(n); a }
+function second(n: Int64) = { let t = pair(n); t[1] }
+function handed_back(n: Int64) -> Float64 = {
+    let mut x = ramp(n, 1.0)
+    x = pick(n % 4, n, x)
+    x = pick(n % 3, n, x)
+    x(1)
+}
+function rows(n: Int64) -> Float64 = {
+    let a = grid(n)
+    let mut r = a(1)
+    r(0) = 5.0
+    reduce(r, (+)) + a(1, 0) + reduce(grid(n)(2), (+)) + prodsum(grid(n)(1), grid(n)(2)) + Float64(extents(grid(n)(1)))
+}
+function step(n: Int64) -> Float64 = {
+    let (a, b) = with_number(n)
+    reduce(moved(n), (+)) + in_arms(n) + reduce(from_arms(n), (+)) + in_steps(n) + reduce(a, (+)) + b + first(n)(1) + reduce(second(n), (+)) + handed_back(n) + rows(n)
+}
+let each = [reduce(moved(3), (+)), in_arms(3), in_arms(5), reduce(from_arms(5), (+)), in_steps(3), first(3)(1), second(3)(3), handed_back(4), handed_back(6), rows(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(3 + k % 4), (+))
+// EXPECT: each = [29.5, 7.0, 9.0, 27.0, 124.0, 2.0, 5.0, 0.5, 1.0, 47.0]
+// EXPECT: total = 14695.0

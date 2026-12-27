@@ -1,0 +1,5 @@
+// TEST: Math inv: the matrix must be square (rejects)
+// ERROR: BL5200
+import math as m
+let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 1.0], [2.0, 4.0, 1.0]]
+let V = m.inv(A)

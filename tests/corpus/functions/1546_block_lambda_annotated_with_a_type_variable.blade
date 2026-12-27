@@ -1,0 +1,50 @@
+// TEST: a block lambda annotated with a type variable is generic as an unannotated one is
+// ============================================================================
+// Gap G546: `{ let f = lambda(v: T) -> v + v; f(2) }` ended in BL6001
+// (`unresolved type variable`) while the same two lines at top level ran. A
+// lambda bound to a name in a block was the nested `function` it abbreviates
+// only when some parameter was unannotated; a type variable is as open, so it
+// is generic in the same way (formalism 4.3). The bodies are 178's nested
+// functions, spelled as lambdas.
+// ============================================================================
+let xs = Float64([1.5, 2.5, 3.0])
+let ys = Int64([1, 2, 3])
+
+// The row's program.
+let r1 = { let f = lambda(v: T) -> v + v; f(2) }
+// EXPECT: r1 = 4
+
+// Two calls at different element types.
+let r2 = {
+    let idl = lambda(x: T) -> x
+    idl(Float64(2.5)) + Float64(idl(Int64(3)))
+}
+// EXPECT: r2 = 5.5
+
+// A `T^1` parameter at two element types.
+let r3 = {
+    let total = lambda(x: T^1) -> reduce(x, (+))
+    let a = total(xs)
+    let b = total(ys)
+    a + Float64(b)
+}
+// EXPECT: r3 = 13.0
+
+// Two parameters of one variable, and an alias.
+let r4 = {
+    let add = lambda(a: T, b: T) -> a + b
+    let g = add
+    let n = g(Int64(2), Int64(3))
+    add(Float64(1.5), Float64(2.0)) + Float64(n)
+}
+// EXPECT: r4 = 8.5
+
+// In a function body: a map's kernel, then a call at another type.
+function outer(zs: Float64^1) -> Float64 = {
+    let sq = lambda(v: T) -> v * v
+    let ws = method_for(zs) <@> sq |> compute
+    let n = sq(3)
+    reduce(ws, (+)) + Float64(n)
+}
+let r5 = outer(Float64([1.0, 2.0]))
+// EXPECT: r5 = 14.0

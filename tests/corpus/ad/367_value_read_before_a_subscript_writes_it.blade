@@ -1,0 +1,14 @@
+// TEST: A Stored Value Read Before A Subscript Writes What It Reads
+// Gaps G868, G869. In `a(0, nx()) = x * Float64(k(0) + 1)` the value comes first
+// (formalism 2.4), and `nx` then writes k. The sweep read k(0) again at its new value:
+// (66.0, 24.0) for (39.0, 6.0). It was refused after G868; k(0) is kept ahead now.
+import ad
+let mut k: Array<Int64 like Idx<1>> = [0]
+function nx() -> Int64 = { k(0) = 1; 0 }
+function f(x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+    a(0, nx()) = x * Float64(k(0) + 1)
+    a(0, 0) * a(0, 0) + 10.0 * a(1, 0)
+}
+let g = ad.grad(f)(3.0)
+// EXPECT: g = (39.0, 6.0)

@@ -1,0 +1,7 @@
+// TEST: A Filtered Array Handed To A Dense Parameter (rejects)
+// Gap G1053: the C++ lane had no rule for it (BL7001) and the interpreter folded the kept cells.
+// ERROR: BL3001
+// ERROR-CONTAINS: argument 1 is a filtered array
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+function f(s: Array<Float64 like Idx<4>>) -> Float64 = reduce(s, (+))
+let r = f(compound(fs, mask(fs, lambda(x) -> x > 2.5)))

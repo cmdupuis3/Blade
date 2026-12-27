@@ -1,0 +1,7 @@
+// TEST: a compound subscript that is no label of its integer EnumIdx axis (rejects)
+// ERROR: BL4003 @ 6:11
+// Gap G753: as on the plain axis; it was looked up as a position.
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let B = compound(v, mask(v, lambda(x) -> x > 0))
+let x = B(0)

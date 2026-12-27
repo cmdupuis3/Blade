@@ -5,6 +5,28 @@ while it runs. The four networks built this way are listed in
 [examples/README.md](../../examples/README.md); the operations they use are in
 [equivariant-nn.md](equivariant-nn.md).
 
+## What a cell leaves behind
+
+A session is one program: the cells you ran, in order. What each kind of cell adds to it:
+
+| A cell that | What later cells see |
+|---|---|
+| binds or defines (`let a = ...`, `function f ...`) | the binding; running it again replaces it where it stood |
+| assigns (`a = b`, `a(0) = 7`) | the new value |
+| is an expression that writes to a variable (`poke()`, `bump(a)` with a `mut` parameter, a block that assigns) | what it wrote, like an assignment |
+| is an expression that only computes (`a`, `reduce(a, (+))`) | nothing: it is shown and forgotten |
+
+```blade check
+let mut a: Array<Int64 like Idx<3>> = [1, 2, 3]
+function poke() -> Int64 = { a(0) = a(0) + 10; a(0) }
+poke()                       // in a cell of its own: shows 11, and `a` is [11, 2, 3] afterwards
+```
+
+Run the last cell twice and `a(0)` is 21, as it would be after two assignments. A write stays when an
+earlier cell is given a new definition: after `let mut a = ...` is run again with other numbers, the
+writes that followed it are made to the new array. Only binding the name again, below the write or by
+running the write's own `let r = poke()` cell with something else in it, takes a write away.
+
 ## A chart that updates while a cell runs
 
 ```blade check
@@ -27,8 +49,10 @@ A notebook evaluates the whole session at each cell, and reuses what has not cha
 - **Train in one binding and plot in another.** A binding that draws is not reused, so it runs again at
   every later cell.
 - **Keep cells within the interpreter.** A cell it cannot run falls back to compiling the session, and
-  what was kept is lost. It also has a budget of a billion steps; past that the cell stops with BL8005
-  and does not fall back.
+  what was kept is lost. It also has a budget of a billion steps. A cell that uses the budget up is
+  compiled instead, and while that cell stays in the session so is every cell after it: redefine it
+  with less work and the session returns to the interpreter. `BLADE_SESSION_INTERP_STEPS` sets a
+  smaller budget ([knobs](../reference/knobs.md)); without g++ the cell stops with BL8005, as before.
 - **Pack the weights into one array.** A recursive array holds numbers, not tuples, so the state of a
   training loop is one row: the weights, plus a cell for the loss.
 

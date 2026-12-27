@@ -1,0 +1,4 @@
+// TEST: Static remainder mixes classes (rejects)
+// ERROR: BL3020
+// G843: the same in a `let static` of literals (it was BL4002).
+let static r = 7.5 % 2

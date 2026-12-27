@@ -1,0 +1,10 @@
+// TEST: An Axis Of Labels Beside A Named Axis At One Letter (rejects)
+// ERROR: BL3001
+// Gap G1121 (c): the letter keeps no name where two differ, and an axis of labels without its name would be read by
+// position (`pick(xl, w)(0)` 10.0, where label 0 of `w` is 20.0). Such a call stays refused.
+type LI = Idx<3>
+type R = EnumIdx<[2, 0, 1]>
+let xl: Array<Float64 like LI> = [1.0, 2.0, 3.0]
+let w: Array<Float64 like R> = [10.0, 20.0, 40.0]
+function pick(a: T^1, b: T^1) -> T^1 = b
+let r = pick(xl, w)

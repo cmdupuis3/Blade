@@ -1,0 +1,4 @@
+// TEST: A literal of three levels with rows of unequal lengths (rejects)
+// Gap G1141: the first row's lengths were taken and the shorter rows filled with zeros.
+// ERROR: BL3033
+let r = [[[1, 2], [3]], [[4], [5, 6]]]

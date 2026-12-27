@@ -1,0 +1,11 @@
+// TEST: Mask Predicate Compares Two Dimensions (rejects)
+// ERROR: BL3006
+// G769: the predicate was typed before it met its cell, and nothing judged its units after.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let m = mask(d, lambda(x) -> x > t)

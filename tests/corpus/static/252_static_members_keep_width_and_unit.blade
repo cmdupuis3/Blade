@@ -1,0 +1,25 @@
+// TEST: The members of a static tuple, array and struct keep their width and unit
+// Gap G865: the parts of a static aggregate were read back as Int64 and Float64, without a unit
+// for an array.
+Unit m
+Unit km = 1000 * m
+struct P { x: Float32, y: Int32 }
+let static t = (1, 0.1)
+let a: Float32 = t[1]
+let static b = t[1] * 3.0
+let same_b = b == t[1] * 3.0
+let static p = P { x = 0.1, y = 3 }
+let static c = p.x * 3.0
+let same_c = c == p.x * 3.0
+let static d: Array<Float64<m> like Idx<2>> = [1.0, 2.0]
+let static far: Float64<km> = 2.0
+let static run = d(1) + far
+let at_run = d(1) + far
+let static legs = [far, far]
+let both = legs(0) + legs(1)
+// EXPECT: a = 0.1
+// EXPECT: same_b = true
+// EXPECT: same_c = true
+// EXPECT: run = 2002.0
+// EXPECT: at_run = 2002.0
+// EXPECT: both = 4.0

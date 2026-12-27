@@ -1,0 +1,51 @@
+// TEST: Short Folds Inline Chain
+// Ledger G678 (bench card RV9): a dot-class fold whose length is a known
+// constant below two vectors (8 cells of Float64, 16 of Float32) is an inline
+// ascending chain (blade_fold::chain) in place of a call of the K-lane routine.
+// The two agree bit for bit at those lengths; `blade test fold-lanes` pins the
+// bits, `blade test optimize` the plan lines (rule `short-fold`), this file the
+// values, on both sides of each limit: 7 | 8 and 15 | 16 cells.
+// Integer-valued data: exact under every association.
+type Y = Idx<2>
+type T3 = Idx<3>
+type T4 = Idx<4>
+type S7 = Idx<7>
+type S8 = Idx<8>
+type F15 = Idx<15>
+type F16 = Idx<16>
+let A2: Array<Float64 like Y, T3> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let B2: Array<Float64 like Y, T3> = [[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]]
+let v4: Array<Float64 like T4> = [1.0, 2.0, 3.0, 4.0]
+let w4: Array<Float64 like T4> = [2.0, -1.0, 3.0, 1.0]
+// Two, one (a self-dot) and three operands.
+let dot4 = prodsum(v4, w4)
+let self4 = prodsum(v4, v4)
+let triple4 = prodsum(v4, w4, v4)
+// The deferred spelling of the same fold.
+let fused4 = reduce(method_for(zip(v4, w4)) <@> lambda(x, y) -> x * y, (+))
+// Row views as operands, serial and in an omp body.
+let cross = method_for(range<Y>, range<Y>) <@> lambda(i, j) -> prodsum(A2(i), B2(j)) |> compute
+let rows = method_for(range<Y>) <@> lambda(i) where omp(i: 1) -> prodsum(A2(i), B2(i)) |> compute
+// A threaded fold whose row value is a short row fold.
+let cells = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(A2(i), (+), 0.0), lambda(p, q) where omp -> p + q, 0.0)
+// Both sides of the Float64 limit.
+let d7 = method_for(range<S7>) <@> lambda(i) -> Float64(Int64(i) - 2) |> compute
+let d8 = method_for(range<S8>) <@> lambda(i) -> Float64(Int64(i) - 2) |> compute
+let self7 = prodsum(d7, d7)
+let self8 = prodsum(d8, d8)
+// Both sides of the Float32 limit.
+let f15 = method_for(range<F15>) <@> lambda(i) -> Float32(Int64(i) % 4) |> compute
+let f16 = method_for(range<F16>) <@> lambda(i) -> Float32(Int64(i) % 4) |> compute
+let self15 = prodsum(f15, f15)
+let self16 = prodsum(f16, f16)
+// EXPECT: dot4 = 13.0
+// EXPECT: self4 = 30.0
+// EXPECT: triple4 = 41.0
+// EXPECT: fused4 = 13.0
+// EXPECT: cross = [[140.0, 320.0], [320.0, 770.0]]
+// EXPECT: rows = [140.0, 770.0]
+// EXPECT: cells = 21.0
+// EXPECT: self7 = 35.0
+// EXPECT: self8 = 60.0
+// EXPECT: self15 = 47.0
+// EXPECT: self16 = 56.0

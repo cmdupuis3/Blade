@@ -36,8 +36,9 @@
 //      aborts there). Serial-only uses: `lazy`. An mpi kernel is not a team here: each rank is its own process
 //      with its own slot, filled lazily like the reference reading;
 //  6b. THE EAGER FILL (lead ruling L30), whatever 6 chose: when the WHOLE fill is total (`binderTotal`:
-//      `Blade.IRTotality.auditApply` over the map's kernel and, the same way, over every deferred value its
-//      producer reads, every operand proved stored) the mode is `eager` -- the slot is filled at the map's
+//      `Blade.IRTotality.auditModuleMap` over the map's kernel and, the same way, over every deferred value its
+//      producer reads, every operand proved stored, arrays walked together proved equal in length:
+//      `OptimizeStorage.coIterationAgrees`) the mode is `eager` -- the slot is filled at the map's
 //      binding, in or out of a team, and no use tests a flag (the old `before-team` mode is subsumed);
 //   7. memory: always admitted; the record states the slot's size and that it is held to the end of main.
 //
@@ -173,7 +174,7 @@ let private elemBytes (t: IRType) : int64 option =
     | ArrayElem at ->
         match Blade.IRTotality.scalarElem at.ElemType with
         | Some (ETFloat64 | ETInt64 | ETComplex64) -> Some 8L
-        | Some (ETFloat32 | ETInt32) -> Some 4L
+        | Some (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
         | Some ETComplex128 -> Some 16L
         | Some ETBool -> Some 1L
         | _ -> None
@@ -963,7 +964,12 @@ let private planModuleFull (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                     pf
             proof b
         | _ -> Error "it is not a top-level binding of the program"
-    let provedStored (aid: IRId) : bool = Result.isOk (storedVerdict aid)
+    // stored by the shared proof, or whole by its own statement (gap G415 (d))
+    let provedStored = Blade.OptimizeStorage.evaluatedAtBinding (modul :: others) f.DeferredIds.Contains
+    let arrayFacts : Blade.IRTotality.ModuleMapFacts =
+        let (root, lengthName) = Blade.OptimizeStorage.runTimeLengths (modul :: others) f.DeferredIds.Contains
+        { Rows = Map.empty; Built = Blade.OptimizeStorage.builtToType (modul :: others); Root = root; LengthName = lengthName }
+    let lengthsAgree = Blade.OptimizeStorage.coIterationAgrees (modul :: others) (fun _ -> false)
     // for the record: the first operand of the map's own traversal that is neither deferred nor proved stored
     let unstoredOperandOf (rootId: IRId) : string option =
         match deferredValueOf rootId |> Option.map stripComputes with
@@ -972,11 +978,11 @@ let private planModuleFull (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 match a with
                 | IRVar (aid, _) when not (f.DeferredIds.Contains aid) ->
                     match storedVerdict aid with
-                    | Error why -> Some $"the operand `{nameOf aid}` is not proved stored: {why}"
-                    | Ok _ -> None
+                    | Error why when not (provedStored aid) -> Some $"the operand `{nameOf aid}` is not proved stored: {why}"
+                    | _ -> None
                 | _ -> None)
         | _ -> None
-    // WALKER: whitelist -- a deferred binder whose whole fill is proved unable to fail (an alias of a total one, or a map whose kernel Blade.IRTotality.auditApply admits over operands proved stored (storedArrayProof) / total deferred / plain ranges with literal or stored-scalar bounds, every array the kernel captures total or proved stored too -- the Lowering binderTotal reading); default false = "may fail", safe because the fill then stays lazy or locked at the first executed use (never eager)
+    // WALKER: whitelist -- a deferred binder whose whole fill is proved unable to fail (an alias of a total one, or a map whose kernel Blade.IRTotality.auditModuleMap admits over operands proved stored (storedArrayProof, evaluatedAtBinding) / total deferred / plain ranges with literal or stored-scalar bounds, every array the kernel captures total or proved stored too -- the Lowering binderTotal reading); default false = "may fail", safe because the fill then stays lazy or locked at the first executed use (never eager)
     let rec binderTotal (seen: Set<IRId>) (id: IRId) : bool =
         match totalMemo.TryGetValue id with
         | true, v -> v
@@ -987,19 +993,23 @@ let private planModuleFull (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                 match deferredValueOf id |> Option.map stripComputes with
                 | Some (IRVar (src, _)) -> f.DeferredIds.Contains src && binderTotal seen src
                 | Some (IRApplyCombinator info) ->
-                    // a bound or offset of a range: a literal, or a name bound at its own statement
-                    // (a scalar, evaluated there); anything else is judged may-fail
-                    let boundOk (e: IRExpr) =
+                    // a bound or offset of a range: a literal, a name bound at its own statement
+                    // (a scalar, evaluated there), the length of a stored array, or their sums and
+                    // products (which wrap); anything else is judged may-fail
+                    // WALKER: whitelist -- a range bound proved unable to fail (literals, evaluated names, stored arrays' lengths, their sums and products); default false = "may fail", safe because the slot then stays lazy or locked
+                    let rec boundOk (e: IRExpr) =
                         match e with
                         | IRLit _ -> true
+                        | IRExtent (IRVar (v, _), _) -> not (f.DeferredIds.Contains v) && provedStored v
+                        | IRBinOp (_, (IRAdd | IRSub | IRMul), l, r, _) -> boundOk l && boundOk r
                         | IRVar (v, ty) -> not (f.DeferredIds.Contains v) && (storageFree ty || provedStored v)
                         | _ -> false
                     let rangeOk (ixs: IRIndexTypeG<IRExpr> list) (offset: IRExpr option) =
                         (match offset with Some o -> boundOk o | None -> true)
                         && ixs |> List.forall (fun ix ->
                             match ix.Extent with
-                            | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (f.DeferredIds.Contains kid) && provedStored kid
-                            | IRCompoundMask (IRVar (mid, _)) -> not (f.DeferredIds.Contains mid) && provedStored mid
+                            | IRSparseKeys (SkRuntime (IRVar (kid, _), _)) -> not (f.DeferredIds.Contains kid) && provedStored kid
+                            | IRCompoundMask (IRVar (mid, _), _) -> not (f.DeferredIds.Contains mid) && provedStored mid
                             | e -> boundOk e)
                     let inputOk (a: IRExpr) =
                         match a with
@@ -1022,7 +1032,11 @@ let private planModuleFull (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                             match Map.tryFind c.Id f.FuncById with
                             | Some callee -> inCallables.Contains c.Id || callee.Captures |> List.forall (captureOk (inCallables.Add c.Id))
                             | None -> storageFree c.Type || provedStored c.Id
-                    Blade.IRTotality.auditApply callableOfRef deferredValueOf f.DeferredIds.Contains info = Ok ()
+                    // a cell of another deferred value is a cell of ITS fill (gap G415
+                    // (a)): proved total the same way, reading it cannot fail
+                    let mayFailRead (d: IRId) = f.DeferredIds.Contains d && not (binderTotal seen d)
+                    Blade.IRTotality.auditModuleMap arrayFacts callableOfRef deferredValueOf mayFailRead info = Ok ()
+                    && lengthsAgree info
                     && List.forall inputOk info.Arrays
                     && (match info.Kernel with
                         | IRVar (kid, _) ->

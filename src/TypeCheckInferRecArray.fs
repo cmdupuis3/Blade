@@ -36,6 +36,7 @@ open Blade.TypeCheckInferEntries
 /// discarded branch's ring index in bounds.
 let rec recArrayLower (ie: InferEntries) (env: TypeEnv) (annot: TypeExpr) (annotTy: IRType) (def: RecArrayDef) (span: Span)
                   (window: (int64 * int64 list) option) (replayRows: bool) : TypeResult<RecLowered> =
+    let def = recUnshadowed def
     // Freeze-idiom recognition (Blade.Optimize, plan-match-statements.md
     // section 5 R7/B): an unguarded inductive arm whose slice is
     // `if G then STEP else prefix(n - 1)` with a lag-1-only guard is
@@ -90,11 +91,11 @@ let rec recArrayLower (ie: InferEntries) (env: TypeEnv) (annot: TypeExpr) (annot
                         (match at.IndexTypes with { Extent = IRSparseKeys (SkDomain { Levels = [_] }) } :: _ -> true | _ -> false) ->
         Blade.TypeCheckDomainInduction.lower None ie env annot annotTy at def span
     | ArrayElem at when not at.IndexTypes.IsEmpty ->
-        recArrayLowerArray ie env at def annot synAt window span replayRows guardIsBestEffort annotTy
+        recArrayLowerArray ie env at def annot synAt window span replayRows guardIsBestEffort annotTy (calleeAdmissible >> Option.isNone)
     | _ ->
         Error (RecArrayFormErr $"recursive array '{def.Name}': the annotation must be an Array type (`let rec {def.Name}: Array<T like Step, ...> = ...`)")
 
-and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def: RecArrayDef) (annot: TypeExpr) (synAt: ExprKind -> Expr) (window: (int64 * int64 list) option) (span: Span) (replayRows: bool) (guardIsBestEffort: bool) (annotTy: IRType) : TypeResult<RecLowered> =
+and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def: RecArrayDef) (annot: TypeExpr) (synAt: ExprKind -> Expr) (window: (int64 * int64 list) option) (span: Span) (replayRows: bool) (guardIsBestEffort: bool) (annotTy: IRType) (repeatableCallee: string -> bool) : TypeResult<RecLowered> =
     let checkExpr = ie.CheckExpr
     // Static leading extent (a deliberate bound).
     let extentOf (ix: IRIndexType) =
@@ -123,7 +124,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     let zeroElem () =
         match env.Shared.Subst.Resolve at.ElemType with
         | IRTScalar ETFloat64 | IRTScalar ETFloat32 -> Ok (ascribeElem (synAt (ExprLit (LitFloat 0.0))))
-        | IRTScalar ETInt64 | IRTScalar ETInt32 -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
+        | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
         | IRTScalar ETComplex128 | IRTScalar ETComplex64 ->
             Ok (ascribeElem (synAt (ExprApp (synAt (ExprVar "complex"),
                                              [synAt (ExprLit (LitFloat 0.0)); synAt (ExprLit (LitFloat 0.0))]))))
@@ -252,6 +253,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // once (`let __slice = e`), then a nested elementwise copy over the
     // trailing axes -- the same shape the imperative double-buffer
     // corpus used, so the whole machinery downstream is proven.
+    let rowAnnot = match annot with TyArray (elemT, _ :: rest) when not rest.IsEmpty -> Some (TyArray (elemT, rest)) | _ -> None
     let sliceCopyStmts (stepIdxE: Expr) (srcName: string) (srcExpr: Expr) : Stmt list =
         match trailing with
         | [] -> [ StmtExpr (synAt (ExprAssign (synAt (ExprApp (bufVar, [stepIdxE])), srcExpr))) ]
@@ -267,7 +269,8 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                 List.foldBack2 (fun ivar ext inner ->
                     [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, iLit ext)), inner) ])
                     ivars trailing [assign]
-            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = None; Value = srcExpr } :: nest
+            // declared at the row type the annotation states: the nest reads that many cells of it
+            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = rowAnnot; Value = srcExpr } :: nest
     // Seed (extent-1) arm: slice write at step 0 with the step ordinal
     // substituted to the literal 0.
     let seedStmts, loopStart =
@@ -330,7 +333,8 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // row-view wrap (densePartialSubview) fires -- a bare partial read in
     // argument position renders as a raw row pointer. Hoist each
     // distinct partial application into a loop-body let; scalar reads
-    // (full applications) stay in place.
+    // (full applications) stay in place, and so does a partial read whose
+    // index the top of the step cannot evaluate (`hoistable`).
     // The lag-hoist table is SHARED between the slice and the `while`
     // guard: both read the prefix through the same rewrite, so a lag row
     // they both touch hoists once, and the guard rides the identical
@@ -351,15 +355,92 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
         synAt (ExprBlock (
             [StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar raw)
                        Type = None; Value = read }], Some (synAt (ExprVar raw))))
-    let rewritePrefixReads (slice: Expr) : Expr =
+    // MAY AN INDEX BE EVALUATED AT THE TOP OF THE STEP? There no name of the
+    // step body is in scope yet (a kernel's parameter, a local, a match-bound
+    // name: gap G830), a name bound again below may mean an outer one, nothing
+    // the body writes is written, and a branch that would skip the read has not
+    // been decided. So: the step, literals and outer names nothing can assign
+    // meanwhile, under arithmetic that cannot fail. Any other read binds its row
+    // where it runs.
+    let bodies = def.SliceExpr :: Option.toList def.Guard
+    let boundInside = bodies |> List.map recBindersOf |> Set.unionMany
+    let letBound, assignedInside =
+        let lets = System.Collections.Generic.HashSet<string>()
+        let assigned = System.Collections.Generic.HashSet<string>()
+        let noteLet (b: Binding) = for n in Blade.StaticEval.collectPatternBindings b.Pattern do lets.Add n |> ignore
+        let rec noteTarget (e: Expr) =
+            match e.Kind with
+            | ExprKind.ExprVar v -> assigned.Add v |> ignore
+            | ExprKind.ExprApp (f, _) -> noteTarget f
+            | ExprKind.ExprField (y, _) | ExprKind.ExprTupleIndex (y, _) | ExprKind.ExprTyped (y, _) -> noteTarget y
+            | _ -> ()
+        let rec noteStmt (s: Stmt) =
+            match s with
+            | StmtSpanned (i, _) -> noteStmt i
+            | StmtLet b -> noteLet b
+            | StmtAssign (l, _, _) -> noteTarget l
+            | StmtForIn (_, _, body) -> List.iter noteStmt body
+            | StmtExpr _ -> ()
+        for body in bodies do
+            Blade.Unfold.mapExprPre (fun x ->
+                (match x.Kind with
+                 | ExprKind.ExprLet (b, _) -> noteLet b
+                 | ExprKind.ExprAssign (l, _) -> noteTarget l
+                 | ExprKind.ExprBlock (ss, _) -> List.iter noteStmt ss
+                 | _ -> ())
+                None) body |> ignore
+        Set.ofSeq lets, Set.ofSeq assigned
+    let rec hoistable (idx: Expr) : bool =
+        match idx.Kind with
+        | ExprKind.ExprLit _ -> true
+        | ExprKind.ExprVar v when v = def.StepVar -> true
+        | ExprKind.ExprVar v ->
+            not (Set.contains v boundInside) && not (Set.contains v assignedInside)
+            && (match lookupVar v env with Some info -> info.Assign <> MutPassable | None -> false)
+        | ExprKind.ExprBinOp (Elementwise, (OpAdd | OpSub | OpMul), l, r) -> hoistable l && hoistable r
+        | ExprKind.ExprUnaryOp ((OpNeg | OpCast _), x) -> hoistable x
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" | "Nat" | "Nat32" | "Nat64" as cast) }, [ x ]) ->
+            not (Set.contains cast boundInside) && (lookupVar cast env).IsNone && hoistable x
+        | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit _ }, _) -> true
+        | _ -> false
+    // The bounds tests name the index up to four times. One that may write, or
+    // whose calls are unknown, is bound once where the read runs, and so is one
+    // that reads the prefix itself.
+    let repeatableIndex (idx: Expr) : bool =
+        let mutable ok = not (recMentions def.PrefixVar idx)
+        Blade.Unfold.mapExprPre (fun x ->
+            (match x.Kind with
+             | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) ->
+                 let known =
+                     if Set.contains f boundInside then not (Set.contains f letBound)
+                     else
+                         match lookupVar f env with
+                         | Some info when (match env.Shared.Subst.Resolve info.Type with ArrayElem _ -> true | _ -> false) -> true
+                         | _ -> repeatableCallee f
+                 if not known then ok <- false
+             | ExprKind.ExprApp _ | ExprKind.ExprAssign _ | ExprKind.ExprBlock _ -> ok <- false
+             | _ -> ())
+            None) idx |> ignore
+        ok
+    let rec rewritePrefixReads (slice: Expr) : Expr =
         let slice' =
             Blade.Unfold.mapExprPre (fun x ->
                 match x.Kind with
                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar p }, args)
                         when p = def.PrefixVar && not args.IsEmpty ->
-                    let idx = args.Head
-                    let rest = args.Tail
-                    let needsLo, needsHi = guardsFor idx
+                    let needsLo, needsHi = guardsFor args.Head
+                    let inPlace = not (hoistable args.Head)
+                    // (a prefix read inside an index is a read like any other)
+                    let rest = args.Tail |> List.map rewritePrefixReads
+                    let bindIndex, idx =
+                        let idx = rewritePrefixReads args.Head
+                        if not (needsLo || needsHi) || repeatableIndex args.Head then id, idx
+                        else
+                            let nm = $"__lagix_{env.Shared.Builder.FreshId()}"
+                            (fun read ->
+                                synAt (ExprBlock ([ StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar nm)
+                                                              Type = None; Value = idx } ], Some read))),
+                            synAt (ExprVar nm)
                     let isPartial = args.Length <= trailing.Length
                     let key = Blade.StableKey.text (args |> List.map (_.Kind))
                     if not (needsLo || needsHi) then
@@ -380,10 +461,10 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                         // is an index value; the clamp's `0` is not.)
                         let safeIdx = guardWrap needsLo needsHi idx (synAt (ExprUnaryOp (OpCast "Int64", idx))) (iLit 0L)
                         let read = synAt (ExprApp (bufVar, ringIdx safeIdx :: rest))
-                        if isPartial && not rest.IsEmpty then
+                        if isPartial && (inPlace || not rest.IsEmpty) then
                             // Keep the binding for densePartialSubview, inside
                             // the guard that decides whether the read runs.
-                            Some (guardWrap needsLo needsHi idx (localPartialRead read) (zeroSliceFor rest.Length))
+                            Some (bindIndex (guardWrap needsLo needsHi idx (localPartialRead read) (zeroSliceFor rest.Length)))
                         elif isPartial then
                             // Only the READ is hoisted (that is what the
                             // row-view wrap keys off); the select stays
@@ -398,7 +479,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                             // ever read inline.
                             let raw = emit key (fun () -> read)
                             Some (guardWrap needsLo needsHi idx (synAt (ExprVar raw)) (zeroSliceFor rest.Length))
-                        else Some (guardWrap needsLo needsHi idx read zed)
+                        else Some (bindIndex (guardWrap needsLo needsHi idx read zed))
                 | _ -> None) slice
         slice'
     // ALIASES OF THE PREFIX ARE INLINED FIRST. `let history = prefix`

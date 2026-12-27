@@ -1,0 +1,11 @@
+// TEST: A let that states the row length of a matrix with longer rows aborts (aborts)
+// Gap G720: with BLADE_TRANSPOSE_ELIDE=0 the let is a copy, and the check read the
+// copy's length. The same abort whatever the optimizer does.
+// ABORT: BL8011
+// ABORT: 'a' is declared with length 3 on axis 2
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let g = method_for(range<Idx<2>>, 0..n) <@> lambda(i, j) -> Float64(i * j + 1) |> compute
+
+let a: Array<Float64 like Idx<2>, Idx<3>> = g
+let r = reduce(a, (+), axes = 2)

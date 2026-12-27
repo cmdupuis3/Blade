@@ -1,0 +1,9 @@
+// TEST: A read past the length of a generic's result aborts (aborts)
+// Found in the merge of G785 with G720: the result had the argument's axis `I`, so `b(2)` was
+// proven and read past two cells.
+// ABORT: BL8006
+type I = Idx<3>
+let w: Array<Int64 like I> = [10, 20, 40]
+function head(x: T^1, n: Int64) -> T^1 = method_for(0..n) <@> lambda(k) -> x(k) |> compute
+let b = head(w, 2)
+let c = method_for(range<I>) <@> lambda(i) -> b(i) |> compute

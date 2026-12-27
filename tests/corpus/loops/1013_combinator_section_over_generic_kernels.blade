@@ -1,0 +1,16 @@
+// TEST: object_for(<@>) over written pairs gives each generic kernel its own loop's type
+// ============================================================================
+// Gap G538: `object_for(<@>) <@> ((L1, f), (L2, f))` is `(L1 <@> f, L2 <@> f)`.
+// A `function` in a pair was refused (BL3007).
+// ============================================================================
+function twice(x) = x + x
+let inc = lambda(x) -> x + x + x
+let L = method_for([1.0, 2.0])
+let K = method_for([1, 2])
+let (a, b, c) = object_for(<@>) <@> ((L, twice), (K, twice), (K, inc))
+let r1 = a |> compute
+let r2 = b |> compute
+let r3 = c |> compute
+// EXPECT: r1 = [2.0, 4.0]
+// EXPECT: r2 = [2, 4]
+// EXPECT: r3 = [3, 6]

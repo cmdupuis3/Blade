@@ -1,0 +1,18 @@
+// TEST: a recursion step that saves its struct state before writing it
+// `let o = st` keeps the state as it was: the step then writes `st` from it
+// (gap G766). With one struct behind both names the interpreter doubled,
+// [1, 2, 4, 8], where the compiled lanes print the Fibonacci numbers.
+struct S { k: Int64, j: Int64 }
+type Step = Idx<4>
+let mut st = S { k = 1, j = 1 }
+let rec x: Array<Int64 like Step> =
+    match x with
+    | zero -> zero
+    | prefix :: n -> prefix :: {
+        let o = st
+        st.k = o.j
+        st.j = o.k + o.j
+        o.k
+      }
+let xs = x |> compute
+// EXPECT: xs = [1, 1, 2, 3]

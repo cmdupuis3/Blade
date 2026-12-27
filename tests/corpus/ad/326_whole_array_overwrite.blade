@@ -1,0 +1,15 @@
+// TEST: Overwriting a whole array in reverse mode
+// Refused (BL5500) until gap G869: the old array is kept ahead of the assignment.
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function f(x: S) -> Float64 = {
+    let mut y: S = 2.0 * x
+    y = 3.0 * y
+    y(0) * y(1)
+}
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let g = ad.grad(f)(x0, dx)
+// EXPECT: g = 72.0
+// EXPECT: dx = [72.0, 36.0, 0.0]

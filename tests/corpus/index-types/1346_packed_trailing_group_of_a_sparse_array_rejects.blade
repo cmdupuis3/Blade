@@ -1,0 +1,9 @@
+// TEST: A Packed Group Behind The Key Axis Of A Sparse Array (rejects)
+// Beside 1345: the same block in `sparse(values, keys)` was BL9002.
+type I = Idx<3>
+type J = Idx<2>
+let keys: Array<(Int64, Int64) like I> = [(0, 0), (0, 1), (2, 1)]
+let q: Array<Float64 like I, SymIdx<2, J>> = method_for(range<I, SymIdx<2, J>>) <@> lambda(a, b, c) -> Float64(Int64(a) * 4 + Int64(b) + Int64(c)) |> compute
+let S = sparse(q, keys)
+// ERROR: BL3007
+// ERROR-CONTAINS: packed symmetric group

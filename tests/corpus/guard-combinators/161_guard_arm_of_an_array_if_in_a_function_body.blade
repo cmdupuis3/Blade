@@ -1,0 +1,8 @@
+// TEST: Guard Arm Of An Array If In A Function Body
+// Gap G331: an array guard as the arm of an `if` in a function body. BL9002, then refused (BL6002); the
+// compiler makes such an arm a function of its own (G1058).
+let cf: Array<Float64 like Idx<3>> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like Idx<3>> = [9.0, 4.0, 3.0]
+function f(p: Bool) -> Array<Float64 like Idx<3>> = if p then guard(true, cf) |> compute else cf2
+let r = f(true)
+// EXPECT: r = [1.5, 0.0, -2.0]

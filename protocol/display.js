@@ -192,35 +192,53 @@ function scanReplOutput(text) {
  * emitted immediately, so holding back frames never stalls the prompt.
  */
 function createStreamScanner() {
-  let buf = "";
+  // The withheld partial line, as the chunks it arrived in. It is joined only
+  // when its newline arrives: a frame line of several megabytes comes in as
+  // hundreds of chunks, and appending each to one string and searching all of
+  // it again made the work grow with the square of the frame's length.
+  let parts = [];
+  // The withheld text is known to open with the whole sentinel, so whatever
+  // follows on the same line belongs to the frame and needs no second look.
+  let isFrame = false;
   function couldStartSentinel(s) {
     return s.startsWith(SENTINEL) || SENTINEL.startsWith(s);
   }
+  function hold(s) {
+    parts = [s];
+    isFrame = s.startsWith(SENTINEL);
+  }
   return {
     push(chunk) {
-      buf += chunk;
+      if (isFrame && chunk.indexOf("\n") === -1) {
+        parts.push(chunk);
+        return { text: "", frames: [], errors: [] };
+      }
+      const buf = parts.length > 0 ? parts.join("") + chunk : chunk;
+      parts = [];
+      isFrame = false;
       const nl = buf.lastIndexOf("\n");
       let head;
       if (nl === -1) {
-        if (couldStartSentinel(buf)) return { text: "", frames: [], errors: [] };
-        head = buf;
-        buf = "";
-        return { text: head, frames: [], errors: [] };
+        if (couldStartSentinel(buf)) {
+          hold(buf);
+          return { text: "", frames: [], errors: [] };
+        }
+        return { text: buf, frames: [], errors: [] };
       }
       head = buf.slice(0, nl + 1);
       const tail = buf.slice(nl + 1);
       if (couldStartSentinel(tail) && tail !== "") {
-        buf = tail;
+        hold(tail);
       } else {
         head += tail;
-        buf = "";
       }
       return scanReplOutput(head);
     },
     /** Give up on a withheld partial line (session end) and emit it as text. */
     flush() {
-      const rest = buf;
-      buf = "";
+      const rest = parts.join("");
+      parts = [];
+      isFrame = false;
       return rest;
     },
   };

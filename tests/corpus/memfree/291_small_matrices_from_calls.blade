@@ -1,0 +1,57 @@
+// TEST: Small matrices made by calls keep their cells to themselves
+// G677 (card RV8): each small array is a block of cells and a row table, taken
+// and given back at every call. With BLADE_POOL_RETAIN=small the freed blocks
+// come back at once, so two live arrays, two element types, the threads of an
+// omp map and the steps of a recursion must never share one. The values are the
+// same under every setting.
+type R = Idx<3>
+type C = Idx<4>
+type Trip = Idx<10>
+type Step = Idx<5>
+type M34 = Array<Float64 like R, C>
+type M33 = Array<Float64 like R, R>
+type N34 = Array<Int64 like R, C>
+
+// cell (i, j) is k + 4 i + j
+function block34(k: Float64) -> M34 =
+    (range<R, C> <@> lambda(i, j) -> k + 4.0 * Float64(i) + Float64(j)) |> compute
+function count34(k: Int64) -> N34 =
+    (range<R, C> <@> lambda(i, j) -> k + 4 * Int64(i) + Int64(j)) |> compute
+function row_products(a: M34) -> M33 =
+    (range<R, R> <@> lambda(i, j) -> prodsum(a(i), a(j))) |> compute
+
+// 12 k^2 + 132 k + 506
+function square_sum(k: Float64) -> Float64 = {
+    let a = block34(k)
+    let b = row_products(a)
+    b(0, 0) + b(1, 1) + b(2, 2)
+}
+// two arrays of one shape and one of another type, all live together
+function mixed(k: Int64) -> Float64 = {
+    let a = block34(Float64(k))
+    let n = count34(k + 1)
+    let b = block34(Float64(k) + 2.0)
+    100.0 * a(2, 3) + 10.0 * Float64(n(1, 0)) + b(0, 0)
+}
+function start(d: Float64) -> M33 =
+    (range<R, R> <@> lambda(i, j) -> d * Float64(i) + Float64(j)) |> compute
+function halve(p: M33) -> M33 = {
+    let q = (range<R, R> <@> lambda(i, j) -> p(i, j) * 0.5) |> compute
+    (range<R, R> <@> lambda(i, j) -> q(i, j) + 1.0) |> compute
+}
+let rec w: Array<Float64 like Step, R, R> =
+    match w with
+    | zero -> zero
+    | zero :: s -> zero :: start(3.0)
+    | prefix :: s -> prefix :: halve(prefix(s - 1))
+
+let sums = method_for(range<Trip>) <@> lambda(n) where omp(n: 1) -> square_sum(Float64(n)) |> compute
+let total = reduce(sums, (+))
+let m = mixed(1)
+let last_cell = w(4, 2, 2)
+let first_cell = w(4, 0, 0)
+// EXPECT: sums = [506.0, 650.0, 818.0, 1010.0, 1226.0, 1466.0, 1730.0, 2018.0, 2330.0, 2666.0]
+// EXPECT: total = 14420.0
+// EXPECT: m = 1263.0
+// EXPECT: last_cell = 2.375
+// EXPECT: first_cell = 1.875

@@ -33,6 +33,7 @@ let s = match t with
 | The first member of a tuple and the rest | `head :: tail` |
 | A struct | `P { x, y: q }` |
 | A constructor of a sum type | `Valid(v)`, `Missing` |
+| A constructor whose value is a tuple | `Pt((u, v))` |
 
 Add `if <condition>` after a pattern to test more. If the condition is false, the next arm is tried.
 

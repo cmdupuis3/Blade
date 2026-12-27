@@ -1,0 +1,13 @@
+// TEST: A Kernel Passes A Length And A Time To A Sum (rejects)
+// ERROR: BL3006
+// Gap G949: two cells of two units meet one type variable; the function's sum refuses them.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let e: Array<Float64<second> like Idx<2>> = [1.0, 2.0]
+function add(x, y) = x + y
+let s = method_for(zip(d, e)) <@> lambda(x, y) -> add(x, y) |> compute

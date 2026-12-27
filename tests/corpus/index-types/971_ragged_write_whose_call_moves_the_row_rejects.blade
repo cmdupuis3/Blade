@@ -1,0 +1,10 @@
+// TEST: A write into a ragged row that the inner coordinate's call can change is refused (rejects)
+// ERROR: BL4003
+// Gap G656: `bump` assigns `i`, so the row checked and the row written could differ.
+let mut i: Int64 = 0
+function bump() -> Int64 = {
+    i = i + 1
+    0
+}
+let mut u = Float64([[1.0], [2.0, 3.0]])
+u(i, bump()) = 9.0

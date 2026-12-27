@@ -1,0 +1,30 @@
+// TEST: Products Of Units Meet Inside A Kernel (G817)
+// The unit of a nested map, a fold, prodsum and a sort key follows the outer cell.
+Unit meter
+Unit second
+let ms: Array<Float64<meter> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [3.0, 4.0]
+let two: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let sums: Array<Float64<meter^2> like Idx<2>> = ms <@> lambda(x) -> prodsum(ms, ms) + x * x |> compute
+let folds: Array<Float64<meter^2> like Idx<2>> = ms <@> lambda(x) -> reduce(ms <@> lambda(y) -> x * y, (+)) |> compute
+let lifted: Array<Float64<meter * second> like Idx<2>> = ms <@> lambda(x) -> reduce(ts * (x * 2.0), (+)) |> compute
+let weighted: Array<Float64<meter^2> like Idx<2>> = ms <@> lambda(x) -> { let w = x * h
+    reduce(w * two, (+)) } |> compute
+let sorted: Array<Float64<meter^2> like Idx<2>> = ms <@> lambda(x) -> { let s = sort(ms <@> lambda(y) -> y * x |> compute, lambda(c) -> c + h * h)
+    reduce(s, (+)) } |> compute
+let rows: Array<Float64<meter> like Idx<2>, Idx<2>> = [[3.0, 4.0], [6.0, 8.0]]
+let squares: Array<Float64<meter^2> like Idx<2>> = method_for(rows) <@> lambda(r) -> reduce(r * r, (+)) + h * h |> compute
+let norms: Array<Float64<meter> like Idx<2>> = method_for(rows) <@> lambda(r) -> sqrt(reduce(r * r, (+))) + h |> compute
+let members: Array<Float64<meter> like Idx<2>> = ms <@> lambda(x) -> { let (p, q) = (x * x, x * ts(0))
+    p / h + q / ts(1) } |> compute
+let ratio: Array<Float64 like Idx<2>> = ms <@> lambda(x) -> floor(x / h) + 1.0 |> compute
+// EXPECT: sums = [6.0, 9.0]
+// EXPECT: folds = [3.0, 6.0]
+// EXPECT: lifted = [14.0, 28.0]
+// EXPECT: weighted = [1500.0, 3000.0]
+// EXPECT: sorted = [3.0, 6.0]
+// EXPECT: squares = [250025.0, 250100.0]
+// EXPECT: norms = [505.0, 510.0]
+// EXPECT: members = [0.752, 1.508]
+// EXPECT: ratio = [1.0, 1.0]

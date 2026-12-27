@@ -1,0 +1,12 @@
+// TEST: A Literal Array Takes The Width And Unit Of The Other (G772)
+Unit meter
+let wide: Array<Int64 like Idx<3>> = [1, 2, 5000000001]
+let right = union(wide, [2, 4])
+let left = union([2, 4], wide)
+let lengths: Array<Float64<meter> like Idx<2>> = [1.0, 2.5]
+let met = intersect([2.5, 3.0], lengths)
+let first: Float64<meter> = met(0)
+// EXPECT: right = [1, 2, 5000000001, 4]
+// EXPECT: left = [2, 4, 1, 5000000001]
+// EXPECT: met = [2.5]
+// EXPECT: first = 2.5

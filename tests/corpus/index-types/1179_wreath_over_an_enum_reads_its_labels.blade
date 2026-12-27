@@ -1,0 +1,27 @@
+// TEST: A wreath array over an EnumIdx is read by its labels and keys
+// Gap G787: S reads by label and W read positions: W(2, 2, 2, 2) was the cell of position 2.
+// The base axis keeps its name in the class, and in its dense copy.
+// EXPECT: s = 1.0
+// EXPECT: r0 = 2.0
+// EXPECT: r1 = 7.0
+// EXPECT: r2 = 7.0
+// EXPECT: r3 = 26.0
+// EXPECT: r4 = 7.0
+// EXPECT: r5 = 5.0
+type R = EnumIdx<[2, 0, 1]>
+let A: Array<Float64 like R> = [1.0, 2.0, 5.0]
+let S = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let s = S(2, 2)
+let r0 = W(2, 2, 2, 2)        // S(2, 2) + S(2, 2)
+let r1 = W(2, 1, 2, 0)        // S(2, 1) + S(2, 0)
+let D = decompact(W, 0)
+let r2 = D(2, 1, 2, 0)
+let k = reduce(Int64(mask(A, lambda(x) -> x > 4.0)), (+))
+let r3 = W(k, k, 2, 2)        // S(1, 1) + S(2, 2)
+type P = EnumIdx<["x", "y", "z"]>
+let B: Array<Float64 like P> = [1.0, 2.0, 5.0]
+let SB = method_for(B, B) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let WB = method_for(SB, SB) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let r4 = WB("x", "z", "y", "x")
+let r5 = WB("x", "x", "y", "y")

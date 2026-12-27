@@ -1,0 +1,15 @@
+// TEST: Imported kernel lambdas name their module's types (import Lib as L)
+// MODULE: Main
+module Main
+import Lib as L
+let flipped = method_for(L.colors) <@> L.flip |> compute
+let codes = method_for(flipped) <@> L.code |> compute
+let tens = method_for(range<L.I>) <@> L.at_w |> compute
+let squares = method_for(L.w) <@> L.square |> compute
+let keys = method_for(range<L.R>) <@> lambda(r) -> r |> compute
+let vs = method_for(range<L.R>) <@> lambda(r) -> L.v(r) * 10 |> compute
+// EXPECT: codes = [2, 1, 1]
+// EXPECT: tens = [40, 50, 60]
+// EXPECT: squares = [16, 25, 36]
+// EXPECT: keys = [100, 200, 300]
+// EXPECT: vs = [10, 20, 30]

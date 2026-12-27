@@ -1,0 +1,7 @@
+// TEST: `extents` of a row at a run-time position as a static (rejects)
+// Gap G864: the row's position is checked at run time (gap G797), and a static would drop the check.
+// ERROR: BL4002
+// ERROR-CONTAINS: may write or fail, which only the run can do
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ks: Array<Int64 like Idx<1>> = [5]
+let static q = extents(xs(ks(0)))

@@ -1,0 +1,11 @@
+// TEST: An if whose later arm is a run-time array of another length aborts (aborts)
+// Gap G720: the result is typed by its first arm, 3 cells, and the arm taken has 4.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+let e: V3 = [1.0, 2.0, 3.0]
+let p = if n < 1 then e else d
+let r = reduce(p, (+))

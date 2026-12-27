@@ -1,0 +1,28 @@
+// TEST: Memfree Members Of Local Tuples Are Freed
+// Gap G245: an array a call makes as the member of a tuple, a struct or an array literal that the body takes apart,
+// as a statement, inside an expression and in the arm of an `if`.
+type Trips = Idx<40>
+type J = Idx<3>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+struct Box { v: A, s: Float64 }
+let u: A = [1.0, 2.0, 3.0]
+function fresh(x: A) -> A = x + 1.0 |> compute
+function in_let(k: Int64) -> Float64 = { let t = (fresh(u), k, fresh(u)); t[0](1) + t[2](0) + Float64(t[1]) }
+function taken_apart(k: Int64) -> Float64 = { let (a, b) = (fresh(u), fresh(u)); a(2) + b(0) }
+function in_struct(k: Int64) -> Float64 = { let b = Box { v = fresh(u), s = 2.0 }; b.v(1) + b.s }
+function in_expression(k: Int64) -> Float64 = 1.0 + { let t = (fresh(u), fresh(u)); t[0](1) + t[1](0) }
+function in_arm(k: Int64) -> Float64 = 1.0 + (if k > 2 then { let t = (fresh(u), fresh(u)); t[0](1) + t[1](0) } else 0.0)
+function captured(k: Int64) -> Float64 = { let t = (fresh(u), fresh(u)); reduce(method_for(range<J>) <@> lambda(j) -> t[0](j) * t[1](j), (+)) }
+function as_rows(k: Int64) -> Float64 = { let g: AA = [fresh(u), fresh(u)]; g(0, 1) + g(1, 0) }
+function straight(k: Int64) -> Float64 = Box { v = fresh(u), s = 2.0 }.v(1)
+let each = [in_let(3), taken_apart(3), in_struct(3), in_expression(3), in_arm(3), in_arm(1), captured(3), as_rows(3), straight(3)]
+let made = method_for(range<Trips>) <@> lambda(k) -> {
+    let mut m: A = [1.0, 2.0, 3.0]
+    let t = (fresh(m), fresh(u))
+    m = fresh(m)
+    t[0](1) + t[1](0) + m(1) }
+let total = reduce(made, (+)) + reduce(method_for(range<Trips>) <@> lambda(k) -> in_let(k % 4) + taken_apart(k) + in_struct(k) + in_expression(k) + in_arm(k % 4) + captured(k) + as_rows(k) + straight(k), (+))
+// EXPECT: each = [8.0, 6.0, 5.0, 6.0, 6.0, 1.0, 29.0, 5.0, 3.0]
+// EXPECT: total = 2830.0

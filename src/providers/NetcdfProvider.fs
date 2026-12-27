@@ -585,6 +585,7 @@ let ncFileToModule
         LetMutBinders = Set.empty
         DerivedFuncOrigins = Map.empty
         FunctionAliasNames = Set.empty
+        StaticTables = Set.empty
     }
 
 /// Convenience: load a file and produce a module in one step.
@@ -699,13 +700,7 @@ module CppNetcdf =
             match arrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64  // NetCDF doesn't support compound elem types yet.
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
 
         let extentsFromDims =
             arrType.IndexTypes
@@ -802,13 +797,7 @@ module CppNetcdf =
             match varArrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
         let maskElem =
             match maskArrType.ElemType with
             | IRTScalar et -> et
@@ -844,6 +833,10 @@ module CppNetcdf =
         let trailExpr = match trailExtentNames with | [] -> "1" | xs -> String.concat " * " xs
         let totalExpr = extentNames |> String.concat " * "
         let leadExtentsInit = leadExtentNames |> String.concat ", "
+        // two or more trailing dims: the wrapper holds each extent (Compound's TRAIL)
+        let trailArg, trailInit =
+            if trailExtentNames.Length >= 2 then $", {trailExtentNames.Length}", ", {{ " + String.concat ", " trailExtentNames + " }}"
+            else "", ""
 
         [
             $"// Read compound {varName} (masked by {maskName}) from {filePath}"
@@ -906,7 +899,7 @@ module CppNetcdf =
             ("{ size_t " + v + "_r = 0; for (size_t " + v + "_c = 0; " + v + "_c < " + v + "_grid; " + v + "_c++) if (" + v + "_maskvec[" + v + "_c]) { for (size_t " + v + "_t = 0; " + v + "_t < " + v + "_trail; " + v + "_t++) " + v + "_compact[" + v + "_r * " + v + "_trail + " + v + "_t] = " + v + "_dense[" + v + "_c * " + v + "_trail + " + v + "_t]; " + v + "_r++; } }")
             $"delete[] {v}_dense;"
             // bundle into the non-owning Compound wrapper (trailing_stride = _trail; 1 when all dims are masked)
-            $"nested_array_utilities::Compound<{elemCpp}, {leadRank}> {v} {{ {v}_compact, {v}_idx, {v}_trail }};"
+            $"nested_array_utilities::Compound<{elemCpp}, {leadRank}{trailArg}> {v} {{ {v}_compact, {v}_idx, {v}_trail{trailInit} }};"
         ]
 
     /// Generates C++ to write a variable to a NetCDF file. dimNames provides
@@ -971,13 +964,7 @@ module CppNetcdf =
             match arrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
         let rank = arrType.IndexTypes.Length
         if rank < 2 then
             unsupported $"NetCDF stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"

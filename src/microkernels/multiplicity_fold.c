@@ -18,17 +18,12 @@
 #include <string.h>
 #include <math.h>
 #include <immintrin.h>
-#include <windows.h>
+#include "mk_port.h"
 
 typedef long long i64;
 #define NOINL __attribute__((noinline))
 
-static double now_s(void){
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
-}
+static double now_s(void){ return mk_now(); }
 
 static inline i64 rowBase (i64 i, i64 n){ return i*(2*n - i + 1)/2; }  /* sym,  incl. diagonal */
 static inline i64 rowBaseA(i64 i, i64 n){ return i*(2*n - i - 1)/2; }  /* antisym, strict      */
@@ -379,6 +374,7 @@ int main(int argc, char**argv){
     int reps[3] = {7, 5, 3};
     int lo = 0, hi = 3;
     if (argc > 1){ lo = atoi(argv[1]); hi = lo+1; }
+    if (argc > 2) for (int t = 0; t < 3; t++) if (reps[t] > atoi(argv[2])) reps[t] = atoi(argv[2]);
     for (int t = lo; t < hi; t++) run_n(ns[t], reps[t]);
     return 0;
 }

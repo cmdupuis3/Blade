@@ -1,0 +1,23 @@
+// TEST: A Partial Sparse Read Keeps Its Labels
+// Gap G754: what S((3, _, _)) leaves free is still keyed by labels, beside an axis
+// of plain positions; and a value of R on an axis of plain integers is its label.
+type R = EnumIdx<[2, 0, 1]>
+type J = Idx<4>
+let keys: Array<(Nat<J>, Nat<R>, Nat<R>) like Idx<4>> = [(3, 2, 0), (0, 0, 1), (0, 0, 0), (3, 1, 1)]
+let vals: Array<Int64 like Idx<4>> = [77, 88, 99, 55]
+let S = sparse(vals, keys)
+let a = S((0, 0, 1))
+// EXPECT: a = 88
+let rest = S((3, _, _))
+let b = rest((1, 1))
+// EXPECT: b = 55
+let c = S((3, _, _))((2, 0))
+// EXPECT: c = 77
+let d = S((3, 2))
+// EXPECT: d = [77]
+let static plain = [(2, 0), (0, 1), (0, 0)]
+let nine: Array<Int64 like Idx<3>> = [7, 8, 9]
+let P = sparse(nine, plain)
+let r: Nat<R> = 2
+let e = P((r, 0))
+// EXPECT: e = 7

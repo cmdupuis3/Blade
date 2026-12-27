@@ -1,8 +1,0 @@
-// TEST: A Partial Application Keeps The Lambda It Was Made From (rejects)
-// `saved` holds k, so k is one value at Float32 and a Float64 fold of it is
-// refused (G226: accepted before, each use at a width of its own).
-let k = lambda(x, y) -> x + y
-let saved = k(Float32(0.0))
-let total = reduce([Float64(1.0), Float64(2.0)], k)
-let answer = saved(Float32(3.0))
-// ERROR: BL3001

@@ -1,0 +1,4 @@
+// TEST: union Of Integers And Booleans (G772) (rejects)
+let wide: Array<Int64 like Idx<3>> = [1, 2, 5000000001]
+let u = union(wide, [true, false])
+// ERROR: BL3001

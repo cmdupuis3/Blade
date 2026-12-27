@@ -1,0 +1,4 @@
+// TEST: an integer literal in a nested function meets a Float instance (rejects)
+// Accepted before as 1.5; `function f(x) = x / 2` was always refused at `f(3.0)`.
+let r = { let f = lambda(x) -> x / 2; (f(3), f(3.0)) }
+// ERROR: BL3019 @ 2:48

@@ -1,0 +1,5 @@
+// TEST: A return of an unknown type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: `Nope`
+function f(x: Int64) -> Nope = x
+let r = f(2)

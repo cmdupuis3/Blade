@@ -33,17 +33,17 @@ let bandWork (name: string) =
 /// Recover the boundary between the leading index and its slice before
 /// unrestricted products erase to ordinary, row-major dense axes.
 let private shape env (at: IRArrayType) head =
-    let resolved =
+    let home, resolved =
         match head with
         | TyNamed (n, []) ->
             match lookupTypeDef n env with
-            | Some (TDIIndexType (_, _, body)) -> body
-            | _ -> head
-        | _ -> head
+            | Some (TDIIndexType (ident, _, body)) -> Blade.TypeLower.aliasHome env ident, body
+            | _ -> env, head
+        | _ -> env, head
     match resolved, at.IndexTypes with
     | _, { Extent = IRSparseKeys (SkDomain p) } :: tail -> Ok (p, true, tail)
     | TyProduct factors, axes ->
-        let factors = Blade.TypeLower.productFactors env factors
+        let factors = Blade.TypeLower.productFactors home factors
         if factors.Length > axes.Length then Error "missing product factors in the lowered array" else
         let leading, tail = List.splitAt factors.Length axes
         let constant c = [{ Const = c; Coefs = []; Divisor = 1L }]
@@ -60,7 +60,10 @@ let private shape env (at: IRArrayType) head =
 
 /// A stationarity proof is only needed for the alternative traversal. Each
 /// unproved read retains its full membership and strict prefix tests.
-let private schedule (p: DomainPlan) (lags: int64 list option list) =
+/// `rowFront`: may the first coordinate alone be the front, weights (1, 0, .., 0)? Every read is then of an earlier row,
+/// a front is a row in the written order, and the ring holds rows: fewer slots than a slanted front needs, and every
+/// operand the row walks is read forwards.
+let private schedule (rowFront: bool) (p: DomainPlan) (lags: int64 list option list) =
     let box = Blade.StructIdxFence.domainBox p
     let small (n: int64) = n >= -2147483647L && n <= 2147483647L
     let safe (f: DomainAffine) =
@@ -81,7 +84,7 @@ let private schedule (p: DomainPlan) (lags: int64 list option list) =
         do! require (deps |> List.forall (List.forall small)) "large shift"
         let widths = box |> List.map (fun b -> b.Hi - b.Lo)
         let best =
-            candidates box.Length
+            Seq.append (candidates box.Length) (if rowFront then Seq.singleton (1L :: List.replicate (box.Length - 1) 0L) else Seq.empty)
             |> Seq.filter (fun t -> deps |> List.forall (fun d -> dot t d > 0L))
             |> Seq.map (fun t -> 1L + dot t widths, t)
             |> Seq.sort |> Seq.tryHead
@@ -98,6 +101,9 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
     let box = Blade.StructIdxFence.domainBox walk
     let limit = bigint System.Int64.MaxValue / 4I
     let forms = ResizeArray<int64 * DomainAffine>()
+    // The walk's coordinates are the front and every axis but `solved`.
+    let solved = Blade.StructIdxFence.frontSolvedAxis tau
+    let walked = [| 0 .. rank - 1 |] |> Array.removeAt solved
     let mutable safe = true
     for d in List.distinct deps do
         if (d |> List.tryFind ((<>) 0L) |> Option.exists (fun n -> n > 0L)) |> not then
@@ -113,7 +119,7 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
                 for j, a in b.Coefs do c[j] <- c[j] - bigint a
                 let k = sign * (bigint b.Const + (List.indexed d |> List.sumBy (fun (j,v) -> c[j] * bigint v)))
                 let cs = Array.init rank (fun j ->
-                    sign * (if j = 0 then c[rank-1] else c[j-1] - c[rank-1] * bigint (tau[j-1])))
+                    sign * (if j = 0 then c[solved] else c[walked[j-1]] - c[solved] * bigint (tau[walked[j-1]])))
                 let magnitude =
                     abs k + (List.indexed box |> List.sumBy (fun (j,bx) ->
                         abs (cs[j]) * max (abs (bigint bx.Lo)) (abs (bigint bx.Hi))))
@@ -127,7 +133,13 @@ let private interiorForms (domain: DomainPlan) (walk: DomainPlan) (tau: int64 li
 
 /// Only the compiler can spell '$' in this binder. Lowering attaches the proof
 /// to its fresh IR id; a cloned loop without that id simply loses the hint.
-let isFrontInterior (name: string) = name.StartsWith frontInteriorPrefix
+/// The name carries the mean number of cells a front has, so that a short loop is not given wide vectors: `<prefix><n>$..`.
+let private frontInteriorName (cells: int64) (unique: string) = $"{frontInteriorPrefix}{cells}${unique}"
+let frontInteriorCells (name: string) : int64 option =
+    if not (name.StartsWith frontInteriorPrefix) then None else
+    match name.Substring(frontInteriorPrefix.Length).Split('$')[0] |> System.Int64.TryParse with
+    | true, n -> Some n
+    | _ -> None
 
 /// Retain a point or a complete column. Linear constraints make the
 /// intersection with a fixed column an interval, so checking both endpoints
@@ -237,7 +249,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar n); Type = ty; Value = v }
         let rawZero =
             match env.Shared.Subst.Resolve at.ElemType with
-            | IRTScalar (ETInt32 | ETInt64) -> Some (lit 0L)
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> Some (lit 0L)
             | IRTScalar (ETFloat32 | ETFloat64) -> Some (syn (ExprLit (LitFloat 0.0)))
             | IRTScalar (ETComplex64 | ETComplex128) ->
                 let z = syn (ExprLit (LitFloat 0.0))
@@ -371,26 +383,38 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         match problem with
         | Some why -> error why
         | None ->
-        let outcome = schedule domain (List.ofSeq lags)
+        // A row front is taken for a consumer of ONE cell. The capture of a kept column divides by the row's weight in
+        // the front and takes the row as a walked axis, and the bands of a licensed step cut the first factor.
+        let rowFront =
+            not def.FrontOmp
+            && (match window with
+                | Some (request, _) ->
+                    (match fixedResult env def keyed arity domain tailShape request with
+                     | Some (None, _, _) -> true
+                     | _ -> false)
+                | None -> false)
+        let outcome = schedule rowFront domain (List.ofSeq lags)
         // Componentwise backward dependencies stay backward when each
         // coordinate is divided by its tile edge. Different tiles on the
         // same tile diagonal are therefore disjoint and independent.
         let axisEdge = function
-            | TyNamed (alias, []) ->
-                match Map.tryFind alias env.Segmentations with
-                | Some { Levels = [SegRegular k] } -> Some k
+            | (home, TyNamed (alias, [])) ->
+                match segmentationOf home alias with
+                | Some (_, { Levels = [SegRegular k] }) -> Some k
                 | _ -> None
             | _ -> None
         let factors =
             match head with
-            | TyProduct factors -> factors
+            | TyProduct factors -> factors |> List.map (fun f -> (env, f))
             | TyNamed (alias, []) ->
                 match lookupTypeDef alias env with
-                | Some (TDIIndexType (_,_,TyProduct factors)) -> factors
+                | Some (TDIIndexType (ident,_,TyProduct factors)) ->
+                    let home = Blade.TypeLower.aliasHome env ident
+                    factors |> List.map (fun f -> (home, f))
                 | _ ->
                     match env.StructStatics.TryFind alias with
                     | Some info -> info.FieldDecls |> List.map (fun f ->
-                        match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type)
+                        (env, match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type))
                     | None -> []
             | _ -> []
         let factorEdges = List.map axisEdge factors
@@ -407,7 +431,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             match window, outcome with
             | Some (request, snapshot), Ok (tau, _) when recWindowEnabled () && (tiles.IsNone || bandCandidate) ->
                 let box = Blade.StructIdxFence.domainBox domain
-                let kept = List.take (arity-1) box
+                let kept = List.removeAt (Blade.StructIdxFence.frontSolvedAxis tau) box
                 let depth = 1L + (lags |> Seq.choose id |> Seq.map (fun d -> List.map2 (*) tau d |> List.sum) |> Seq.max)
                 let widths = kept |> List.map (fun b -> b.Hi - b.Lo + 1L)
                 let size = widths |> List.fold (fun (n: bigint) w -> n * bigint w) (bigint depth)
@@ -421,7 +445,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             | _ -> None
         let bandPad =
             match env.Shared.Subst.Resolve at.ElemType with
-            | IRTScalar (ETInt32 | ETFloat32) -> 16L
+            | IRTScalar (ETInt32 | ETNat32 | ETFloat32) -> 16L
             | _ -> 8L
         let bandSpec =
             match windowCandidate, outcome with
@@ -473,10 +497,11 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             | Error _, _ | _, None -> indices
             | Ok (tau, _), Some _ ->
                 let kept = indices.Tail
+                let solved = Blade.StructIdxFence.frontSolvedAxis tau
                 let last =
-                    (indices.Head, List.zip (List.take kept.Length tau) kept)
-                    ||> List.fold (fun a (w,x) -> bin OpSub a (coeff w x))
-                kept @ [last]
+                    (indices.Head, List.zip (List.removeAt solved tau) kept)
+                    ||> List.fold (fun a (w,x) -> if w = 0L then a else bin OpSub a (coeff w x))
+                List.insertAt solved last kept
         let coordBindings =
             List.map3 (fun name (l: DomainLevel) coord ->
                 let tagged =
@@ -640,7 +665,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                         | None -> bin OpMod s (scalar depth)
                                     else bin OpMod s (scalar depth)
                                 let cols = List.map2 (fun x (b: Blade.StructIdxFence.FieldBox) -> bin OpSub (integer x) (scalar b.Lo))
-                                                     (List.take (arity-1) xs) kept
+                                                     (List.removeAt (Blade.StructIdxFence.frontSolvedAxis tau) xs) kept
                                 // A band's rows stand at its own offset in the ring, after a halo
                                 // of the H rows above it (the reads that leave the band land there).
                                 let cols =
@@ -673,6 +698,12 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                         let captured = if rest.IsEmpty then var step else address here rest
                         let save = StmtExpr (syn (ExprAssign (target, choose hit captured target)))
                         let mapped = List.map (Blade.Unfold.mapStmtPre redirect)
+                        // cells of one interior loop on average (a banded front is cut into bands of p rows)
+                        let meanFront =
+                            let front = (Blade.StructIdxFence.domainBox plan).Head
+                            let outer = widths |> List.rev |> List.tail |> List.fold (*) 1L
+                            let mean = domain.Card / max 1L (front.Hi - front.Lo + 1L) / max 1L outer
+                            match bandSpec with Some (p,_,_,_,_,_) -> min p mean | None -> mean
                         Blade.Effects.Decisions.record
                             { Blade.Effects.Rule = "rec-front-interior"; Version = 1; Span = span
                               Subject = def.Name
@@ -716,7 +747,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 let feasible = tests |> List.fold (bin OpAnd) (syn (ExprLit (LitBool true)))
                                 let a = named "interior_lo" (choose feasible (clamp lower) lo)
                                 let b = named "interior_hi" (choose feasible (maximum a (clamp upper)) lo)
-                                let simd = frontInteriorPrefix + fresh "iv"
+                                let simd = frontInteriorName meanFront (fresh "iv")
                                 let interior = mapped (provedCell (rewrite true body))
                                 let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
                                     match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
@@ -836,7 +867,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                                 binds.Add (bind aName None a)
                                 let b = maximum (var aName) (clamp upper)
                                 let q = List.last ivs
-                                let simd = frontInteriorPrefix + fresh "iv"
+                                let simd = frontInteriorName meanFront (fresh "iv")
                                 let interior = mapped (provedCell (rewrite true body))
                                 let interior = interior |> List.map (Blade.Unfold.mapStmtPre (fun e ->
                                     match e.Kind with ExprVar n when n = q -> Some (var simd) | _ -> None))
@@ -880,7 +911,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     | None ->
                     let init =
                         TStmtLet { Name = buf; VarId = bufId; Type = annotTy; Identity = None
-                                   IsMutable = true; IsLetMut = true
+                                   IsMutable = true; IsLetMut = true; Ascribed = false
                                    Value = mkTypedSpan TExprZero annotTy span
                                    SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                     Ok (RecFullTyped { tv with Kind = TExprBlock (init :: stmts, fin); Type = annotTy })
