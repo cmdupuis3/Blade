@@ -136,6 +136,17 @@ the first two are about operations Blade does not have.
   views, tuples, calls, kernels that write.
 - Everything about generated C++ or LLVM code.
 
+**What Lean proves beyond Rocq.** One result is stronger than its Rocq original. In
+BladeDichotomyGeneral the Rocq lower bound (width r! at a free cell, at every rank) assumes an
+integral domain with decidable equality, and the file's closing note leaves rings with zero
+divisors open. In Lean the six lower-bound theorems (`free_cell_needs_factorial`,
+`free_cell_width_bound`, `minimal_width_is_factorial`, `width2_iff_rank_le_2`,
+`width2_refuted_at_every_rank_ge_3`, `part_b_hypothesis_refuted_via_general`) hold over every
+commutative ring with 1 ≠ 0, ℤ/4 and ℤ/6 included. The proof replaces elimination by Mathlib's
+strong rank condition (`le_of_fin_injective`), so it uses choice. Over the zero ring width 0 is
+sound, so 1 ≠ 0 is needed. Other Lean theorems drop hypotheses their proofs do not use; the
+ledger note of each such row says which.
+
 **Running it.** `blade doctor` has a `lean` row that says whether the layer is there and what
 is missing. To install it: elan, then `lake exe cache get` and `lake build` in `proofs/lean`
 (Mathlib's objects take several GB). Without it `blade test proof-bridge` skips its Lean part
@@ -675,7 +686,8 @@ function of the tensor, reconstructing T(s·a, t·b) = Σ_k ε_k(s, t)·P_k
 tensors; the lower bound needs an integral domain with decidable equality
 (elimination), where Part B's determinant needed only a ring with 1 ≠ 0, so
 at r = 3 Part B stays the stronger statement; the upper bound holds at every
-cell, tied or free.
+cell, tied or free. The Lean port removes that difference: its lower bound
+needs only a commutative ring with 1 ≠ 0 ([The Lean layer](#the-lean-layer)).
 
 - **Permutations** (`pact_id`, `pact_assoc`, `pact_inv_l` / `pact_inv_r`,
   `pact_inj`; `perms_length`, `perms_NoDup`, `perms_spec`): image-list

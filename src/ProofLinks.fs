@@ -170,7 +170,7 @@ let all : Link list =
         Licenses =
           "For operands (A, B, A) under a kernel symmetric in three positions, any correct program evaluates at least n*C(n+1, 2) cells: the by-name quotient is optimal, and the dense result the compiler stores is correct and not optimal."
         Theorems =
-          [ rocq "BladeAttain.v" "aba_orbit_count_forced" ] }
+          [ lean "BladeAttain.v" "aba_orbit_count_forced" "Blade.Attain.aba_orbit_count_forced" ] }
       { Id = "wreath-repeat"
         Seams = [ ("src/IRLoopStructure.fs", "deduceWreathTie") ]
         Licenses =
