@@ -2,7 +2,7 @@
 
     y2 = 1.5 x + y;  checksum = sum y2^2;  input_checksum = sum x + sum y
     x = gen(k, 10000019, 0, 1), y = gen(k, 20000038, 0, 1)
-(The output y2 is a named output but not dumped: it is a single elementwise expression.)
+The diagnostic dump exposes y2 for validate_B.py.
 Run: C:\\Python314\\python.exe -P bench/validation/ref_saxpy.py
 """
 import os

@@ -1,5 +1,14 @@
 # Blade vs gfortran / ifx — results
 
+> **Eligibility correction.** The CSV preserves all 15,779 rows and all measured numbers.
+> Replaying 33 local session bundles and reconstructing the cloud order from harness revision
+> `f526705b72a2` suppresses 33 formerly live verdicts. The undersized pilot accounts for 20,
+> other local control drift for five and cloud drift for eight. We marked 43 arms with missing
+> timing statistics incomplete, separated validation runs from measurements and withdrew 126
+> inferred segmented-scan bitwise labels. Historical tables below describe the original runs.
+> Use the corrected CSV for eligibility. Old sessions lack the new smoke evidence and cannot
+> establish current validation or campaign completeness. We have not repeated the timings.
+
 > **Record cleanup, 2026-10-24.** The per-wave files this document cites -- `bench/notes/round2/`, `bench/notes/wave3/`,
 > `bench/notes/round3/` (the A/B records `w1-ab.md` / `w2-ab.md` / `w3-ab.md`, the Codex reviews, the builder briefs, the
 > gates summaries, the chain scripts, the sweeps, the P1 prototype), the top-level plans, sketches and reviews, the
@@ -7,7 +16,7 @@
 > Every measured number they carried is a row of `bench/results/stats.csv` (`label` = the A/B mirror named in the text;
 > `python bench/harness/stats.py sql "..."` queries it). Nothing below was rewritten; read a cited path as a historical one.
 
-**Linux multithread session (2026-11-01):** 13 kernels, blade-cpp / gfortran-expert / ifx-expert at serial, mt1, mt2, mt4 on a 4-vCPU cloud VM, through the first Linux port of the harness -- see **§18** (label `cloud-xeon4`, 258 rows, 33 live).
+**Linux multithread session (2026-11-01):** 13 kernels, blade-cpp / gfortran-expert / ifx-expert at serial, mt1, mt2, mt4 on a 4-vCPU cloud VM, through the first Linux port of the harness -- see **§18** (label `cloud-xeon4`, 258 rows, 18 live).
 
 **Microkernels on a second CPU family (2026-12-24):** the shipped tiles and the prototypes on an AVX-512 cloud VM, with the claims that hold and the ones that flip -- see **§21** (label `cloud-mk-emr`, 7,374 rows).
 
@@ -3013,7 +3022,7 @@ excursion in stencil/mt4 (ifx-expert, the unchanged arm rule); that block's six 
 first in 021029, which completed (0 failures, 16 flags). Isolated arm excursions dropped and recorded in the kept
 rows: haloadjoint mt4 gfortran-expert, twofir mt4 ifx-expert-inputonly.
 
-Drift: 33 of 258 rows are `live`; the rest are `indicative` (within-block trends of 5-42% and control moves on the
+Drift: 18 of 258 rows are `live`; the rest are `indicative` (within-block trends of 5-42% and control moves on the
 shared VM). Indicative ratios are reported as measured, with their CI, and carry no verdict.
 
 Medians (ms) and the speedup of each arm's mt4 over its own serial build; `*` = block indicative (the harness suppressed inference: trend or control drift).
@@ -3029,15 +3038,15 @@ Medians (ms) and the speedup of each arm's mt4 over its own serial build; `*` = 
 | gram | blade-cpp | 86.79* | 91.87* | 48.39* | 25.84* | 3.36x |
 |  | gfortran-expert | 115.10* | 125.67* | 61.24* | 35.59* | 3.23x |
 |  | ifx-expert | 107.64* | 112.79* | 61.81* | 33.08* | 3.25x |
-| pairkernel | blade-cpp | 42.39 | 43.69 | 23.75* | 12.52* | 3.39x |
-|  | gfortran-expert | 18.85 | 19.20 | 11.14* | 5.97* | 3.16x |
-|  | ifx-expert | 32.50 | 30.84 | 17.20* | 9.80* | 3.32x |
+| pairkernel | blade-cpp | 42.39* | 43.69* | 23.75* | 12.52* | 3.39x |
+|  | gfortran-expert | 18.85* | 19.20* | 11.14* | 5.97* | 3.16x |
+|  | ifx-expert | 32.50* | 30.84* | 17.20* | 9.80* | 3.32x |
 | band | blade-cpp | 2.78* | 2.85* | 1.69* | 1.13* | 2.47x |
 |  | gfortran-expert | 0.91* | 0.92* | 0.66* | 0.51* | 1.79x |
 |  | ifx-expert | 1.44* | 2.50* | 2.04* | 1.77* | 0.81x |
-| recur | blade-cpp | 26.12 | 27.65* | 16.91* | 11.92* | 2.19x |
-|  | gfortran-expert | 24.62 | 25.06* | 14.90* | 8.62* | 2.86x |
-|  | ifx-expert | 25.41 | 28.15* | 17.33* | 9.89* | 2.57x |
+| recur | blade-cpp | 26.12* | 27.65* | 16.91* | 11.92* | 2.19x |
+|  | gfortran-expert | 24.62* | 25.06* | 14.90* | 8.62* | 2.86x |
+|  | ifx-expert | 25.41* | 28.15* | 17.33* | 9.89* | 2.57x |
 | stencil | blade-cpp | 30.08* | 37.06* | 20.16* | 13.24* | 2.27x |
 |  | gfortran-expert | 29.06* | 30.83* | 16.75* | 10.39* | 2.80x |
 |  | ifx-expert | 27.86* | 30.50* | 16.88* | 10.89* | 2.56x |
@@ -3047,9 +3056,9 @@ Medians (ms) and the speedup of each arm's mt4 over its own serial build; `*` = 
 | onepass | blade-cpp | 30.72* | 40.23* | 22.27* | 12.28* | 2.50x |
 |  | gfortran-expert | 33.17* | 37.14* | 19.71* | 14.40* | 2.30x |
 |  | ifx-expert | 34.01* | 37.93* | 23.90* | 15.30* | 2.22x |
-| haloadjoint | blade-cpp | 83.89* | 93.44 | 77.93* | 69.21* | 1.21x |
-|  | gfortran-expert | 20.91* | 21.58 | 11.09* | 7.68* | 2.72x |
-|  | ifx-expert | 28.68* | 31.86 | 18.49* | 11.53* | 2.49x |
+| haloadjoint | blade-cpp | 83.89* | 93.44* | 77.93* | 69.21* | 1.21x |
+|  | gfortran-expert | 20.91* | 21.58* | 11.09* | 7.68* | 2.72x |
+|  | ifx-expert | 28.68* | 31.86* | 18.49* | 11.53* | 2.49x |
 | twofir | blade-cpp | 31.23* | 36.21* | 21.49* | 12.74* | 2.45x |
 |  | gfortran-expert | 27.03* | 28.16* | 14.69* | 8.78* | 3.08x |
 |  | ifx-expert | 33.60* | 35.56* | 20.18* | 11.54* | 2.91x |
@@ -3076,15 +3085,15 @@ Ratio = median(Fortran arm) / median(blade-cpp), round-block bootstrap 95% CI, h
 |  | mt1 | 1.37 [1.23, 1.45] suppressed | 1.23 [1.12, 1.35] suppressed |
 |  | mt2 | 1.27 [1.17, 1.36] suppressed | 1.28 [1.16, 1.59] suppressed |
 |  | mt4 | 1.38 [1.26, 1.53] suppressed | 1.28 [1.13, 1.42] suppressed |
-| pairkernel | serial | 0.44 [0.42, 0.47] loss | 0.77 [0.71, 0.79] loss |
-|  | mt1 | 0.44 [0.41, 0.46] loss | 0.71 [0.68, 0.76] loss |
+| pairkernel | serial | 0.44 [0.42, 0.47] suppressed | 0.77 [0.71, 0.79] suppressed |
+|  | mt1 | 0.44 [0.41, 0.46] suppressed | 0.71 [0.68, 0.76] suppressed |
 |  | mt2 | 0.47 [0.43, 0.50] suppressed | 0.72 [0.69, 0.77] suppressed |
 |  | mt4 | 0.48 [0.43, 0.50] suppressed | 0.78 [0.71, 0.85] suppressed |
 | band | serial | 0.33 [0.30, 0.37] suppressed | 0.52 [0.49, 0.56] suppressed |
 |  | mt1 | 0.32 [0.27, 0.35] suppressed | 0.88 [0.78, 0.92] suppressed |
 |  | mt2 | 0.39 [0.33, 0.44] suppressed | 1.21 [1.03, 1.35] suppressed |
 |  | mt4 | 0.45 [0.32, 0.57] suppressed | 1.57 [1.15, 1.88] suppressed |
-| recur | serial | 0.94 [0.91, 0.99] detectable-loss | 0.97 [0.95, 1.05] equivalent |
+| recur | serial | 0.94 [0.91, 0.99] suppressed | 0.97 [0.95, 1.05] suppressed |
 |  | mt1 | 0.91 [0.80, 1.00] suppressed | 1.02 [0.89, 1.10] suppressed |
 |  | mt2 | 0.88 [0.79, 0.95] suppressed | 1.02 [0.91, 1.12] suppressed |
 |  | mt4 | 0.72 [0.65, 0.79] suppressed | 0.83 [0.78, 0.92] suppressed |
@@ -3101,7 +3110,7 @@ Ratio = median(Fortran arm) / median(blade-cpp), round-block bootstrap 95% CI, h
 |  | mt2 | 0.89 [0.81, 0.99] suppressed | 1.07 [0.94, 1.20] suppressed |
 |  | mt4 | 1.17 [0.93, 1.33] suppressed | 1.25 [1.15, 1.42] suppressed |
 | haloadjoint | serial | 0.25 [0.24, 0.31] suppressed | 0.34 [0.33, 0.35] suppressed |
-|  | mt1 | 0.23 [0.21, 0.27] loss | 0.34 [0.32, 0.39] loss |
+|  | mt1 | 0.23 [0.21, 0.27] suppressed | 0.34 [0.32, 0.39] suppressed |
 |  | mt2 | 0.14 [0.13, 0.16] suppressed | 0.24 [0.21, 0.28] suppressed |
 |  | mt4 | 0.11 [0.10, 0.12] suppressed | 0.17 [0.14, 0.18] suppressed |
 | twofir | serial | 0.87 [0.82, 0.93] suppressed | 1.08 [1.02, 1.13] suppressed |
@@ -3117,15 +3126,15 @@ Ratio = median(Fortran arm) / median(blade-cpp), round-block bootstrap 95% CI, h
 |  | mt2 | 0.78 [0.72, 0.89] suppressed | 1.02 [0.97, 1.13] suppressed |
 |  | mt4 | 0.70 [0.63, 0.76] suppressed | 0.89 [0.82, 1.06] suppressed |
 
-258 rows: 33 live, 225 indicative.
+Of 258 rows, 18 are live and 240 indicative. The first control breach in session 011637 was gram serial. All later blocks in that session remain indicative.
 
 Readout (no compiler change followed from it):
 
 - Live verdicts: comoment3 mt4 is a WIN against both experts (1.84 [1.69, 2.03] gfortran, 1.28 [1.20, 1.41] ifx;
-  gfortran's threaded build is 1.75x slower than its serial build at one thread). pairkernel serial and mt1 are
-  LOSSES (gfortran 0.44, ifx 0.71-0.77); haloadjoint mt1 a LOSS (0.23 / 0.34); saxpy serial a LOSS (0.74 / 0.88)
-  and mt1 a loss against gfortran (0.74), equivalent against ifx; recur serial a detectable-loss against gfortran
-  (0.94), equivalent against ifx; comoment3 serial inconclusive (1.09 / 1.08).
+  gfortran's threaded build is 1.75x slower than its serial build at one thread). The serial comoment3 result
+  is inconclusive (1.09 / 1.08). Serial saxpy loses (0.74 / 0.88). At mt1 it loses against gfortran
+  (0.74) and is equivalent against ifx. Pairkernel serial and mt1, haloadjoint mt1 and recur serial
+  lost their verdicts after the control correction.
 - Indicative, large and consistent across regimes: gram 1.23-1.38 for Blade against both experts in every regime;
   antisym 1.23-1.35 under threads; haloadjoint 0.11-0.34 (blade-cpp scales 1.21x serial to mt4, the experts 2.5-2.7x);
   band 0.32-0.45 against gfortran (a 1-3 ms kernel).
@@ -3346,7 +3355,7 @@ the end of `size`, cycles are in `note`). Driver: `src/microkernels/campaign.py`
 
 Machine: a Claude Code cloud VM, Intel family 6 model 207, 4 vCPU, 48 KB L1d, 2 MB L2, AVX-512, 2.9 GHz measured
 (2.68-3.35 over the session). 77 jobs, 5 passes, 1,185 processes, one at a time, pinned; builds rotated in each pass.
-Every process checks its own values: 0 failures. Steal time about 0. Interquartile spread of a row: median 3.7%, 10% of
+The original logs are unavailable. Successful coverage of all passes and correctness of every timed arm remain unverified. Steal time about 0. Interquartile spread of a row: median 3.7%, 10% of
 rows above 13.5%. Ratios below are medians of the within-process ratio, five passes. Everything is single-threaded.
 
 Builds: gcc 15.2 and clang 22.1.8 (the README's compilers) and g++ 14.2 (what Blade uses here). `znver3` is the laptop's
@@ -3422,7 +3431,7 @@ of 7 processes; only the tile width was edited). These rows are here only, not i
 | packed symv over dense | 2.4x | 1.9x (n = 2003), 2.3x (n = 6007) | holds |
 | multiplicity fold | 11-20x | 9-15x | holds |
 | fused segments over `group_by` + `reduce` | 19-37x | 7-21x | smaller |
-| plain segment fold against the prefix trap | plain wins | plain wins or ties, except G = 525,337 (trap 1.4x faster, still inaccurate) | holds |
+| plain segment fold against the prefix trap | plain wins | plain wins or ties, except G = 525,337 (trap 1.4x faster, accuracy unverified at this size) | holds |
 | fixed small solve over the heap form, n = 2 / 4 / 8 | 13.3x ... 1.46x | 7.9x / 1.3x / 1.2x | mostly gone from n = 3 |
 | batched solves over the heap form | 5.5-32x | 4.9-8.2x (`K blk4`) | smaller |
 | 3x3 eigen, guarded | 4.2x | 3.5x | holds |

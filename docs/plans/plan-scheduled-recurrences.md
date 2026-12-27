@@ -236,15 +236,16 @@ The following engineering and validation work is still open.
 
 ### 8.1 P0, measured (2026-12-18)
 
-**The gate is passed: all three recurrences gain 2x or more on one thread in the derived order.
-Written by hand in today's Blade, the same order is not worth having.** The programs and the
+**Historical measurements, pending revalidation.** The recorded ratios suggest at least
+2x on one thread in the derived order. The original harness checked preliminary values only,
+discarded failed timed runs and used the first surviving program as the baseline. Recheck the
+gate with the corrected harness before relying on these ratios. The programs and the
 harness are in `bench/recurrences/` (`python bench.py`).
 
 Each recurrence was measured four ways. "C, fronts with exact bounds" is a hand-written stand-in
 for the loop nest `rec-front` would emit: the cells of the domain and no others, a ring of
 fronts, the two edge cells peeled. It is not compiler output. Ryzen 7 5800HS, one thread, wall
-time of the whole process in seconds, median of 5 interleaved runs, every result checked against
-the others of its row.
+time of the whole process in seconds, five interleaved runs requested per program.
 
 | Recurrence and size | C, written order | Blade, written order | Blade, fronts by hand | C, fronts with exact bounds | Gain of the last over the first |
 |---|---:|---:|---:|---:|---:|
@@ -299,8 +300,7 @@ rank-3 trajectory, so the hand-fronted Gauss-Seidel sums its answer inside the r
 
 ### 8.2 The compiler's own orders, measured (2026-12-19)
 
-Same machine and method as 8.1 (one thread unless said, whole process, median of 5 interleaved
-runs, every result checked against the others). "Product" is the recurrence over the product or
+Same machine, method and validation limits as 8.1 (one thread unless stated otherwise). "Product" is the recurrence over the product or
 constrained key.
 
 | | C, written order | C, fronts | Blade today, best form | Product, ring of fronts |

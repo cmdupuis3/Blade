@@ -17,10 +17,14 @@ CPU; `gcc15-native` is what Blade's flags (`-O3 -march=native -ffp-contract=fast
 
 Each job names the builds it needs; --builds replaces that list for every job.
 
+Use a new label for each run. The first raw line records the job, build and pass plan.
+Report and ingest require complete successful coverage, including matching rows on every pass.
+Historical files without this manifest cannot establish completeness.
+
 A lock (flock) covers the CPU: build and check take it shared, run takes it exclusive.
 """
 import argparse, contextlib, csv, datetime, fcntl, fnmatch, glob, hashlib, importlib, json, os, platform, random
-import re, statistics as st, subprocess, sys, time
+import math, re, statistics as st, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -105,11 +109,13 @@ def once(j, b):
     p = subprocess.run(["taskset", "-c", str(CPU), str(exe), *j["args"]], capture_output=True, text=True,
                        timeout=j["timeout"], env={**os.environ, **j["env"]})
     out = p.stdout
-    if p.returncode < 0: raise RuntimeError(f"signal {-p.returncode}")
+    if p.returncode != 0: raise RuntimeError(f"exit {p.returncode}: {p.stderr[-500:]}")
     if j["expect"] and not re.search(j["expect"], out): raise RuntimeError(f"expected /{j['expect']}/ in output")
     if j["refuse"] and re.search(j["refuse"], out): raise RuntimeError(f"refused output: {re.search(j['refuse'], out).group(0)}")
     rows = j["parse"](out)
     if not rows: raise RuntimeError("parser returned no rows")
+    if any(not math.isfinite(r["ns"]) or r["ns"] <= 0 for r in rows):
+        raise RuntimeError("nonpositive or nonfinite timing")
     return rows, out
 
 def steal():
@@ -121,7 +127,7 @@ def clock():
     if not exe.exists():
         c = OUT / "clock.c"; c.write_text(CLOCK_SRC)
         subprocess.run(["gcc", "-O2", f"-I{HERE}", "-o", exe, c], check=True)
-    return float(subprocess.run(["taskset", "-c", str(CPU), exe], capture_output=True, text=True).stdout)
+    return float(subprocess.run(["taskset", "-c", str(CPU), exe], capture_output=True, text=True, check=True).stdout)
 
 def cmd_check(a, js):
     with cpu_lock(False):
@@ -141,34 +147,75 @@ def cmd_check(a, js):
         return bad > 0
 
 def cmd_run(a, js):
+    if a.passes < 1 or not js:
+        raise ValueError("select at least one job and one pass")
     with cpu_lock(False):
         if not build(js): return 1
     raw = OUT / f"raw-{a.label}.jsonl"
-    with cpu_lock(True), open(raw, "a") as f:
-        done = 0
+    # Exclusive create: reusing a label would merge two independent campaigns.
+    with cpu_lock(True), open(raw, "x") as f:
+        f.write(json.dumps(dict(passes=a.passes, jobs={j["name"]: j["builds"] for j in js})) + "\n")
+        f.flush()
+        done = failed = 0
         for p in range(a.passes):
             order = js[:]; random.Random(p).shuffle(order); t0 = time.time()
             for j in order:
                 bs = j["builds"][p % len(j["builds"]):] + j["builds"][:p % len(j["builds"])]
                 for b in bs:
-                    s0 = steal(); hz = clock(); err = None; rows = []; out = ""
-                    try: rows, out = once(j, b)
-                    except Exception as e: err = repr(e)
-                    hz2 = clock(); s1 = steal()
+                    err = hz = hz2 = fraction = load_avg = None
+                    rows = []; out = ""
+                    try:
+                        s0 = steal(); hz = clock()
+                        rows, out = once(j, b)
+                        hz2 = clock(); s1 = steal()
+                        fraction = (s1[0]-s0[0]) / max(1, s1[1]-s0[1])
+                        load_avg = os.getloadavg()[0]
+                    except Exception as e:
+                        err = repr(e)
+                        failed += 1
                     f.write(json.dumps(dict(t=time.time(), pass_=p, job=j["name"], build=b, hz=hz, hz2=hz2,
-                        steal=(s1[0]-s0[0]) / max(1, s1[1]-s0[1]), load=os.getloadavg()[0], rows=rows, err=err, out=out)) + "\n")
+                        steal=fraction, load=load_avg, rows=rows, err=err, out=out)) + "\n")
                     f.flush(); done += 1
                     if err: print("FAIL", j["name"], b, err, flush=True)
             print(f"pass {p}: {time.time()-t0:.0f} s, {done} processes", flush=True)
 
+    if failed:
+        print(f"FAILED: {failed} of {done} processes")
+        return 1
+    collect(a.label)  # also reject a parser that silently dropped a row in one pass
+    return 0
+
+
 def collect(label):
+    """Require the complete recorded plan, even for a filtered report."""
     d = {}
-    for line in open(OUT / f"raw-{label}.jsonl"):
-        r = json.loads(line)
-        for x in r["rows"]:
-            k = (r["job"], x.get("sub", ""), x["per"], x["arm"], r["build"])
-            d.setdefault(k, []).append((x["ns"], (r["hz"] + r["hz2"]) / 2, x.get("bits", ""), x.get("note", ""), r["steal"]))
+    with open(OUT / f"raw-{label}.jsonl") as f:
+        plan = json.loads(next(f))
+        if not plan.get("jobs") or plan.get("passes", 0) < 1:
+            raise ValueError("incomplete campaign: no coverage manifest")
+        pending = {(j, b, i) for j, builds in plan["jobs"].items() for b in builds for i in range(plan["passes"])}
+        columns = {}
+        for line in f:
+            r = json.loads(line)
+            key = (r["job"], r["build"], r["pass_"])
+            if key not in pending or r["err"] or not r["rows"]:
+                raise ValueError(f"incomplete campaign: failed, duplicate or unexpected process {key}: {r['err']}")
+            pending.remove(key)
+            arms = {(x.get("sub", ""), x["per"], x["arm"]) for x in r["rows"]}
+            if len(arms) != len(r["rows"]) or columns.setdefault(key[:2], arms) != arms:
+                raise ValueError(f"incomplete campaign: inconsistent arms for {key}")
+            for x in r["rows"]:
+                k = (r["job"], x.get("sub", ""), x["per"], x["arm"], r["build"])
+                d.setdefault(k, []).append((x["ns"], (r["hz"] + r["hz2"]) / 2, x.get("bits", ""), x.get("note", ""), r["steal"]))
+        if pending or not d:
+            raise ValueError(f"incomplete campaign: {len(pending)} missing processes")
     return d
+
+
+def outcome(v):
+    # Show every distinct measured result, including pass-to-pass disagreements.
+    return "; ".join(dict.fromkeys(" ".join(filter(None, row[2:4])) for row in v))
+
 
 def cmd_report(a, js):
     want = {j["name"] for j in js}; d = collect(a.label); last = None
@@ -176,7 +223,7 @@ def cmd_report(a, js):
         if jn not in want: continue
         if (jn, sub) != last: print(f"\n## {jn} {sub}"); last = (jn, sub)
         ns = [x[0] for x in v]; m = st.median(ns); cy = st.median(x[0] * x[1] * 1e-9 for x in v)
-        print(f"  {arm:34s} {b:15s} {m:14.5g} ns/{per:5s} {cy:12.5g} cyc  min {min(ns):.5g} max/min {max(ns)/min(ns):.2f} n={len(v)} {v[0][2]} {v[0][3]}")
+        print(f"  {arm:34s} {b:15s} {m:14.5g} ns/{per:5s} {cy:12.5g} cyc  min {min(ns):.5g} max/min {max(ns)/min(ns):.2f} n={len(v)} {outcome(v)}")
 
 def cmd_ingest(a, js):
     sys.path.insert(0, str(ROOT / "bench" / "harness")); import stats
@@ -186,12 +233,12 @@ def cmd_ingest(a, js):
         s = sorted(x[0] * 1e-9 for x in v); q = st.quantiles(s, n=4) if len(s) > 1 else [s[0]] * 3
         cy = st.median(x[0] * x[1] * 1e-9 for x in v); kern, _, shape = jn.partition("/")
         rows.append({**dict.fromkeys(stats.COLUMNS, ""), "session": now, "label": a.label, "bundle": f"microkernels/{a.label}",
-            "host": host, "git_sha": sha, "harness": "mk1", "mode": "bench", "size_mode": "full", "kernel": f"mk:{kern}",
+            "host": host, "git_sha": sha, "harness": "mk2", "block_class": "live", "mode": "bench", "size_mode": "full", "kernel": f"mk:{kern}",
             "group": "microkernel", "regime": f"serial-{b}", "size": " ".join(x for x in (shape, sub) if x) + f" per {per}",
             "arm": arm, "lane": b, "status": "ok", "n": len(s), "min_s": f"{s[0]:.6g}", "median_s": f"{st.median(s):.6g}",
             "q1_s": f"{q[0]:.6g}", "q3_s": f"{q[2]:.6g}", "iqr_s": f"{q[2]-q[0]:.3g}", "mean_s": f"{st.mean(s):.6g}",
             "max_s": f"{s[-1]:.6g}", "rounds": len(s), "parallelism": "serial",
-            "note": f"seconds per {per}; {cy:.4g} cycles" + "".join(f"; {x}" for x in (v[0][2], v[0][3]) if x)})
+            "note": f"seconds per {per}; {cy:.4g} cycles" + (f"; {outcome(v)}" if outcome(v) else "")})
     with open(stats.CSV, newline="") as f:
         rd = csv.DictReader(f); have = {tuple(r[k] for k in stats.KEY) for r in rd}
     new = [r for r in rows if tuple(r[k] for k in stats.KEY) not in have]
@@ -209,4 +256,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if a.verb == "build":
         with cpu_lock(False): sys.exit(not build(js))
-    sys.exit({"check": cmd_check, "run": cmd_run, "report": cmd_report, "ingest": cmd_ingest}[a.verb](a, js) or 0)
+    try:
+        sys.exit({"check": cmd_check, "run": cmd_run, "report": cmd_report, "ingest": cmd_ingest}[a.verb](a, js) or 0)
+    except (ValueError, OSError, StopIteration) as ex:
+        sys.exit(f"campaign failed: {ex or 'no records'}")

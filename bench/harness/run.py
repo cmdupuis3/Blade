@@ -1,4 +1,4 @@
-"""Blade-vs-Fortran benchmark driver (Python 3.14, standard library only).
+"""Blade-vs-Fortran benchmark driver (Python 3.14, numpy for smoke dump validators).
 
 Run with ``C:\\Python314\\python.exe bench\\harness\\run.py <verb> ...`` (``python3`` on this
 box is a Store stub).  Verbs:
@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-HARNESS_VERSION = "2.2"
+HARNESS_VERSION = "2.3"
 MEMORY_REPORT_SCHEMA = 1             # additive to session schema 2
 
 # ---------------------------------------------------------------------------
@@ -1721,7 +1721,7 @@ def validate(s: Sample, ref: dict[str, Any], *, tol: float, input_tol: float, tw
     else:
         cerr = rel_err(s.checksum, ref["checksum"])
         s.validation["checksum_rel_err"] = cerr
-        if cerr > tol:
+        if not cerr <= tol:
             problems.append(f"checksum mismatch, rel err {cerr:.3g} (tol {tol:g})")
     if problems:
         s.ok, s.reason = False, "DQ: " + "; ".join(problems)
@@ -1937,7 +1937,41 @@ class Options:
     validation_dir: Path = VALIDATION_DIR
 
 
-ACCEPTED_SMOKE_STATUSES = ("ok", "fallback", "serial-only", "no-blas", "no-parallel-form")
+# Independent diagnostic programs are distinct from the timed checksum-only programs.
+CELL_VALIDATORS = {
+    **dict.fromkeys(("gram", "antisym", "pairkernel", "comoment3"), "A"),
+    **dict.fromkeys(("saxpy", "stencil", "recur", "maskagg", "band", "twofir", "tensorop",
+                    "haloadjoint", "hashjoin"), "B"),
+}
+
+
+def suppress_verdicts(entry: dict[str, Any]) -> None:
+    for field in ("ratio", "ratio_vs_blade_cpp", "incremental_ratio"):
+        ratio = entry.get(field)
+        if isinstance(ratio, dict) and ratio.get("verdict") and ratio["verdict"] != "suppressed":
+            ratio["verdict_unsuppressed"] = ratio["verdict"]
+            ratio["verdict"] = "suppressed"
+
+
+def smoke_status_allowed(k: Kernel, regime: Regime, a: ArmSpec, status: str) -> bool:
+    if status == "fallback":
+        return a.lane == "llvm" and not k.llvm_expected
+    if status == "serial-only":
+        return a.lane == "llvm" and regime.threaded
+    if status == "no-blas":
+        return a.lane == "llvm" and regime.blas == "blas"
+    if status == "no-parallel-form":
+        return a.lane == "cpp" and regime.threaded
+    return status == "ok"
+
+
+def cell_check_kind(k: Kernel) -> str:
+    if k.name in ("maskagg", "band"):
+        return "fingerprint"
+    return "cells" if k.name in CELL_VALIDATORS else "pin-only"
+
+
+
 GATE_PASS = ("ok", "fallback", "no-blas")
 
 
@@ -1949,6 +1983,7 @@ class Session:
         self.started = dt.datetime.now()
         self.tools = Toolchain(opt.build_root)
         self.pins = Pins(opt.validation_dir)
+        self.control_breach: str | None = None
         self.failures: list[str] = []
         self.flags: list[str] = []
         self.warnings: list[str] = []
@@ -2033,10 +2068,43 @@ class Session:
         extra = {}
         if a.variant is not None:   # only a variant arm carries the key: plain arms' evidence stays current
             extra["variant"] = hashlib.sha256(json.dumps((k.raw.get("variants", {}) if k else {}).get(a.variant), sort_keys=True).encode()).hexdigest()
+        if k is not None:
+            pin = self.pins.get(k, "smoke")
+            extra["smoke_pin"] = hashlib.sha256(json.dumps(pin, sort_keys=True).encode()).hexdigest()
+            extra["kernel"] = hashlib.sha256(json.dumps(k.raw, sort_keys=True).encode()).hexdigest()
+            if k.name in CELL_VALIDATORS:
+                files = [VALIDATION_DIR / "dump" / f"{k.name}_dump.blade",
+                         VALIDATION_DIR / f"validate_{CELL_VALIDATORS[k.name]}.py",
+                         VALIDATION_DIR / f"ref_{k.name}.py", VALIDATION_DIR / "benchgen.py"]
+                if CELL_VALIDATORS[k.name] == "A":
+                    files.append(VALIDATION_DIR / "ref_common_A.py")
+                extra["diagnostic"] = hashlib.sha256("".join(sha256_file(f) for f in files).encode()).hexdigest()
+                extra["diagnostic_dll"] = self.tools.blade().get("dll_sha256")
         return {**extra, "source": sha256_file(src),
                 "bench_support": sha256_file(BENCH_SUPPORT) if (a.family != "blade" and BENCH_SUPPORT.is_file()) else None,
                 "blade_dll": self.tools.blade().get("dll_sha256") if a.family == "blade" else None,
                 "config": build_config_hash(self.opt.config)}
+
+    def check_cells(self, k: Kernel, regime: Regime, blk: dict[str, Any]) -> None:
+        """Run the independent smoke dump, never the timed binary, against its numpy oracle."""
+        group = CELL_VALIDATORS.get(k.name)
+        if not group:
+            blk["diagnostic"] = "pin-only"
+            return
+        fp = "repro" if regime.fp == "repro" else "licensed"
+        args = [sys.executable, "-P", str(VALIDATION_DIR / f"validate_{group}.py"), "--regime", fp]
+        if group == "A":
+            lanes = "cpp,llvm" if blk["arms"].get("blade-llvm", {}).get("status") == "ok" else "cpp"
+            args += ["--lanes", lanes, k.name]
+        else:
+            args += ["--kernel", k.name]
+        result = run_proc(args, env=make_env({}), cwd=self.build_root, timeout=self.opt.build_timeout)
+        blk["diagnostic_log"] = (result.stdout + result.stderr)[-4000:]
+        if result.returncode != 0 or result.timed_out or result.launch_error:
+            blk["diagnostic"] = "failed"
+            self.fail(f"{k.name}/{regime.name}: smoke diagnostic failed: {result.launch_error or blk['diagnostic_log']}")
+        else:
+            blk["diagnostic"] = cell_check_kind(k)
 
     # -- preflight ---------------------------------------------------------------
 
@@ -2087,8 +2155,18 @@ class Session:
                         continue
                     key = f"{k.name}|{regime.name}|{a.name}"
                     e = evidence.get(key)
-                    if e is None or e.get("hashes") != self._evidence_hashes(src, a, k) or e.get("status") not in ACCEPTED_SMOKE_STATUSES:
-                        why = "none" if e is None else ("stale hashes" if e.get("hashes") != self._evidence_hashes(src, a, k) else e.get("status"))
+                    why = None
+                    if not e or e.get("session_passed") is not True:
+                        why = "no successful smoke session"
+                    elif e.get("pinned") is not True or self.pins.get(k, "smoke") is None:
+                        why = "no independent smoke pin"
+                    elif not smoke_status_allowed(k, regime, a, e.get("status")):
+                        why = "invalid smoke status"
+                    elif e.get("diagnostic") != cell_check_kind(k):
+                        why = "missing independent diagnostic"
+                    elif e.get("hashes") != self._evidence_hashes(src, a, k):
+                        why = "stale hashes"
+                    if why:
                         problems.append(f"{key}: no passing smoke evidence for the current sources ({why}); "
                                         f"run `smoke --kernels {k.name} --regimes {regime.name}`")
         if self.opt.skip_smoke_check:
@@ -2116,6 +2194,7 @@ class Session:
     def record_smoke_evidence(self) -> None:
         """After smoke/check: remember which (kernel, regime, arm) passed for which hashes."""
         evidence = json.loads(SMOKE_EVIDENCE.read_text(encoding="utf-8")) if SMOKE_EVIDENCE.is_file() else {}
+        passed = not self.failures and not self.data.get("aborted") and bool(self.data.get("finished"))
         kmap = {k.name: k for k in self.opt.kernels}
         for blk in self.blocks:
             if blk["size"] != "smoke" or blk["kernel"] not in kmap:
@@ -2127,8 +2206,15 @@ class Session:
                 src = k.source_for(a, regime)
                 if not src.is_file():
                     continue
-                evidence[f"{k.name}|{regime.name}|{arm}"] = {
-                    "status": e["status"], "pinned": blk.get("checksum_reference", "").startswith("pin"),
+                key = f"{k.name}|{regime.name}|{arm}"
+                evidence.pop(key, None)  # A failed refresh must not leave reusable evidence.
+                pin = self.reference_for(k, "smoke")
+                if (not passed or not pin or blk.get("checksum_reference") != pin["_source"]
+                        or not smoke_status_allowed(k, regime, a, e["status"])
+                        or blk.get("diagnostic") != cell_check_kind(k)):
+                    continue
+                evidence[key] = {
+                    "status": e["status"], "pinned": True, "session_passed": True, "diagnostic": blk["diagnostic"],
                     "hashes": self._evidence_hashes(src, a, k),
                     "when": dt.datetime.now().isoformat(timespec="seconds"), "session": str(self.bundle)}
         SMOKE_EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
@@ -2249,7 +2335,8 @@ class Session:
             entry["build"] = dataclasses.asdict(b)
             entry["status"], entry["reason"] = b.status, b.reason
             if regime.threads == "serial" and b.status != "ok":
-                self.serial_valid[(k.name, regime.name, a.name)] = b.status
+                self.serial_valid[(k.name, regime.name, a.name)] = (
+                    b.status if smoke_status_allowed(k, regime, a, b.status) else "failed")
             if threaded and a.name in k.parallel_notes:
                 entry["note"] = k.parallel_notes[a.name]
             if b.evidence.get("blas_route") == "native-preempt":
@@ -2299,6 +2386,8 @@ class Session:
                 live.remove(a)
             self.checkpoint()
             sleep_logged(opt.cooldown, "between runs")
+        if size == "smoke" and opt.mode in ("check", "smoke"):
+            self.check_cells(k, regime, blk)
         # 4. rounds: a seeded random permutation of arms, twins and controls each round (M15)
         ratio_ref = self._ratio_reference(regime, live)
         blk["ratio_reference"] = ratio_ref
@@ -2476,7 +2565,10 @@ class Session:
             blk.setdefault("controls", {})[rec["spec"]["name"]] = describe(list(vals.values()))
             if rec["baseline"] is None:
                 rec["baseline"] = med
-            elif abs(med / rec["baseline"] - 1.0) > CONTROL_LIMIT:
+            elif not rec["baseline"] * (1 - CONTROL_LIMIT) <= med <= rec["baseline"] * (1 + CONTROL_LIMIT):
+                if self.control_breach is None:
+                    self.control_breach = f"{key} ({rec['spec']['name']})"
+                    self.data["first_control_breach"] = self.control_breach
                 blk["flags"].append(f"control {rec['spec']['name']} median {med:.4g}s moved "
                                     f"{(med / rec['baseline'] - 1) * 100:+.1f}% vs the session baseline {rec['baseline']:.4g}s")
             t = trend(vals)
@@ -2484,6 +2576,8 @@ class Session:
                 blk["flags"].append(f"trend: control {rec['spec']['name']} moved {t * 100:.1f}% within the block")
         if not self._ctl:
             blk["flags"].append("no valid control in this session")
+        if self.control_breach:
+            blk["flags"].append(f"session control breach since {self.control_breach}")
         blk["suppressed"] = bool(blk["flags"])
         if blk["flags"]:
             self.flags.append(f"{key}: inference suppressed: " + "; ".join(blk["flags"]))
@@ -2510,10 +2604,7 @@ class Session:
             elif k.inputonly:
                 e["incremental"] = {"note": f"undefined: twin {tw} not valid in this block"}
             if blk["suppressed"]:
-                for fld in ("ratio", "ratio_vs_blade_cpp", "incremental_ratio"):
-                    if isinstance(e.get(fld), dict) and e[fld].get("verdict"):
-                        e[fld]["verdict_unsuppressed"] = e[fld]["verdict"]
-                        e[fld]["verdict"] = "suppressed"
+                suppress_verdicts(e)
 
     # -- the whole session -----------------------------------------------------------
 
@@ -2580,6 +2671,14 @@ class Session:
             self.data["traceback"] = traceback.format_exc()
             self.fail(aborted)
             log(self.data["traceback"])
+        # A session taint discovered in a later block applies to all comparisons.
+        taints = [f for f in self.flags if ": inference suppressed:" not in f
+                  and not f.startswith("--drop-control-excursions:")]
+        if taints:
+            for block in self.blocks:
+                block["suppressed"] = True
+                for entry in block["arms"].values():
+                    suppress_verdicts(entry)
         self.resolve_manifest()
         self.finish(aborted)
         if self.opt.mode in ("smoke", "check"):

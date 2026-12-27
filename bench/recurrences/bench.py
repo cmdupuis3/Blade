@@ -4,13 +4,14 @@
     python bench.py [--work <scratch dir>] [-r 5] [--only edit,tree,gs] [--cap-mb 3000]
 
 Every program is built at each size (the sizes are substituted into the `let static` lines, or
-passed to gcc as -D), run once under a hard memory limit, checked against the other programs
-of its case, and then timed: wall time of the whole process, one at a time, rounds
-interleaved so a slow moment hits every program alike, median of -r runs. One thread.
+passed to gcc as -D). Each warm-up runs under a hard memory limit on Windows. Compare
+each warm-up and timed result against the case's named C baseline. Report the median of
+-r interleaved whole-process runs, one program at a time, one thread.
 """
 
 import argparse
 import ctypes
+import math
 import os
 import re
 import shutil
@@ -58,6 +59,7 @@ CASES = {
         ("C, fronts with exact bounds", "c", "gs_fronts.c", []),
     ]),
 }
+BASELINES = {"edit": "C, written order", "tree": "C, rows over the rectangle", "gs": "C, written order"}
 C_NAMES = {"n": "N", "m": "M", "steps": "N", "sweeps": "S"}
 
 
@@ -135,8 +137,51 @@ class Job:
 
 
 def value_of(text, printed):
-    m = re.search(rf"(?m)^{printed} = (\S+)", text)
-    return float(m.group(1)) if m else None
+    matches = re.findall(rf"(?m)^{re.escape(printed)} = (\S+)[ \t]*$", text)
+    if len(matches) != 1:
+        return None
+    try:
+        value = float(matches[0])
+        return value if math.isfinite(value) else None
+    except ValueError:
+        return None
+
+
+def matches_reference(case, value, ref):
+    if value is None or ref is None:
+        return False
+    return value == ref if case == "edit" else abs(value - ref) <= 1e-9 * max(1.0, abs(ref))
+
+
+def measure(runs, work, rounds, timeout):
+    """Time the process including stdout capture. Parse and compare after stopping the clock."""
+    times = {r: [] for r in runs}
+    for i in range(rounds):
+        for r in runs:
+            case, shape, label, exe, printed, ref = r
+            try:
+                t0 = time.perf_counter()
+                p = subprocess.run([exe], cwd=work, capture_output=True, text=True, timeout=timeout)
+                elapsed = time.perf_counter() - t0
+                value = value_of(p.stdout, printed) if p.returncode == 0 else None
+                if matches_reference(case, value, ref):
+                    times[r].append(elapsed)
+                    continue
+                why = f"exit {p.returncode}, got {value!r}, expected {ref!r} {p.stderr[-300:]}"
+            except (subprocess.TimeoutExpired, OSError) as ex:
+                why = str(ex)
+            print(f"  {case} | {shape} | {label} round {i+1}: FAILED {why}", flush=True)
+
+    medians = {(c, s, l): statistics.median(ts) for (c, s, l, *_), ts in times.items() if len(ts) == rounds}
+    print("\nmedian seconds (whole process, one thread)")
+    for r, ts in times.items():
+        case, shape, label = r[:3]
+        base = medians.get((case, shape, BASELINES[case]))
+        med = medians.get((case, shape, label))
+        ratio = f"{base / med:.2f}x of {BASELINES[case]}" if base and med else "comparison incomplete"
+        timing = f"{med:.3f}  min {min(ts):.3f}  max {max(ts):.3f}" if med else "incomplete"
+        print(f"  {case} | {shape} | {label:<30} n={len(ts)}/{rounds}  {timing}  {ratio}")
+    return len(medians) == len(runs) and all((c, s, BASELINES[c]) in medians for c, s, *_ in runs)
 
 
 def main():
@@ -147,56 +192,45 @@ def main():
     ap.add_argument("--cap-mb", type=int, default=3000)
     ap.add_argument("--timeout", type=float, default=600)
     args = ap.parse_args()
+    if args.rounds < 1:
+        ap.error("--rounds must be positive")
     work = args.work or tempfile.mkdtemp(prefix="recurrences-")
     os.makedirs(work, exist_ok=True)
     env = dict(os.environ, OMP_NUM_THREADS="1")
     os.environ.update(env)
 
-    runs = []                                             # (case, shape, label, exe)
+    runs = []
+    failed = False
     for case in args.only.split(","):
         printed, shapes, progs = CASES[case]
         for si, (shape, statics) in enumerate(shapes):
             ref = None
-            for pi, (label, kind, src, extra) in enumerate(progs):
+            for pi, (label, kind, src, extra) in sorted(enumerate(progs), key=lambda p: p[1][0] != BASELINES[case]):
                 tag = f"{case}_{si}_{pi}"
                 exe = build(work, tag, kind, src, extra, statics, printed)
                 rc, text, peak = Job(args.cap_mb).run(exe, work, args.timeout)
                 v = value_of(text, printed) if rc == 0 else None
                 if v is None:
                     print(f"  {case} | {shape} | {label}: FAILED (exit {rc}) {text.strip()[-300:]}", flush=True)
+                    failed = True
+                    if label == BASELINES[case]:
+                        print("  missing baseline, skipping this shape")
+                        break
                     continue
-                if ref is None:
+                if label == BASELINES[case]:
                     ref = v
-                ok = abs(v - ref) <= 1e-9 * max(1.0, abs(ref))
+                ok = matches_reference(case, v, ref)
                 print(f"  built {case} | {shape} | {label}: {printed} = {v!r}{'' if ok else '  DIFFERS from ' + repr(ref)}, peak {peak} MB", flush=True)
                 if ok:
-                    runs.append((case, shape, label, exe))
+                    runs.append((case, shape, label, exe, printed, ref))
+                else:
+                    failed = True
 
-    times = {r: [] for r in runs}
-    for _ in range(args.rounds):
-        for r in runs:
-            t0 = time.perf_counter()
-            p = subprocess.run([r[3]], cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            dt = time.perf_counter() - t0
-            if p.returncode == 0:
-                times[r].append(dt)
-
-    print(f"\nmedian of {args.rounds} runs, seconds (whole process, one thread)")
-    last = None
-    for r in runs:
-        case, shape, label, _ = r
-        if (case, shape) != last:
-            print(f"\n{case}: {shape}")
-            last = (case, shape)
-            base = None
-        ts = times[r]
-        med = statistics.median(ts) if ts else float("nan")
-        if base is None:
-            base = med
-        print(f"  {label:<30} {med:8.3f}   min {min(ts):.3f}  max {max(ts):.3f}   {base / med:5.2f}x of the first row")
+    complete = measure(runs, work, args.rounds, args.timeout)
     if not args.work:
         shutil.rmtree(work, ignore_errors=True)
+    return int(failed or not complete or not runs)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
