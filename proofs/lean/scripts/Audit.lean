@@ -205,7 +205,7 @@ def moduleOf (root file : FilePath) : Name := Id.run do
   let rel := (file.toString.drop (root.toString.length + 1)).toString
   let rel := (rel.dropEnd 5).toString
   let mut n := Name.anonymous
-  for part in rel.splitOn "/" do
+  for part in (rel.replace "\\" "/").splitOn "/" do
     n := Name.str n part
   return n
 
@@ -337,6 +337,16 @@ unsafe def main (args : List String) : IO UInt32 := do
         if compiled.isEmpty && saysNative then
           findings := findings.push s!"{loc}: note says native, the proof is not"
         if compiled.isEmpty then kernel := kernel + 1 else native := native + 1
+
+  -- The compiler's replay theorem originates in Lean. It has no Rocq
+  -- migration row and must not rely on native evaluation or extra axioms.
+  let replay := `Blade.TransposeReplay.accepted_reads
+  if !env.contains replay then
+    findings := findings.push s!"missing compiler theorem {replay}"
+  else
+    let extra := (← axiomsOf env replay).filter fun a => !stdAxioms.contains a
+    if !extra.isEmpty then
+      findings := findings.push s!"{replay} depends on {extra}"
 
   -- 5b. no declaration of the library rests on `sorryAx`
   for n in env.constants.fold (fun (acc : Array Name) n _ => acc.push n) #[] do

@@ -69,7 +69,13 @@ let rows : Row list =
       // ---- whole-corpus forms of blocks whose fast part runs
       left "emitter-names" [ "src/CodeGenEmitterNames.fs"; "src/CodeGenState.fs" ]
       left "ir-traversal" [ "src/IR.fs" ]
-      left "proof-bridge" [ "src/ProofLinks.fs"; "src/LeanLayer.fs"; "src/StructuralTransform.fs"; "src/IRStorage.fs"; "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"; "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/" ]
+      left "proof-bridge"
+          [ "src/ProofLinks.fs"; "src/LeanLayer.fs"; "src/StructuralTransform.fs"; "src/IRStorage.fs"
+            "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"
+            "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/"; "src/TypeCheckInferArith.fs"
+            "src/TransposeReplay.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
+            "src/IR.fs"; "src/Cli.fs"; "src/CliCommands.fs"; "Blade.fsproj"
+            "tests/corpus/index-types/546_"; "tests/corpus/index-types/554_" ]
       // ---- other instruments, never called for by a change
       left "--llvm-backend" []
       left "--llvm" []

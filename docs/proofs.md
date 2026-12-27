@@ -84,10 +84,10 @@ self-contained); build order per `_CoqProject`.
 
 ## The Lean layer
 
-`proofs/lean/` is a port of the tower to Lean 4 on Mathlib, one module per `.v` file. The
-Rocq tower stays: it covers everything, and a result that is not ported yet has only its
-Rocq proof. [proofs/lean/README.md](../proofs/lean/README.md) has the rules and the ledger,
-which says for every counted Rocq result whether Lean has checked it.
+`proofs/lean/` contains a port of the tower to Lean 4 on Mathlib, one module per `.v` file.
+[proofs/lean/README.md](../proofs/lean/README.md) has the rules and the ledger, which says
+for every counted Rocq result whether Lean has checked it. One additional module,
+`TransposeReplay`, connects the compiler to a theorem from that port.
 
 **What is checked.** Each theorem is checked by Lean's kernel. Ported theorems may use the
 three standard axioms of Mathlib (`propext`, `Classical.choice`, `Quot.sound`), which the
@@ -97,32 +97,37 @@ the ledger note of such a row starts with `native:`. The audit,
 the ledger against the `.v` files and the built library.
 
 **What is only modelled.** No theorem is about the F# source. The theorems are about
-definitions that were written to do what a part of the compiler does. Two things tie the
+definitions that were written to do what a part of the compiler does. Three things tie the
 two together.
 
 - *Links.* A source comment cites a theorem as `proof link <id>`. The table of all links is
   `src/ProofLinks.fs`: which files and functions rely on it, what the theorems say there, and
   their names in Rocq and, where Lean has checked them, in Lean. `blade plan` prints the link
   beside the decisions of the rules `structural-identity`, `relative-action` and
-  `private-mirror`. `blade test proof-links` checks the table against the source comments and
+  `private-mirror`, and on checked `transpose-normal-form` rewrites.
+  `blade test proof-links` checks the table against the source comments and
   the ledger. It needs no Lean and is part of `blade test`.
 - *The bridge.* `blade test proof-bridge` calls the compiler's own functions on many small
   inputs, writes the answers into one Lean file, and has Lean compute what the models say. A
   row that differs fails the test, which prints the compiler's answer and the model's. These
   are finite comparisons: they can find an error, and they prove nothing about other inputs.
+- *Per-site replay.* The compiler can ask Lean to check the source and replacement of each
+  eligible transpose rewrite in a specific program. See [Transpose replay](#transpose-replay).
 
 | The bridge compares | with the model in |
 |---|---|
 | identities of names, aliases and parameters, and the partition of a call's or a loop's operands | StructuralCalls, TypedProvenance, RelativeAction (`operand_id`) |
 | the normal form of a chain of transposes, negations and conjugations, and the action between two chains | StructuralCalls, SharedTransform |
-| which pair results are stored as a triangle: for repeated views, for a view and its negation, for a private mirror, for `+ - *` of two packed arrays | StructuralAB, ViewAlias, ErasedViews, KernelMirror, SharedTransform |
+| the rebuilt transpose chains, and whether deliberately altered candidates are refused | TransposeReplay |
+| which pair results are stored as a triangle for repeated views, for a view and its negation, for a private mirror, for `+ - * /` of two packed arrays | StructuralAB, ViewAlias, ErasedViews, KernelMirror, SharedTransform |
 | the float pair law, and its reading of literal divisors | FloatDecision, LiteralDivisor, LiteralUses |
 | the storage classes: their mirrors, strictness, Gram and wreath classes | SharedTransform |
 | the borrow walk: its transfers, corpus programs, 48 rearranged modules, 24 loops | BorrowExecution, BorrowIR, BorrowScope |
 | the proof that a stored alias class is never written | StoredAlias |
 
 Two kinds of rows are not answers of the compiler, and the test counts them apart. The
-decisions of the scalar detector (KernelMirror) on eight lowered kernels are pinned by hand.
+decisions of the scalar detector (KernelMirror) on eight lowered kernels and the refusals
+of altered transpose candidates are pinned by hand.
 IndexedAction, OrbitEmission and WrapMirror are compared with plain arithmetic; the rows of
 the first two are about operations Blade does not have.
 
@@ -151,6 +156,33 @@ ledger note of each such row says which.
 is missing. To install it: elan, then `lake exe cache get` and `lake build` in `proofs/lean`
 (Mathlib's objects take several GB). Without it `blade test proof-bridge` skips its Lean part
 and says why.
+
+### Transpose replay
+
+```sh
+blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade
+```
+
+For a shorter, nonempty swap chain over a single dense variable with plain axes, the
+optimizer checks the original and rebuilt IR before applying the rewrite. It requires
+the same leaf occurrence at the same evaluation site, checks types and axis identities,
+and independently swaps slots to compare the two permutations. A failed check keeps the
+original expression. This guard runs even when no plan is requested.
+
+`blade plan --json` lists each checked occurrence in `transpose_replays`, with swaps
+ordered innermost first. Site numbers are local to the compilation. The default status
+is `ir-checked`. With `--verify-transposes`, Blade batches all sites into one Lean file.
+For each pair the kernel checks acceptance and applies
+[`Blade.TransposeReplay.accepted_reads`](../proofs/lean/BladeProofs/TransposeReplay.lean)
+to establish equal structural reads for every base store and output coordinate.
+Only a successful batch with a result for every site earns `kernel-checked`.
+No eligible sites, missing or stale proof objects, or any failed replay give a nonzero exit.
+Ordinary compilation needs no Lean installation.
+
+The theorem relies on Blade to project the IR faithfully and identify the same binding
+version, element type and named axes. It says nothing about ownership, generated code
+or optimality. Both sides still make a copy. Eliminating the last copy, splicing through
+named bindings, packed axes and payload operations stay under their existing rules.
 
 ---
 
@@ -2748,9 +2780,11 @@ a candidate with an equal summary under the two commuting involution laws.
 It works even if a different algorithm constructs the swap list.
 
 `dispatch_mirror` proves the sign law and `dispatch_zero` proves the
-extra diagonal obligation for integer addition, subtraction and product.
+extra diagonal obligation for addition, subtraction and product over ℤ.
 The latter assumes the inputs actually have the promised structural zeros.
-Division has decision tests only. `wreath_needs_sign` identifies the
+For division, the bridge compares the compiler's route with Lean's
+`typedDispatch`. The corpus tests check the machine quotients and BL8013
+separately. `wreath_needs_sign` identifies the
 inheritance gate when any level is negative. The F# comparisons include
 the actual per-class read, transpose and diagonal choices.
 

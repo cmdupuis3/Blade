@@ -279,6 +279,7 @@
     <Compile Include="src/OptimizeGates.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
+    <Compile Include="src/TransposeReplay.fs" />
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
     <Compile Include="src/OptimizeCse.fs" />

@@ -4,6 +4,10 @@ The Lean 4 port of the Rocq tower in `proofs/`, on Mathlib. One Lean module per 
 `BladeProofs/Core.lean` is `proofs/BladeCore.v`, in namespace `Blade.Core`. `reals/BladeX.v` is
 `BladeProofs/Reals/X.lean`; `floats/BladeX.v` is `BladeProofs/Floats/X.lean`.
 
+`BladeProofs/TransposeReplay.lean` is a Lean-only addition. It specializes
+`SharedTransform.replay_sound` for the compiler's [transpose replay](../../docs/proofs.md#transpose-replay).
+The audit checks the theorem and its axioms directly, outside the Rocq migration ledger.
+
 ## Build
 
     lake exe cache get     # once: Mathlib's prebuilt objects, from cache.mathlib.org

@@ -103,9 +103,14 @@ rewrites `proofs/lean/compiler-links.tsv`.
 
 `blade test proof-bridge` does the same and then compares about 3,200 answers of the compiler's own
 functions with the Lean models, and runs the audit of the proof layer. It takes a minute or two and needs
-Lean and the built library; without them that part is one skip with the reason, so read the skipped count.
+Lean and the built library. Without them the Lean checks are skipped, so read the skipped count.
 It is not part of `blade test`. What it compares, and what it does not, is in
 [proofs.md](proofs.md#the-lean-layer).
+
+The proofs workflow also runs
+`blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade`.
+It requires three [kernel-checked rewrites](proofs.md#transpose-replay) in order, including the
+two identical swap chains at separate sites. This command fails if Lean is unavailable.
 
 ## Writing a test
 

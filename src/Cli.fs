@@ -235,7 +235,7 @@ let private dispatchInner (args: string[]) : int =
                     | Error e -> reportFailure e.Text))
             | "emit", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> emitFile opts f o.Output o.Verbose strictPins))
             | "check", Some f -> inSourceDir f (fun () -> checkFile f strictPins)
-            | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile opts f o.Json))
+            | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile opts f o.Json o.VerifyTransposes))
 
     // Native-toolchain health report (docs/plans/plan-toolchain-packaging.md).
     | [| "doctor" |] -> Blade.Doctor.runDoctor false

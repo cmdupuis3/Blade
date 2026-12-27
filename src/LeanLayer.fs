@@ -1,8 +1,8 @@
 // Where the Lean proof layer is on this machine (docs/proofs.md "The Lean
 // layer"): the `lake` program, the project `proofs/lean`, Mathlib's prebuilt
 // objects and the built library. `blade doctor` reports it and `blade test
-// proof-bridge` runs Lean through it. All of it is optional: the compiler never
-// needs Lean to compile a program.
+// proof-bridge` and `blade plan --verify-transposes` run Lean through it.
+// The compiler needs no Lean installation to compile a program.
 module Blade.LeanLayer
 
 open System
@@ -99,3 +99,72 @@ let find () : Result<Layer, string> =
                 | Ok (code, out, err) ->
                     Error $"`lake env lean --version` ended with exit code {code} in proofs/lean: {(out + err).Trim()}"
                 | Error why -> Error $"`lake env lean --version` did not run in proofs/lean: {why}"
+
+/// Both explicit replay and the test bridge require objects for these sources.
+let current () : Result<Layer, string> =
+    find ()
+    |> Result.bind (fun layer ->
+        match run layer [ "build"; "--no-build" ] 600000 with
+        | Ok (0, _, _) -> Ok layer
+        | Ok _ -> Error "the built library is older than its sources or incomplete (`lake build` in proofs/lean)"
+        | Error why -> Error why)
+
+// Only integers from checked IR enter the Lean source. Subject names, tags,
+// source text and paths are never interpolated into a command or term.
+let private numbers (xs: int list) = "[" + (xs |> List.map string |> String.concat ",") + "]"
+
+let private leanSide (side: TransposeReplay.Side) =
+    let swaps = side.Swaps |> List.map (fun (i, j) -> $"Blade.StructuralCalls.op.Swap {i} {j}") |> String.concat ","
+    $"(⟨{side.Root}, {numbers side.Axes}, {numbers side.ResultAxes}, [{swaps}]⟩ : Blade.TransposeReplay.Side)"
+
+let internal replayTerm (w: TransposeReplay.Witness) =
+    $"Blade.TransposeReplay.accepts {leanSide w.Source} {leanSide w.Replacement}"
+
+let private marker i = $"blade-transpose-v1 {i}"
+
+/// Instantiate the soundness theorem for each actual pair. The kernel
+/// discharges the closed acceptance premise, without running native_decide.
+let internal replayFile (ws: TransposeReplay.Witness list) =
+    let lines =
+        [ yield "import BladeProofs.TransposeReplay"
+          for (i, w) in List.indexed ws do
+              yield $"example : Blade.TransposeReplay.ReadsAgree {leanSide w.Source} {leanSide w.Replacement} := by"
+              yield "  apply Blade.TransposeReplay.accepted_reads"
+              yield "  decide +kernel"
+              yield $"#eval IO.println \"{marker i}\"" ]
+    String.concat "\n" lines + "\n"
+
+let internal replayResult count (code: int, stdout: string, stderr: string) =
+    let seen =
+        stdout.Split('\n') |> Array.map _.Trim() |> Array.filter (fun s -> s.StartsWith "blade-transpose-v1 ")
+        |> Array.toList
+    if code <> 0 then Error $"Lean exited with {code}: {(stdout + stderr).Trim()}"
+    elif count = 0 || seen <> List.init count marker then Error "missing, duplicate or unexpected Lean replay results"
+    else Ok ()
+
+let verifyTransposes (ws: TransposeReplay.Witness list) : Result<unit, string> =
+    if ws.IsEmpty then Error "no eligible nonempty dense transpose rewrites to check"
+    else
+        current ()
+        |> Result.bind (fun layer ->
+            let dir = Directory.CreateTempSubdirectory("blade_transpose_")
+            let file = Path.Combine(dir.FullName, "TransposeChecks.lean")
+            try
+                File.WriteAllText(file, replayFile ws)
+                run layer [ "env"; "lean"; file ] 600000 |> Result.bind (replayResult ws.Length)
+            finally
+                if File.Exists file then File.Delete file
+                dir.Delete())
+
+/// One entry per occurrence. Neither the human plan nor the decision
+/// collector's deduplicated text is used as an input to the checker.
+let transposeJson (verified: bool) (ws: TransposeReplay.Witness list) =
+    let quote = Blade.Effects.Decisions.jsonString
+    let sideJson (s: TransposeReplay.Side) =
+        let swaps = s.Swaps |> List.map (fun (i, j) -> $"[{i},{j}]") |> String.concat ","
+        $"""{{"root":{s.Root},"axes":{numbers s.Axes},"result_axes":{numbers s.ResultAxes},"swaps":[{swaps}]}}"""
+    let status = if verified then "kernel-checked" else "ir-checked"
+    let entry i (w: TransposeReplay.Witness) =
+        let elem = quote (Blade.IRPrint.ppIRType w.ElementType)
+        $"""{{"site":{i},"schema":1,"subject":{quote w.Subject},"element_type":{elem},"source":{sideJson w.Source},"replacement":{sideJson w.Replacement},"status":"{status}","theorem":"Blade.TransposeReplay.accepted_reads","property":"structural reads","trusted":"IR projection, type and binding identity"}}"""
+    "[" + (ws |> List.mapi entry |> String.concat ",") + "]"

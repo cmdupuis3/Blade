@@ -121,11 +121,15 @@ let all : Link list =
           [ lean "BladeSharedTransform.v" "summarize_correct" "Blade.SharedTransform.summarize_correct"
             lean "BladeStructuralAB.v" "key_read" "Blade.StructuralAB.key_read" ] }
       { Id = "transpose-normal-form"
-        Seams = [ ("src/StructuralTransform.fs", "normal") ]
+        Seams =
+          [ ("src/StructuralTransform.fs", "normal")
+            ("src/TransposeReplay.fs", "check")
+            ("src/OptimizeTranspose.fs", "normalizeTransposesModule") ]
         Licenses =
-          "A candidate list of swaps with the chain's permutation, followed by one negation and one conjugation as the parities ask, reads what the chain reads."
+          "Equal summaries preserve structural reads under commuting involutions. Replaying a shorter nonempty dense swap chain at the same base does not authorize removing the last copy."
         Theorems =
-          [ lean "BladeStructuralCalls.v" "checked_normalization" "Blade.StructuralCalls.checked_normalization" ] }
+          [ lean "BladeStructuralCalls.v" "checked_normalization" "Blade.StructuralCalls.checked_normalization"
+            lean "BladeSharedTransform.v" "replay_sound" "Blade.SharedTransform.replay_sound" ] }
       { Id = "sign-routes"
         Seams = [ ("src/StructuralTransform.fs", "signRoute") ]
         Licenses =

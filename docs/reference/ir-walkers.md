@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-733 hand-written IR walkers in src/: 190 in state 2, 523 in state 3, 20 open findings, 0 unclassified.
+734 hand-written IR walkers in src/: 190 in state 2, 524 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -778,6 +778,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/SameCellReturn.fs | `certify/spine` | 6 | 3 | spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false` |
 | src/SameCellReturn.fs | `certify/scalar` | 6 | 3 | whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate |
 | src/TileKey.fs | `expr` | 72 | 2 | exhaustive (no default arm) |
+| src/TransposeReplay.fs | `project/walk` | 26 | 3 | spine -- reject anything other than transposes ending at a dense variable. |
 
 <!-- END GENERATED -->
 

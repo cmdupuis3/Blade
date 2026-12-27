@@ -7,7 +7,8 @@
 # .v file is in its manifest.
 #
 # Also builds the Lean port (proofs/lean), runs its audit, and compares the
-# models with the compiler (`blade test proof-bridge`).
+# models with the compiler (`blade test proof-bridge`). Replay the actual
+# dense transpose rewrites from the compiler through the Lean kernel.
 #
 # Separate from ci.yml because it needs Rocq, or Lean and Mathlib, and runs only
 # when the proofs, their counted documentation or the compiler functions the
@@ -39,6 +40,17 @@ on:
       # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
       - 'src/ProofLinks.fs'
       - 'src/LeanLayer.fs'
+      - 'src/TransposeReplay.fs'
+      - 'src/OptimizeTranspose.fs'
+      - 'src/OptimizePlans.fs'
+      - 'src/Types.fs'
+      - 'src/IR.fs'
+      - 'src/TypeCheckInferArith.fs'
+      - 'src/Cli.fs'
+      - 'src/CliCommands.fs'
+      - 'Blade.fsproj'
+      - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/554_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -56,6 +68,17 @@ on:
       # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
       - 'src/ProofLinks.fs'
       - 'src/LeanLayer.fs'
+      - 'src/TransposeReplay.fs'
+      - 'src/OptimizeTranspose.fs'
+      - 'src/OptimizePlans.fs'
+      - 'src/Types.fs'
+      - 'src/IR.fs'
+      - 'src/TypeCheckInferArith.fs'
+      - 'src/Cli.fs'
+      - 'src/CliCommands.fs'
+      - 'Blade.fsproj'
+      - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/554_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -209,10 +232,6 @@ jobs:
         working-directory: proofs/lean
         run: lake build
 
-      - name: Audit (ledgers, names, axioms, links)
-        working-directory: proofs/lean
-        run: lake env lean --run scripts/Audit.lean
-
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
@@ -222,9 +241,27 @@ jobs:
 
       # A skip would mean that the test did not find the library built above, and
       # skips do not fail a run, so the summary line is read.
-      - name: Compiler decisions against the models
+      - name: Compiler decisions against the models and proof audit
         shell: bash
         run: |
           set -o pipefail
           ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/bridge.log"
           grep -E '^Proof Bridge: [0-9]+ passed, 0 failed, 0 skipped' "$RUNNER_TEMP/bridge.log"
+          grep -F 'the audit of proofs/lean has no finding' "$RUNNER_TEMP/bridge.log"
+
+      - name: Replay the actual transpose rewrites in the Lean kernel
+        shell: bash
+        run: |
+          set -o pipefail
+          blade=./bin/Release/net10.0/Blade
+          program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          "$blade" plan --verify-transposes --json "$program" |
+            jq -e '.transpose_replays |
+                   (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
+                   all(.schema == 1 and .status == "kernel-checked")'
+          if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
+            echo "Verification succeeded with no eligible rewrites"
+            exit 1
+          fi
+          jq -e '(.transpose_replays // []) == [] and
+                 any(.decisions[]; .rule == "transpose-normal-form" and .reason == "disabled by BLADE_TRANSPOSE_ELIDE")' "$RUNNER_TEMP/disabled.json"

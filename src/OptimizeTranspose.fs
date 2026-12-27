@@ -1160,7 +1160,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     // function's source name; `locals` = its parameters).
     let rewriteIn (subject: string) (site: IRBinding option) (locals: Set<IRId>) (inRepro: bool) (rootCopy: bool) (root: IRExpr) : IRExpr =
         // The normal form of `ops` over `base1` standing for the chain node `e`.
-        let outcome (copyBind: bool) (ops: TnfOp list) (base1: IRExpr) (e: IRExpr) : TnfOutcome =
+        let outcome (spliced: bool) (copyBind: bool) (ops: TnfOp list) (base1: IRExpr) (e: IRExpr) : TnfOutcome =
             if ops.Length < 2 then TnfKeep
             else
             let chainTxt = tnfChainText ops
@@ -1229,6 +1229,17 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | Some _, _ -> Error "the base is neither a fresh value nor a stored top-level array"
             match evidence with
             | Error why -> TnfDecline (why, shape)
+            // Replay only this local rule (proof link transpose-normal-form).
+            // Check actual source and rebuilt IR before committing the rewrite.
+            // A splice changes the root, and an empty chain can change storage.
+            | Ok why when enabled && not spliced && not nf.IsEmpty && nSwaps = ops.Length
+                          && TransposeReplay.denseRoot base1 ->
+                match TransposeReplay.check subject e nfExpr with
+                | Error problem -> TnfDecline ($"IR replay rejected the replacement: {problem}", shape)
+                | Ok witness ->
+                    updatePlans (fun plans -> { plans with TransposeReplays = witness :: plans.TransposeReplays })
+                    let link = Blade.ProofLinks.evidence "transpose-normal-form"
+                    TnfApply (nfExpr, shape, $"{why}; IR replay checked the base, axes and permutation; {link}")
             | Ok why -> TnfApply (nfExpr, shape, why)
         let rec go (copyBind: bool) (e: IRExpr) : IRExpr =
             match e with
@@ -1295,7 +1306,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                     match spliced with
                     | None -> None
                     | Some (ops, rootExpr, ev, mids) ->
-                        match outcome copyBind ops rootExpr e with
+                        match outcome true copyBind ops rootExpr e with
                         | TnfApply (nfExpr, shape, why) when enabled ->
                             recordTransposeNF subject Blade.Effects.Applied [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
                             for m in mids do
@@ -1311,7 +1322,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 match viaSplice with
                 | Some r -> r
                 | None ->
-                match outcome copyBind ops0 base1 e with
+                match outcome false copyBind ops0 base1 e with
                 | TnfKeep ->
                     (match ops0 with
                      | [ (TnfNeg | TnfConj) as a ] ->

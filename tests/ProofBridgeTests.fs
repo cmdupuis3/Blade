@@ -808,6 +808,68 @@ let private corpusFile (area: string) (id: string) : string =
         | [| file |] -> File.ReadAllText file
         | files -> bridgeFail $"tests/corpus/{area}/{id}: {files.Length} files"
 
+// Exercise the real optimizer, then independently try corrupt replacements
+// against the production guard. Case 554 must retain its writable snapshot.
+let private transposeReplays () : Group list =
+    let m = oneModule (corpusFile "index-types" "546")
+    let ws = (OptimizePlans.plans ()).TransposeReplays |> List.rev
+    let expected =
+        [ "T3", [0,1; 0,1; 0,1], [(0,1)]
+          "R", [0,1; 1,2; 0,1], [(0,2)]
+          "t", [0,1; 1,2; 0,1], [(0,2)] ]
+    if (ws |> List.map (fun w -> w.Subject, w.Source.Swaps, w.Replacement.Swaps)) <> expected then
+        bridgeFail "index-types/546: missing, extra or incorrect transpose witnesses"
+    let a = m.Bindings |> List.find (fun b -> b.Name = "A")
+    let root = IRVar (a.Id, a.Type)
+    let chain steps = steps |> List.fold (fun node (i, j) -> IRTranspose (node, i, j)) root
+    let reflected = chain [0,1; 1,2; 0,1]
+    if Result.isOk (TransposeReplay.check "R" reflected (chain [(0,1)])) then
+        bridgeFail "accepted (0,1) in place of (0,2)"
+    let cycle = chain [0,1; 1,2; 0,1; 0,1]
+    let check = TransposeReplay.check "cycle" cycle
+    let valid =
+        match check (chain [0,1; 1,2]) with
+        | Error why -> bridgeFail $"valid cycle rejected: {why}"
+        | Ok w -> w
+    let wrong =
+        [ "reversed swaps", chain [1,2; 0,1]
+          "another root", IRTranspose (IRTranspose (IRVar (a.Id + 1, a.Type), 0, 1), 1, 2)
+          "another occurrence", IRTranspose (IRTranspose (IRVar (a.Id, a.Type), 0, 1), 1, 2)
+          "high axis", chain [(0,3)]
+          "negative axis", chain [(-1,1)]
+          "payload", IRArrayNegate root
+          "same length", cycle ]
+    for (label, candidate) in wrong do
+        if Result.isOk (check candidate) then bridgeFail $"accepted {label}"
+    if Result.isOk (TransposeReplay.check "empty" (chain [0,1; 0,1]) root) then
+        bridgeFail "accepted removal of the final copy"
+    oneModule (corpusFile "index-types" "554") |> ignore
+    if not (OptimizePlans.plans ()).TransposeReplays.IsEmpty then
+        bridgeFail "another compilation's replay leaked, or a writable identity was certified"
+    // Repeated sites are distinct, even if their evidence text would coalesce.
+    let complete = "blade-transpose-v1 0\nblade-transpose-v1 1\n"
+    if Result.isError (LeanLayer.replayResult 2 (0, complete, ""))
+       || Result.isOk (LeanLayer.replayResult 2 (1, complete, ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v1 0\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v1 1", "v1 0"), "")) then
+        bridgeFail "incorrect Lean replay completion check"
+    let r = valid.Replacement
+    let invalid =
+        [ { r with Root = r.Root + 1 }
+          { r with Axes = List.rev r.Axes }
+          { r with Swaps = List.rev r.Swaps }
+          { r with Swaps = [(0,3)] }
+          { r with ResultAxes = [] }
+          { r with Swaps = [] } ]
+    [ { Name = "transposeReplays"; Link = "transpose-normal-form"; Observed = Compiler; LeanType = "Bool"
+        Rows = [ for w in valid :: ws -> LeanLayer.replayTerm w, "true" ] }
+      { Name = "transposeRefusals"; Link = "transpose-normal-form"; Observed = Pinned; LeanType = "Bool"
+        Rows =
+          [ let actual = ws[1]
+            let altered = { actual.Replacement with Swaps = [(0,1)] }
+            yield LeanLayer.replayTerm { actual with Replacement = altered }, "false"
+            for bad in invalid do yield LeanLayer.replayTerm { valid with Replacement = bad }, "false" ] } ]
+
 let private pairLayout (b: TypedBinding) : string =
     match shape b with
     | "upper" -> "StructuralIdentity.pair_layout.SymmetricPair"
@@ -1275,6 +1337,7 @@ let private groupBuilders : (string * (unit -> Group list)) list =
     let one (name: string) (build: unit -> Group) = name, (fun () -> [ build () ])
     [ one "identities" identities
       one "normalForms" normalForms
+      "transposeReplays, transposeRefusals", transposeReplays
       one "relativeActions" relativeActions
       one "signRoutes" signRoutes
       one "storageClasses" storageClasses
@@ -1311,6 +1374,7 @@ let private leanHeader : string =
           "import BladeProofs.StructuralCalls"
           "import BladeProofs.RelativeAction"
           "import BladeProofs.SharedTransform"
+          "import BladeProofs.TransposeReplay"
           "import BladeProofs.KernelMirror"
           "import BladeProofs.WrapMirror"
           "import BladeProofs.IndexedAction"
@@ -1504,22 +1568,21 @@ let private runBridge () : BlockResult =
     for (name, build) in groupBuilders do
         try
             let built = build ()
+            if built.IsEmpty || built |> List.exists (fun g -> g.Rows.IsEmpty) then
+                bridgeFail $"empty bridge group in {name}"
             groups.AddRange built
             check $"rows built: {name}" true (built |> List.map (fun g -> $"{g.Name} {g.Rows.Length}") |> String.concat ", ")
         with
         | BridgeError message -> check $"rows built: {name}" false message
         | ex -> check $"rows built: {name}" false $"{ex.GetType().Name}: {ex.Message}"
     let groups = List.ofSeq groups
+    check "one group captures the optimizer's transpose rewrites"
+        (groups |> List.filter (fun g -> g.Name = "transposeReplays" && g.Link = "transpose-normal-form") |> List.length = 1)
+        ""
     check "every group stands behind a link of src/ProofLinks.fs, or says there is none"
         (groups |> List.forall (fun g -> g.Link = "" || (ProofLinks.find g.Link).IsSome))
         ""
-    let layer =
-        LeanLayer.find ()
-        |> Result.bind (fun layer ->
-            match LeanLayer.run layer [ "build"; "--no-build" ] 600000 with
-            | Ok (0, _, _) -> Ok layer
-            | Ok _ -> Error "the built library is older than its sources (`lake build` in proofs/lean)"
-            | Error why -> Error why)
+    let layer = LeanLayer.current ()
     match layer with
     | Ok layer -> checkWithLean layer groups check
     | Error why ->

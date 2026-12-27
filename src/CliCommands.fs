@@ -71,6 +71,7 @@ let printUsage () =
     printfn "                                    list every optimization decision taken (rule, subject,"
     printfn "                                    applied/declined with reason, evidence) and the"
     printfn "                                    program's input manifest"
+    printfn "      --verify-transposes           Require Lean replay of eligible dense swap chains"
     printfn "  doctor [--json]                   Report native-toolchain health: g++/OpenMP core"
     printfn "                                    (real compile+run), BLAS/LAPACK tier, NetCDF, MPI,"
     printfn "                                    CUDA, setup tools; exit 0 iff the g++ core works"
@@ -227,6 +228,7 @@ type internal VerbArgs =
       Output: string option
       Verbose: bool
       Json: bool
+      VerifyTransposes: bool
       Mpi: int option
       Memcheck: bool
       Cuda: bool
@@ -241,7 +243,7 @@ let private verbFlags (verb: string) : string list =
     | "compile" -> [ "-o"; "--verbose"; "--memcheck"; "--cuda" ]
     | "emit" -> [ "-o"; "--verbose"; "--cuda" ]
     | "check" -> [ "--verbose" ]
-    | "plan" -> [ "--json"; "--verbose" ]
+    | "plan" -> [ "--json"; "--verbose"; "--verify-transposes" ]
     | "ide check" -> [ "--json" ]
     | _ -> []
 
@@ -253,7 +255,7 @@ let private verbFlags (verb: string) : string list =
 let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs, string> =
     let allowed = verbFlags verb
     let empty =
-        { File = None; Output = None; Verbose = false; Json = false
+        { File = None; Output = None; Verbose = false; Json = false; VerifyTransposes = false
           Mpi = None; Memcheck = false; Cuda = false; RunRecord = None }
     let accepted () =
         match allowed with
@@ -269,6 +271,7 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
                 Error $"unknown option '{f}' for `{verb}` ({accepted ()})"
         | "--verbose" :: tl -> go { o with Verbose = true } tl
         | "--json" :: tl -> go { o with Json = true } tl
+        | "--verify-transposes" :: tl -> go { o with VerifyTransposes = true } tl
         | "--memcheck" :: tl -> go { o with Memcheck = true } tl
         | "--cuda" :: tl -> go { o with Cuda = true } tl
         | "-o" :: p :: tl when not (p.StartsWith "-") ->
@@ -1263,7 +1266,7 @@ let internal mergeLlvmTileRecords (ds: Blade.Effects.Decision list) (own: Blade.
         |> List.ofSeq
     merged @ adopted
 
-let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (json: bool) : int =
+let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (json: bool) (verifyTransposes: bool) : int =
     if not (File.Exists filePath) then
         reportFailure $"File not found: {filePath}"
     else
@@ -1275,6 +1278,9 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
             Blade.Effects.Decisions.drain () |> ignore
             reportFailure (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
         | Ok (program, _), _ ->
+            let replays = (Blade.OptimizePlans.plans ()).TransposeReplays |> List.rev
+            let verification = if verifyTransposes then LeanLayer.verifyTransposes replays else Ok ()
+            let verified = verifyTransposes && Result.isOk verification
             // The input manifest (docs/plans/plan-fortran-killer-2.md section 7):
             // runtime provider reads plus the inputs this compilation folded.
             // Drained BEFORE code generation, whose run-record lines drain the
@@ -1371,9 +1377,11 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                     // `{"file":..,"decisions":[..]}` -> the array alone.
                     let i = cjs.IndexOf ",\"decisions\":"
                     cjs.Substring(i + ",\"decisions\":".Length, cjs.Length - i - ",\"decisions\":".Length - 1)
-                printfn "%s" (js.Substring(0, js.Length - 1) + laneJs + buildJs + ",\"inputs\":" + Blade.RunRecord.renderJson inputs + ",\"claims\":" + claimsJs + "}")
+                let replayJs = if replays.IsEmpty then "" else ",\"transpose_replays\":" + LeanLayer.transposeJson verified replays
+                printfn "%s" (js.Substring(0, js.Length - 1) + laneJs + buildJs + replayJs + ",\"inputs\":" + Blade.RunRecord.renderJson inputs + ",\"claims\":" + claimsJs + "}")
             else
                 printfn "plan: %s -- %d optimization decision(s)" filePath ds.Length
+                if verified then printfn "Lean kernel checked structural reads for %d dense transpose rewrite(s)" replays.Length
                 match lane with
                 | Some (_, text) -> printfn "lane: %s" text
                 | None -> ()
@@ -1393,7 +1401,9 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 printfn "inputs: %d (identity policy: `content` = folded at compile time, hashed; `version` = read at run time, size + mtime observed -- BLADE_RUN_RECORD=<path> writes the run record)" inputs.Length
                 for e in inputs do
                     printfn "  %s" (Blade.RunRecord.renderEntry e)
-            0
+            match verification with
+            | Ok () -> 0
+            | Error why -> reportFailure $"plan: transpose verification failed: {why}"
 
 let checkFile (filePath: string) (strictPins: bool) : int =
     if not (File.Exists filePath) then
