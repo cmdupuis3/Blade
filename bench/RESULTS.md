@@ -1,6 +1,6 @@
 # Blade vs gfortran / ifx — results
 
-> **Eligibility correction.** The CSV preserves all 15,779 rows and all measured numbers.
+> **Eligibility correction.** The correction preserved all 15,779 rows present at `b55cf4ebe` and all measured numbers.
 > Replaying 33 local session bundles and reconstructing the cloud order from harness revision
 > `f526705b72a2` suppresses 33 formerly live verdicts. The undersized pilot accounts for 20,
 > other local control drift for five and cloud drift for eight. We marked 43 arms with missing
