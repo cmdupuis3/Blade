@@ -180,7 +180,7 @@ let memcheck =
     knob "BLADE_MEMCHECK" Policy [ Compiler ] "off"
         [ v "1 / on" "the ASan-instrumented Debug profile (clang64 preferred, MSVC fallback)"; v "0 / off" "the release profile" ]
         Untouched EnvOnly true
-        "The ASan-instrumented Debug build profile (clang64 preferred, MSVC fallback); `blade run --memcheck` sets it."
+        "The C++ ASan-instrumented Debug build profile (clang64 preferred, MSVC fallback); `blade run --memcheck` sets it."
 let ompThreads =
     knob "BLADE_OMP_THREADS" Policy [ Compiler ] "thread pragmas emitted"
         [ v "1 / 0 / off / false" "suppresses OpenMP thread-pragma emission (`1` is the count one)"
@@ -554,7 +554,7 @@ let printSelection =
     knob "BLADE_PRINT" EmissionForm [ Compiler ] "every top-level binding"
         [ v "<names>" "only these bindings (comma or space separated; an imported binding qualified, `Lib.y`)" ]
         Cleared EnvOnly true
-        "Which top-level bindings the program prints; set by `--print a,b` on any verb, read by both lanes."
+        "Which top-level bindings the program prints; set by `--print a,b` except on `blade test`, read by both lanes."
 let printForm =
     knob "BLADE_PRINT_FORM" EmissionForm [ Compiler ] "test in-process; display for run / compile / emit / plan"
         [ v "test" "the spelling every pin, doc fence and differential gate reads"
@@ -582,7 +582,7 @@ let runRecord =
     knob "BLADE_RUN_RECORD" Instrumentation [ CompiledProgram ] "unset: no record"
         [ v "<path>" "write the JSON run record there at exit" ]
         Cleared EnvOnly true
-        "The path the compiled program writes its JSON run record to at exit; `blade run --run-record` sets it."
+        "The path the C++ program writes its JSON run record to at exit; `blade run --run-record` sets it."
 let poolRetain =
     knob "BLADE_POOL_RETAIN" Policy [ Compiler ] "default: 32 MB blocks / 64 MB budget"
         [ v "default" "the default"

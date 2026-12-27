@@ -617,7 +617,7 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
     recordCase "help: speaks .blade, not the pre-rename .edgi" (not (help.Contains ".edgi") && help.Contains ".blade") ""
     recordCase "help: documents --print, --run-record and test <key>"
         (help.Contains "--print" && help.Contains "--run-record" && help.Contains "test <key>"
-         && help.Contains "multifile" && help.Contains "opt-diff") ""
+         && help.Contains "multifile" && help.Contains "opt-diff" && help.Contains "Unavailable on `blade test`") ""
 
     // --- BL9002: generated code the C++ back end rejects is a Blade bug ---
     let cppPath = Path.Combine(Path.GetTempPath(), "blade-build", "prog-1-2-3", "prog.cpp")
@@ -651,6 +651,54 @@ let private cliVerbsUsageCases : CliCase list =
           Files = [ ("v.blade", "let x: Int64 = 1 + 2 * 3\n") ]
           Args = [ "check"; "v.blade"; "--verbose" ]
           Expect = [ ExitIs 0; OutHas "OK" ] }
+      { cliCase with
+          Name = "cli: a missing timing path is refused before the suite starts"
+          Args = [ "test"; "corpus-wiring"; "--timings" ]
+          Expect = [ ExitIs 2; ErrHas "--timings requires"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: a flag is not a timing path"
+          Args = [ "test"; "corpus-wiring"; "--timings"; "--verbose" ]
+          Expect = [ ExitIs 2; ErrHas "--timings requires"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: a C++ test block cannot be reported as an LLVM corpus category"
+          Args = [ "test"; "--llvm-backend"; "multifile" ]
+          Expect = [ ExitIs 1; ErrHas "single-file corpus category"; OutLacks "Corpus back end: LLVM" ] }
+      { cliCase with
+          Name = "cli: test refuses --print"
+          Args = [ "test"; "corpus-wiring"; "--print"; "x" ]
+          Expect = [ ExitIs 2; ErrHas "--print is not valid"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: emit rejects an unknown print binding"
+          Args = [ "emit"; "v.blade"; "--print"; "nonexistent" ]
+          Expect = [ ExitIs 1; ErrHas "BL7004" ] }
+      { cliCase with
+          Name = "cli: a refused plan returns the emission diagnostic in JSON without decisions"
+          Args = [ "plan"; "v.blade"; "--json"; "--print"; "nonexistent" ]
+          Expect = [ ExitIs 1; ErrHas "BL7004"; OutHas "\"ok\":false"; OutHas "\"code\":\"BL7004\""; OutLacks "\"decisions\"" ] }
+      { cliCase with
+          Name = "cli: plan accepts a known print binding"
+          Args = [ "plan"; "v.blade"; "--json"; "--print"; "x" ]
+          Expect = [ ExitIs 0; OutHas "\"decisions\":"; ErrLacks "BL7004" ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a run record before building"
+          Env = [ ("BLADE_LLVM", "1") ]
+          Args = [ "run"; "v.blade"; "--run-record"; "unsupported.json" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --run-record"; OutLacks "x = " ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a memcheck run before building"
+          Env = [ ("BLADE_LLVM", "1") ]
+          Args = [ "run"; "v.blade"; "--memcheck" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --memcheck"; OutLacks "x = " ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a memcheck build under the equivalent environment pin"
+          Env = [ "BLADE_LLVM", "1"; "BLADE_MEMCHECK", "1" ]
+          Args = [ "compile"; "v.blade" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --memcheck" ] }
+      { cliCase with
+          Name = "cli: split CUDA cannot silently lose a translation unit on stdout"
+          Files = [ ("cuda.blade", "let A = Float64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])\nlet R = method_for(A) <@> lambda(x) where cuda(block: 64) -> x * 2.0 + 1.0 |> compute\n") ]
+          Args = [ "emit"; "cuda.blade"; "--cuda" ]
+          Expect = [ ExitIs 1; ErrHas "Split CUDA emission requires -o"; OutLacks "__launch_" ] }
       { cliCase with
           Name = "cli: `test interp <typo>` is a clean usage error, not BL9001"
           Args = [ "test"; "interp"; "no-such-category" ]
@@ -1487,6 +1535,15 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
         try
             let runCases = runCliCases spawnWith record dir
             runCases cliVerbsUsageCases
+            let splitDir = Directory.CreateDirectory(Path.Combine(dir, "split")).FullName
+            let host = Path.Combine(splitDir, "renamed.cpp")
+            let device = Path.Combine(splitDir, "renamed_kernels.cu")
+            let code, out, err = spawnWith [] dir [ "emit"; "cuda.blade"; "--cuda"; "-o"; host ]
+            recordCase "cli: emit --cuda writes the host and the companion beside the requested output"
+                (code = 0 && File.Exists host && File.Exists device
+                 && (File.ReadAllText host).Contains "__launch_"
+                 && (File.ReadAllText device).Contains "__launch_"
+                 && (File.ReadAllText device).Contains "__global__ void __cuda_") (out + err)
             // ...but the guard must not refuse a lane's RESERVED words: it once
             // knew only `all` / `corpus` for llvm, and CI's `test llvm goldens`
             // step died on it. The goldens themselves are CI's step; this pins
@@ -3410,9 +3467,30 @@ let private cliSmokeBuildDir (ctx: CliSmokeContext) : unit =
                 (o3 + e3 + " | " + String.concat ", " (beside dir))
             // Flags after the file still work from a scratch build, and the
             // run record lands where it was asked for (not in the scratch dir).
+            let rr = Path.Combine(dir, "rr.json")
+            File.WriteAllText(rr, "{\"program\":\"stale\"}")
             let (c4, o4, e4) = spawn dir [ "run"; "a.blade"; "--run-record"; "rr.json" ]
-            recordCase "build dir: run --run-record writes the record where asked"
-                (c4 = 0 && File.Exists(Path.Combine(dir, "rr.json"))) (o4 + e4)
+            let fresh =
+                try
+                    use doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText rr)
+                    doc.RootElement.GetProperty("program").GetString() = "a"
+                    && doc.RootElement.GetProperty("status").GetProperty("ok").GetBoolean()
+                with ex when not (Blade.Failure.mustSurface ex) -> false
+            recordCase "build dir: run --run-record replaces a stale file with a fresh JSON record"
+                (c4 = 0 && fresh) (o4 + e4)
+            let (c5, o5, e5) = spawn dir [ "run"; "a.blade"; "--run-record"; "." ]
+            recordCase "build dir: an unwritable record destination fails the run"
+                (c5 = 1 && e5.Contains "Failed to write run record") (o5 + e5)
+            // The rename must fail while this handle denies delete sharing on
+            // Windows. A failed publication leaves neither a partial file nor
+            // a temporary sibling behind.
+            if OperatingSystem.IsWindows() then
+                File.WriteAllText(rr, "prior record")
+                use held = File.Open(rr, FileMode.Open, FileAccess.Read, FileShare.Read)
+                let c6, o6, e6 = spawn dir [ "run"; "a.blade"; "--run-record"; "rr.json" ]
+                recordCase "build dir: a failed record replacement preserves the previous file"
+                    (c6 = 1 && e6.Contains "Failed to write run record" && File.ReadAllText rr = "prior record"
+                     && Directory.GetFiles(dir, ".blade-record-*.tmp").Length = 0) (o6 + e6)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 
@@ -7810,6 +7888,7 @@ let internal testKeyTable : TestKeyRow list =
       // Input manifests + run records (plan-fortran-killer-2 section 7).
       // Also in the default suite (RunAll.fs yields `runRecord`).
       { Keys = [ "run-record"; "runrecord" ]; Run = Blocks [ Blade.Tests.RunRecordTests.runRunRecordTests ] }
+      { Keys = [ "harness-integrity" ]; Run = Blocks [ Blade.Tests.RunAll.runHarnessIntegrityTests ] }
       // The icechunk checkout desugar (src/ProviderDesugar.fs). Pure
       // in-process AST rewrite; no toolchain, no fixtures, never skips.
       // Also in the default suite (RunAll.fs yields `providerDesugar`),
@@ -7980,20 +8059,27 @@ let rec internal dispatchTest (rest: string list) : int =
     else
     // `--timings <path>`: write the timing record (TestHarness.Timings) as
     // JSON. The table itself is printed after every run.
-    let (timingsPath, rest) =
+    let parsed =
         match rest |> List.tryFindIndex (fun a -> a = "--timings") with
-        | Some i when i + 1 < rest.Length ->
-            (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
-        | Some i -> (None, rest |> List.take i)
-        | None -> (None, rest)
-    let code =
-        TH.InternalLines.watching (fun () ->
-            let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
-            // (a full run's total has them already)
-            TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
-            if TH.InternalLines.reportedStrays () then 1 else code)
-    TH.Timings.report timingsPath
-    code
+        | Some i when i + 1 < rest.Length && not (String.IsNullOrWhiteSpace rest[i + 1] || rest[i + 1].StartsWith "-") ->
+            let remaining = (rest |> List.take i) @ (rest |> List.skip (i + 2))
+            if List.contains "--timings" remaining then Error "test takes at most one --timings"
+            else Ok (Some rest[i + 1], remaining)
+        | Some _ -> Error "--timings requires a destination path (e.g. test basic --timings times.json)"
+        | None -> Ok (None, rest)
+    match parsed with
+    | Error why ->
+        eprintfn "Error: %s" why
+        2
+    | Ok (timingsPath, rest) ->
+        let code =
+            TH.InternalLines.watching (fun () ->
+                let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
+                // (a full run's total has them already)
+                TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
+                if TH.InternalLines.reportedStrays () then 1 else code)
+        TH.Timings.report timingsPath
+        code
 
 /// `dispatchTest` after the environment is made pristine: run what the words
 /// resolve to (`resolveTestInvocation`).
@@ -8054,16 +8140,25 @@ and internal dispatchTestClean (rest: string list) : int =
         // growing the lane -- the whole suite is a long way to find out that a
         // single category still refuses everything -- and the form CI wants,
         // since a scoped lane fails fast and names what it covered.
-        match resolveClang () with
+        // Only corpus categories honour setCorpusBackend. Dispatching a test
+        // block recursively here can run a C++-only block under an LLVM banner.
+        match resolveCategoryKey cat with
         | None ->
-            eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
+            eprintfn "test --llvm-backend requires a single-file corpus category, got '%s'." cat
             1
-        | Some clang ->
-            printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat
-            printfn ""
-            setCorpusBackend LlvmBackend
-            try dispatchTestClean [ cat ]
-            finally setCorpusBackend CppBackend
+        | Some (name, tests) ->
+            match resolveClang () with
+            | None ->
+                eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
+                1
+            | Some clang ->
+                printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat
+                printfn ""
+                setCorpusBackend LlvmBackend
+                try
+                    let r = runTestCategoryFull name tests "./generated_cpp_tests"
+                    if r.Failed = 0 then 0 else 1
+                finally setCorpusBackend CppBackend
     | Category (name, tests) ->
         let r = runTestCategoryFull name tests "./generated_cpp_tests"
         if r.Failed = 0 then 0 else 1

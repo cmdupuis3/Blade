@@ -15,9 +15,11 @@ How to test the compiler, and what each test can see. The pin grammar of a corpu
 | Before landing a large change | `blade test`, and the lanes above | 1 hour and more |
 
 Times are from 2026-12-22. `blade test integration` runs the whole corpus, leaves out five slow blocks,
-and takes a sample of the differentials and of the Zarr programs. The interpreter also runs every corpus
-test that pins a value and must print the same. CI runs `blade test smoke` on every push and the long lanes at
-night.
+and takes a sample of the differentials and of the Zarr programs. The interpreter checks the value and
+abort pins on the lowered programs, including multi-file groups. Each group runs as one program with
+the pins from all its files. The module summary lists eligible groups, walks attempted, declines and
+failures. A walk over the step budget counts as skipped. CI runs `blade test smoke` on every push
+and the long lanes at night.
 
 Two habits prevent most false conclusions:
 
@@ -41,11 +43,16 @@ run one after another.
 | `test opt-diff-licensed` | the same in the default build, to 1e-9 | differences smaller than that |
 | `test llvm <dir>` | the LLVM back end with the C++ one | programs LLVM declines, which are skipped |
 | `test zarr`, `csv`, `netcdf`, `icechunk` | each program they run, in C++, with the interpreter: the printed values and every store written | programs the interpreter does not run, which each key lists at its end |
-
 | `test program-gen` | generated programs whose values the generator knows: the interpreter, the C++ lane and the LLVM lane, each with the known value | errors in what the generator does not write (see below) |
 
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
-Printed numbers have 15 digits, so a change in the last bits needs a test that prints the bits
+For LLVM alone, run `blade test --llvm-backend basic` with clang. A category with runnable tests fails
+if no native program runs. A category made up entirely of rejection tests needs no native run.
+
+`blade test harness-integrity` checks the test runners with deliberately wrong output, missing bindings,
+compiler failures and an incorrect cross-module pin.
+
+Printed floats have 15 digits, so a change in the last bits needs a test that prints the bits
 (`BLADE_PRINT_BITS`).
 
 ## What `test integration` misses
@@ -75,8 +82,9 @@ the same.
 
 `blade test program-gen` writes small random programs and runs each on every lane. The generator computes the
 value of every binding itself, so it also sees an error that all lanes share, such as one in the type checker.
-A program that goes wrong is cut down to a few lines, printed, and saved with its `// EXPECT:` pins, ready to be
-moved into `tests/corpus/`.
+Each successful lane must print every modeled binding exactly once and no extra bindings. If every lane
+declines a program, it counts as skipped. The generator cuts a failing program down to a few lines, prints
+it and saves it with its `// EXPECT:` pins, ready to move into `tests/corpus/`.
 
 - Without arguments it runs 25 programs in a minute or two: five of each class. The classes are `guards`, `choices`,
   `structs`, `functions` (functions as values) and `everyday` (means, anomalies, masks, running totals, matrix
@@ -104,10 +112,12 @@ One program per file, in the folder of its subject. The files are found, not lis
   pin in the same change.
 - A line that starts with `internal:` on the compiler's stderr fails the test that printed it, whatever
   the program prints. One printed outside a test fails the run, in a block of its own, "Compiler stderr".
-- Values are compared to 1e-9 relative, with fast folds on. For a value that nearly cancels, use whole
-  numbers. Do not loosen a pin.
-- A test that stops with an error pins one failure. Which of two failures is reported first is not
-  specified, so do not pin it.
+- Integers and Booleans compare exactly. Floating-point values use a relative tolerance of 1e-9,
+  with fast folds on. For a value that nearly cancels, use whole numbers. Do not loosen a pin.
+- A test that must abort pins the failure with `// ABORT:`. Where either failure is allowed, write
+  `// ABORT: BL8006 || BL8013`. Both lanes must abort and the output before the failure must agree.
+- For an emitted C++ `#error`, pin the compiler diagnostic with `// ERROR-CONTAINS:`. A matching
+  emitter warning alone cannot prove that the compiler rejected the guard.
 - Corpus and example files are compared byte for byte. Do not let an editor reformat them.
 - The examples in `docs/` and `CLAUDE.md` are tests too: `blade test docs [<page>]`. The flags after
   ```` ```blade ```` are explained at the top of `tests/DocTests.fs`.

@@ -202,8 +202,8 @@ let private marchFlag () =
     | v -> $" -march={v.Trim()}"
 
 /// The `-ffp-contract=` fragment (leading space included).
-let private fpContractFlag () =
-    $" -ffp-contract={Knobs.fpContractMode ()}"
+let private fpContractFlag (mode: string) =
+    $" -ffp-contract={mode}"
 
 /// The first line of `g++ --version`, "" when g++ does not answer. Memoized for the process, as `gppIdentity`
 /// (which reads it) is.
@@ -254,21 +254,25 @@ let internal permutationGuardFlagsFor (setting: string) (major: int option) : st
 /// pattern asks for `fast`, so `on` (contraction inside one expression only) never reaches it. The flag comes after
 /// `fpContractFlag`'s, and the last one counts. The header has the same guard for programs compiled by hand;
 /// -DBLADE_KEEP_FP_CONTRACT tells it that this command line has decided. BLADE_GCC_PERM_GUARD=off drops this one too.
-let internal contractGuardFlagsFor (setting: string) (mode: string) (version: (int * int) option) : string =
+let private contractPolicyFor (setting: string) (mode: string) (version: (int * int) option) =
     match version with
     | Some (15, minor) when minor < 3 ->
         match setting, mode with
-        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT"
-        | _, "fast" -> " -ffp-contract=on"
-        | _ -> " -DBLADE_KEEP_FP_CONTRACT"
-    | _ -> ""
+        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT", mode
+        | _, "fast" -> fpContractFlag "on", "on"
+        | _ -> " -DBLADE_KEEP_FP_CONTRACT", mode
+    | _ -> "", mode
+
+let internal contractGuardFlagsFor setting mode version =
+    contractPolicyFor setting mode version |> fst
 
 /// The guards against the permutation faults of the g++ on PATH.
+let private guardsFor setting mode version =
+    let guard, effective = contractPolicyFor setting mode version
+    permutationGuardFlagsFor setting (version |> Option.map fst) + guard, effective
+
 let internal permutationGuardFlags () : string =
-    let setting = Knobs.gccPermGuardMode ()
-    let version = gppVersionOf gppVersionLine.Value
-    permutationGuardFlagsFor setting (version |> Option.map fst)
-    + contractGuardFlagsFor setting (Knobs.fpContractMode ()) version
+    guardsFor (Knobs.gccPermGuardMode ()) (Knobs.fpContractMode ()) (gppVersionOf gppVersionLine.Value) |> fst
 
 /// BLADE_VECTOR_WIDTH=512: the preference for the whole program (leading space
 /// included). `auto` needs no flag: the generator asks loop by loop. x86 only,
@@ -287,8 +291,15 @@ let private vectorWidthFlag () =
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
 /// trapping and wrapv flags are unconditional), and the permutation guards on a
 /// g++ that needs them. Re-evaluated per call so harness env pins take effect.
-let optFlags () =
-    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + vectorWidthFlag () + permutationGuardFlags ()
+let internal optFlagsAndContractFor setting mode version =
+    let guards, effective = guardsFor setting mode version
+    let flags = "-O3" + marchFlag () + fpContractFlag mode + " -fno-math-errno -fno-trapping-math -fwrapv" + vectorWidthFlag () + guards
+    flags, effective
+
+let private optFlagsAndContract () =
+    optFlagsAndContractFor (Knobs.gccPermGuardMode ()) (Knobs.fpContractMode ()) (gppVersionOf gppVersionLine.Value)
+
+let optFlags () = optFlagsAndContract () |> fst
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).
@@ -1634,13 +1645,13 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         // The run record's build policy and library routes (blade_run_record.hpp
         // stringizes these). On the COMMAND LINE, not in the emitted text, so
         // the .cpp stays environment-free; the executable cache keys on args.
+        let hostFlags, fpc = optFlagsAndContract ()
         let rrDefines =
             let tok (frag: string) =
                 match frag.IndexOf '=' with
                 | -1 -> "off"
                 | i -> frag.Substring(i + 1).Trim()
             let march = (let f = marchFlag () in if f = "" then "off" else tok f)
-            let fpc = tok (fpContractFlag ())
             let flag (b: bool) = if b then "1" else "0"
             $" -DBLADE_RR_MARCH={march} -DBLADE_RR_FPC={fpc} -DBLADE_RR_REASSOC={flag (Blade.CodeGenState.fpReassocEnabled ())} -DBLADE_RR_BLAS={flag wantsBlas} -DBLADE_RR_LAPACK={flag wantsLapack} -DBLADE_RR_CUBLAS={flag (not (List.isEmpty deviceInputs))}"
         // Revision reuse: a program with a tiled binding (the include line is
@@ -1649,14 +1660,14 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         let tileDefines =
             if cppText.Contains "#include \"blade_tilecache.hpp\"" then
                 (match tileCacheDir () with Some d -> evictTileCache d | None -> ())
-                let tid = toolchainIdentity (optFlags () + " " + ompFlag)
+                let tid = toolchainIdentity (hostFlags + " " + ompFlag)
                 $" -DBLADE_TOOLCHAIN_ID={tid}"
             else ""
         // Split at the output: `compileHalf` is everything that decides how a
         // header is compiled (the precompiled prelude is built with exactly
         // it); `args` is the same text as before the split, so the executable
         // cache's keys are unchanged.
-        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
+        let compileHalf = $"-std=c++17 {hostFlags}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
         let linkHalf = $" -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
         let args = compileHalf + linkHalf
         
@@ -2298,6 +2309,9 @@ let internal vecmathDeclarations (lanes: int list) (functions: string list) : st
 /// eviction) so a rebuild of unchanged source is a file copy on both lanes —
 /// the plan's "no exe cache inverts the 4.5x on warm rebuilds" gap, closed.
 let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, BuildFailure> =
+    if CodeGen.memcheckEnabled () then
+        Error (BuildFailure.skipped "LLVM does not support --memcheck (Debug + AddressSanitizer). Disable BLADE_LLVM.")
+    else
     match resolveClang () with
     | None -> Error (BuildFailure.skipped "BLADE_LLVM is on but no clang was found (set BLADE_LLVM_CLANG)")
     | Some clang ->
@@ -2496,7 +2510,7 @@ let describeCrashExitAfter (exitCode: int) (programOutput: string) : string opti
 /// builds in a private scratch directory but runs the program where its SOURCE
 /// lives, so relative data paths keep resolving exactly as they did when the
 /// executable was written beside the source.
-let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
+let internal runExecutableInWithRecord (recordPath: string option) (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
     try
         let exeFullPath = Path.GetFullPath(exeFile)
         let psi = ProcessStartInfo(exeFullPath)
@@ -2506,6 +2520,7 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cwd
         prependNetcdfBin psi
+        recordPath |> Option.iter (fun p -> psi.Environment["BLADE_RUN_RECORD"] <- p)
         
         use proc = Blade.Nullness.startProcess psi
         // Drain both streams on dedicated threads -- never the thread pool (Runtime.readToEndOffPool)
@@ -2553,6 +2568,9 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
             Error (BuildFailure.runTimedOut (timeoutMs / 1000) $"{printedOut}; {printedErr}")
     with ex ->
         Error (BuildFailure.runException ex.Message)
+
+let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableInWithRecord None cwd exeFile
 
 /// Run a compiled executable in its own directory (the harness contract).
 let runExecutable (exeFile: string) : Result<int * string, BuildFailure> =
@@ -2617,7 +2635,7 @@ let hasMpiLink : Lazy<bool> =
 /// Run a compiled MPI executable under `mpiexec -n <ranks>`. Same
 /// stream/timeout discipline as runExecutable; mpiexec propagates a failing
 /// rank's exit code. 60s timeout (multi-process startup is slower than a bare exe).
-let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
+let internal runExecutableMpiInWithRecord (recordPath: string option) (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
     match mpiexecPath.Value with
     | None -> Error (BuildFailure.toolMissing "mpiexec" $"mpiexec not found ({Platforms.mpiRuntimeHint})")
     | Some mpiexec ->
@@ -2630,6 +2648,7 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cwd
             prependNetcdfBin psi
+            recordPath |> Option.iter (fun p -> psi.Environment["BLADE_RUN_RECORD"] <- p)
             // The rank count is the user's own: Open MPI refuses more ranks than
             // cores unless told otherwise (its 4.x name, then its 5.x name), and
             // MS-MPI and MPICH do not. A value the user set stays.
@@ -2650,6 +2669,9 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
                 Error (BuildFailure.mpiRunTimedOut ())
         with ex ->
             Error (BuildFailure.runException ex.Message)
+
+let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableMpiInWithRecord None cwd ranks exeFile
 
 /// `runExecutableMpiIn` in the executable's own directory.
 let runExecutableMpi (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =

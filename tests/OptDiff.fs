@@ -14,11 +14,11 @@
 //
 // Why this design is cheap. An optimization that does not fire leaves the
 // emitted C++ byte-identical, and the same C++ compiled by the same g++ with
-// the same flags prints the same thing -- so for the programs the optimizer
-// does not touch there is nothing to run. The lane EMITS each program twice
+// the same flags prints the same thing. The lane EMITS each program twice
 // in-process (no toolchain), compares the text, and compiles + runs only the
-// pairs whose C++ differs. Both compiles go through the exe cache. What is
-// left is the emission itself -- each program once with the gates on, once
+// pairs whose C++ differs, plus mandatory aborts even for identical C++.
+// An abort must be observed on both lanes. Both compiles go through the exe
+// cache. What is left is the emission itself -- each program once with the gates on, once
 // off and once per knob-off mirror, about eighteen times in all -- which was
 // 93 % of the lane's 75 minutes while one process did it. The gates are
 // process environment, so it is split over worker PROCESSES (below,
@@ -35,7 +35,7 @@
 // FAIL of its own (Expect.rawPointerLine): nothing is masked.
 //
 // Verdicts per program:
-//   PASS  identical C++ ("optimizer inert"), or different C++ and identical
+//   PASS  identical C++ ("optimizer inert", except aborts), or identical
 //         normalized output + exit code; for an `(aborts)` test whose
 //         `// ABORT:` pin is an alternation (`A || B`, decision 6: the
 //         statement has more than one admissible failure), both sides fail,
@@ -103,21 +103,25 @@ let private emit (name: string) (program: Program) : Emission =
 let private firstLine (s: string) =
     s.Replace("\r\n", "\n").Split('\n') |> Array.tryHead |> Option.defaultValue ""
 
+/// The queue ordinal distinguishes repeated or sanitized mirror labels too.
+let internal mirrorStem (ordinal: int) (mirror: int) (gate: string) (value: string) =
+    $"{ordinal:D4}_mirror{mirror:D2}_{sanitizeFileName gate}_{sanitizeFileName value}"
+
 /// Compile `cpp` as `<dir>/<stem>.<ext>` and run it: Ok (exit, normalized
 /// output) | Error message ("Skipped: ..." for a missing toolchain).
-let private compileAndRun (dir: string) (stem: string) (cpp: string) : Result<int * string, string> =
+let private compileAndRun (dir: string) (stem: string) (cpp: string) : Result<int * string, BuildFailure> =
     let req = inferBackendReq cpp
     let ext = match req with RequiresCuda -> ".cu" | RequiresMpi | CpuOnly -> ".cpp"
     let file = Path.Combine(dir, stem + ext)
     File.WriteAllText(file, cpp)
     match compileForBackendSource (Some cpp) capabilities.Value req file dir with
-    | Error e -> Error (Blade.Build.BuildFailure.text e)
+    | Error e -> Error e
     | Ok exe ->
-        if req = RequiresCuda && not capabilities.Value.HasGpu then Error "Skipped: no GPU"
+        if req = RequiresCuda && not capabilities.Value.HasGpu then Error (BuildFailure.Skipped "no GPU")
         else
             match runExecutable exe with
             | Ok (code, out) -> Ok (code, Blade.Tests.InterpDiff.normalize out)
-            | Error e -> Error (Blade.Build.BuildFailure.text e)
+            | Error e -> Error e
 
 /// Everything the emission phase learns about ONE program: the emission with
 /// every gate at its default, with every gate off, and of each knob-off mirror
@@ -448,7 +452,7 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                     // a reject probe (or a program both lanes refuse alike):
                     // nothing to compare, and the main suite owns the verdict
                     skipped.Value <- skipped.Value + 1
-                | Emitted a, Emitted b when a = b ->
+                | Emitted a, Emitted b when a = b && not (name.EndsWith "(aborts)") ->
                     inert.Value <- inert.Value + 1
                     passed.Value <- passed.Value + 1
                 | Emitted a, Emitted b ->
@@ -460,11 +464,11 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                 // The knob-off MIRRORS: each against the default emission.
                 match on with
                 | Emitted a ->
-                    for (gate, value, outcome) in mirrors do
+                    for (mirror, (gate, value, outcome)) in List.indexed mirrors do
                         let label = $"{gate}={value}"
                         match outcome with
                         | Emitted m ->
-                            let stem = $"{ordinal:D4}_{sanitizeFileName name}_" + sanitizeFileName value
+                            let stem = mirrorStem ordinal mirror gate value
                             pending.Add { Name = name; Stem = stem; Program = program; On = a; Off = m; Ref = label; Culprits = Some [ label ] }
                         | Refused e -> fail name $"refused under the mirror {label} only: {firstLine e}"
                 | Refused _ -> ()
@@ -489,7 +493,7 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                 | Refused _ -> true)
         if not capabilities.Value.HasGpp then
             for p in pending do
-                skip p.Name "C++ differs; requires g++ to compare outputs"
+                skip p.Name "requires g++ to compare outputs"
         else
             // PHASE 2, parallel: nothing here reads an optimizer gate.
             let results =
@@ -498,11 +502,12 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
             for (p, on, off) in results do
                 // the culprits are computed only when a failure prints them
                 let who () = culpritsOf p |> String.concat "+"
+                let emission = if p.On = p.Off then "C++ identical" else "C++ differs"
                 let known =
                     match p.Culprits with
                     | Some k -> " (" + String.concat "+" k + ")"
                     | None -> ""
-                let pointerIn (r: Result<int * string, string>) =
+                let pointerIn (r: Result<int * string, BuildFailure>) =
                     match r with
                     | Ok (_, out) -> Blade.Tests.Expect.rawPointerLine out
                     | Error _ -> None
@@ -521,24 +526,25 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                         | Single src -> Blade.Tests.Expect.parseAbortExpectations src
                         | Multi files -> files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)
                 let byPins = Blade.Tests.Expect.hasAbortAlternation pins
+                let abortProblem =
+                    match on, off with
+                    | Ok (ca, oa), Ok (cb, ob) when p.Name.EndsWith "(aborts)" ->
+                        Blade.Tests.Expect.abortProblem pins ("ON", ca, oa) (p.Ref, cb, ob)
+                    | _ -> None
                 match on, off with
                 | _ when (pointerIn on).IsSome || (pointerIn off).IsSome ->
                     let line = defaultArg (pointerIn on) (defaultArg (pointerIn off) "")
                     fail p.Name $"output prints a raw pointer ({who ()}): {line}"
+                | _ when abortProblem.IsSome -> fail p.Name $"{abortProblem.Value} ({who ()})"
                 | Ok (ca, oa), Ok (cb, ob) when ca = cb && oa = ob ->
-                    pass p.Name $"C++ differs{known}, output identical"
-                | Ok (ca, oa), Ok (cb, ob) when byPins && ca <> 0 && cb <> 0 ->
-                    let holds = Blade.Tests.Expect.abortPinsHold
+                    pass p.Name $"{emission}{known}, output identical"
+                | Ok (_, oa), Ok (_, ob) when byPins ->
                     let before = Blade.Tests.Expect.textBeforeAbort
-                    if not (holds oa pins) then
-                        fail p.Name $"""the ON side misses a pin of {String.concat " ; " pins} ({who ()}): {firstLine (oa.Substring(oa.IndexOf "error[" |> max 0))}"""
-                    elif not (holds ob pins) then
-                        fail p.Name $"""the {p.Ref} side misses a pin of {String.concat " ; " pins} ({who ()}): {firstLine (ob.Substring(ob.IndexOf "error[" |> max 0))}"""
-                    elif before oa = before ob then
-                        pass p.Name $"C++ differs{known}, both fail satisfying the pins (an alternation), output before the error identical"
+                    if before oa = before ob then
+                        pass p.Name $"{emission}{known}, both fail satisfying the pins (an alternation), output before the error identical"
                     elif licensed then
                         (match Blade.Tests.LlvmTests.compareRunsLabeled "ON" p.Ref 3 (before oa) (before ob) with
-                         | Ok () -> pass p.Name $"C++ differs{known}, both fail satisfying the pins (an alternation), output before the error within the 1e-9 token rule"
+                         | Ok () -> pass p.Name $"{emission}{known}, both fail satisfying the pins (an alternation), output before the error within the 1e-9 token rule"
                          | Error diffs ->
                              let shown = String.concat "; " diffs
                              fail p.Name $"OUTPUT BEFORE THE ERROR DIVERGES past the 1e-9 token rule ({who ()}): {shown}")
@@ -546,7 +552,7 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                         fail p.Name $"OUTPUT BEFORE THE ERROR DIVERGES ({who ()}): both fail satisfying the pins"
                 | Ok (ca, oa), Ok (cb, ob) when licensed && ca = cb ->
                     (match Blade.Tests.LlvmTests.compareRunsLabeled "ON" p.Ref 3 oa ob with
-                     | Ok () -> pass p.Name $"C++ differs{known}, output within the 1e-9 token rule"
+                     | Ok () -> pass p.Name $"{emission}{known}, output within the 1e-9 token rule"
                      | Error diffs ->
                          let shown = String.concat "; " diffs
                          fail p.Name $"OUTPUT DIVERGES past the 1e-9 token rule ({who ()}): {shown}")
@@ -560,18 +566,20 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
                     let at (ls: string[]) = if firstDiff < ls.Length then ls[firstDiff] else "<end of output>"
                     printfn "    ON : %s" (at la)
                     printfn "    %s: %s" p.Ref (at lb)
-                | Error e, _ when Blade.Tests.Runner.isSkipNote e -> skip p.Name e
-                | _, Error e when Blade.Tests.Runner.isSkipNote e -> skip p.Name e
-                | Error ea, Error _ when p.On.Contains "#error" && p.Off.Contains "#error" ->
+                | Error e, _ when BuildFailure.isSkip e -> skip p.Name (BuildFailure.text e)
+                | _, Error e when BuildFailure.isSkip e -> skip p.Name (BuildFailure.text e)
+                | Error ea, Error eb when p.Name.EndsWith "(rejects)"
+                                          && not (Blade.Tests.Runner.guardDiagnostics p.On ea).IsEmpty
+                                          && not (Blade.Tests.Runner.guardDiagnostics p.Off eb).IsEmpty ->
                     // both refused by a codegen `#error` guard (a codegen-
                     // stage probe): the lanes agree on the refusal
-                    pass p.Name $"C++ differs{known}; both refused by a codegen #error ({firstLine ea})"
+                    pass p.Name $"{emission}{known}; both refused by a codegen #error ({firstLine (BuildFailure.text ea)})"
                 | Error ea, Error _ ->
                     // both failed to compile for some other reason (a
                     // missing header, a toolchain gap): nothing was observed
-                    skip p.Name $"C++ differs{known}; neither side compiled ({firstLine ea})"
-                | Error e, Ok _ -> fail p.Name $"only the {p.Ref} side compiled ({who ()}): {firstLine e}"
-                | Ok _, Error e -> fail p.Name $"only the ON side compiled ({who ()}): {firstLine e}")
+                    skip p.Name $"{emission}{known}; neither side compiled ({firstLine (BuildFailure.text ea)})"
+                | Error e, Ok _ -> fail p.Name $"only the {p.Ref} side compiled ({who ()}): {firstLine (BuildFailure.text e)}"
+                | Ok _, Error e -> fail p.Name $"only the ON side compiled ({who ()}): {firstLine (BuildFailure.text e)}")
     printFooter blockName
         [ $"{passed.Value} passed ({inert.Value} optimizer-inert)"; $"{failed.Value} failed"; $"{skipped.Value} skipped"
           $"{sw.Elapsed.TotalSeconds:F0}s" ]

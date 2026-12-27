@@ -93,8 +93,8 @@ stops the program with the same message. `BLADE_CHECK_REPLAY=off` turns this off
 `BLADE_VECTOR_WIDTH` sets the width of the vectors: 512 bits for the whole program on a CPU with AVX512-BF16
 (`auto`, the default), `256`, or `512`.
 
-With `blade run --memcheck` the program prints how many blocks it allocated and
-freed, and a freed block is filled with a pattern, so a read after the free shows in the values.
+Turn off `BLADE_LLVM` to use `--memcheck` or `--run-record`. The driver refuses these options
+with LLVM enabled. AddressSanitizer builds and [run records](input-records.md) require C++.
 
 **Two measured dead ends.** Splitting a symmetric map into square tiles cost about 7% and won nothing, so
 it is off (`BLADE_LLVM_BRICKS` turns it on). Unrolling the loop over ragged rows helps only below about 8

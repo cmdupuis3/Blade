@@ -116,6 +116,95 @@ let allTests =
     |> List.filter (fun d -> not (elsewhere.Contains d))
     |> List.collect Blade.Tests.Corpus.categoryTests
 
+module private HarnessIntegrity =
+    open Blade.Tests
+    open Blade.Tests.TestHarness
+
+    /// Deliberately corrupt observations while leaving their independent pins intact.
+    let run () : BlockResult =
+        let block = "Harness integrity"
+        printHeader block
+        let failures = ResizeArray<string> ()
+        let mutable total = 0
+        let check name ok =
+            total <- total + 1
+            resultLine (if ok then Pass else Fail) name ""
+            if not ok then failures.Add name
+        let matches pin output =
+            let pins = Expect.parseExpectedValues $"// EXPECT: x = {pin}"
+            pins.Length = 1 && Result.isOk (Expect.checkExpectedValues pins $"x = {output}")
+        for a, b in [ "9007199254740993", "9007199254740992"; "4294967298", "4294967297"
+                      "-9223372036854775808", "-9223372036854775807"
+                      "18446744073709551615", "18446744073709551614"; "42", "42.0" ] do
+            for wrap in [ id; (fun x -> $"[{x}, 3]"); (fun x -> $"[[{x}, 3]]") ] do
+                let pin, bad = wrap a, wrap b
+                check $"exact pin {pin}" (matches pin pin && not (matches pin bad) && not (ProgramGen.sameValue pin bad))
+        check "finite float tolerance" (matches "3.0" "3.000000001" && ProgramGen.sameValue "3.0" "3.000000001")
+        let model = [ for i in 1 .. 9 -> $"v{i}", string i ]
+        let rejects entries =
+            match ProgramGen.judgeLanes model [ "interp", ProgramGen.Printed entries; "cpp", ProgramGen.Printed entries ] with
+            | ProgramGen.PrintSet _ -> true
+            | _ -> false
+        check "shared omission" (rejects [model.Head])
+        check "extra binding" (rejects (("extra", "1") :: model))
+        check "duplicate binding" (rejects (model.Head :: model))
+        let noExecution =
+            match ProgramGen.judgeLanes model [ ("llvm", ProgramGen.Declined "unsupported") ] with
+            | ProgramGen.AllDeclined _ -> true
+            | _ -> false
+        let complete =
+            match ProgramGen.judgeLanes model [ ("interp", ProgramGen.Printed model) ] with
+            | ProgramGen.Agrees _ -> true
+            | _ -> false
+        check "no execution" noExecution
+        check "complete model" complete
+        // A waiting map, a constrained struct, grouped rows and a symmetric
+        // matrix. Each needs a real observation as well as a model entry.
+        for cls, seed, k in [ "guards", 1, 0; "structs", 1, 22; "everyday", 35, 9; "everyday", 35, 59 ] do
+            let name = $"generated {cls} seed {seed} program {k}"
+            let stmts = ProgramGen.generate cls seed k
+            let observed =
+                match ProgramGen.checkProgram [ "interp" ] (System.IO.Path.GetTempPath ()) name stmts with
+                | ProgramGen.Agrees [] -> true
+                | _ -> false
+            check name observed
+        let aborts code left right =
+            Expect.abortProblem [ "BL8006 || BL8013" ] ("a", code, left) ("b", code, right) |> Option.isNone
+        check "identical successes cannot prove an abort" (not (aborts 0 "BL8006" "BL8006"))
+        check "unlisted abort" (not (aborts 3 "BL8001" "BL8001"))
+        check "each lane must abort as pinned" (not (aborts 3 "BL8006" "BL8001"))
+        check "allowed alternatives" (aborts 3 "error[BL8006]" "error[BL8013]")
+        let guard = "#error \"Blade codegen: deliberate\""
+        let failure text = Blade.Build.CompileFailed ("g++", 1, text, "compile failed")
+        let fires reason = not (guardDiagnostics guard reason).IsEmpty
+        check "compiler timeout" (not (fires (Blade.Build.TimedOut ("g++", 10, "error: " + guard))))
+        check "source excerpt only" (not (fires (failure ("probe.cpp:1: error: syntax\n1 | " + guard))))
+        check "different guard" (not (fires (failure "probe.cpp:1: error: #error \"other\"")))
+        check "diagnosed guard" (fires (failure ("probe.cpp:1: error: " + guard)))
+        let stem = OptDiff.mirrorStem 7
+        check "optimizer mirror paths" (stem 0 "BLADE_MODE_PRODUCT_DEST" "1" <> stem 1 "BLADE_AD_REPLAY_PRUNE" "1"
+                                        && stem 0 "G" "1" <> stem 1 "G" "1")
+        check "clang without g++" (canCompile LlvmBackend (fun () -> false) (fun () -> true))
+        check "empty LLVM execution" (missingNativeRun LlvmBackend 1 0 && not (missingNativeRun LlvmBackend 1 1))
+        let name, files = multiFileTests |> List.find (fun (n, _) -> n = "Cross-module value import")
+        let moduleCheck =
+            match fst (Blade.Lowering.lowerMultiSourceCaptured files) with
+            | Error _ -> false
+            | Ok program ->
+                let walk pins =
+                    let walks = InterpDiff.PinWalks ()
+                    walks.WalkModule name pins [] program
+                    walks.Verdicts
+                match walk (files |> List.collect (snd >> Expect.parseExpectedValues)), walk (Expect.parseExpectedValues "// EXPECT: tau = 1.0") with
+                | [| Ok "held" |], [| Error message |] -> message.Contains "tau"
+                | _ -> false
+        check "cross-module interpreter pin" moduleCheck
+        let passed = total - failures.Count
+        printStandaloneFooter block passed failures.Count 0
+        { Block = block; Passed = passed; Failed = failures.Count; Skipped = 0; FailedNames = List.ofSeq failures }
+
+let runHarnessIntegrityTests () = HarnessIntegrity.run ()
+
 /// Which optional, toolchain-heavy blocks the full suite should include.
 /// All default to OFF: the CUDA block needs the x64 Native Tools prompt on
 /// Windows, the OpenMP-coverage block forces multi-threaded runs, and the
@@ -170,10 +259,14 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         if opts.Integration then None else Some (run ())
     let pinWalks = Blade.Tests.InterpDiff.PinWalks ()
     let r1 = runTestCategoryWith (if opts.Integration then pinWalks.Walk else fun _ _ -> ()) "All" allTests outputDir
-    let r2 = runMultiFileTestsFull "Multi-File Modules" multiFileTests outputDir
+    let moduleWalks = Blade.Tests.InterpDiff.PinWalks ()
+    let r2 =
+        runMultiFileTestsWith (if opts.Integration then moduleWalks.WalkModule else fun _ _ _ _ -> ())
+            "Multi-File Modules" multiFileTests outputDir
     // Phase B: F# unit tests for the exprAttrs computation. Runs after
     // the source-program tests; reports separately so it doesn't muddy
     // the source-test counts.
+    let integrity = runHarnessIntegrityTests ()
     let attrs = runAttrsTests ()
     // Phase C Step 2: F# unit tests for the codegen substitution mechanism.
     let subst = runCodeGenSubstTests ()
@@ -617,6 +710,16 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         else
             [ Blade.Tests.InterpDiff.runInterpDiffSample
               pinWalks.Report
+              (fun () ->
+                  let values =
+                      [ for name, members in multiFileTests do
+                            if members |> List.exists (snd >> Blade.Tests.Expect.parseExpectedValues >> List.isEmpty >> not) then
+                                yield name ]
+                  let aborts =
+                      [ for name, _ in multiFileTests do
+                            if name.EndsWith "(aborts)" && not (List.contains name values) then yield name ]
+                  printfn "Multi-file interpreter coverage: %d value groups, %d abort-only groups" values.Length aborts.Length
+                  moduleWalks.ReportModules (values @ aborts))
               Blade.Tests.OptDiff.runOptDiffSample
               Blade.Tests.LlvmTests.runLlvmCompareRuleTests
               Blade.Tests.LlvmTests.runLlvmGoldenTests
@@ -629,7 +732,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
 
     // Grand-total roll-up (#4): one line per block, a total, and failed names.
     let blocks =
-        [ yield r1; yield r2; yield attrs; yield subst
+        [ yield r1; yield r2; yield integrity; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield interpLengths; yield orbWreath
           yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield vectorMath; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm

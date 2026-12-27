@@ -86,8 +86,8 @@ let private storageOf (spec: ProviderReadSpec) : string =
 
 /// The manifest of a lowered program: runtime reads from every module's
 /// `ProviderReads` (in binding order), then the folds this compilation
-/// logged. `folds` is `(provider, path, variable, hash)` per folded input.
-let manifestOf (modules: IRModule list) (folds: (string * string * string * string) list) : InputEntry list =
+/// logged. Folded values are bare numeric scalars or nested arrays.
+let manifestOf (modules: IRModule list) (folds: Blade.ProviderStatics.FoldedInput list) : InputEntry list =
     let runtime =
         modules |> List.collect (fun m ->
             m.Bindings |> List.choose (fun b ->
@@ -99,9 +99,11 @@ let manifestOf (modules: IRModule list) (folds: (string * string * string * stri
                            Elem = elem; Axes = axesOf spec.VarType; Storage = storageOf spec; Units = units
                            Identity = "version"; ContentHash = None }))
     let folded =
-        folds |> List.distinct |> List.map (fun (provider, path, var, hash) ->
-            { Name = var; Provider = provider; Path = path; Variable = var; Elem = "?"; Axes = []
-              Storage = "folded"; Units = None; Identity = "content"; ContentHash = Some hash })
+        folds |> List.distinct |> List.map (fun f ->
+            let axes = f.DimLengths |> List.map (fun n -> "Idx", Some (int64 n))
+            { Name = f.Variable; Provider = f.Provider; Path = f.Path; Variable = f.Variable
+              Elem = f.Elem; Axes = axes; Storage = "folded"; Units = None
+              Identity = "content"; ContentHash = Some f.Hash })
     runtime @ folded
 
 // ---------------------------------------------------------------------------
@@ -139,7 +141,7 @@ let private axesText (axes: (string * int64 option) list) : string =
 let renderEntry (e: InputEntry) : string =
     let shape =
         match e.Storage with
-        | "folded" -> "folded at compile time"
+        | "folded" -> $"folded at compile time {e.Elem}[{axesText e.Axes}]"
         | s -> $"{s} {e.Elem}[{axesText e.Axes}]"
     let units = match e.Units with Some u -> $" <{u}>" | None -> ""
     let identity =
