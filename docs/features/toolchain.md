@@ -27,9 +27,12 @@ the flags in its g++ row, and `BLADE_GCC_PERM_GUARD=off` drops them.
 
 ## Settings
 
-Each setting is an environment variable, or a key of the same name in `blade.toolchain.json` beside the
-compiler. The environment wins, one setting at a time. `BLADE_TOOLCHAIN_FILE` names another file. All
-the settings are listed in [knobs.md](../reference/knobs.md).
+The [knob registry](../reference/knobs.md) lists which settings support
+`blade.toolchain.json` beside the compiler. `BLADE_TOOLCHAIN_FILE` selects another path.
+Environment variables take precedence. An environment-only setting such as
+`BLADE_FP_REPRO` has no effect in the file. Blade warns when it reads such a key.
+Use a JSON object with unique keys and string values. Setup refuses malformed files
+and replaces a valid file only after checking the requested configuration.
 
 ## BLAS and LAPACK
 
