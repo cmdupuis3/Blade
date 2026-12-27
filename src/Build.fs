@@ -242,10 +242,13 @@ let internal gppMajorOf (versionLine: string) : int option =
 /// faulty pass off in the source, for programs compiled by hand). The same option on Blade's own command line covers
 /// the code of the standard headers that come before that pragma. For g++ 15 and later, no upper bound: no fixed
 /// release is known. BLADE_GCC_PERM_GUARD=off drops both guards.
+/// The option turns the pass off for the whole unit, so the define beside it tells the header to leave its pragma out:
+/// g++ compiles a program less well when that pragma reaches it through the precompiled prelude (gap G1154:
+/// bench/rvsearch 2.05 s against 1.5 s).
 let internal permutationGuardFlagsFor (setting: string) (major: int option) : string =
     match setting, major with
     | ("off" | "0"), _ -> " -DBLADE_KEEP_FORWPROP"
-    | _, Some n when n >= 15 -> " -fno-tree-forwprop"
+    | _, Some n when n >= 15 -> " -fno-tree-forwprop -DBLADE_KEEP_FORWPROP"
     | _ -> ""
 
 /// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802; the default g++ of Ubuntu 26.04 is 15.2).
@@ -253,13 +256,13 @@ let internal permutationGuardFlagsFor (setting: string) (major: int option) : st
 /// permutation of a product for the product, so the program computes `(a*b) * (a*b) -+ c`, without a message. The
 /// pattern asks for `fast`, so `on` (contraction inside one expression only) never reaches it. The flag comes after
 /// `fpContractFlag`'s, and the last one counts. The header has the same guard for programs compiled by hand;
-/// -DBLADE_KEEP_FP_CONTRACT tells it that this command line has decided. BLADE_GCC_PERM_GUARD=off drops this one too.
+/// -DBLADE_KEEP_FP_CONTRACT, passed in every case, tells it that this command line has decided (as in gap G1154). BLADE_GCC_PERM_GUARD=off drops this one too.
 let internal contractGuardFlagsFor (setting: string) (mode: string) (version: (int * int) option) : string =
     match version with
     | Some (15, minor) when minor < 3 ->
         match setting, mode with
         | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT"
-        | _, "fast" -> " -ffp-contract=on"
+        | _, "fast" -> " -ffp-contract=on -DBLADE_KEEP_FP_CONTRACT"
         | _ -> " -DBLADE_KEEP_FP_CONTRACT"
     | _ -> ""
 

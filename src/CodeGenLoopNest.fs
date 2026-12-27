@@ -1462,6 +1462,33 @@ let rec private readsAtUnitStride (vectorMath: bool) (fuel: int) (inner: Set<IRI
 /// May a loop of this many lanes call the vector math functions (`readsAtUnitStride`)?
 let private vectorMathAt (lanes: int) : bool = lanes = 8 && Blade.OptimizeGates.vectorMathEnabled ()
 
+/// Is a fold's term a loop of its own: does `e`, followed into the functions it
+/// calls, traverse an array -- a fold, a product sum, a map applied or computed?
+let rec private traversesAnArray (fuel: int) (e: IRExpr) : bool =
+    StackGuard.check "traversals in a fold's term" Blade.Ast.noSpan
+    match e with
+    | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRApplyCombinator _ | IRComposeApply _ | IRCompute _ -> true
+    | IRApp (f, args, _) ->
+        args |> List.exists (traversesAnArray fuel)
+        || traversesAnArray fuel f
+        || (match resolveCallable f with
+            | Some c when fuel > 0 -> traversesAnArray (fuel - 1) c.Body
+            // out of fuel: unknown, and the single accumulator is right for any term
+            | Some _ -> true
+            | None -> false)
+    | ExprShape (children, _) -> children |> List.exists (traversesAnArray fuel)
+
+/// May a licensed fold of these terms take the interleaved chains of
+/// blade_fold::terms (gap G1158)? The chains are vectors of accumulators where
+/// the terms run as vectors, and independent additions where a term is a few
+/// operations. A term that is a loop of its own is neither: it is a large scalar
+/// body, which the routine writes at each of its three or four loops and calls,
+/// around 32 stored accumulators and their 31 closing additions. Measured on
+/// bench/rvsearch, a sum of 200 terms that are each a sum of three products with
+/// a three-term product sum: 7 cycles a term slower than the single accumulator
+/// the fold takes otherwise, 8% of the program.
+let termsSuitChains (kernel: IRExpr) : bool = not (traversesAnArray 6 kernel)
+
 /// The lanes a map's innermost loop asks for: `cells` its literal length,
 /// `elemCpp` the type it stores, `level` its nest level (None for the flat
 /// sweep, whose operands are read at the loop's own counter). Recorded for

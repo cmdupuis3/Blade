@@ -765,8 +765,8 @@ and private strictCallable (resolveCl: IRExpr -> IRCallable option) (levels: Set
     strictWalk resolveCl levels levelNames coordWhy bound names (visiting.Add cl.Id) free cl.Body
 
 /// Is the fold kernel exactly `p0 + p1` (accumulator first) -- the builtin
-/// `+` the emitters may render inline (`acc + z`, the same IEEE add with the
-/// same operand order, so even a NaN payload is the walk's)?
+/// `+` the emitters may render inline (`acc + z`, the same IEEE add; which of
+/// two NaN payloads it keeps stays g++'s choice, G1159)?
 let isPlainAdd (cl: IRCallable) : bool =
     match cl.Params, cl.Body with
     | [ p0; p1 ], IRBinOp (_, IRAdd, l, r, _) ->
@@ -958,7 +958,8 @@ let scatterG35Precedence = "the threaded complete-row form (G35) is taken under 
 /// interleaved rounds, blade-cpp: pairkernel 9.23 -> 7.76 ms, 0.841
 /// [0.811, 0.872]; comoment3 4.43 -> 3.74 ms, 0.843 [0.817, 0.885]). Both
 /// strict forms are bitwise the serial walk under REPRO + CONTRACT=off --
-/// PINNED as raw uint64 bits (cancellation, -0.0, distinct NaN payloads) by
+/// PINNED as raw uint64 bits (cancellation, -0.0; a sum over two NaN
+/// payloads prints one of the two, which one being g++'s choice, G1159) by
 /// `blade test omp-reduce` scatter_precedence_raw_bits_rank{2,3}, not inferred
 /// from timings. Default = the scatter where both admit;
 /// `BLADE_FOLD_ROW_SLOTS=prefer` = the row slots (the round-2 order;

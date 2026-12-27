@@ -46,7 +46,9 @@
 // NO UPPER BOUND: no fixed release is known (2026-12-24). GCC's trunk tests both
 // permutations (vec_perm_simplify_seq_v_in_before_p, commit 69a4682, 2026-12-08);
 // give the condition an end here and in Build.permutationGuardFlagsFor when a
-// release carries that. `-DBLADE_KEEP_FORWPROP` leaves the pass on.
+// release carries that. `-DBLADE_KEEP_FORWPROP` leaves this pragma out: Blade's own
+// command line defines it beside the option (gap G1154), and by itself it leaves the
+// pass on.
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15 && !defined(BLADE_KEEP_FORWPROP)
   #pragma GCC optimize ("no-tree-forwprop")
 #endif
@@ -58,8 +60,8 @@
 // computed `(a*b) * (a*b) -+ c`: `sp.fft` at n = 4096 was off by 2000, without a
 // message. The pattern is tried under `fast` only, so contraction is `on` here
 // (inside one expression, not across statements). Blade's own command line passes
-// the same option (Build.contractGuardFlagsFor), or defines BLADE_KEEP_FP_CONTRACT
-// when it asked for another mode; define it by hand when you compile with
+// the same option (Build.contractGuardFlagsFor) or another mode, and defines
+// BLADE_KEEP_FP_CONTRACT either way; define it by hand when you compile with
 // -ffp-contract=off.
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 15 && __GNUC_MINOR__ < 3 && !defined(BLADE_KEEP_FP_CONTRACT)
   #pragma GCC optimize ("-ffp-contract=on")

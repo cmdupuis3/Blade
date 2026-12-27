@@ -1,0 +1,17 @@
+// TEST: a fold whose terms are folds keeps one accumulator
+// A licensed sum of 200 terms runs in interleaved chains where a term is arithmetic. Where a term is a fold of its
+// own, written in place or inside a function it calls, the chains would wrap a loop around 32 accumulators: the sum
+// keeps the single accumulator (gap G1158). Whole numbers, so every order of the additions gives these sums.
+type N = Idx<200>
+type S = Idx<3>
+let e: Array<Float64 like N, S> = method_for(range<N>, range<S>) <@> lambda(n, s) -> Float64((Int64(n) * 5 + Int64(s) * 3) % 7) |> compute
+let w: Array<Float64 like S> = [1.0, 2.0, 3.0]
+
+function row_dot(n: Nat<N>) -> Float64 = prodsum(e(n), w)
+
+let plain = reduce(range<N> <@> lambda(n) -> e(n, 0) * 2.0 + 1.0, (+))
+let nested = reduce(range<N> <@> lambda(n) -> reduce(range<S> <@> lambda(s) -> e(n, s) * w(s), (+)), (+))
+let called = reduce(range<N> <@> lambda(n) -> row_dot(n) + 1.0, (+))
+// EXPECT: plain = 1394.0
+// EXPECT: nested = 3601.0
+// EXPECT: called = 3801.0
