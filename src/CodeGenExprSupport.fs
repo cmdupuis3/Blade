@@ -534,7 +534,7 @@ let renderContractBinOp
     | IRCaret when inCudaDeviceDialect () ->
         match scalarElemOf (inferTy l), scalarElemOf (inferTy r), intLiteralOf r with
         | Some le, Some re, Some n when isInt le && isInt re && n >= 0L ->
-            let w = wOf le re
+            let w = if le = ETInt32 || le = ETNat32 then "32" else "64"
             Some $"blade_dev_ipow{w}({lStr}, {rStr})"
         | _ -> None
     // (the device library's own fmod, one overload per width)
@@ -559,7 +559,7 @@ let renderContractBinOp
                 Some $"static_cast<{baseCpp}>(blade_arith::ipow_nn<uint64_t>(static_cast<uint64_t>({lStr}), {rStr}))"
             | _ -> Some $"static_cast<{baseCpp}>(blade_rt::ipow64(static_cast<int64_t>({lStr}), {rStr}, {at}))"
         | Some le, Some re when isInt le && isInt re ->
-            let w = wOf le re
+            let w = if op = IRCaret then (if le = ETInt32 then "32" else "64") else wOf le re
             match op, intLiteralOf r with
             // A dividend proved non-negative divides unsigned (rule `sign-free-division`):
             // the same quotient and remainder without the correction for a negative

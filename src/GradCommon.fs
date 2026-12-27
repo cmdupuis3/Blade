@@ -206,12 +206,12 @@ let internal predOf (e: Expr) =
 /// OUTSIDE the product so the base only ever meets the literal 0.0 -- an
 /// active (float) exponent has a float base, since an integer base beneath a
 /// float exponent is refused by the mixing rule (BL3020, formalism 2.4)
-/// before AD runs. A NaN base is != 0 and stays NaN. A literal base needs no
+/// before AD runs. A NaN base is != 0 and stays NaN. A nonzero literal base needs no
 /// guard.
 let internal powExpPartial (b: Expr) (e: Expr) : Expr =
     let partial = mul (pow b e) (call "log" [b])
     match b.Kind with
-    | ExprKind.ExprLit _ -> partial
+    | ExprKind.ExprLit (LitFloat x) when x <> 0.0 -> partial
     | _ -> syn (ExprGuard (syn (ExprBinOp (Elementwise, OpNeq, b, fLit 0.0)), partial))
 
 /// Intrinsics whose derivative is IDENTICALLY ZERO (a.e.), so `derivRule`

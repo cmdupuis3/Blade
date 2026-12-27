@@ -3791,16 +3791,14 @@ let private runCaseWith (dir: string) (ordinal: int) (name: string) (abortPins: 
                 err.Replace("\r\n", "\n").Split('\n')
                 |> Array.filter (fun l -> l.StartsWith "error[" || l.StartsWith "  --> ")
                 |> List.ofArray
-            let pinsHold (out: string) (err: string) = Blade.Tests.Expect.abortPinsHold (out + "\n" + err) abortPins
+            let (|WrongAbort|_|) (code, out, err) =
+                if not isAbortProbe then None
+                else
+                    Blade.Tests.Expect.abortProblem abortPins
+                        ("C++", cppCode, cppOut + "\n" + cppErr) ("llvm", code, out + "\n" + err)
             match runExeCapture llExe with
             | Error e -> FailedCase ($"llvm run failed ({llFile}): {e}")
-            | Ok (code, _, _) when byPins && cppCode <> 0 && code = 0 ->
-                let shownCpp = String.concat " / " (abortLines cppErr)
-                FailedCase ($"the C++ lane aborts and the llvm lane exits 0 ({llFile}); C++: {shownCpp}")
-            | Ok (code, llOut, err) when byPins && cppCode <> 0 && not (pinsHold cppOut cppErr && pinsHold llOut err) ->
-                let show (e: string) = String.concat " / " (abortLines e)
-                let which = if pinsHold cppOut cppErr then "the llvm lane" else "the C++ lane"
-                FailedCase ($"""{which} misses a pin of {String.concat " ; " abortPins} -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})""")
+            | Ok (WrongAbort why) -> FailedCase ($"{why} ({llFile})")
             | Ok (code, _, err) when not byPins && cppCode <> 0 && (code <> cppCode || abortLines err <> abortLines cppErr) ->
                 let show (e: string) = String.concat " / " (abortLines e)
                 FailedCase ($"abort differs -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})")

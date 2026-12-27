@@ -1936,7 +1936,7 @@ let private shimTable : Map<string, ShimFn> =
           // ... and their Int32 twins (blade_rt::idiv32 / imod32 / ipow32 / f2i32).
           "blade_idiv32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_imod32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
-          "blade_ipow32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_ipow32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_f2i32", { Ret = "i32"; RetAttrs = ""; Args = [ "double"; "ptr"; "i64" ]; Group = grpShimArith }
           // ... and the unsigned ones (blade_rt::idivn / imodn / f2in, blade_arith::ipow_nn).
           "blade_idivn64", { Ret = "i64"; RetAttrs = ""; Args = [ "i64"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
@@ -4769,8 +4769,8 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // it. While a host statement that emitMain built a structure for is being
     // emitted in main (MemberTables, membership hoisting), a probe of that
     // set reads the structure through the shared C core (blade_member.h via
-    // the shim); anywhere else, the linear scan with early exit. Rank-1 sets
-    // of Int64 / Float64 / Bool cells, stored (a pool) -- dense or a rank-1
+    // the shim); anywhere else, the linear scan with early exit. Stored sets
+    // of numeric or Bool cells (a pool) -- dense or a rank-1
     // compound's compact buffer; anything else refuses (the program falls
     // back to the C++ lane) rather than invent a semantics.
     | IRContains (arrExpr, valueExpr) ->
@@ -4796,10 +4796,9 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
             let a = consumeArrOperand c arrExpr
             let n =
                 match a.Groups with
-                | [ GDense n ] -> string n
-                | [ GDynDense len ] -> len
                 | [ GCompact (len, _) ] -> len
-                | _ -> refuse "contains over a set that is not rank-1 (dense, or a rank-1 compound)"
+                | gs when isPlainAxes gs -> shapeCellsOp c gs
+                | _ -> refuse "contains requires a dense array or a rank-1 compound"
             (match a.Src with
              | APool _ -> ()
              | _ -> refuse "contains over a computed (unstored) set")
@@ -4840,7 +4839,7 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
             ln c ($"{len} = select i1 {short}, i64 {rem}, i64 64")
             emitCountedLoopTo c len (fun k ->
                 let idx = i64Bin c "add" p k
-                let cell = readCell c a [ { Reg = idx; Ty = ScI64 } ]
+                let cell = readFlat c a { Reg = idx; Ty = ScI64 }
                 let eq = freshReg c
                 (match a.Elem with
                  // IEEE `==`, the C++ lane's and the interpreter's float
@@ -5340,9 +5339,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
             | _ when isUnsignedSc w ->
                 coerce c w (callShim c "blade_ipow" ScI64 ([ ScI64, (coerce c ScI64 a).Reg; ScI64, (coerce c ScI64 b0).Reg ] @ faultLocArgs c loc))
             | _ ->
-                let b = coerce c w b0
+                let b = coerce c ScI64 b0
                 let fn = if w = ScI32 then "blade_ipow32" else "blade_ipow"
-                callShim c fn w ([ w, a.Reg; w, b.Reg ] @ faultLocArgs c loc)
+                callShim c fn w ([ w, a.Reg; ScI64, b.Reg ] @ faultLocArgs c loc)
         elif a0.Ty = ScF32 && isIntSc b0.Ty then
             // Float32 ^ Int: blade_arith::fpowif -- the double repeated
             // squaring rounded ONCE to float. A literal 2 is one product: the

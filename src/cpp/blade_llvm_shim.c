@@ -64,6 +64,17 @@
 #define BLADE_NORETURN __attribute__((noreturn))
 #endif
 
+/* A standalone executable may inherit this request long after compilation.
+ * Reject before main, even in a program with no allocations or printed values.
+ * The shim is compiled by clang, as for the stack and census hooks below. */
+__attribute__((constructor)) static void blade_check_run_record(void) {
+    const char *path = getenv("BLADE_RUN_RECORD");
+    if (path && *path) {
+        fputs("BLADE_RUN_RECORD: LLVM executables cannot write run records. Recompile with the C++ back end.\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+}
+
 /* ---- failure ---------------------------------------------------------- */
 
 /* The shadow call stack: the twin of blade_rt::stack / depth. The EMITTED IR
@@ -275,10 +286,11 @@ int blade_imod32(int a, int b, const char *file, long long line) {
     return a % b;
 }
 
-int blade_ipow32(int b, int e, const char *file, long long line) {
-    unsigned r = 1U, x = (unsigned)b, n;
+int blade_ipow32(int b, long long e, const char *file, long long line) {
+    unsigned r = 1U, x = (unsigned)b;
+    unsigned long long n;
     if (e < 0) blade_panic_at("error[BL8013]: integer power with a negative exponent", file, line);
-    n = (unsigned)e;
+    n = (unsigned long long)e;
     while (n != 0U) {
         if (n & 1U) r *= x;
         x *= x;

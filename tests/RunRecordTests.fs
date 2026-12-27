@@ -109,6 +109,9 @@ let runRunRecordTests () : BlockResult =
              check "manifest: a folded read has content identity with its hash"
                  (e.Storage = "folded" && e.Identity = "content" && e.Variable = "data" && e.Provider = "csv"
                   && (match e.ContentHash with Some h -> h.Length = 64 | None -> false)) (sprintf "%A" e)
+             check "manifest: a folded read preserves Float64 and both extents"
+                 (e.Elem = "Float64" && e.Axes = [ "Idx", Some 2L; "Idx", Some 3L ]
+                  && (RunRecord.renderEntry e).Contains "Float64[Idx=2 x Idx=3]") (RunRecord.renderEntry e)
              check "manifest: the fold renders as folded, hashed"
                  ((RunRecord.renderEntry e).Contains "folded at compile time" && (RunRecord.renderEntry e).Contains "identity: content sha256:") (RunRecord.renderEntry e)
              let (cpp, _) = genSelfContainedProgramFromIR ir "rr_fold"
@@ -122,6 +125,8 @@ let runRunRecordTests () : BlockResult =
      | Error e -> check "emission: folded program lowers" false e
      | Ok ir ->
          let (cpp, _) = genSelfContainedProgramFromIR ir "rr_fold"
+         check "emission: a cached fold preserves the element type and dimensions"
+             (cpp.Contains "\"Float64\", \"[{\\\"tag\\\":\\\"Idx\\\",\\\"extent\\\":2},{\\\"tag\\\":\\\"Idx\\\",\\\"extent\\\":3}]\"") cpp
          check "emission: the folded input is baked with its content hash"
              (cpp.Contains "\"folded\", \"\", \"content\", \"") cpp)
     // A program with no provider read has an empty manifest -- and still a record.
@@ -246,10 +251,39 @@ let runRunRecordTests () : BlockResult =
 
     // ---------------- 3. the record (g++) ----------------
     printfn "\n--- record (g++) ---"
+    for (setting, version, mode, expected) in
+        [ "", (15, 2), "fast", "on"; "off", (15, 2), "fast", "fast"
+          "", (15, 2), "off", "off"; "", (15, 3), "fast", "fast"; "", (16, 2), "fast", "fast" ] do
+        let flags, recorded = Build.optFlagsAndContractFor setting mode (Some version)
+        let last = flags.Split(' ') |> Array.filter (fun f -> f.StartsWith "-ffp-contract=") |> Array.tryLast
+        check $"record: GCC {fst version}.{snd version} guard '{setting}', mode {mode} agrees with the last flag"
+            (expected = recorded && last = Some ("-ffp-contract=" + recorded)) flags
     let withRecord (path: string option) (f: unit -> unit) =
         let prior = Environment.GetEnvironmentVariable "BLADE_RUN_RECORD"
         Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", (Option.toObj path))
         try f () finally Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", prior)
+    // The environment may be set only after an LLVM executable is built.
+    // Check the actual linked shim, independently of the driver's refusal.
+    let llvmRecord = "record: a standalone LLVM program refuses a runtime request before main"
+    match Build.resolveClang () with
+    | None -> skip llvmRecord "clang not found"
+    | Some _ ->
+        match Blade.Lowering.lower "let x = 42\n" |> Result.bind (EmitLlvm.tryEmitProgramNamed "rr_llvm") with
+        | Error e -> check llvmRecord false e
+        | Ok ll ->
+            let irPath = Path.Combine(e2eDir, "rr_llvm.ll")
+            File.WriteAllText(irPath, ll)
+            EmitLlvm.deployShim e2eDir
+            match Build.compileLlvmProgram irPath e2eDir with
+            | Error e -> check llvmRecord false (Build.BuildFailure.text e)
+            | Ok exe ->
+                let stale = Path.GetFullPath(Path.Combine(e2eDir, "rr_llvm.record.json"))
+                File.WriteAllText(stale, "stale")
+                match runExecutableInWithRecord (Some stale) (Path.GetFullPath e2eDir) exe with
+                | Error e -> check llvmRecord false (Build.BuildFailure.text e)
+                | Ok (code, out) ->
+                    check llvmRecord (code = 1 && out.Contains "BLADE_RUN_RECORD: LLVM"
+                                      && not (out.Contains "x = ") && File.ReadAllText stale = "stale") out
     let buildExe (name: string) (source: string) : Result<string, string> =
         match Blade.Lowering.lower source with
         | Error e -> Error $"lower: {e}"
@@ -265,6 +299,15 @@ let runRunRecordTests () : BlockResult =
      | Ok exe ->
          let recPath = Path.GetFullPath(Path.Combine(e2eDir, "rr_ok.record.json"))
          if File.Exists recPath then File.Delete recPath
+         // A directory cannot be opened as a file even by a privileged user.
+         // On Linux /dev/full also exercises buffered write or close failure.
+         for dest in [ Path.GetFullPath e2eDir; if File.Exists "/dev/full" then "/dev/full" ] do
+             withRecord (Some dest) (fun () ->
+                 match runExecutable exe with
+                 | Ok (code, out) ->
+                     check $"record: failed write to {dest} stops the executable"
+                         (code <> 0 && out.Contains "BLADE_RUN_RECORD" && out.Contains dest) out
+                 | Error e -> check "record: failure probe starts" false (Blade.Build.BuildFailure.text e))
          // Unset: no file.
          withRecord None (fun () ->
              match runExecutable exe with

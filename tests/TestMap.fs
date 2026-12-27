@@ -76,7 +76,7 @@ let rows : Row list =
       left "diff-oracle" []
       left "timing" [] ]
     @ whole
-        [ "smoke"; "strict-pins"; "validation-codes"; "ring-prover"; "corpus-wiring"; "surfacing"; "surface"
+        [ "smoke"; "harness-integrity"; "strict-pins"; "validation-codes"; "ring-prover"; "corpus-wiring"; "surfacing"; "surface"
           "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"; "vector-math"
           "doctor"; "closure-capture"; "setup"; "multifile"; "module-resolve"; "shapespec"; "flatpath"
           "instance-guards"; "access"; "private-memo-plan"; "zarr-sample"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"

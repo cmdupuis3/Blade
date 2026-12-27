@@ -1,0 +1,19 @@
+// TEST: Finite atan2 derivatives at extreme scales
+import ad as ad
+function angle(y: Float64, x: Float64) -> Float64 = atan2(y, x)
+let big: Float64 = 1.0e200
+let small: Float64 = 1.0e-200
+let (v, dy, dx) = ad.grad(angle)(big, big)
+let (w, sy, sx) = ad.grad(angle)(small, small)
+let (p, j) = ad.jvp(angle)(big, big, big, 0.0)
+let (q, k) = ad.jvp(angle)(small, small, small, 0.0)
+let partials = (dy * big, dx * big, sy * small, sx * small)
+// EXPECT: partials = (0.5, -0.5, 0.5, -0.5)
+// EXPECT: j = 0.5
+// EXPECT: k = 0.5
+let (u, uy, ux) = ad.grad(angle)(0.0, -2.0)
+let (t, ty, tx) = ad.grad(angle)(-4.0, 0.0)
+// EXPECT: uy = -0.5
+// EXPECT: ux = 0.0
+// EXPECT: ty = 0.0
+// EXPECT: tx = 0.25

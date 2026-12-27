@@ -79,6 +79,8 @@ type FullTestResult = {
     /// so a codegen-stage reject-probe can be verified without re-reading the
     /// file later, when it may have been overwritten by a re-run.
     EmittedErrorGuard: bool
+    /// Only native compiler errors that name an emitted directive.
+    GuardDiagnostics: string list
     /// `// ERROR: BLxxxx [@ span]` pins from the source (Expect.parseDiagPins).
     /// A reject-probe carrying these asserts WHY it is refused, not merely that
     /// it is; see classifyWithDetailAs.
@@ -118,6 +120,32 @@ type FullTestResult = {
     /// private memo, lead ruling L24), never an empty or foreign table.
     LoweredPlans: Blade.OptimizePlans.OptimizerPlans
 }
+
+/// Match the diagnostic line itself to a directive from this translation unit.
+/// GCC prints #error before the quoted message, clang prints the message alone.
+/// Source excerpts, command lines and timeout messages are never evidence.
+let internal errorGuards (source: string) =
+    if not (source.Contains "#error") then []
+    else
+        source.Split('\n')
+        |> Array.choose (fun line ->
+            let t = line.Trim()
+            if t.StartsWith "#error " then Some (t.Substring(7).Trim()) else None)
+        |> Array.toList
+
+let internal guardDiagnostics (source: string) (failure: BuildFailure) =
+    match failure with
+    | CompileFailed (_, code, output, _) when code <> 0 ->
+        let guards = errorGuards source
+        output.Split('\n')
+        |> Array.choose (fun line ->
+            let pos = line.IndexOf("error: ", StringComparison.Ordinal)
+            if pos < 0 then None
+            else
+                let diagnostic = line.Substring(pos + 7).Trim()
+                guards |> List.tryFind (fun guard -> diagnostic = guard || diagnostic = "#error " + guard))
+        |> Array.toList
+    | _ -> []
 
 /// The IR-only dump lane (`blade test --ir-only`). Uses `lowerCaptured` so the
 /// checker's warnings are not sprayed by `lower` from inside the pipeline;
@@ -373,7 +401,7 @@ let private runFsharpPipelineLocked (source: string) (testName: string) (outputD
                             // deliberately refuses to render a construct. That
                             // directive — not the mere fact that g++ returned
                             // nonzero — is what a REJECT-AT: codegen probe pins.
-                            let emittedErrorGuard = cppCode.Contains "#error"
+                            let emittedErrorGuard = not (errorGuards cppCode).IsEmpty
                             // Drained here, in the same breath as the generation
                             // that produced them: the channel is reset at each
                             // genSelfContainedProgramFromIR entry, so leaving
@@ -509,7 +537,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           CppFile = None; CompileResult = Error "IR failed"; RunResult = Error "IR failed";
           ValueCheckResult = Error ["IR failed"]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
           RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-          EmittedErrorGuard = emittedErrorGuard
+          EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -519,7 +547,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           CppFile = None; CompileResult = Error "IR validation failed"; RunResult = Error "IR validation failed";
           ValueCheckResult = Error ["IR validation failed"]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
           RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-          EmittedErrorGuard = emittedErrorGuard
+          EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -528,7 +556,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           CppFile = None; CompileResult = Error "Skipped"; RunResult = Error "Skipped";
           ValueCheckResult = Error ["Skipped"]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
           RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-          EmittedErrorGuard = emittedErrorGuard
+          EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -538,7 +566,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           RunResult = Error "Generation failed"; ValueCheckResult = Error ["Generation failed"];
           HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
           RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-          EmittedErrorGuard = emittedErrorGuard
+          EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -554,7 +582,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           CppFile = None; CompileResult = Error msg; RunResult = Error msg;
           ValueCheckResult = Error [msg]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
           RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-          EmittedErrorGuard = emittedErrorGuard
+          EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
           CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -573,7 +601,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               CppFile = Some llFile; CompileResult = Error e; RunResult = Error runErr;
               ValueCheckResult = Error [runErr]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
               RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-              EmittedErrorGuard = emittedErrorGuard
+              EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
               CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -593,7 +621,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               CppFile = Some llFile; CompileResult = Ok exeFile; RunResult = runResult;
               ValueCheckResult = valueCheckResult; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
               RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-              EmittedErrorGuard = emittedErrorGuard
+              EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
               CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -622,7 +650,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               CppFile = Some srcFile; CompileResult = Error e; RunResult = Error runErr;
               ValueCheckResult = Error [runErr]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
               RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-              EmittedErrorGuard = emittedErrorGuard
+              EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = guardDiagnostics generatedSrc failure
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
               CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -636,7 +664,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
                   ValueCheckResult = Error ["Skipped: no GPU"];
                   HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
                   RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-                  EmittedErrorGuard = emittedErrorGuard
+                  EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
                   DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
                   WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
                   CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -656,7 +684,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
                   CppFile = Some srcFile; CompileResult = Ok exeFile; RunResult = runResult;
                   ValueCheckResult = valueCheckResult; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
                   RejectStage = rejectStage; MalformedExpectLines = malformedExpectLines
-                  EmittedErrorGuard = emittedErrorGuard
+                  EmittedErrorGuard = emittedErrorGuard; GuardDiagnostics = []
                   DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
                   WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
                   CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
@@ -673,11 +701,10 @@ let isAbortProbe (result: FullTestResult) =
     result.TestName.EndsWith "(aborts)"
 
 /// Did an abort-probe behave correctly? Compiled, ran, exited nonzero, and
-/// printed the pinned abort message (when one is present).
+/// printed the required abort message.
 let isExpectedAbort (result: FullTestResult) =
     match result.IRResult, result.CompileResult, result.RunResult with
-    | Ok _, Ok _, Ok (code, output) when code <> 0 ->
-        abortPinsHold output result.AbortExpectation
+    | Ok _, Ok _, Ok (code, output) -> expectedAbort result.AbortExpectation code output
     | _ -> false
 
 /// Determine if a test result is a full pass
@@ -734,12 +761,8 @@ let private clip (n: int) (s: string) =
 /// rejection reason, and letting it match a pin would be the same vacuity in a
 /// new place.
 let private rejectEvidence (result: FullTestResult) : Blade.Diagnostics.Diagnostic list * string =
-    let text =
-        [ (match result.IRResult with Error e -> e | Ok _ -> "")
-          (match result.CompileResult with Error e when not (isSkipNote e) -> e | _ -> "") ]
-        |> List.filter (fun s -> s <> "")
-        |> String.concat "\n"
-    (result.ProducedDiags, text)
+    if result.EmittedErrorGuard then result.ProducedDiags, String.concat "\n" result.GuardDiagnostics
+    else result.ProducedDiags, (match result.IRResult with Error e -> e | Ok _ -> "")
 
 /// Which of the source's reject-REASON pins the actual rejection does NOT
 /// satisfy, each rendered as expected-vs-actual. Empty means satisfied — which
@@ -1026,14 +1049,9 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
                     match result.CompileResult with
                     | Error e when isSkipNote e ->
                         Blade.Tests.TestHarness.Skip, "#error guard emitted but not compiled (toolchain unavailable)"
+                    | Error e when result.GuardDiagnostics.IsEmpty ->
+                        Blade.Tests.TestHarness.Fail, $"the compiler did not diagnose the emitted #error guard: {clip 240 e}"
                     | Error _ ->
-                        // The guard-emitted + compile-failed logic above is
-                        // untouched; the pins are an ADDITIONAL requirement,
-                        // checked against the compile output (where g++ echoes
-                        // the `#error "Blade codegen: ..."` text). Only
-                        // // ERROR-CONTAINS: is really checkable on this path —
-                        // codegen guards carry no BLxxxx code — and a code pin
-                        // that cannot be found says so rather than passing.
                         match rejectReasonMisses result with
                         | [] ->
                             Blade.Tests.TestHarness.Pass,
@@ -1046,14 +1064,7 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
                         "#error guard emitted but the C++ compiled anyway"
 
     elif isAbortProbe result then
-        // An abort-probe with no `// ABORT:` pin is the abort-side twin of an
-        // unpinned reject-probe: `isExpectedAbort`'s `List.forall` over an empty
-        // pin list is vacuously TRUE, so ANY nonzero exit satisfies it — a
-        // segfault in unrelated generated code, a missing runtime DLL, an
-        // uncaught C++ exception. The probe exists to assert that a SPECIFIC
-        // guard fired, and without a pin it cannot. Every abort-probe in the
-        // corpus carries one today, so this is a standing lock on that, not a
-        // verdict change.
+        // Without a pin even a crash would satisfy an exit-code-only check.
         if result.AbortExpectation.IsEmpty then
             Blade.Tests.TestHarness.Fail,
             "abort-probe has no // ABORT: pin -- any nonzero exit would satisfy it, so it asserts nothing"
@@ -1221,7 +1232,9 @@ let runMultiFileTests (name: string) (tests: (string * (string * string) list) l
     if failed > 0 then 1 else 0
 
 /// Run multi-file module tests with full C++ pipeline
-let runMultiFileTestsFull (name: string) (tests: (string * (string * string) list) list) (outputDir: string) =
+let runMultiFileTestsWith
+        (afterLowering: string -> ExpectedValue list -> string list -> IRProgram -> unit)
+        (name: string) (tests: (string * (string * string) list) list) (outputDir: string) =
     printHeader ($"Blade-DSL: {name} Tests (Multi-File, Full C++ Pipeline)")
 
     // THIS BLOCK IS C++-ONLY, and says so rather than pretending otherwise.
@@ -1234,8 +1247,7 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
     // a second back end must never be allowed to do.
     //
     // The fix is to give this runner the same fork the single-file one has.
-    // Until then the gap is 14 tests, and it is named here and in the summary
-    // rather than left for someone to infer from a total.
+    // The summary names the gap and counts the skipped groups.
     if currentCorpusBackend () <> CppBackend then
         printfn "SKIPPED: this block drives the C++ emitter directly, so it cannot report on another back end."
         printfn "         %d multi-file test(s) not run.\n" (List.length tests)
@@ -1360,6 +1372,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                 failed <- failed + 1
                 failedNames <- failedNames @ [testName]
             | Ok ir ->
+            if not unionExpected.IsEmpty || isAborts then
+                afterLowering testName unionExpected abortPins ir
             let safeName = sanitizeFileName testName
             try
                 let ((cppCode, codegenWarnings), internalLines) =
@@ -1451,25 +1465,28 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
     Blade.Tests.TestHarness.printFooter name [$"{passed} passed"; $"{failed} failed"; $"{skipped} skipped"]
     { Block = name; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
-/// Run test category with full C++ compilation and execution
+let runMultiFileTestsFull name tests outputDir =
+    runMultiFileTestsWith (fun _ _ _ _ -> ()) name tests outputDir
+
+let internal canCompile backend hasGpp hasClang =
+    match backend with
+    | CppBackend -> hasGpp ()
+    | LlvmBackend -> hasClang ()
+
+let internal missingNativeRun backend eligible executed =
+    backend = LlvmBackend && eligible > 0 && executed = 0
+
+/// Run a test category with the selected back end.
 /// `afterTest` sees each source and its result on the worker that produced it, outside the
 /// pipeline lock (InterpDiff.PinWalks).
 let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: string) (tests: (string * string) list) (outputDir: string) =
-    printHeader ($"Blade-DSL: {name} Tests (Full C++ Pipeline)")
-    
-    // Check g++ availability
-    let gppAvailable = checkGppAvailable ()
-    if not gppAvailable then
-        printfn "WARNING: g++ not available or not working properly."
-        printfn "This often happens on Windows due to MinGW DLL issues."
-        printfn "C++ compilation will be skipped. Files will still be generated.\n"
-        printfn "To fix, try:"
-        printfn "  1. Reinstall MinGW-w64 from https://winlibs.com/"
-        printfn "  2. Use WSL (Windows Subsystem for Linux)"
-        printfn "  3. Use Visual Studio's cl.exe compiler\n"
-    else
-        printfn "g++ found and working. Will compile and run generated C++.\n"
-    
+    let backend = currentCorpusBackend ()
+    let label, tool = match backend with CppBackend -> "C++", "g++" | LlvmBackend -> "LLVM", "clang"
+    printHeader ($"Blade-DSL: {name} Tests (Full {label} Pipeline)")
+    let available = canCompile backend checkGppAvailable (fun () -> (resolveClang ()).IsSome)
+    if available then printfn "%s found. Will compile and run generated %s.\n" tool label
+    else printfn "WARNING: %s unavailable. Stopping at IR.\n" tool
+
     // Ensure output directory exists
     if not (Directory.Exists outputDir) then
         Directory.CreateDirectory outputDir |> ignore
@@ -1491,7 +1508,7 @@ let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: str
         testArray
         |> Blade.Tests.TestHarness.mapInFlight (fun idx (testName, source) ->
             let testWatch = System.Diagnostics.Stopwatch.StartNew ()
-            let result = runFullTest testName source outputDir gppAvailable
+            let result = runFullTest testName source outputDir available
             Blade.Tests.TestHarness.Timings.recordTest testName testWatch.Elapsed.TotalSeconds
             afterTest source result
             let status =
@@ -1563,7 +1580,10 @@ let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: str
     let verdicts = results |> List.map (fun r -> r, classify r)
     let countWhere pred = verdicts |> List.filter (snd >> pred) |> List.length
     let passed  = countWhere (fun v -> v = Blade.Tests.TestHarness.Pass)
-    let failed  = countWhere (fun v -> v = Blade.Tests.TestHarness.Fail)
+    let eligible = results |> List.filter (isRejectProbe >> not) |> List.length
+    let executed = results |> List.filter _.RunResult.IsOk |> List.length
+    let incomplete = missingNativeRun backend eligible executed
+    let failed = countWhere (fun v -> v = Blade.Tests.TestHarness.Fail) + (if incomplete then 1 else 0)
     let skipped = countWhere (fun v -> v = Blade.Tests.TestHarness.Skip)
     let failedResults = verdicts |> List.filter (fun (_, v) -> v = Blade.Tests.TestHarness.Fail) |> List.map fst
     let isSkippedVerdict (r: FullTestResult) = classify r = Blade.Tests.TestHarness.Skip
@@ -1628,8 +1648,11 @@ let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: str
     if unpinnedRejectProbes > 0 then
         printfn "Unpinned:     %d reject-probe(s) lack // ERROR: pins -- they assert THAT the compiler refused them, not WHY"
             unpinnedRejectProbes
-    printfn "C++ Generated: %d / %d  (CUDA backend: %d)" generated results.Length cudaTests
-    if gppAvailable then
+    printfn "%s Generated: %d / %d  (CUDA backend: %d)" label generated results.Length cudaTests
+    printfn "Native runs:  %d / %d eligible" executed eligible
+    if incomplete then
+        resultLine Fail name "Incomplete LLVM category: no eligible program executed natively."
+    if available then
         printfn "Compiled:     %d / %d" compiled results.Length
         printfn "Full Pass:    %d / %d (IR + Compile + Run)" fullPassed results.Length
         if testsWithExpected.Length > 0 then
@@ -1646,7 +1669,9 @@ let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: str
     // The BlockResult IS the verdict tally: same classifier, same numbers as
     // the "Verdict:" line above and as every per-test [PASS]/[FAIL]/[SKIP].
     { Block = name; Passed = passed; Failed = failed;
-      Skipped = skipped; FailedNames = failedResults |> List.map (_.TestName) }
+      Skipped = skipped
+      FailedNames = [ if incomplete then yield $"{name}: no native LLVM execution"
+                      for r in failedResults do yield r.TestName ] }
 
 /// `runTestCategoryWith` and nothing after a test.
 let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) = runTestCategoryWith (fun _ _ -> ()) name tests outputDir

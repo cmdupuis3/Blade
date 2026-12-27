@@ -4021,6 +4021,9 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
 /// Structural value equality for `contains` (numeric-aware).
 and private valuesEqual (a: Value) (b: Value) : bool =
     match a, b with
+    | VTuple xs, VTuple ys ->
+        Blade.StackGuard.check "tuple membership" Blade.Ast.noSpan
+        xs.Length = ys.Length && Array.forall2 valuesEqual xs ys
     | VInt x, VInt y -> x = y
     | VFloat x, VFloat y -> x = y
     | VInt x, VFloat y | VFloat y, VInt x -> float x = y

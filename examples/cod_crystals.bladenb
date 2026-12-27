@@ -13,6 +13,9 @@
 // disagree with the group theory. The four classes — simple-cubic, fcc, bcc,
 // tetrahedral shells — are near-discrete points in invariant space.
 //
+// This is a shell split. Of 275 test shells, 253 come from 238 crystals
+// also represented in training, with no shared crystal/site pairs.
+// To measure generalization to unseen crystals, split by COD ID first.
 // That is the honest frame for everything below: **accuracy is not the claim.**
 // With quantized classes any classifier is close to a table lookup. What real
 // data CAN carry that no construction can:

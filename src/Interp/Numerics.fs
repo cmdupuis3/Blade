@@ -1303,7 +1303,7 @@ let private evalArith (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value 
             match op with
             | IRCaret ->
                 // The arithmetic contract (CodeGenExprSupport.renderContractBinOp):
-                // integer ^ integer is EXACT in the C++ evaluation type (it used
+                // integer ^ integer wraps at the width of the base (it used
                 // to go through a double, so 3^35 printed ...704 for ...707);
                 // anything real is realPow in double, then rounded once to the
                 // node type (Float32 for a Float32 base).
@@ -1320,7 +1320,7 @@ let private evalArith (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value 
                  // (the residue modulo 2^64 holds the one modulo 2^32)
                  | (ETNat32 | ETNat64 | ETInt32 | ETInt64) when isUnsigned re ->
                      convertTo le (VNat64 (natPow (asNat l) (asNat r)))
-                 | (ETNat32 | ETNat64) when isIntE -> convertTo le (VInt (intPow64At loc (asI64 l) (asI64 r)))
+                 | (ETInt32 | ETNat32 | ETNat64) when isIntE -> convertTo le (VInt (intPow64At loc (asI64 l) (asI64 r)))
                  | _ ->
                  match cppArithElem le re with
                  | ETInt64 -> VInt (intPow64At loc (asI64 l) (asI64 r))

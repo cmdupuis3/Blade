@@ -1,6 +1,6 @@
 # bench/harness -- the Blade-vs-Fortran driver
 
-`run.py` is a standard-library-only Python 3.14 driver (harness version 2.2). It
+`run.py` is a Python 3.14 driver (harness version 2.3). Smoke dump validators require numpy. It
 discovers kernels, builds every arm of a kernel/regime up front, validates BOTH checksums of
 EVERY run against independent pins, runs the interleaved timing protocol, and writes an
 immutable session bundle. The protocol's entry point is `bench/README.md` (fairness,
@@ -34,11 +34,11 @@ C:\Python314\python.exe bench\harness\run.py bench --kernels gram,dot --regimes 
 `smoke`/`check` record per (kernel, regime, arm) the status and the hashes of THAT arm's
 committed source, of `bench_support.f90` (Fortran arms), of Blade.dll (Blade arms) and of the
 build-relevant config subset (fortran_flags, fortran_twin_flags, blade_knobs, run_env,
-tolerance; comments excluded) in `bench/.build/smoke-evidence.json`. Evidence is therefore
-per kernel and per arm: editing one kernel's Blade source stales only that kernel's Blade
-arms (an `inputonly.blade` edit only its Blade twins); a Blade rebuild stales every Blade arm
-and no Fortran arm; a flag/knob/run_env change stales everything. run.py itself is NOT part
-of the key (harness edits to statistics or reporting do not require a re-smoke). `bench`
+tolerance, comments excluded) in `bench/.build/smoke-evidence.json`. The key includes the
+kernel specification, smoke pin and, where applicable, the dump, validator, numpy reference,
+generator and Blade DLL. A failed smoke session cannot issue evidence. The gate rejects old
+or unpinned records and unexpected LLVM fallbacks. An expected unavailable lane records its
+build status and contributes no timing. `bench`
 REFUSES to start unless every planned cell has passing evidence for the current hashes and
 every kernel has a pin at the bench size (`--skip-smoke-check` / `--allow-unpinned` exist and
 taint the session).
@@ -162,14 +162,15 @@ disagreed the later, driver rule is kept and marked "driver:"; the bullets witho
   shows "refused: <reason>".
   - driver: the acceptance statuses and the artifact evidence are "Build acceptance" above.
 - **Smoke first.** `--smoke` runs every arm once at smoke size and checks the contract
-  (three lines, pins agree, no unexpected fallback, no extra output), runs the cell-by-cell
-  validation, and verifies that every required twin exists and prints `checksum = 0.0`. It
-  is a precondition of a session, and the gate ENFORCES that smoke evidence is
-  re-established after every binary or configuration change (the exact source, executable
-  and config hashes are checked). Status: the runner's first all-regime sweep validated
-  448 cells with zero checksum disqualifications (`notes/run-log.md`).
-  - driver: the evidence key (per kernel, per arm; run.py itself excluded) is under "Verbs
-    and exit codes" above.
+  (three lines, pin agreement, no unexpected fallback, no extra output). Input-only twins
+  must print zero. For kernels with smoke dumps, Python must have numpy installed. The
+  independent diagnostics compare the Blade dump with the corresponding numpy reference.
+  Group A checks dense and packed cells in C++ and also LLVM when the LLVM arm runs.
+  Group B checks the C++ dump, including saxpy. Band and maskagg use order fingerprints.
+  Other kernels have pin checks only. Dumps are separate diagnostic programs and do not
+  establish cell-by-cell agreement for individual timed binaries. The session records the
+  diagnostic type and output. Production checks the evidence described under "Verbs and
+  exit codes" above, plus the pin for the selected measurement size.
 - **Pilot and sample size (M15).** A 3-round full-size pilot sets the production round
   counts against a declared precision target of ±5% on the headline ratio; the defaults
   below are minimums, enforced (a `--rounds` override below the minimum taints the session
@@ -504,3 +505,15 @@ Cooldowns are not part of the smoke-evidence key. The resume plan after the sess
 that followed this list in the old protocol document is recorded in `bench/RESULTS.md` §12
 and `bench/notes/design-decisions.md` (D45); its two spelling facts are
 `bench/kernels/README.md` §4.10.
+
+### Eligibility in stats.csv
+
+New bundles retain checkpoint block order within a session. The first control breach
+suppresses every later comparison in that session. Session taint also covers earlier
+blocks. The exporter checks the requested rounds against distinct successful samples,
+allows one recorded isolated excursion and requires usable statistics. Incomplete
+blocks keep their numbers and lose their verdicts. The note records any session abort.
+Completed blocks before an abort remain eligible subject to the other rules.
+Re-ingesting matching raw records refreshes their eligibility. The summary uses live
+measurements only. Older CSV bundles may be sorted alphabetically and need original
+checkpoints or the recorded harness ordering to reconstruct drift.

@@ -28,27 +28,35 @@ open System
 open System.IO
 open System.Text.Json
 
-/// Parse the flat string->string object. Non-string members are skipped and
-/// malformed JSON yields the empty map: a broken toolchain file must degrade
-/// to "unconfigured", never crash `blade check`.
-let private parseFile (path: string) : Map<string, string> =
+/// A missing file is the normal unconfigured state. A malformed one must
+/// never be used as an empty base for a setup merge.
+let internal readFile (path: string) : Map<string, string> =
     try
-        if not (File.Exists path) then Map.empty
-        else
-            use doc = JsonDocument.Parse(File.ReadAllText path)
-            if doc.RootElement.ValueKind <> JsonValueKind.Object then Map.empty
-            else
-                doc.RootElement.EnumerateObject()
-                |> Seq.choose (fun p ->
-                    // GetString THROWS on a non-string element, so it stays inside the kind test (a match on
-                    // GetString first would empty the whole map through the catch-all below).
-                    if p.Value.ValueKind = JsonValueKind.String then
-                        match p.Value.GetString() with
-                        | null -> None   // a String element's text is never null
-                        | s -> Some (p.Name, s)
-                    else None)
-                |> Map.ofSeq
-    with _ -> Map.empty
+        use doc = JsonDocument.Parse(File.ReadAllText path)
+        if doc.RootElement.ValueKind <> JsonValueKind.Object then
+            raise (InvalidDataException "expected a JSON object")
+        let mutable settings = Map.empty
+        for p in doc.RootElement.EnumerateObject() do
+            if p.Value.ValueKind <> JsonValueKind.String || settings.ContainsKey p.Name then
+                raise (InvalidDataException $"expected a unique string setting for {p.Name}")
+            match p.Value.GetString() with
+            | null -> raise (InvalidDataException $"expected a string for {p.Name}")
+            | value -> settings <- settings.Add(p.Name, value)
+        settings
+    with
+    | :? FileNotFoundException | :? DirectoryNotFoundException -> Map.empty
+
+let private parseFile (path: string) =
+    try
+        let settings = readFile path
+        for knob in Knobs.all do
+            if knob.Toolchain = Knobs.EnvOnly && settings.ContainsKey knob.Name then
+                eprintfn "Warning: %s: %s is environment-only and ignored here" path knob.Name
+        settings
+    with
+    | :? JsonException | :? InvalidDataException | :? IOException | :? UnauthorizedAccessException as ex ->
+        eprintfn "Warning: ignoring toolchain file %s: %s" path ex.Message
+        Map.empty
 
 let private fileCache =
     System.Collections.Concurrent.ConcurrentDictionary<string, Map<string, string>>()

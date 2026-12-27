@@ -16,7 +16,7 @@ let compilerVersion = Blade.RunRecord.bladeVersion
 let internal usageTestBlockKeys =
     [ "access"; "alloc"; "attrs"; "build-lines"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
       "docs"; "doctor"; "emitter-names"; "examples"
-      "flatpath"; "gr-render"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
+      "flatpath"; "gr-render"; "harness-integrity"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
       "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "linalg-empty"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
@@ -57,10 +57,10 @@ let printUsage () =
     printfn "      --memcheck                    ... as a Debug+AddressSanitizer build that prints"
     printfn "                                    a BLADE-MEMCHECK allocator-stats line on stderr"
     printfn "                                    at exit (Windows: needs MSYS2 clang64 or vcvars64;"
-    printfn "                                    equivalently set BLADE_MEMCHECK=1)"
+    printfn "                                    equivalently set BLADE_MEMCHECK=1). C++ only."
     printfn "      --cuda                        ... emitting `where cuda` kernels as device code"
     printfn "      --run-record <out.json>       ... writing the JSON run record (input manifest,"
-    printfn "                                    observed identities, toolchain, status) at exit"
+    printfn "                                    observed identities, toolchain, status) at exit. C++ only."
     printfn "  compile <file.blade> [-o <exe>]   Compile to an executable (default: beside the source,"
     printfn "                                    named after it); prints its path. Also --verbose,"
     printfn "                                    --memcheck, --cuda"
@@ -73,6 +73,7 @@ let printUsage () =
     printfn "      --no-compile                  ... stopping at the manifest (no C++ compile)"
     printfn "  emit <file.blade> [-o <out.cpp>]  Emit C++ source without compiling (stdout without -o;"
     printfn "                                    with -o the runtime headers are deployed beside it)"
+    printfn "      --cuda                        Split kernels require -o and go to <stem>_kernels.cu"
     printfn "  check <file.blade>                Type-check and lower (no code generation)"
     printfn "  plan <file.blade> [--json]        Type-check, lower and generate (no C++ compile), then"
     printfn "                                    list every optimization decision taken (rule, subject,"
@@ -129,7 +130,8 @@ let printUsage () =
     printfn "                                    (run it when it pins values; <page> filters by path)"
     printfn "  test smoke                        A fixed sample of the corpus (every directory's first file"
     printfn "                                    and every number divisible by 15; the CI push lane)"
-    printfn "  test --llvm-backend               The ordinary suite driven through the LLVM lane"
+    printfn "  test --llvm-backend [<category>]  The suite or one single-file corpus category with"
+    printfn "                                    LLVM for the corpus back end"
     printfn "  Test-block keys:"
     wrap "    " 96 usageTestBlockKeys
     printfn "  Corpus-category keys (tests/corpus/<dir>):"
@@ -137,8 +139,8 @@ let printUsage () =
     printfn ""
     printfn "Options:"
     printfn "  --print <a,b>  Print only the named top-level bindings (every one by default; a name"
-    printfn "                 that is not a binding is refused). Any verb; the compiled program and"
-    printfn "                 the interpreter both honour it (equivalently BLADE_PRINT)."
+    printfn "                 that is not a binding is refused). Unavailable on `blade test`. The compiled"
+    printfn "                 program and interpreter both honour it (equivalently BLADE_PRINT)."
     printfn "  --print-form test|display"
     printfn "                 Which spelling the program's prints use. run / compile / emit / plan default"
     printfn "                 to DISPLAY (shortest round-trip floats, units, bare expressions unlabelled,"
@@ -293,7 +295,9 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
              | true, v when v > 0 -> go { o with Mpi = Some v } tl
              | _ -> Error $"--mpi expects a positive rank count, got '{n}'")
         | [ "--mpi" ] -> Error "--mpi requires a rank count (e.g. run prog.blade --mpi 4)"
-        | "--run-record" :: p :: tl when not (p.StartsWith "--") -> go { o with RunRecord = Some p } tl
+        | "--run-record" :: p :: tl when not (String.IsNullOrWhiteSpace p || p.StartsWith "--") ->
+            if o.RunRecord.IsSome then Error "run takes at most one --run-record"
+            else go { o with RunRecord = Some p } tl
         | "--manifest" :: p :: tl when not (p.StartsWith "--") -> go { o with Manifest = Some p } tl
         | "--manifest" :: _ -> Error "--manifest requires a destination path (e.g. build-lib prog.blade --manifest prog.json)"
         | "--append" :: p :: tl when not (p.StartsWith "--") -> go { o with Append = Some p } tl
@@ -475,6 +479,7 @@ let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmi
                 eprintfn "[blade] llvm lane refused: %s; falling back to C++" reason
                 toCpp ()
             if not (Build.llvmEnabled ()) then toCpp ()
+            elif Blade.CodeGenState.cudaEmitModeEnabled () then fallback "--cuda requires C++ host code"
             else
                 match Build.resolveClang () with
                 | None -> fallback "no clang found (set BLADE_LLVM_CLANG)"
@@ -607,6 +612,15 @@ let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFi
 /// flag (K17), where the text used to be searched for "BL9002".
 type private CompileFailure = { Failure: Blade.Diagnostics.DriverFailure; KeepBuildDir: bool }
 
+/// Split CUDA emission has two translation units even when the host has no
+/// CUDA syntax. Name the companion after the actual host output.
+let private writeCudaCompanion (hostPath: string) (cuda: string option) =
+    cuda |> Option.map (fun source ->
+        let dir = Path.GetFullPath hostPath |> Blade.Nullness.directoryOf |> Option.defaultValue "."
+        let path = Path.Combine(dir, Blade.Nullness.fileStem hostPath + "_kernels.cu")
+        File.WriteAllText(path, source)
+        path)
+
 /// Compile `filePath` inside `buildDir` (a private scratch directory): the
 /// generated source, the runtime headers, and the executable all land there.
 /// Returns the executable's path in `buildDir`, or the failure text (a
@@ -617,6 +631,9 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
     // the emitted text (program name, timing lines), so a build directory
     // must not change what is emitted.
     let baseName = Blade.Nullness.fileStem filePath
+    if Build.llvmEnabled () && CodeGen.memcheckEnabled () then
+        Error { Failure = Blade.Diagnostics.DriverFailure.ofText "LLVM does not support --memcheck (Debug + AddressSanitizer). Disable BLADE_LLVM."; KeepBuildDir = false }
+    else
     match compileArtifactWith options filePath verbose strictPins with
     | Error e -> Error { Failure = e; KeepBuildDir = false }
     | Ok (LlvmArtifact ll) ->
@@ -644,13 +661,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
         // .cu, host compiler for the .cpp, then link), exactly as the CUDA
         // test harness does. Without this, the host half's extern "C" launch
         // declarations dangle and the link fails.
-        let cudaSplitFile =
-            match CodeGen.getCudaFileContent () with
-            | Some cu when ext = ".cpp" ->
-                let cuFile = Path.Combine(buildDir, baseName + "_kernels.cu")
-                File.WriteAllText(cuFile, cu)
-                Some cuFile
-            | _ -> None
+        let cudaSplitFile = writeCudaCompanion cppFile (CodeGen.getCudaFileContent ())
         // Runtime headers are #include'd with plain quotes and no -I, so they
         // must sit next to the .cpp -- in THIS compile's own directory.
         CodeGen.deployRuntimeHeaders buildDir
@@ -809,6 +820,36 @@ let private reportCrash (filePath: string) (exitCode: int) (programOutput: strin
     | Some line -> eprintfn "%s" line
     | None -> ()
 
+/// Only publish a record from this build's private directory. An old record
+/// in the destination can never substitute for a missing or truncated one.
+let private publishRunRecord (staged: string) (destination: string) =
+    try
+        let data = File.ReadAllBytes staged
+        use doc = System.Text.Json.JsonDocument.Parse(ReadOnlyMemory<byte>(data))
+        let root = doc.RootElement
+        if root.GetProperty("blade_run_record").GetInt32() <> 1 then
+            Error "unknown run record version"
+        else
+            root.GetProperty("status").GetProperty("ok").GetBoolean() |> ignore
+            // The build directory can be on another volume. Close a sibling
+            // file successfully before replacing any prior record by rename.
+            let dir = Blade.Nullness.directoryOf destination |> Option.defaultValue "."
+            let temp = Path.Combine(dir, $".blade-record-{Guid.NewGuid():N}.tmp")
+            // Never replace a device node such as /dev/full with a file.
+            if Directory.Exists destination || (dir = "/dev" && File.Exists destination) then
+                Error "expected a regular output file"
+            else
+                try
+                    do
+                        use stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write)
+                        stream.Write(data, 0, data.Length)
+                        stream.Flush(true)
+                    File.Move(temp, destination, true)
+                    Ok ()
+                finally
+                    if File.Exists temp then File.Delete temp
+    with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
+
 /// Run a .blade file: compile and execute. `mpiRanks = Some n` switches on the
 /// MPI emit gate (decomposed kernels + Init/Finalize + rank-0 printing),
 /// links -lmsmpi, launches under `mpiexec -n n`. None = serial path.
@@ -821,7 +862,15 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
     if not (File.Exists filePath) then reportFailure $"File not found: {filePath}"
     else
     let srcDir = match Blade.Nullness.directoryOf (Path.GetFullPath filePath) with Some d -> d | None -> Blade.Failure.unreachable "cli" $"the source file {filePath} has no directory"
+    let destination =
+        match Blade.Knobs.raw Blade.Knobs.runRecord with
+        | Blade.Nullness.NullOrEmpty -> None
+        | Blade.Nullness.NonEmpty p -> Some (Path.GetFullPath(p, srcDir))
+    if Build.llvmEnabled () && destination.IsSome then
+        reportFailure "LLVM does not support --run-record (BLADE_RUN_RECORD). Disable BLADE_LLVM."
+    else
     let buildDir = freshBuildDir filePath
+    let staged = destination |> Option.map (fun _ -> Path.Combine(buildDir, "run-record.json"))
     let mutable keep = verbose
     try
         let runIt () =
@@ -832,8 +881,8 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
             | Ok exePath ->
                 let ran =
                     match mpiRanks with
-                    | None -> runExecutableIn srcDir exePath
-                    | Some ranks -> runExecutableMpiIn srcDir ranks exePath
+                    | None -> runExecutableInWithRecord staged srcDir exePath
+                    | Some ranks -> runExecutableMpiInWithRecord staged srcDir ranks exePath
                 match ran with
                 | Error e ->
                     eprintfn "Runtime error: %s" (BuildFailure.text e)
@@ -841,7 +890,14 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
                 | Ok (exitCode, output) ->
                     printf "%s" output
                     reportCrash filePath exitCode output
-                    exitCode
+                    match staged, destination with
+                    | Some path, Some dest ->
+                        match publishRunRecord path dest with
+                        | Ok () -> exitCode
+                        | Error why ->
+                            eprintfn "Failed to write run record to %s: %s" dest why
+                            if exitCode = 0 then 1 else exitCode
+                    | _ -> exitCode
         match mpiRanks with
         | None -> runIt ()
         | Some _ ->
@@ -1364,46 +1420,41 @@ let internal mergeLlvmTileRecords (ds: Blade.Effects.Decision list) (own: Blade.
         |> List.ofSeq
     merged @ adopted
 
+/// A failed plan must never expose partial decisions as successful ones.
+let private planFailure (filePath: string) json (failure: Blade.Diagnostics.DriverFailure) =
+    if json then
+        let quote = Blade.Effects.Decisions.jsonString
+        let diagnostics =
+            failure.Diagnostics
+            |> List.map (fun d -> $"{{\"code\":{quote d.Code},\"message\":{quote d.Message}}}")
+            |> String.concat ","
+        printfn """{"file":%s,"ok":false,"diagnostics":[%s],"error":%s}""" (quote filePath) diagnostics (quote failure.Text)
+    reportFailure failure.Text
+
 let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (json: bool) : int =
     if not (File.Exists filePath) then
-        reportFailure $"File not found: {filePath}"
+        planFailure filePath json (Blade.Diagnostics.DriverFailure.ofText $"File not found: {filePath}")
     else
-        let source = File.ReadAllText(filePath)
-        let useColor = not Console.IsErrorRedirected
         Blade.Effects.Decisions.start ()
-        match Blade.Lowering.lowerFileDiag filePath source with
-        | Error ds, sm ->
+        // The same validation and refusal checks as emit. Capture folded
+        // inputs before the C++ emitter consumes the compilation's fold log.
+        let generate () =
+            match frontEndToIR filePath false ignore with
+            | Error failure -> Error failure
+            | Ok (ir, sm) ->
+                let inputs = Blade.RunRecord.manifestOf ir.Modules (Blade.ProviderStatics.drainFoldLog ())
+                let timer = System.Diagnostics.Stopwatch.StartNew()
+                cppBackendOfIR options ir (Blade.Nullness.fileStem filePath) sm false false timer ignore
+                |> Result.map (fun _ -> ir, inputs)
+        let diagnostic d = Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false None [ d ])
+        let generated =
+            try Blade.StackGuard.compileUnit generate diagnostic
+            with ex -> diagnostic (Blade.Lowering.funnelDiagnosticIn "code generation" "BL2011" ex)
+        match generated with
+        | Error failure ->
             Blade.Effects.Decisions.drain () |> ignore
-            reportFailure (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
-        | Ok (program, _), _ ->
-            // The input manifest (docs/plans/plan-fortran-killer-2.md section 7):
-            // runtime provider reads plus the inputs this compilation folded.
-            // Drained BEFORE code generation, whose run-record lines drain the
-            // same fold log.
-            let inputs = Blade.RunRecord.manifestOf program.Modules (Blade.ProviderStatics.drainFoldLog ())
-            // The decisions only EMISSION makes -- packed storage and
-            // triangular iteration, OpenMP placement and drops, BLAS/LAPACK
-            // routes, tile-cache admissions, the jammed / packed microkernels
-            // -- record while the C++ is generated, so plan generates it (the
-            // same validated IR `emit` would compile) and discards the text.
-            // Honors the same environment gates `emit` does (BLADE_BLAS,
-            // BLADE_OMP_THREADS, BLADE_TILE_CACHE, ...).
-            // A plan without its emission half says so (stderr), rather than
-            // passing for a program that simply made no emission decisions.
-            let validated =
-                match Blade.IRValidate.validateIR program with
-                | Ok ir ->
-                    (try
-                        CodeGen.genSelfContainedProgramFromIRWithOptions options ir (Blade.Nullness.fileStem filePath) |> ignore
-                        CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
-                     // A refusal is part of the plan's report; an internal failure
-                     // is not a plan outcome and surfaces as itself (K17).
-                     with ex when not (Blade.StackGuard.isInternal ex) ->
-                         eprintfn "plan: code generation failed (%s); emission decisions are missing" ex.Message)
-                    Some ir
-                | Error errs ->
-                    eprintfn "plan: IR validation failed (%s); emission decisions are missing" (String.concat "; " errs)
-                    None
+            planFailure filePath json failure
+        | Ok (validated, inputs) ->
             // The symmetry-claim verdicts (TypeCheckIde.ClaimVerdicts) are not
             // optimization decisions: they print in their own section.
             let ds, claims =
@@ -1419,14 +1470,10 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 if not (Build.llvmEnabled ()) then None, ds
                 else
                     let verdict =
-                        match Build.resolveClang (), validated with
-                        | None, _ -> Error "no clang found (set BLADE_LLVM_CLANG)"
-                        | _, None -> Error "IR validation failed"
-                        | Some _, Some ir ->
-                            // As `compile` does: the lane's refusal is a verdict; an
-                            // internal failure surfaces as itself (K17).
-                            (try EmitLlvm.tryEmitProgramNamed (Blade.Nullness.fileStem filePath) ir
-                             with ex when not (Blade.StackGuard.isInternal ex) -> Error ex.Message)
+                        match Build.resolveClang () with
+                        | None -> Error "no clang found (set BLADE_LLVM_CLANG)"
+                        | Some _ when Blade.CodeGenState.cudaEmitModeEnabled () -> Error "--cuda requires C++ host code"
+                        | Some _ -> EmitLlvm.tryEmitProgramNamed (Blade.Nullness.fileStem filePath) validated
                     // The LLVM emitter's OWN records: only its tile-core
                     // decisions (M6) are plan material; anything a shared
                     // layer recorded while it ran is a duplicate of the C++
@@ -1596,7 +1643,10 @@ let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
     match compileArtifactWith options filePath verbose strictPins with
     | Error e -> reportFailure e.Text
     | Ok artifact ->
-        let text = match artifact with CppArtifact (src, _) -> src | LlvmArtifact ll -> ll
+        let text, cuda =
+            match artifact with
+            | CppArtifact (src, _) -> src, CodeGen.getCudaFileContent ()
+            | LlvmArtifact ll -> ll, None
         match outputPath with
         | Some outPath ->
             // The write and the runtime deploy are the two ways an emit can
@@ -1606,6 +1656,7 @@ let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
             // .NET message with no path in it.
             try
                 File.WriteAllText(outPath, text)
+                let companion = writeCudaCompanion outPath cuda
                 let outDir = Path.GetDirectoryName(Path.GetFullPath(outPath))
                 let outDir = match outDir with Blade.Nullness.NullOrEmpty -> "." | Blade.Nullness.NonEmpty d -> d
                 // Ship the runtime next to the emitted source so the file
@@ -1616,9 +1667,12 @@ let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                  | LlvmArtifact _ -> EmitLlvm.deployShim outDir)
                 if verbose then
                     eprintfn "[Emit] %s" outPath
+                    companion |> Option.iter (eprintfn "[Emit] %s")
                 0
-            with ex ->
+            with ex when not (Blade.Failure.mustSurface ex) ->
                 reportFailure $"Failed to write {outPath}: {ex.Message}"
+        | None when cuda.IsSome ->
+            reportFailure "Split CUDA emission requires -o <out.cpp> to write both the host and <out>_kernels.cu."
         | None ->
             printf "%s" text
             0

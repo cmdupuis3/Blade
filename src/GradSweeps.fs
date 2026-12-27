@@ -289,17 +289,16 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
         // l = r = 1e200 it answered 0 instead of -1e-200.
         adjointOf rc l (div c r) |> Result.bind (fun sl ->
         adjointOf rc r (neg (mul (div c r) (div l r))) |> Result.map (fun sr -> pre @ sl @ sr))
-    | ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) when int n >= 0 ->
+    | ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) when n >= 0L ->
         // Constant natural exponent: emit the closed form directly rather
         // than routing through the general rule, which would leave a
         // pow(b, 2.0 - 1.0) in the output.
-        let n' = int n
-        if n' = 0 then Ok []
+        if n = 0L then Ok []
         else
             let dterm =
-                if n' = 1 then fLit 1.0
-                elif n' = 2 then mul (fLit 2.0) b
-                else mul (fLit (float n')) (pow b (iLit (int64 (n' - 1))))
+                if n = 1L then fLit 1.0
+                elif n = 2L then mul (fLit 2.0) b
+                else mul (fLit (float n)) (pow b (iLit (n - 1L)))
             adjointOf rc b (mul cot dterm)
     | ExprKind.ExprBinOp (_, OpCaret, b, e) ->
         // d(b^e) = e*b^(e-1) db  +  b^e*log(b) de.
@@ -1283,16 +1282,15 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
         tangentOfExpr rc r |> Result.map (fun tr ->
             // (l/r)*(tr/r), not l*tr/(r*r): see the adjoint's overflow note.
             subZ (divZ tl r) (mulZ (div l r) (divZ tr r))))
-    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) } when int n >= 0 ->
+    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) } when n >= 0L ->
         // Constant natural exponent: closed form (mirrors the adjoint arm).
-        let n' = int n
-        if n' = 0 then Ok (fLit 0.0)
+        if n = 0L then Ok (fLit 0.0)
         else
             tangentOfExpr rc b |> Result.map (fun tb ->
                 let dterm =
-                    if n' = 1 then fLit 1.0
-                    elif n' = 2 then mul (fLit 2.0) b
-                    else mul (fLit (float n')) (pow b (iLit (int64 (n' - 1))))
+                    if n = 1L then fLit 1.0
+                    elif n = 2L then mul (fLit 2.0) b
+                    else mul (fLit (float n)) (pow b (iLit (n - 1L)))
                 mulZ dterm tb)
     | { Kind = ExprKind.ExprBinOp (_, OpCaret, bb, ee) } ->
         // d(b^e) = e*b^(e-1) db + b^e*log(b) de; mulZ suppresses the log
