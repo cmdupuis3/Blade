@@ -1585,8 +1585,17 @@ let internal zerosOfType (w: AdWidth) (fname: string) (t: TypeExpr) : Result<Exp
 let internal binaryDerivRule (name: string) (a: Expr) (b: Expr) : Expr * Expr =
     match name with
     | "atan2" ->
-        let denom = add (mul a a) (mul b b)
-        (div b denom, neg (div a denom))
+        // Divide by the larger coordinate before squaring. Its sign
+        // cancels in the two divisions. Only the guards take abs, so
+        // differentiating the partials does not need a rule for abs.
+        let choose op x =
+            let cond = syn (ExprBinOp (Elementwise, op, call "abs" [a], call "abs" [b]))
+            syn (ExprGuard (cond, x))
+        let scale = add (choose OpGe a) (choose OpLt b)
+        let y, x = div a scale, div b scale
+        let denom = add (mul x x) (mul y y)
+        let partial u = div (div u denom) scale
+        (partial x, neg (partial y))
     | _ ->  // log_base(x, b)
         let lb = call "log" [b]
         (div (fLit 1.0) (mul a lb),

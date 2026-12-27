@@ -2103,7 +2103,19 @@ and private renderContainsExpr (subst: SubstMap) (names: Map<IRId, string>) (arr
         if isR1Compound then "__cs.idx->cardinality"
         else literalOrRuntimeExtent (inferExprType arrExpr) "__cs" 0
     let elemAt = if isR1Compound then "__cs.data[__ci]" else "__cs[__ci]"
-    let scan = $"for (size_t __ci = 0; __ci < {bound}; __ci++) {{ if ({elemAt} == __cx) return true; }} return false;"
+    let scan =
+        match inferExprType arrExpr with
+        | ArrayElem at as ty when at.IndexTypes.Length > 1 && List.forall isPlainDenseAxis at.IndexTypes ->
+            // Index each axis: a single subscript on a matrix gives a row pointer.
+            let axes = List.init at.IndexTypes.Length (fun i -> (i, $"__ci{i}"))
+            let loops =
+                axes |> List.map (fun (i, ix) ->
+                    let extent = literalOrRuntimeExtent ty "__cs" i
+                    $"for (size_t {ix} = 0; {ix} < {extent}; ++{ix}) ")
+                |> String.concat ""
+            let cell = axes |> List.map (fun (_, ix) -> $"[{ix}]") |> String.concat ""
+            $"{loops}{{ if (__cs{cell} == __cx) return true; }} return false;"
+        | _ -> $"for (size_t __ci = 0; __ci < {bound}; __ci++) {{ if ({elemAt} == __cx) return true; }} return false;"
     // MEMBERSHIP HOISTING (Optimize.planMembershipHoist): while the
     // plan's host binding or one of its probing kernels is the
     // declaration being emitted, the probe reads the structure built

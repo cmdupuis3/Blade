@@ -282,10 +282,10 @@ namespace blade_arith {
   // residue, so the interpreter's loop need not match this one step for
   // step). 0^0 = 1. A literal exponent constant-propagates: ipow_nn64(b, 2)
   // inlines to b * b.
-  template <typename T> inline T ipow_nn(T b, T e) {
+  template <typename T> inline T ipow_nn(T b, uint64_t e) {
     using U = std::make_unsigned_t<T>;
     U r = 1, x = static_cast<U>(b);
-    U n = static_cast<U>(e);
+    uint64_t n = e;
     while (n != 0) {
       if (n & 1u) r = static_cast<U>(r * x);
       x = static_cast<U>(x * x);
@@ -360,7 +360,7 @@ namespace blade_arith {
   // (CodeGen.scanBodyCalls) reads `f<T>(` as a call through a value, which
   // would cost the kernel its frame elision.
   inline int64_t ipow_nn64(int64_t b, int64_t e) { return ipow_nn<int64_t>(b, e); }
-  inline int32_t ipow_nn32(int32_t b, int32_t e) { return ipow_nn<int32_t>(b, e); }
+  inline int32_t ipow_nn32(int32_t b, int64_t e) { return ipow_nn<int32_t>(b, e); }
   // The key table of an INTEGER EnumIdx (F5): a value of the type is a key
   // represented as its position, and an observation reads
   // `key_table<k0, k1, ...>::tab[p]` -- ONE static table per distinct key
@@ -946,7 +946,7 @@ namespace blade_rt {
   }
   // Integer `^`: exact (see blade_arith::ipow_nn); a negative exponent has
   // no integer answer and panics BL8013.
-  template <typename T> inline T ipow(T b, T e, const char* file = nullptr, int line = 0) {
+  template <typename T> inline T ipow(T b, int64_t e, const char* file = nullptr, int line = 0) {
     if (e < 0) panic("BL8013", "integer power with a negative exponent", file, line);
     return blade_arith::ipow_nn<T>(b, e);
   }
@@ -989,7 +989,7 @@ namespace blade_rt {
   inline int64_t imod64(int64_t a, int64_t b, const char* file = nullptr, int line = 0) { return imod<int64_t>(a, b, file, line); }
   inline int32_t imod32(int32_t a, int32_t b, const char* file = nullptr, int line = 0) { return imod<int32_t>(a, b, file, line); }
   inline int64_t ipow64(int64_t b, int64_t e, const char* file = nullptr, int line = 0) { return ipow<int64_t>(b, e, file, line); }
-  inline int32_t ipow32(int32_t b, int32_t e, const char* file = nullptr, int line = 0) { return ipow<int32_t>(b, e, file, line); }
+  inline int32_t ipow32(int32_t b, int64_t e, const char* file = nullptr, int line = 0) { return ipow<int32_t>(b, e, file, line); }
   inline int64_t f2i64(double x, const char* file = nullptr, int line = 0) { return f2i<int64_t>(x, file, line); }
   inline int32_t f2i32(double x, const char* file = nullptr, int line = 0) { return f2i<int32_t>(x, file, line); }
 

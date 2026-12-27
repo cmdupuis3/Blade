@@ -6348,7 +6348,7 @@ let getCudaFileContent () : string option =
             // going through a double `pow`. Emitted only when a kernel names it.
             @ (if defs |> List.exists (fun (l: string) -> l.Contains "blade_dev_ipow") then
                    [ "__host__ __device__ inline int64_t blade_dev_ipow64(int64_t b, int64_t e) { uint64_t r = 1, x = (uint64_t)b; while (e > 0) { if (e & 1) r *= x; x *= x; e >>= 1; } return (int64_t)r; }"
-                     "__host__ __device__ inline int32_t blade_dev_ipow32(int32_t b, int32_t e) { uint32_t r = 1, x = (uint32_t)b; while (e > 0) { if (e & 1) r *= x; x *= x; e >>= 1; } return (int32_t)r; }" ]
+                     "__host__ __device__ inline int32_t blade_dev_ipow32(int32_t b, int64_t e) { uint32_t r = 1, x = (uint32_t)b; while (e > 0) { if (e & 1) r *= x; x *= x; e >>= 1; } return (int32_t)r; }" ]
                else [])
             // Failure exit: the wrappers' CUDA statuses are checked
             // (checkCudaStatuses) and fail through the panic the host binds
