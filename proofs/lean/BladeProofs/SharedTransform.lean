@@ -107,6 +107,17 @@ def dispatch (op : bin) (x y : Bool) : route :=
     | .Other => .Full
   else .Reuse
 
+/-- Blade's typed refinement of the original dispatch table. A strict quotient
+would omit the diagonal and assume that division commutes with negation.
+The integer and unresolved cases have neither licence. -/
+def typedDispatch (op : bin) (x y allowStrictQuotient : Bool) : route :=
+  match op, dispatch op x y with
+  | .Divide, .Gather true => if allowStrictQuotient then .Gather true else .Full
+  | _, r => r
+
+example : typedDispatch .Divide true false false = .Full ∧
+    typedDispatch .Divide true false true = .Gather true := by decide
+
 def result_sign (r : route) (x : Bool) : Option Bool :=
   match r with
   | .Reuse => some x

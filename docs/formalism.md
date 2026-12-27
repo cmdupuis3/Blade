@@ -4196,14 +4196,22 @@ class fixed by the characters, not by the operands' class names:
 
 | op | operand characters | result |
 |----|--------------------|--------|
-| `*`, `/` | multiply: (−1)(−1) = +1, (−1)(+1) = −1 | `A * A`, `A / A`, `S * S` symmetric; `A * S`, `S * A`, `A / S` antisymmetric |
+| `*` | multiply | `A * A`, `S * S` symmetric and `A * S`, `S * A` antisymmetric |
+| `/` | equal characters | `A / A`, `S / S` symmetric, including the evaluated diagonal |
+| `/` | mixed characters | `S / A` dense. `A / S` antisymmetric only for known floating or complex elements, otherwise dense |
 | `+`, `-` | equal characters keep theirs | `A ± A` antisymmetric, `S ± S` symmetric |
 | `+`, `-` | mixed | `A ± S` has no mirror law: DENSE |
 | `%`, `^`, comparisons, logicals | respect no sign law | DENSE |
 
-One exception keeps the diagonal honest: `S / A` is sign-odd, but its diagonal
+`S / A` is sign-odd, but its diagonal
 is `s / 0` (inf/NaN, BL8013 for integers), which a strict class would store as
 0 — it is DENSE, so the diagonal is computed.
+
+Integer `A / S` also needs every cell. At the minimum signed integer, negating
+before division by two and negating afterwards give opposite answers. For
+unsigned integers the negation wraps before division. And a zero divisor
+on the diagonal must still raise BL8013. An unresolved element type takes
+the dense route because it may later be instantiated with an integer.
 
 Only `A ± A` and `S ∘ S` keep the operands' record, so only they co-iterate
 the stored cells (§6.1's zip). Every class CHANGE is a gather over the

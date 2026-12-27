@@ -251,7 +251,7 @@ let private relativeActions () : Group =
                     | None -> "none"
                 yield $"SharedTransform.relative_test 3 {leanOps l} {leanOps r}", answer ] }
 
-// ---- StructuralTransform.signRoute against `dispatch` ----------------------
+// ---- StructuralTransform.signRoute against `typedDispatch` -----------------
 
 let private signRoutes () : Group =
     let cls b = if b then SymAntisymmetric else SymSymmetric
@@ -263,12 +263,13 @@ let private signRoutes () : Group =
         [ for x in [ false; true ] do
             for y in [ false; true ] do
                 for (op, name) in operators do
-                    let route =
-                        match signRoute op (cls x) (cls y) with
-                        | Reuse -> "SharedTransform.route.Reuse"
-                        | Full -> "SharedTransform.route.Full"
-                        | Gather b -> $"SharedTransform.route.Gather {leanBool b}"
-                    yield $"SharedTransform.dispatch SharedTransform.bin.{name} {leanBool x} {leanBool y}", route ] }
+                    for allow in (if op = Blade.Ast.OpDiv then [ false; true ] else [ false ]) do
+                        let route =
+                            match signRoute op (cls x) (cls y) allow with
+                            | Reuse -> "SharedTransform.route.Reuse"
+                            | Full -> "SharedTransform.route.Full"
+                            | Gather b -> $"SharedTransform.route.Gather {leanBool b}"
+                        yield $"SharedTransform.typedDispatch SharedTransform.bin.{name} {leanBool x} {leanBool y} {leanBool allow}", route ] }
 
 // ---- IRStorage's per-class signatures against `mirror`, `strict` -----------
 
@@ -370,7 +371,7 @@ let private kernelPins () : Group =
             yield $"KernelMirror.detect false {tree}", $"KernelMirror.decision.{plain}"
             yield $"KernelMirror.detect true {tree}", $"KernelMirror.decision.{negative}" ] }
 
-// ---- The sign rules of `+ - *` on two packed operands, from the types of ----
+// ---- The sign rules of `+ - * /` on two packed integer operands, from the types of ----
 // ---- the results: strict, inclusive or dense ---------------------------------
 
 let private compilerCharacters () : Group =
@@ -382,7 +383,7 @@ let private compilerCharacters () : Group =
       Rows =
         [ for l in [ "a"; "s" ] do
             for r in [ "a"; "s" ] do
-                for (op, bin) in [ "+", "Plus"; "-", "Minus"; "*", "Times" ] do
+                for (op, bin) in [ "+", "Plus"; "-", "Minus"; "*", "Times"; "/", "Divide" ] do
                     let m = oneModule $"{source}let z = {l} {op} {r}\n"
                     let result =
                         match m.Bindings |> List.tryFind (fun b -> b.Name = "z") with
@@ -398,7 +399,7 @@ let private compilerCharacters () : Group =
                              | other -> bridgeFail $"`{l} {op} {r}`: unexpected index types {other}")
                         | other -> bridgeFail $"`{l} {op} {r}`: unexpected type {Blade.IRPrint.ppIRType other}"
                     let x, y = leanBool (l = "a"), leanBool (r = "a")
-                    yield $"SharedTransform.result_sign (SharedTransform.dispatch SharedTransform.bin.{bin} {x} {y}) {x}", actual ] }
+                    yield $"SharedTransform.result_sign (SharedTransform.typedDispatch SharedTransform.bin.{bin} {x} {y} false) {x}", actual ] }
 
 // ---- Three models against plain arithmetic. No compiler function is in these ---
 // ---- rows: indexed actions and the packed stream they fill are not built, and ---

@@ -492,8 +492,8 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         // AntisymIdx (character -1). An elementwise op over two compact
         // operands on ONE index space therefore has a result class fixed
         // by the operands' characters:
-        //   *, /    the characters MULTIPLY: A*A and S*S are symmetric,
-        //           A*S and S*A antisymmetric ((-a)(-b) = ab).
+        //   *       the characters multiply. Division needs a separate
+        //           check for omitted failures and integer negation.
         //   +, -    equal characters keep theirs (A+A antisymmetric,
         //           S+S symmetric); MIXED characters (A+S) have no
         //           mirror law at all -- the result is DENSE.
@@ -516,7 +516,14 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                  | [ ixL ], [ ixR ]
                      when ixL.Rank >= 2 && ixL.Rank = ixR.Rank
                           && ixL.IxKind = IxKPlain && ixR.IxKind = IxKPlain ->
-                     match StructuralTransform.signRoute op ixL.Symmetry ixR.Symmetry with
+                     // An open element may still become an integer. Only known
+                     // floating/complex operands get the strict quotient route.
+                     let floating elem =
+                         match IR.stripUnits (env.Shared.Subst.Resolve elem) with
+                         | IRTScalar (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+                         | _ -> false
+                     let allowStrictQuotient = op = OpDiv && floating aL.ElemType && floating aR.ElemType
+                     match StructuralTransform.signRoute op ixL.Symmetry ixR.Symmetry allowStrictQuotient with
                      | StructuralTransform.Reuse -> None
                      | StructuralTransform.Full -> Some (ixL, ixR, None)
                      | StructuralTransform.Gather odd ->

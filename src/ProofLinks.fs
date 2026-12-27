@@ -129,7 +129,7 @@ let all : Link list =
       { Id = "sign-routes"
         Seams = [ ("src/StructuralTransform.fs", "signRoute") ]
         Licenses =
-          "Where an elementwise operation on two packed operands keeps or gathers a triangle, the result has the sign the route says, and a strict result is zero on the diagonal."
+          "For addition, subtraction and multiplication over mathematical integers the route preserves the sign and required diagonal zeros, assuming the inputs have their declared zeros. Division has decision tests only."
         Theorems =
           [ lean "BladeSharedTransform.v" "dispatch_mirror" "Blade.SharedTransform.dispatch_mirror"
             lean "BladeSharedTransform.v" "dispatch_zero" "Blade.SharedTransform.dispatch_zero" ] }

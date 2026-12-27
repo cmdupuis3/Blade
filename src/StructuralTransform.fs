@@ -46,17 +46,20 @@ let compose a b =
     { Negated = a.Negated <> b.Negated
       Conjugated = a.Conjugated <> b.Conjugated }
 
-/// Mirrors the model's `dispatch` (proof link sign-routes). Reuse leaves all ordinary
+/// Mirrors the model's `typedDispatch` (proof link sign-routes). Reuse leaves all ordinary
 /// unification and zip checks in place, including joint parity for A +/- A.
 type SignRoute = Reuse | Full | Gather of odd: bool
 
-let signRoute op left right =
+let signRoute op left right allowStrictQuotient =
     match mirrorOf left, mirrorOf right with
     | Some ((Negate | Preserve) as l), Some ((Negate | Preserve) as r)
         when l = Negate || r = Negate ->
         match op with
         // A strict result would hide s / 0. A / A stores its diagonal.
+        // For integer A / S, -MIN = MIN but -(MIN / 2) <> MIN / 2.
+        // Also, skipping the diagonal could suppress BL8013 on 0 / 0.
         | OpDiv when l = Preserve && r = Negate -> Full
+        | OpDiv when l = Negate && r = Preserve && not allowStrictQuotient -> Full
         | OpMul | OpDiv -> Gather (compose (action l) (action r)).Negated
         | OpAdd | OpSub when l = r -> Reuse
         | _ -> Full
