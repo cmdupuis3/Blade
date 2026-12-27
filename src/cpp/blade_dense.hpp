@@ -130,7 +130,7 @@ inline void sub_mul(size_t m, size_t n, size_t k, const R* L, size_t ldl, const 
 // (that column then has nothing to eliminate). Every cell takes the source form's operations in
 // its order, a DIVISION by the pivot included: the factors, the pivots and the refusals are the
 // source form's to the bit when both are compiled the same way. The reciprocal of the pivot gave
-// another row on up to 6 of 100 matrices with many near-ties (bench/notes/perf-review/b4-native.md).
+// another row on up to 6 of 100 matrices with many near-ties (bench/notes/perf-review-2026-12-26.md, section 15).
 template <class R>
 BLADE_DENSE_BODY bool lu(size_t n, R* a, int64_t* piv, bool through = false) {
   bool regular = true;

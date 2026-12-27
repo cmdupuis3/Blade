@@ -4944,7 +4944,7 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         // inner loop vectorizes; in source order both sides walk a row table
         // and nothing does. 256 source rows at a time, so that a tall source
         // does not touch more lines (and pages) a column than the caches hold.
-        // Measured (bench/perf-review/c1/transpose.cpp): 0.31 to 0.75 of the
+        // Measured (bench/micro/vectors/transpose.cpp): 0.31 to 0.75 of the
         // source-ordered copy from 11 x 13 up; a run of 3 or 5 cells is slower,
         // so under 8 known source rows the plain nest stays. Every cell is
         // written once either way.

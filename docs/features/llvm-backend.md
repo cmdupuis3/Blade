@@ -24,7 +24,7 @@ short folds on AVX-512 (gap G802). `blade doctor` says when the flag is on.
 Compile time. Six programs reached an executable 4.5 times faster than through g++ (2026-08-18), because
 clang reads no C++ headers. Run time was level on large inputs, and this is expected: Blade's speed comes
 from which loops it writes, and it can write those in either language. Current timings per kernel are in
-`bench/results/stats.csv`, and a comparison of the two back ends in `bench/notes/perf-review/c2.md`.
+`bench/results/stats.csv`, and a comparison of the two back ends in `bench/notes/perf-review-2026-12-26.md` (section 17).
 
 It is also a second compiler to check the first against.
 

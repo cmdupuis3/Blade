@@ -4170,7 +4170,7 @@ let pickByLabel (p: PickBy) : string =
 /// where the ends would cost more than the chains gain. None under 24, where one
 /// simd accumulator is as fast, or with BLADE_FOLD_TERMS=0 / BLADE_FOLD_LANES=0.
 /// Measured on Emerald Rapids at 251, 2003 and 100003 terms against 16 and 64
-/// (bench/notes/perf-review/b2.md).
+/// (bench/notes/perf-review-2026-12-26.md, section 13).
 let termsFoldChains (nExpr: string) : int option =
     if not (Blade.OptimizeGates.foldTermsEnabled ()) || foldLanesMode () = FoldLanesOff then None
     else

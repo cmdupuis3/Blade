@@ -19,7 +19,7 @@
 /// NOT DONE, AND WHY: a note that keeps LLVM from unrolling a sum over a short
 /// row completely (`llvm.loop.unroll.disable`). It gained up to 1.7 times on the
 /// rows of a stored matrix, and cost up to 6.6 times on a short temporary, whose
-/// cells live in registers only when the loop is gone (bench/notes/perf-review/c2.md,
+/// cells live in registers only when the loop is gone (bench/notes/perf-review-2026-12-26.md, section 17,
 /// section 5).
 module Blade.LlvmLoops
 

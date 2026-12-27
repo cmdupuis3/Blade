@@ -1393,14 +1393,14 @@ let rec kernelBodyContainsInnerLoop (e: IRExpr) : bool =
 // --- The vector width of a map's loop (BLADE_VECTOR_WIDTH) -----------------
 //
 // g++ prefers 256-bit vectors on every Intel CPU. On one with two 512-bit
-// units a map gains from the wide form (bench/notes/perf-review/c1.md), but
+// units a map gains from the wide form (bench/notes/perf-review-2026-12-26.md, section 16), but
 // not every loop does: one that walks an array across its rows gathers its
 // cells, which 512 bits made 1.75 times slower (bench tensorop). So the width
 // is asked for loop by loop, here, and blade_portability.hpp decides whether
 // the target takes it. Maps only: a map's values do not depend on the width.
 
 /// The fewest cells of a loop worth 512-bit vectors. Measured on Emerald
-/// Rapids (bench/perf-review/c1/width_len.cpp): 7 cells lose up to 36%, 29 and
+/// Rapids (bench/micro/vectors/width_len.cpp): 7 cells lose up to 36%, 29 and
 /// more never lose beyond 6%.
 let wideLoopMinCells = 64L
 

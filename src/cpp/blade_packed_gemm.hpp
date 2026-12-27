@@ -576,7 +576,7 @@ inline void contract(const R* u, const R* v, R* c, size_t ku, size_t kv,
 //       last block is never a runt. The A micro-panel (MR x KC: 16 or 21 KB at 334)
 //       stays in L1 for a whole row panel, beside the B lines streaming through.
 //   NC  the column block packed as B: NC x KC (240 x 334: 640 KB) stays in L2.
-//       It was 2048 columns, in L3; on the AVX-512 CPU of bench/notes/perf-review/a4.md
+//       It was 2048 columns, in L3; on the AVX-512 CPU of bench/notes/perf-review-2026-12-26.md (section 11)
 //       the smaller block is 1.05x to 1.3x faster at 1601 x 1001, the same below p = 480.
 // ORDER: a GROUP of G row panels (MR rows each; G = the emitter's rowGroup,
 // BLADE_TILE_TUNE syrk_g) is OUTER and the column panels from the group's

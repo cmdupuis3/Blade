@@ -3529,8 +3529,8 @@ README's record; the `znver3` build stands in for its instruction text, not for 
 
 ## 22. Performance review (2026-12-26) -- baseline 2750139 against 1f34b57b, Emerald Rapids cloud VM, serial and 1, 2, 4 threads
 
-Cells: `stats.csv` label `perf-review-2026-12-26` (498 rows). Tables, logs, store audit and driver: `bench/perf-review/final/`. The raw sessions
-are not in the repository. What was changed and why: `bench/notes/perf-review/`.
+Cells: `stats.csv` label `perf-review-2026-12-26` (498 rows). Tables, logs, store audit and driver: `bench/micro/measurement/`. The raw sessions
+are not in the repository. What was changed and why: `bench/notes/perf-review-2026-12-26.md`. The programs beside the bench kernels are in `bench/micro/`, one folder a subject; logs are named by folder.
 
 **In short.** The final build is faster than master almost everywhere: in 77 of 87 bench rows of the C++ lane the whole interval lies above 1; in the
 other ten it includes 1. Against the best Fortran arm, 512-bit vectors included, it is ahead in 45 of 63 rows and behind in 8. Most
@@ -3538,7 +3538,7 @@ rows are indicative only (part H). Two plain folds, `rowsum` and `matvec`, are n
 
 Machine: a cloud VM, Intel family 6 model 207, 4 vCPU, no SMT, 2 MB L2 a core, 16 GB, Linux 6.18. No other job ran, apart from
 the agent session that watched the run.
-Compilers: Blade's C++ by g++ 14.2.0, its LLVM lane by clang 18.1.3; the rivals gfortran 16.2.0, ifx 2026.3.0, and in the lanes' programs also gcc
+Compilers: Blade's C++ by g++ 14.2.0, its LLVM lane by clang 18.1.3; the rivals gfortran 16.2.0, ifx 2026.3.0, and in the programs of `bench/micro/` also gcc
 16.2 and clang 18. The bench builds have `BLADE_BLAS=0`.
 
 Method, bench: `run.py bench`, one session a kernel, harness 2.2, regime licensed native. The two Blade builds are arms of the same session, so the
@@ -3651,7 +3651,7 @@ out an array that the spec names, so there is no ratio. `STORED` is the same ker
 - hashjoin's LLVM arms have no number: that lane falls back to C++ there.
 - The kernels without Fortran numbers are Blade's own controls and have no Fortran arm.
 
-**B. The same kernels against C** (one thread, ms; `results/lanes/a1.log`, `a2-final.log`, `a4.log`). Written by the lanes. C is the best of gcc and clang,
+**B. The same kernels against C** (one thread, ms; `results/subjects/streams.log`, `stencils-final.log`, `tiles.log`). Written by the review's teams. C is the best of gcc and clang,
 Fortran the best of gfortran and ifx. The last ratio is the best rival over Blade's C++ lane.
 
 | kernel | Blade C++ | Blade LLVM | best C | best Fortran | rival/Blade | from |
@@ -3673,11 +3673,11 @@ Fortran the best of gfortran and ifx. The last ratio is the best rival over Blad
 | groupagg_dyn | 11.4 | - | 8.86 | 23.2 | 0.78 | a4 |
 | maskagg | 4.47 | - | 3.53 | 4.31 | 0.79 | a4 |
 
-- The rivals of lane a1 and the Fortran arms of lane a4 were not given 512-bit vectors; those of a2 were. Part A has the wide Fortran arms.
+- The rivals in `streams` and the Fortran arms in `tiles` were not given 512-bit vectors; those in `stencils` were. Part A has the wide Fortran arms.
 - `gram`, `antisym` and `tensorop` in C call OpenBLAS on one thread, a library against compiled code. They are level or up to 12% behind.
 - Spreads in a1 and a2 are often 10 to 50%.
 
-**C. Recurrences and small products** (`a3.log`, `a4.log`). ms. All arms of a row alternate in one job. A `w` marks a rival
+**C. Recurrences and small products** (`pairs.log`, `tiles.log`). ms. All arms of a row alternate in one job. A `w` marks a rival
 with 512-bit vectors.
 
 | program | base | C++ | LLVM | best rival | base/now | rival/now |
@@ -3693,7 +3693,7 @@ with 512-bit vectors.
 Small matrix products in a recurrence, against gfortran and ifx: 8 x 8: 27 ms against 54.6 and 48; 10 x 10: 31.7 ms against 48.3 and 38.4; 24 x 24: 28 ms against 72 and 66.6.
 Twenty steps of a packed symmetric matrix times a vector: 13.4 ms, written as a decompacted matrix 15.6, dense 37.1, C 17.5.
 
-**D. Maps over math functions and divisions** (`b1-final.log`, `b1-base.log`). ns a cell, 1003 cells, the result stored in every arm. `mvec` is
+**D. Maps over math functions and divisions** (`math-final.log`, `math-base.log`). ns a cell, 1003 cells, the result stored in every arm. `mvec` is
 gcc with glibc's vector library, `ifxp` ifx with `-fp-model=precise`. **The two Blade builds were not alternated**: base is another run.
 
 | map | C++ base | C++ now | LLVM now | best rival | rival/now |
@@ -3721,12 +3721,12 @@ gcc with glibc's vector library, `ifxp` ifx with `-fp-model=precise`. **The two 
 Blade's own exp, log, pow, sin and cos are new. exp, log and pow now lead; sin and cos do not, and the other functions keep a slower form
 and lose by more.
 
-**E. Folds** (`b2.log`, 100003 cells or 403 x 251). Of 61 idioms Blade's C++ lane is ahead of the best C and Fortran build in 30, level (within
+**E. Folds** (`folds.log`, 100003 cells or 403 x 251). Of 61 idioms Blade's C++ lane is ahead of the best C and Fortran build in 30, level (within
 5%) in 18 and behind in 13. The LLVM lane has 55 of them: 17, 8 and 30. All that are behind, and all that are slower than on master, are in part G.
 
 **F. Whole programs and irregular data.** ms, the best of C (and Fortran where there is one).
 
-Whole programs (`b3.log`), both builds alternated:
+Whole programs (`programs.log`), both builds alternated:
 
 | program | base | now | best rival | base/now | rival/now |
 |---|---|---|---|---|---|
@@ -3741,7 +3741,7 @@ Whole programs (`b3.log`), both builds alternated:
 
 `cg` was not run on master, where it takes minutes; `cg50` is the same program on a 50 x 50 field. `heat` had no C arm.
 
-Structured and irregular data, and the library (`b4-final.log`, `b4-base.log`). **The two builds were not alternated**, so compare the two ratios
+Structured and irregular data, and the library (`library-final.log`, `library-base.log`). **The two builds were not alternated**, so compare the two ratios
 to the rival, not the two times:
 
 | program | now | best rival | rival/now | base (another run) | rival/base |
@@ -3769,7 +3769,7 @@ to the rival, not the two times:
 
 `lu` runs a native C++ body, against C without a library.
 
-Memory and integers (`c1.log`, `c4.log`), base and now alternated:
+Memory and integers (`vectors.log`, `storage.log`), base and now alternated:
 
 | program | base | now | best rival |
 |---|---|---|---|
@@ -3788,7 +3788,7 @@ Memory and integers (`c1.log`, `c4.log`), base and now alternated:
 
 The Fortran of the last five allocates as Blade does. With buffers that the caller keeps, which is less work, the best Fortran arm takes 42.6, 59.2, 174, 165, 285 ms.
 
-**The thread team of the matrix tile** (`a4-teams.log`): 400 products of 97 x 101 and 101 x 103 as a map under `where omp`, ms:
+**The thread team of the matrix tile** (`tiles-teams.log`): 400 products of 97 x 101 and 101 x 103 as a map under `where omp`, ms:
 
 | threads | base | now |
 |---|---|---|
@@ -3804,7 +3804,7 @@ too early at this size.** The spread at 4 threads on master is 189% (one slow ru
 Against master:
 
 - fold `rdot` (E): 19.3 to 65.6 us, **3.40 times slower**. This one is a fix: master reordered a `where repro` fold (gap G1250). It is level with C that keeps the order.
-- fold `matvec` (E): 33.3 to 55.5 us, **1.67 times slower**. A regression: lane b2's own build took 10.8 (`notes/perf-review/b2.md`), so a later merge lost it. The LLVM lane takes 12.8.
+- fold `matvec` (E): 33.3 to 55.5 us, **1.67 times slower**. A regression: the folds team's own build took 10.8 (`notes/perf-review-2026-12-26.md`, section 13), so a later merge lost it. The LLVM lane takes 12.8.
 - fold `rowsum` (E): 22.2 to 31.4 us, **1.42 times slower**. The same: 10.3 in b2's build, 9.1 in the LLVM lane.
 - fold `prod` (E): 21.6 to 23.8 us, **1.10 times slower**.
 - fold `allsum2` (E): 10.5 to 11.1 us, **1.06 times slower**.
@@ -3813,7 +3813,7 @@ Against master:
 - hashjoin, STORED, serial (A): base/now 0.93 [0.86, 1.22]. The interval includes 1.
 
 **Note, 2026-12-26, after the measurement: `rowsum` and `matvec` are fixed in bf85a2b8.** A pragma asked for one lane where eight were meant. Lane b2's
-step was run again on that build, with master, C, Fortran and the LLVM lane in one job (`results/lanes/b2-bf85a2b8.log`, 22:07 to 22:13 UTC, 3 runs a program).
+step was run again on that build, with master, C, Fortran and the LLVM lane in one job (`results/subjects/folds-bf85a2b8.log`, 22:07 to 22:13 UTC, 3 runs a program).
 Microseconds a call:
 
 | fold, size | master | 1f34b57b (above) | bf85a2b8 | best rival |
@@ -3830,7 +3830,7 @@ Microseconds a call:
   own job: its product passes through denormals. `allsum2`, 1.28 here and 1.06 in b2's own job: OPEN.
 - Eight matrix folds (`allsum`, `allsum2`, `allmax`, `frob`, `frobop`, `quad`, `outerall`, `outerrow`) read 10 to 31% slower here than in part E's
   run, while master and clang did not move. b2's job alternated 1f34b57b with a build that has the same fold header, 7 rounds, and shows no such
-  difference (`results/lanes/b2-fix-alternated.log`). So this is probably a slow phase in the C++ lane's three runs, not the fix. Settled afterwards by lane b2, two ways: the machine code of the eight folds is the same in the two builds (519 functions compared instruction by instruction; only `rowsum`, `matvec` and one sequence in `maxdiff` differ), and one job of 15 rounds with master, 1f34b57b and bf85a2b8 in rotating order gave bf85a2b8 / 1f34b57b between 0.995 and 1.014 for all eight. That job had a slow phase of its own: both builds took 1.2 to 1.8 times their minimum in the median while master's slower folds hardly moved.
+  difference (`results/subjects/folds-fix-alternated.log`). So this is probably a slow phase in the C++ lane's three runs, not the fix. Settled afterwards by the folds team, two ways: the machine code of the eight folds is the same in the two builds (519 functions compared instruction by instruction; only `rowsum`, `matvec` and one sequence in `maxdiff` differ), and one job of 15 rounds with master, 1f34b57b and bf85a2b8 in rotating order gave bf85a2b8 / 1f34b57b between 0.995 and 1.014 for all eight. That job had a slow phase of its own: both builds took 1.2 to 1.8 times their minimum in the median while master's slower folds hardly moved.
 - **The rest of this section was measured on 1f34b57b.** This one step cannot show whether another row moved. bf85a2b8 differs from it in the
   compiler by one runtime header, `blade_fold_lanes.hpp`.
 
@@ -3876,10 +3876,10 @@ Against the best rival in parts B to F (rival/now, so 0.5 is twice as slow):
   a second session passed on that second try. The cause is not known from this run.
 - **`stencil` at 4 threads has no valid number**: it aborted on drift twice.
 - **24 of the 32 kernels were not audited for their stores.** The memory check that chose the other eight misses small arrays.
-- **One cell is left out:** lane b4 printed -1.52 ms for master's LLVM lane on `bandmv`. That program subtracts its set-up time, and a negative time
+- **One cell is left out:** the `library` script printed -1.52 ms for master's LLVM lane on `bandmv`. That program subtracts its set-up time, and a negative time
   is no result.
-- **The two builds of lanes a2, b1 and b4 were not alternated.** Each has its rivals beside it; between the two runs the machine may have changed.
-- The lanes' `lanes-short` set is a choice of programs, the ones their notes set against C or Fortran. Lanes c2 and c3 have none in it.
+- **The two builds of `stencils`, `math` and `library` were not alternated.** Each has its rivals beside it; between the two runs the machine may have changed.
+- The `lanes-short` set is a choice of programs, the ones the review sets against C or Fortran. `llvm` and `threads` have none in it.
 - One machine, one day. A shared host, no hardware counters.
 
 ## 12. Decisions put to the user — BOTH DECIDED (2026-10-18)
