@@ -75,7 +75,8 @@ let rows : Row list =
             "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/"; "src/TypeCheckInferArith.fs"
             "src/TransposeReplay.fs"; "src/ProofObligations.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
             "src/IR.fs"; "src/Cli.fs"; "src/CliCommands.fs"; "Blade.fsproj"
-            "tests/corpus/index-types/546_"; "tests/corpus/index-types/554_" ]
+            "tests/corpus/index-types/546_"; "tests/corpus/index-types/547_"; "tests/corpus/index-types/553_"
+            "tests/corpus/index-types/554_"; "tests/corpus/index-types/555_"; "tests/corpus/index-types/556_" ]
       // ---- other instruments, never called for by a change
       left "--llvm-backend" []
       left "--llvm" []

@@ -158,7 +158,7 @@ ledger note of each such row says which.
 audit require `lake exe cache get` and `lake build` in `proofs/lean` (several GB).
 With only Lean and Lake installed, `blade test proof-bridge` still checks normal forms,
 relative actions, arithmetic routes, inferred layouts, and accepted and refused transpose
-examples. It reports the remaining groups and the full audit as skipped.
+examples, plus storage stability and refusal cases. It reports the remaining groups and the full audit as skipped.
 
 ### Transpose replay
 
@@ -172,12 +172,22 @@ blade plan program.blade --verify-lean --json
 blade compile --verify-lean program.blade -o program
 ```
 
-**The current scope is local, dense transpose normalization.** For a shorter,
-nonempty chain of swaps on a single dense variable with plain axes, Blade checks
-the rebuilt IR against the source before committing the rewrite. It requires
-the same leaf occurrence, checks types and axis identities, and independently
-swaps slots to compare permutations. An IR guard rejection keeps the original
-expression. The guard runs in both modes.
+**What gets checked** depends on the rewrite. The IR guard runs in both
+modes. A rejected candidate leaves the original expression in place.
+
+| Rewrite | What Lean checks |
+|---|---|
+| Shorter nonempty dense swap chain | Named axis mapping, equal structural reads and fresh logical copies |
+| Dense swap identity at an assignable array binding | Equal reads and an independent copy made by the binding, even when the replacement contains no swaps |
+| Read-only alias of a stored array | The projected assignment links the two IDs. Every covered write preserves reads through either name |
+| Identity through one named dense intermediate | The intermediate and root stay stable. Reading the two actual chains gives the same result as the combined identity at the destination |
+
+For example, after `let T2 = transpose(transpose(M, [0, 1]), [0, 1])`, a
+subsequent write to `M` must leave `T2` unchanged. The first proof removes the
+swaps but preserves the binding's copy. Sharing that storage needs a second
+proof about writes. That second proof can also apply to a plain alias with no
+transpose, or an alias over compact storage. A proof about the alias gives
+no credit for an unsupported transformation that produced its input.
 
 With verification on, Blade collects one ordered batch of typed obligations after
 IR validation. A repeated site gets a separate check. A rejected candidate,
@@ -200,19 +210,39 @@ in either mode and never earn proof credit. Only a complete successful batch
 earns `kernel_checked` credit. The status is `off`, `no-obligations`,
 `kernel-checked` or `failed`. A successful status covers just the eligible sites.
 
-When present, `transpose_replays` lists each eligible occurrence (schema 2) with
-compilation-local site numbers and innermost swaps first. Its default status is
-`ir-checked`. For each pair, the kernel checks acceptance and applies
-[`Blade.TransposeReplay.accepted_normalization`](../proofs/lean/BladeProofs/TransposeReplay.lean).
-It checks how each side permutes the named axes, proves equal reads for every
-base store and output coordinate, and shows that both chains return a fresh
-logical pool under eager swap allocation. The [replay project](../proofs/lean/replay/lakefile.toml)
-needs no Mathlib. Lake rebuilds outdated modules from the full library's sources.
+**Reading the proof graph.** `transpose_replays` uses schema 3. Each entry
+has a compilation-local `node` ID, `kind`, theorem, status and `depends_on`
+list of earlier node IDs. A non-null `site` counts an eligible application.
+Supporting proofs have `site: null` and do not increase coverage. Each
+occurrence gets its own site even if the subject name repeats. For example,
+this command checks six applications, using twelve nodes.
 
-The theorem relies on Blade's IR projection, binding identity and element types.
-It does not establish physical allocation, storage reuse, ownership or backend
-correctness. Removing the last copy, splicing through named bindings, packed
-axes, payload actions and fusion remain outside this check.
+```sh
+blade plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade
+```
+
+Both named splices share a storage proof for the same roots at the same
+optimizer stage. The alias pass runs later and takes its own graph snapshot.
+It uses the matching earlier copy or splice proof by module, source ID and
+destination ID. The compiler validates dependency order and identity before
+serialization. The generated Lean theorems take their dependencies as proof
+arguments. A missing result anywhere prevents the batch earning any credit.
+
+[StorageReplay](../proofs/lean/BladeProofs/StorageReplay.lean) computes the
+storage and writer closures separately over projected IR facts. It checks
+that the closures include every required edge and exclude writes to protected
+storage. [TransposeReplay](../proofs/lean/BladeProofs/TransposeReplay.lean)
+composes the resulting stability proofs with swap and binding proofs.
+The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib.
+
+**Trust boundary.** Blade supplies binding identity, types, eager allocation
+and copy-on-bind policy, and the IR projection of references, captures,
+calls, executable extents, assignments and foreign uses. Write preservation
+assumes every actual write is covered by that projection. The model concerns
+logical values and pools. Physical allocation, lifetime management and
+backend code remain outside it. Other exclusions include payload actions
+such as conjugation, longer named paths, folds, fusion and aliases that
+require resolving a call's storage reach.
 
 ---
 

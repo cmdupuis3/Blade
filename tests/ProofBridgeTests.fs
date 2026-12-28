@@ -836,7 +836,7 @@ let private transposeReplays () : Group list =
     | _ -> bridgeFail "a guard rejection or disabled batch reached Lean"
     let mixed = assess ProofObligations.On (sites @ [ unsupported; sites.Head ])
     if mixed.Outcome <> ProofObligations.Checked || ProofObligations.counts mixed <> (4, 1, 0)
-       || batches <> [ ws @ [ ws.Head ] ] then
+       || batches <> [ mixed.Nodes ] || (mixed.Nodes |> List.map _.Site) <> [Some 0; Some 1; Some 2; Some 3] then
         bridgeFail "replay lost an occurrence or silently dropped an unsupported site"
     let failed = ProofObligations.assess (fun _ -> Error "failure") ProofObligations.On sites
     if failed.Outcome <> ProofObligations.Failed "failure" || not ((LeanLayer.coverageJson failed).Contains "\"kernel_checked\":0") then
@@ -869,12 +869,12 @@ let private transposeReplays () : Group list =
     if not (OptimizePlans.plans ()).ProofSites.IsEmpty then
         bridgeFail "another compilation's replay leaked, or a writable identity was certified"
     // Repeated sites are distinct, even if their evidence text would coalesce.
-    let complete = "blade-transpose-v2 0\nblade-transpose-v2 1\n"
+    let complete = "blade-transpose-v3 0\nblade-transpose-v3 1\n"
     if Result.isError (LeanLayer.replayResult 2 (0, complete, ""))
        || Result.isOk (LeanLayer.replayResult 2 (1, complete, ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v2 0\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v3 0\n", ""))
        || Result.isOk (LeanLayer.replayResult 2 (0, complete + "blade-transpose-v1 2\n", ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v2 1", "v2 0"), "")) then
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v3 1", "v3 0"), "")) then
         bridgeFail "incorrect Lean replay completion check"
     let r = valid.Replacement
     let invalid =
@@ -895,6 +895,78 @@ let private transposeReplays () : Group list =
             let altered = { actual.Replacement with Swaps = [(0,1)] }
             yield LeanLayer.replayTerm { actual with Replacement = altered }, "false"
             for bad in invalid do yield LeanLayer.replayTerm { valid with Replacement = bad }, "false" ] } ]
+
+// Probe both stages of the production optimizer. A protected mutable
+// snapshot may lose its swaps but must still get a separate pool.
+let private storageReplays () : Group list =
+    let capture id =
+        oneModule (corpusFile "index-types" id) |> ignore
+        (OptimizePlans.plans ()).ProofSites |> List.rev |> ProofObligations.build
+    let retained = capture "547"
+    if retained.Length <> 2 || not (retained |> List.forall (fun n ->
+        match n.Claim with
+        | ProofObligations.Rewrite (ProofObligations.BindingCopy _) -> true
+        | _ -> false)) then bridgeFail "547: two independent copies required"
+    let protectedBlock = capture "553"
+    if protectedBlock.Length <> 1 || protectedBlock.Head.Subject <> "result2" then
+        bridgeFail "553: a mutable block alias lost its snapshot"
+    for id in [ "554"; "555" ] do
+        if not (capture id).IsEmpty then bridgeFail $"{id}: certified a writable view or writing pipeline"
+    let batch = capture "556"
+    let roots = batch |> List.filter (fun n -> n.Site.IsSome)
+    let splices = roots |> List.filter (fun n ->
+        match n.Claim with ProofObligations.Rewrite (ProofObligations.NamedSplice _) -> true | _ -> false)
+    let aliases = roots |> List.filter (fun n ->
+        match n.Claim with ProofObligations.Rewrite (ProofObligations.ReadOnlyAlias _) -> true | _ -> false)
+    if roots.Length <> 6 || splices.Length <> 2 || aliases.Length <> 3 ||
+       splices[0].Dependencies.Head <> splices[1].Dependencies.Head ||
+       not (aliases |> List.forall (fun n ->
+           n.Dependencies.Length = 2 && batch[n.Dependencies[1]].Subject = n.Subject)) then
+        bridgeFail "556: wrong shared stability, copy or alias prerequisites"
+    let replace (target: ProofObligations.Node) deps =
+        batch |> List.map (fun n -> if n.Id = target.Id then { n with Dependencies = deps } else n)
+    let corrupted =
+        [ replace aliases[0] []
+          replace aliases[0] [ aliases[0].Id ]
+          replace aliases[0] aliases[1].Dependencies
+          replace splices[0] [ -1; batch.Length ]
+          List.rev batch ]
+    if not (ProofObligations.validBatch batch) || List.exists ProofObligations.validBatch corrupted then
+        bridgeFail "accepted a missing, cyclic, stale or cross-site proof"
+    let rendered = LeanLayer.replayFile batch
+    if not (rendered.Contains "alias_after_copy") || not (rendered.Contains "accepted_splice") then
+        bridgeFail "the generated file dropped a dependency"
+    let actual =
+        batch |> List.choose (fun n ->
+            match n.Claim with
+            | ProofObligations.StabilityCheck s -> Some (LeanLayer.storageTerm s, "true")
+            | _ -> None)
+    let row id refs calls : ProofObligations.Row =
+        { Key = id; Refs = refs; Calls = calls; Carries = true; Callable = false; Direct = false }
+    let a = row 1 [] []
+    let b = row 2 [1] []
+    let c = row 3 [2] []
+    let d = row 4 [3] [5]
+    let cb = { row 5 [] [6] with Callable = true }
+    let write = { row 6 [] [] with Direct = true }
+    let probe rows assigned foreign =
+        LeanLayer.storageTerm { Graph = { Rows = rows; Assigned = assigned; Foreign = foreign; Aliases = [] }; Seeds = [1;2] }
+    let links : ProofObligations.Stability =
+        { Graph = { Rows = [a;b;c]; Assigned = []; Foreign = []; Aliases = [(1,2)] }; Seeds = [1;2] }
+    [ { Name = "storageReplays"; Link = "transpose-normal-form"; Observed = Compiler; LeanType = "Bool"
+        Rows = actual }
+      { Name = "storageRefusals"; Link = "transpose-normal-form"; Observed = Pinned; LeanType = "Bool"
+        Rows =
+          [ LeanLayer.aliasTerm links 1 2, "true"
+            LeanLayer.aliasTerm links 2 1, "false"
+            LeanLayer.aliasTerm { links with Seeds = [1] } 1 2, "false"
+            LeanLayer.aliasTerm { links with Graph = { links.Graph with Aliases = [] } } 1 2, "false"
+            probe [a;b;c;write] [] [], "true"
+            probe [a;b;c] [3] [], "false"
+            probe [a;b;c] [] [3], "false"
+            probe [a;b;c;d;cb;write] [] [], "false"
+            probe [a;b;c;{ cb with Refs = [3] };write] [] [], "false"
+            probe [a;b;{ d with Refs = [1]; Direct = true }] [] [], "false" ] } ]
 
 let private pairLayout (b: TypedBinding) : string =
     match shape b with
@@ -1364,6 +1436,7 @@ let private groupBuilders : (string * (unit -> Group list)) list =
     [ one "identities" identities
       one "normalForms" normalForms
       "transposeReplays, transposeRefusals", transposeReplays
+      "storageReplays, storageRefusals", storageReplays
       one "relativeActions" relativeActions
       one "signRoutes" signRoutes
       one "storageClasses" storageClasses
@@ -1401,7 +1474,7 @@ type private Checker =
 // remaining groups and the library audit visible in the skipped count.
 let private replayGroups =
     set [ "normalForms"; "relativeActions"; "signRoutes"; "compilerCharacters"
-          "transposeReplays"; "transposeRefusals" ]
+          "transposeReplays"; "transposeRefusals"; "storageReplays"; "storageRefusals" ]
 
 let private replayHeader =
     String.concat "\n"

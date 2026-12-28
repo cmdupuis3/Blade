@@ -345,13 +345,18 @@ unsafe def main (args : List String) : IO UInt32 := do
 
   -- The compiler's replay theorem originates in Lean. It has no Rocq
   -- migration row and must not rely on native evaluation or extra axioms.
-  let replay := `Blade.TransposeReplay.accepted_normalization
-  if !env.contains replay then
-    findings := findings.push s!"missing compiler theorem {replay}"
-  else
-    let extra := (← axiomsOf env replay).filter fun a => !stdAxioms.contains a
-    if !extra.isEmpty then
-      findings := findings.push s!"{replay} depends on {extra}"
+  for replay in [`Blade.TransposeReplay.accepted_normalization,
+                 `Blade.TransposeReplay.accepted_copy,
+                 `Blade.StorageReplay.accepted_stability,
+                 `Blade.StorageReplay.accepted_alias,
+                 `Blade.TransposeReplay.alias_after_copy,
+                 `Blade.TransposeReplay.accepted_splice] do
+    if !env.contains replay then
+      findings := findings.push s!"missing compiler theorem {replay}"
+    else
+      let extra := (← axiomsOf env replay).filter fun a => !stdAxioms.contains a
+      if !extra.isEmpty then
+        findings := findings.push s!"{replay} depends on {extra}"
 
   -- 5b. no declaration of the library rests on `sorryAx`
   for n in env.constants.fold (fun (acc : Array Name) n _ => acc.push n) #[] do

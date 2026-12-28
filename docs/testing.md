@@ -110,9 +110,9 @@ comments that cite it, and the ledgers of `proofs/lean`. It takes a second, need
 `blade test`. After a change of the table, or when a theorem was ported, `blade test proof-links --write`
 rewrites `proofs/lean/compiler-links.tsv`.
 
-`blade test proof-bridge` also compares about 3,200 observations with the Lean models and
-runs the proof audit. Lean and Lake alone can check six groups covering structural transforms,
-arithmetic routes and transpose replay. The remaining groups and the audit require the full
+`blade test proof-bridge` also compares about 3,300 observations with the Lean models and
+runs the proof audit. Lean and Lake alone can check eight groups covering structural transforms,
+arithmetic routes, transpose replay and storage stability. The remaining groups and the audit require the full
 Mathlib build. Read the skipped count to see which checks ran.
 It is not part of `blade test`. What it compares, and what it does not, is in
 [proofs.md](proofs.md#the-lean-layer).
@@ -122,7 +122,7 @@ The proofs workflow also runs
 It requires three [kernel-checked rewrites](proofs.md#transpose-replay) in order, including the
 two identical swap chains at separate sites. This command fails if Lean is unavailable.
 The workflow also compares verified and ordinary emission, checks coverage for
-named splices and simulates a checker that returns only one of three results.
+named splices and independent mutable copies, and simulates a checker that returns only one of three results.
 All five compiler commands must refuse that incomplete batch before publishing
 output or running a program. Use `--verify-lean` for routine builds where a program
 with no eligible sites should succeed.

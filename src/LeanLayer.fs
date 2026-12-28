@@ -134,18 +134,75 @@ let private leanSide (side: TransposeReplay.Side) =
 let internal replayTerm (w: TransposeReplay.Witness) =
     $"Blade.TransposeReplay.accepts {leanSide w.Source} {leanSide w.Replacement}"
 
-let private marker i = $"blade-transpose-v2 {i}"
+open Blade.ProofObligations
 
-/// Instantiate the soundness theorem for each actual pair. The kernel
-/// discharges the closed acceptance premise, without running native_decide.
-let internal replayFile (ws: TransposeReplay.Witness list) =
-    let lines =
-        [ yield "import BladeProofs.TransposeReplay"
-          for (i, w) in List.indexed ws do
-              yield $"example : Blade.TransposeReplay.Normalization {leanSide w.Source} {leanSide w.Replacement} := by"
-              yield "  apply Blade.TransposeReplay.accepted_normalization"
-              yield "  decide +kernel"
-              yield $"#eval IO.println \"{marker i}\"" ]
+let private marker i = $"blade-transpose-v3 {i}"
+
+let private leanGraph (g: Graph) =
+    let flag b = if b then "true" else "false"
+    let render (r: Row) =
+        $"⟨{r.Key},{numbers r.Refs},{numbers r.Calls},{flag r.Carries},{flag r.Callable},{flag r.Direct}⟩"
+    let rows = g.Rows |> List.map render |> String.concat ",\n"
+    let pairs = g.Aliases |> List.map (fun (a, b) -> $"({a},{b})") |> String.concat ","
+    $"⟨[{rows}],{numbers g.Assigned},{numbers g.Foreign},[{pairs}]⟩"
+
+let internal aliasTerm (s: Stability) (src: int) (dst: int) =
+    $"Blade.StorageReplay.aliasSite ({leanGraph s.Graph} : Blade.StorageReplay.Graph) {numbers s.Seeds} ({src}) ({dst})"
+
+let internal storageTerm (s: Stability) =
+    $"Blade.StorageReplay.accepts ({leanGraph s.Graph} : Blade.StorageReplay.Graph) {numbers s.Seeds}"
+
+let private pair (w: TransposeReplay.Witness) = $"{leanSide w.Source} {leanSide w.Replacement}"
+let private copyArgs (c: Copy) = $"{pair c.Chain} ({c.Binding.Destination})"
+
+/// Named theorems make every dependency an actual Lean proof argument.
+let internal replayFile (nodes: Node list) =
+    if not (validBatch nodes) then invalidArg "nodes" "invalid proof dependency graph"
+    let batch = Array.ofList nodes
+    let graphs = System.Collections.Generic.Dictionary<Graph, int>()
+    let lines = ResizeArray<string>()
+    lines.Add "import BladeProofs.TransposeReplay"
+    lines.Add "open Blade.TransposeReplay Blade.StorageReplay"
+    let graphName (s: Stability) =
+        match graphs.TryGetValue s.Graph with
+        | true, id -> $"graph{id}"
+        | _ ->
+            let id = graphs.Count
+            graphs.Add(s.Graph, id)
+            lines.Add $"def graph{id} : Blade.StorageReplay.Graph := {leanGraph s.Graph}"
+            $"graph{id}"
+    for n in nodes do
+        let prove conclusion term = lines.Add $"theorem step{n.Id} : {conclusion} := {term}"
+        let decide = "(by decide +kernel)"
+        match n.Claim, n.Dependencies with
+        | StabilityCheck s, [] ->
+            let args = $"{graphName s} {numbers s.Seeds}"
+            prove $"Stable {args}" $"accepted_stability {args} {decide}"
+        | Rewrite (TransposeNormalization w), [] ->
+            prove $"Normalization {pair w}" $"accepted_normalization {pair w} {decide}"
+        | Rewrite (BindingCopy c), [] ->
+            prove $"CopyAt {copyArgs c}" $"accepted_copy {copyArgs c} {decide}"
+        | Rewrite (NamedSplice sp), [ stable; identity ] ->
+            let g = graphName sp.Storage
+            let args = $"{leanSide sp.Inner} {leanSide sp.Outer} {leanSide sp.Copy.Chain.Replacement} ({sp.Copy.Binding.Destination}) {g}"
+            prove $"Splice {args}" $"accepted_splice {args} {numbers sp.Storage.Seeds} step{stable} step{identity} {decide}"
+        | Rewrite (ReadOnlyAlias (b, s)), stable :: prior ->
+            let g = graphName s
+            let ids = $"({b.Source}) ({b.Destination})"
+            let alias = $"accepted_alias {g} {numbers s.Seeds} {ids} step{stable} {decide}"
+            match prior with
+            | [] -> prove $"AliasSafe {g} {ids}" alias
+            | [ i ] ->
+                let c, proof =
+                    match batch[i].Claim with
+                    | Rewrite (BindingCopy c) -> c, $"step{i}"
+                    | Rewrite (NamedSplice sp) -> sp.Copy, $"step{i}.1"
+                    | _ -> invalidArg "nodes" "invalid alias dependency"
+                let args = $"{copyArgs c} {g}"
+                prove $"AliasAfter {args}" $"alias_after_copy {args} {proof} ({alias})"
+            | _ -> invalidArg "nodes" "invalid alias dependencies"
+        | _ -> invalidArg "nodes" "invalid proof dependencies"
+        lines.Add $"#eval IO.println \"{marker n.Id}\""
     String.concat "\n" lines + "\n"
 
 let internal replayResult count (code: int, stdout: string, stderr: string) =
@@ -156,8 +213,8 @@ let internal replayResult count (code: int, stdout: string, stderr: string) =
     elif count = 0 || seen <> List.init count marker then Error "missing, duplicate or unexpected Lean replay results"
     else Ok ()
 
-let verifyTransposes (ws: TransposeReplay.Witness list) : Result<unit, string> =
-    if ws.IsEmpty then Error "no eligible nonempty dense transpose rewrites to check"
+let private verifyTransposes (ws: Node list) : Result<unit, string> =
+    if ws.IsEmpty then Error "no eligible transpose rewrites to check"
     else
         replayRunner ()
         |> Result.bind (fun checkFile ->
@@ -211,17 +268,39 @@ let coverageJson (report: ProofObligations.Report) =
         |> String.concat ","
     $"""{{"scope":"transpose-normal-form","status":"{state}","applied":{eligible + unsupported},"eligible":{eligible},"kernel_checked":{checkedCount},"unsupported":{unsupported},"rejected":{rejected},"exclusions":[{exclusions}]}}"""
 
-/// One entry per occurrence. Neither the human plan nor the decision
-/// collector's deduplicated text is used as an input to the checker.
-let transposeJson (report: ProofObligations.Report) =
-    let ws = ProofObligations.transposes report.Sites
-    let verified = report.Outcome = ProofObligations.Checked
+/// A node without a site number is a supporting proof. Site numbers count
+/// applications, while node IDs count all proofs (including shared ones).
+let transposeJson (report: Report) =
     let quote = Blade.Effects.Decisions.jsonString
     let sideJson (s: TransposeReplay.Side) =
         let swaps = s.Swaps |> List.map (fun (i, j) -> $"[{i},{j}]") |> String.concat ","
         $"""{{"root":{s.Root},"axes":{numbers s.Axes},"result_axes":{numbers s.ResultAxes},"swaps":[{swaps}]}}"""
-    let status = if verified then "kernel-checked" else "ir-checked"
-    let entry i (w: TransposeReplay.Witness) =
+    let chain (w: TransposeReplay.Witness) =
         let elem = quote (Blade.IRPrint.ppIRType w.ElementType)
-        $"""{{"site":{i},"schema":2,"subject":{quote w.Subject},"element_type":{elem},"source":{sideJson w.Source},"replacement":{sideJson w.Replacement},"status":"{status}","theorem":"Blade.TransposeReplay.accepted_normalization","property":"named axes, structural reads and fresh logical copies","trusted":"IR projection, type and binding identity, eager swap allocation"}}"""
-    "[" + (ws |> List.mapi entry |> String.concat ",") + "]"
+        $""","element_type":{elem},"source":{sideJson w.Source},"replacement":{sideJson w.Replacement}"""
+    let binding (b: Binding) =
+        $""","module":{quote b.Scope},"source_id":{b.Source},"destination_id":{b.Destination}"""
+    let status =
+        match report.Outcome with
+        | Checked -> "kernel-checked"
+        | Failed _ -> "failed"
+        | _ -> "ir-checked"
+    let entry (n: Node) =
+        let kind, theoremName, property, details =
+            match n.Claim with
+            | StabilityCheck s ->
+                "storage-stability", "StorageReplay.accepted_stability", "no reachable writes to the protected storage",
+                $""","seeds":{numbers s.Seeds},"rows":{s.Graph.Rows.Length}"""
+            | Rewrite (TransposeNormalization w) ->
+                "normalization", "TransposeReplay.accepted_normalization", "named axes, structural reads and fresh logical copies", chain w
+            | Rewrite (BindingCopy c) ->
+                "binding-copy", "TransposeReplay.accepted_copy", "equal reads and fresh copy on bind", binding c.Binding + chain c.Chain
+            | Rewrite (NamedSplice sp) ->
+                "named-splice", "TransposeReplay.accepted_splice", "stable intermediate and equal composed reads",
+                binding sp.Copy.Binding + chain sp.Copy.Chain + $""","inner":{sideJson sp.Inner},"outer":{sideJson sp.Outer}"""
+            | Rewrite (ReadOnlyAlias (b, _)) ->
+                let thm = if n.Dependencies.Length = 2 then "TransposeReplay.alias_after_copy" else "StorageReplay.accepted_alias"
+                "read-only-alias", thm, "same observations for all covered writes", binding b
+        let site = n.Site |> Option.map string |> Option.defaultValue "null"
+        $"""{{"node":{n.Id},"site":{site},"schema":3,"kind":"{kind}","depends_on":{numbers n.Dependencies},"subject":{quote n.Subject},"status":"{status}","theorem":"Blade.{theoremName}","property":{quote property},"trusted":"IR projection, binding and type identity, allocation policy and write coverage"{details}}}"""
+    "[" + (report.Nodes |> List.map entry |> String.concat ",") + "]"

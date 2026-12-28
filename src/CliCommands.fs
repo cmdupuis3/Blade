@@ -72,7 +72,7 @@ let printUsage () =
     printfn "                                    list every optimization decision taken (rule, subject,"
     printfn "                                    applied/declined with reason, evidence) and the"
     printfn "                                    program's input manifest"
-    printfn "      --verify-transposes           Require Lean replay of eligible dense swap chains"
+    printfn "      --verify-transposes           Require at least one eligible Lean replay site"
     printfn "  doctor [--json]                   Report native-toolchain health: g++/OpenMP core"
     printfn "                                    (real compile+run), BLAS/LAPACK tier, NetCDF, MPI,"
     printfn "                                    CUDA, setup tools; exit 0 iff the g++ core works"
@@ -1410,7 +1410,7 @@ let planFile mode (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath
             Blade.Effects.Decisions.drain () |> ignore
             planFailure filePath json coverage failure
         | Ok (validated, inputs, report) ->
-            let replays = ProofObligations.transposes report.Sites
+            let replays = report.Nodes
             // The symmetry-claim verdicts (TypeCheckIde.ClaimVerdicts) are not
             // optimization decisions: they print in their own section.
             let ds, claims =
@@ -1510,7 +1510,7 @@ let planFile mode (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath
                 for e in inputs do
                     printfn "  %s" (Blade.RunRecord.renderEntry e)
             if verifyTransposes && replays.IsEmpty then
-                reportFailure "plan: transpose verification failed: no eligible nonempty dense transpose rewrites to check"
+                reportFailure "plan: transpose verification failed: no eligible transpose rewrites to check"
             else 0
 
 let checkFileWith mode (filePath: string) (strictPins: bool) : int =

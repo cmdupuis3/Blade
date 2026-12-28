@@ -807,12 +807,12 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeStreaming.fs | `planKeyedCellProjection/root` | 5 | 3 | spine -- follows an assignment target to its named root; default false = "root is not the read", safe because planKeyedCellProjection's census still counts that target's IRVar as a non-keyed use and kpKeyedOnly declines |
 | src/OptimizeTranspose.fs | `freshRootForm` | 13 | 3 | whitelist -- admits array literals and fresh-pool forms (isFreshPoolFormWith) through a let prelude; default None = "not proved fresh", safe because freshStoredChain then declines and aliasPlanChain tries callRoot or declines |
 | src/OptimizeTranspose.fs | `freshStoredChain/go` | 24 | 3 | whitelist -- follows earlier top-level aliases to a fresh root or provider read; defaults Error = "not proved fresh", safe because aliasPlanChain then tries callRoot, else declines (the copy stays) |
-| src/OptimizeTranspose.fs | `aliasWriteClosure/resolveId` | 8 | 2 | exhaustive (no default arm) |
-| src/OptimizeTranspose.fs | `aliasWriteClosure/codeIsNamed` | 13 | 2 | generic descent |
+| src/OptimizeTranspose.fs | `aliasAnalysis/resolveId` | 8 | 2 | exhaustive (no default arm) |
+| src/OptimizeTranspose.fs | `aliasAnalysis/codeIsNamed` | 13 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `tnfPeel/go` | 6 | 3 | spine -- peels transpose / negate / conjugate nodes off a chain; default (ops, b) = "the chain's base", safe because tnfRebuild puts the normal form back over that same base untouched |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/visit` | 14 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/scan` | 7 | 2 | generic descent |
-| src/OptimizeTranspose.fs | `normalizeTransposesModule/go` | 154 | 2 | generic descent |
+| src/OptimizeTranspose.fs | `normalizeTransposesModule/go` | 155 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `aliasPlanChain/callRoot` | 40 | 3 | whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays) |
 | src/OptimizeTranspose.fs | `aliasPlanChain/preludeBody` | 4 | 3 | spine -- follows let preludes to the value's own form; any other node is that form, which the match below admits only as a named call or a compute |
 | src/OptimizeTranspose.fs | `planAliasElision/chainLets` | 4 | 3 | spine -- collects a binding's top-level let chain; default [] = "end of the chain", safe because planAliasElision plans only lets it lists, and an unlisted let keeps its copy-on-bind |

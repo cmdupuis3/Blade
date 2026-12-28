@@ -1,11 +1,43 @@
-// Evidence travels with the optimizer's compilation-local plans, independently
-// of the optional decision logger. A site is one application, not one subject.
+// The optimizer records proof inputs per occurrence. The compiler constructs a
+// fresh, topologically ordered proof batch for each invocation, independently
+// of the diagnostic decision collector.
 module Blade.ProofObligations
+
+open Blade.Types
 
 type Mode = Off | On
 
+type Row =
+    { Key: IRId
+      Refs: IRId list
+      Calls: IRId list
+      Carries: bool
+      Callable: bool
+      Direct: bool }
+
+/// Never merge closures across optimizer stages, even for equal-looking IR.
+[<ReferenceEquality>]
+type Graph =
+    { Rows: Row list
+      Assigned: IRId list
+      Foreign: IRId list
+      Aliases: (IRId * IRId) list }
+
+type Stability = { Graph: Graph; Seeds: IRId list }
+
+type Binding = { Scope: string; Source: IRId; Destination: IRId }
+type Copy = { Binding: Binding; Chain: TransposeReplay.Witness }
+type Splice =
+    { Copy: Copy
+      Inner: TransposeReplay.Side
+      Outer: TransposeReplay.Side
+      Storage: Stability }
+
 type Obligation =
     | TransposeNormalization of TransposeReplay.Witness
+    | BindingCopy of Copy
+    | NamedSplice of Splice
+    | ReadOnlyAlias of Binding * Stability
 
 type Evidence =
     | Supported of Obligation
@@ -14,25 +46,86 @@ type Evidence =
 
 type Site = { Subject: string; Evidence: Evidence }
 
-/// Preserve occurrences, even when the same rewrite appears twice. New
-/// obligation kinds must be handled explicitly here and in the checker.
-let transposes (sites: Site list) =
-    sites |> List.choose (fun site ->
-        match site.Evidence with
-        | Supported (TransposeNormalization witness) -> Some witness
+let obligations (sites: Site list) =
+    sites |> List.choose (fun s ->
+        match s.Evidence with
+        | Supported o -> Some (s.Subject, o)
         | Unsupported _ | Rejected _ -> None)
 
+let transposes sites =
+    obligations sites |> List.choose (function
+        | _, TransposeNormalization w -> Some w
+        | _, BindingCopy c -> Some c.Chain
+        | _, NamedSplice n -> Some n.Copy.Chain
+        | _, ReadOnlyAlias _ -> None)
+
+/// Only roots count towards coverage. Stable storage can be proved once
+/// for multiple consumers. Dependencies refer to already constructed nodes.
+type Claim =
+    | StabilityCheck of Stability
+    | Rewrite of Obligation
+
+type Node =
+    { Id: int
+      Site: int option
+      Subject: string
+      Claim: Claim
+      Dependencies: int list }
+
+let build (sites: Site list) =
+    let nodes = ResizeArray<Node>()
+    let stable = System.Collections.Generic.Dictionary<Stability, int>()
+    let copies = System.Collections.Generic.Dictionary<Binding, int>()
+    let add subject site claim deps =
+        let id = nodes.Count
+        nodes.Add { Id = id; Subject = subject; Site = site; Claim = claim; Dependencies = deps }
+        id
+    let storage s =
+        match stable.TryGetValue s with
+        | true, id -> id
+        | _ ->
+            let id = add "storage" None (StabilityCheck s) []
+            stable.Add(s, id)
+            id
+    for i, (subject, o) in List.indexed (obligations sites) do
+        let root = add subject (Some i) (Rewrite o)
+        match o with
+        | TransposeNormalization _ -> root [] |> ignore
+        | BindingCopy c -> copies[c.Binding] <- root []
+        | NamedSplice n ->
+            let identity = add subject None (Rewrite (BindingCopy n.Copy)) []
+            copies[n.Copy.Binding] <- root [ storage n.Storage; identity ]
+        | ReadOnlyAlias (b, s) ->
+            let prior = match copies.TryGetValue b with true, id -> [ id ] | _ -> []
+            root (storage s :: prior) |> ignore
+    List.ofSeq nodes
+
+/// The canonical construction is also the validator at the serialization
+/// boundary. No missing, reordered, cyclic or cross-site proof edges.
+let validBatch (nodes: Node list) =
+    let roots =
+        nodes |> List.choose (fun n ->
+            match n.Site, n.Claim with
+            | Some _, Rewrite o -> Some { Subject = n.Subject; Evidence = Supported o }
+            | _ -> None)
+    build roots = nodes &&
+    (nodes |> List.forall (fun n ->
+        match n.Claim with
+        | Rewrite (BindingCopy c) | Rewrite (NamedSplice { Copy = c }) ->
+            c.Binding.Source = c.Chain.Replacement.Root && c.Binding.Destination <> c.Binding.Source
+        | _ -> true))
+
 /// A successful batch is the only way to report kernel-checked sites.
-/// NoObligations is distinct from proving a nonempty batch.
 type Outcome =
     | Disabled
     | NoObligations
     | Checked
     | Failed of string
 
-type Report = { Sites: Site list; Outcome: Outcome }
+type Report = { Sites: Site list; Nodes: Node list; Outcome: Outcome }
 
-let assess (check: TransposeReplay.Witness list -> Result<unit, string>) (mode: Mode) (sites: Site list) =
+let assess (check: Node list -> Result<unit, string>) (mode: Mode) (sites: Site list) =
+    let nodes = build sites
     let outcome =
         match mode with
         | Off -> Disabled
@@ -42,14 +135,14 @@ let assess (check: TransposeReplay.Witness list -> Result<unit, string>) (mode: 
                     match s.Evidence with
                     | Rejected why -> Some $"{s.Subject}: {why}"
                     | _ -> None)
-            match refusal, transposes sites with
+            match refusal, nodes with
             | Some why, _ -> Failed $"IR check rejected a transpose rewrite at {why}"
             | None, [] -> NoObligations
-            | None, ws ->
-                match check ws with
+            | None, batch ->
+                match check batch with
                 | Ok () -> Checked
                 | Error why -> Failed why
-    { Sites = sites; Outcome = outcome }
+    { Sites = sites; Nodes = nodes; Outcome = outcome }
 
 let counts (report: Report) =
     let mutable eligible, unsupported, rejected = 0, 0, 0

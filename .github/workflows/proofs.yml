@@ -51,7 +51,10 @@ on:
       - 'src/CliCommands.fs'
       - 'Blade.fsproj'
       - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/547_*'
+      - 'tests/corpus/index-types/553_*'
       - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/555_*'
       - 'tests/corpus/index-types/556_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
@@ -81,7 +84,10 @@ on:
       - 'src/CliCommands.fs'
       - 'Blade.fsproj'
       - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/547_*'
+      - 'tests/corpus/index-types/553_*'
       - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/555_*'
       - 'tests/corpus/index-types/556_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
@@ -231,20 +237,26 @@ jobs:
           set -o pipefail
           blade=./bin/Release/net10.0/Blade
           program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          (cd proofs/lean && lake -d replay lean "$PWD/scripts/ReplayChecks.lean")
           "$blade" plan --verify-transposes --json "$program" |
             jq -e '(.proof_coverage | .applied == 3 and .eligible == 3 and .kernel_checked == 3 and .unsupported == 0 and .rejected == 0) and
                    (.transpose_replays | (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
-                   all(.schema == 2 and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
+                   all(.schema == 3 and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
           "$blade" --verify-lean check "$program"
           "$blade" emit "$program" --verify-lean -o "$RUNNER_TEMP/checked.cpp"
           "$blade" emit "$program" --no-verify-lean -o "$RUNNER_TEMP/ordinary.cpp"
           cmp "$RUNNER_TEMP/checked.cpp" "$RUNNER_TEMP/ordinary.cpp"
           "$blade" plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade |
-            jq -e '[.decisions[] | select(.rule == "transpose-normal-form" and .outcome == "applied") | .subject] as $applied |
-                   .proof_coverage | .status == "no-obligations" and .kernel_checked == 0 and
-                   .applied == .unsupported and .unsupported == ($applied | length) and
-                   ([.exclusions[].subject] | sort) == ($applied | sort) and
-                   (.exclusions | any(.reason == "named binding splice"))'
+            tee "$RUNNER_TEMP/splice.json" |
+            jq -e '(.proof_coverage | .applied == 6 and .kernel_checked == 6 and .unsupported == 0) and
+                   (.transpose_replays | ([.[] | select(.site != null)] | length) == 6 and
+                   ([.[] | select(.kind == "named-splice") | .depends_on[0]] | unique | length) == 1 and
+                   ([.[] | select(.theorem == "Blade.TransposeReplay.alias_after_copy")] | length) == 3 and
+                   all(. as $node | all(.depends_on[]; . < $node.node)))'
+          "$blade" plan --verify-lean --json tests/corpus/index-types/547_transpose_double_copy_independent.blade |
+            jq -e '.transpose_replays | length == 2 and all(.kind == "binding-copy" and .status == "kernel-checked")'
+          "$blade" plan --verify-lean --json tests/corpus/index-types/554_transpose_identity_nested_view_write.blade |
+            jq -e '.proof_coverage | .status == "no-obligations" and .applied == 0'
           if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
             echo "Verification succeeded with no eligible rewrites"
             exit 1
@@ -259,7 +271,7 @@ jobs:
           program=tests/corpus/index-types/546_transpose_chain_composes.blade
           # An apparently successful checker with a missing response must fail closed.
           mkdir -p "$RUNNER_TEMP/incomplete"
-          printf '#!/bin/sh\necho "blade-transpose-v2 0"\n' > "$RUNNER_TEMP/incomplete/lake"
+          printf '#!/bin/sh\necho "blade-transpose-v3 0"\n' > "$RUNNER_TEMP/incomplete/lake"
           chmod +x "$RUNNER_TEMP/incomplete/lake"
           export PATH="$RUNNER_TEMP/incomplete:$PATH"
           "$blade" --no-verify-lean check "$program"
@@ -281,6 +293,17 @@ jobs:
             fi
             test ! -e "$RUNNER_TEMP/refused.out"
           done
+
+          # Report every site, omitting only the shared stability prerequisite.
+          shared=$(jq -r '[.transpose_replays[] | select(.kind == "named-splice")][0].depends_on[0]' "$RUNNER_TEMP/splice.json")
+          jq -r --argjson skip "$shared" '.transpose_replays[] | select(.node != $skip) | "blade-transpose-v3 \(.node)"' \
+            "$RUNNER_TEMP/splice.json" > "$RUNNER_TEMP/partial-results"
+          printf '#!/bin/sh\ncat "$RUNNER_TEMP/partial-results"\n' > "$RUNNER_TEMP/incomplete/lake"
+          if "$blade" --verify-lean plan tests/corpus/index-types/556_transpose_named_chain_composes.blade --json > "$RUNNER_TEMP/probe"; then
+            echo "A missing dependency was accepted"
+            exit 1
+          fi
+          jq -e '.ok == false and .proof_coverage.kernel_checked == 0 and (.error | contains("missing, duplicate or unexpected"))' "$RUNNER_TEMP/probe"
 
       # Run the compiler-facing checks before downloading any Mathlib objects.
       - name: Check structural transforms with Lean alone

@@ -1,4 +1,4 @@
-# The compiler needs only the structural transform model and its replay proof.
+# Structural transforms, storage stability and per-site replay.
 # Share their source with the full library without resolving any dependencies.
 name = "BladeReplay"
 defaultTargets = ["BladeProofs"]
@@ -9,4 +9,4 @@ autoImplicit = false
 
 [[lean_lib]]
 name = "BladeProofs"
-globs = ["BladeProofs.TransformCore", "BladeProofs.TransposeReplay"]
+globs = ["BladeProofs.TransformCore", "BladeProofs.StorageReplay", "BladeProofs.TransposeReplay"]

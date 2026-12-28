@@ -1,4 +1,4 @@
-// Evidence for one local, nonempty, dense swap-chain rewrite. This file
+// Evidence for dense swap chains, binding copies and named splices. This file
 // projects the IR independently of the optimizer's candidate generator.
 module Blade.TransposeReplay
 
@@ -70,3 +70,29 @@ let check (subject: string) (source: IRExpr) (replacement: IRExpr) : Result<Witn
         elif p <> q then Error "the swaps have different permutations"
         elif a.ResultAxes <> b.ResultAxes then Error "the result axes changed"
         else Ok { Subject = subject; ElementType = elem; Source = a; Replacement = b }
+
+/// A bare variable replacement is legal only when the entire RHS binds a
+/// different assignable array. The caller projects the actual enclosing binder.
+let checkCopy (subject: string) dst source replacement : Result<Witness, string> =
+    match project source, project replacement with
+    | Error why, _ | _, Error why -> Error why
+    | Ok (a, left, elem, p), Ok (b, right, _, q) ->
+        if a.Swaps.IsEmpty || not b.Swaps.IsEmpty || b.Root = dst then Error "invalid copy-on-bind site"
+        elif not (obj.ReferenceEquals(left, right)) then Error "the base occurrence changed"
+        elif p <> q || a.ResultAxes <> b.ResultAxes then Error "the chain is not an identity"
+        else Ok { Subject = subject; ElementType = elem; Source = a; Replacement = b }
+
+/// Project both real chains independently before composing them. The
+/// declared intermediate must be the exact binding read by the outer chain.
+let checkSplice subject dst mid declaration source replacement =
+    match project declaration, project source, project replacement with
+    | Error why, _, _ | _, Error why, _ | _, _, Error why -> Error why
+    | Ok (a, left, elem, p), Ok (b, read, _, q), Ok (c, right, _, _) ->
+        if b.Root <> mid || mid = dst || mid = a.Root || dst = c.Root then Error "invalid splice bindings"
+        elif a.Swaps.IsEmpty || b.Swaps.IsEmpty || not c.Swaps.IsEmpty then Error "expected a named identity"
+        elif not (obj.ReferenceEquals(left, right)) || typeOf declaration <> typeOf read then Error "splice base or type changed"
+        elif a.ResultAxes <> b.Axes || b.ResultAxes <> c.ResultAxes ||
+             (q |> Array.mapi (fun k j -> p[j] <> k) |> Array.contains true) then Error "invalid composed permutation"
+        else
+            let combined = { a with ResultAxes = b.ResultAxes; Swaps = a.Swaps @ b.Swaps }
+            Ok ({ Subject = subject; ElementType = elem; Source = combined; Replacement = c }, a, b)
