@@ -7,18 +7,22 @@ The Lean 4 port of the Rocq tower in `proofs/`, on Mathlib. One Lean module per 
 `BladeProofs/TransformCore.lean` holds the shared structural operations and proofs
 from StructuralCalls, RelativeAction and SharedTransform, in their original namespaces.
 The compiler's [transpose replay](../../docs/proofs.md#transpose-replay) uses
-two additional Lean modules. `StorageReplay.lean` proves stability over a
+the same sources as the full build. `StorageReplay.lean` proves stability over a
 projected IR graph and compares shared reads to an independent copy.
 `TransposeReplay.lean` uses `SharedTransform.replay_sound` to check swaps and
 copy-on-bind identities. The proofs for named splices and subsequent aliases
-take the earlier proofs as arguments. Both the local replay project and the
+take the earlier proofs as arguments. `PayloadReplay.lean` composes sign-bit
+identities with those storage proofs. `IndexDomain.lean` describes named
+rectangles and ordered reads. `ComputationReplay.lean` checks pointwise maps,
+strict folds, modular addition and licensed floating-point permutations.
+Both the local replay project and the
 full audit check dependencies against the permitted axioms. These additions
 live outside the Rocq migration ledger.
 
 ## Build
 
 For [compiler replay](../../docs/proofs.md#transpose-replay), put the pinned Lean distribution's
-`bin` on PATH or use elan. Run the following from `proofs/lean` to check the three modules alone.
+`bin` on PATH or use elan. Run the following from `proofs/lean` to check the replay modules alone.
 
     lake -d replay build
 

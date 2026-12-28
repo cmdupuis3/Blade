@@ -122,7 +122,10 @@ The proofs workflow also runs
 It requires three [kernel-checked rewrites](proofs.md#transpose-replay) in order, including the
 two identical swap chains at separate sites. This command fails if Lean is unavailable.
 The workflow also compares verified and ordinary emission, checks coverage for
-named splices and independent mutable copies, and simulates a checker that returns only one of three results.
+named splices, payload cancellations, strict and reordered folds, pointwise
+gathers and independent mutable copies. Case 560 distinguishes the exact
+Int64 sum from four licensed Float64 folds and tests the reproducible build.
+The workflow also simulates a checker that returns only one of three results.
 All five compiler commands must refuse that incomplete batch before publishing
 output or running a program. Use `--verify-lean` for routine builds where a program
 with no eligible sites should succeed.

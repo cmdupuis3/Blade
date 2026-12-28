@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-784 hand-written IR walkers in src/: 212 in state 2, 552 in state 3, 20 open findings, 0 unclassified.
+786 hand-written IR walkers in src/: 212 in state 2, 554 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -300,6 +300,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenState.fs | `isUnitValue` | 14 | 3 | spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped |
 | src/CodeGenState.fs | `isUnitValue/statementArm` | 6 | 3 | spine -- the arms of nested ifs and matches to their tails; default isUnitExpr / isUnitCall = the tail's own verdict |
 | src/CodeGenState.fs | `expandStage/go` | 8 | 3 | spine -- expands a <$> stage through compositions and StageCompositions bindings; default [w] = "one callable stage", safe because the kernel slot then resolves it as a callable (an unresolvable one is refused there) |
+| src/ComputationReplay.fs | `pointReads/compareBody` | 13 | 3 | whitelist -- compare the two arithmetic kernels in lockstep. |
 | src/CostModel.fs | `extentPoly` | 22 | 3 | whitelist -- spells an extent over literals, scalar names, size vars, extent reads and + - *; default Error = "not spellable", safe because cellsOf/mapCells fail and recompute/streaming then decline, elision lines say `cost: not priced` |
 | src/CostModel.fs | `exprOps` | 52 | 3 | whitelist -- prices real scalar ops (lit/var/binop/unop/fma/if/let/resolved call); default Error = "not priced", safe because kernelOps/mapPerCell fail and OptimizeRecompute.processSpine / OptimizeStreaming.planStreamMaskReplay then decline |
 | src/CostModel.fs | `mapPerCell` | 21 | 3 | whitelist -- prices map operands: stored name, range, nested (computed) apply; default Error = "operand not priced", safe because OptimizeRecompute.processSpine declines and the elision cost lines print `cost: not priced` (legality is separate) |
@@ -829,6 +830,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/SameCellReturn.fs | `certify/scalar` | 6 | 3 | whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate |
 | src/TileKey.fs | `expr` | 72 | 2 | exhaustive (no default arm) |
 | src/TransposeReplay.fs | `project/walk` | 26 | 3 | spine -- reject anything other than transposes ending at a dense variable. |
+| src/TransposeReplay.fs | `payloadSide/walk` | 15 | 3 | spine -- recognize just the stored payload actions for this representation. |
 
 <!-- END GENERATED -->
 

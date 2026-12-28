@@ -73,10 +73,13 @@ let rows : Row list =
           [ "src/ProofLinks.fs"; "src/LeanLayer.fs"; "src/StructuralTransform.fs"; "src/IRStorage.fs"
             "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"
             "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/"; "src/TypeCheckInferArith.fs"
-            "src/TransposeReplay.fs"; "src/ProofObligations.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
+            "src/TransposeReplay.fs"; "src/ProofObligations.fs"; "src/ComputationReplay.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
             "src/IR.fs"; "src/Cli.fs"; "src/CliCommands.fs"; "Blade.fsproj"
             "tests/corpus/index-types/546_"; "tests/corpus/index-types/547_"; "tests/corpus/index-types/553_"
-            "tests/corpus/index-types/554_"; "tests/corpus/index-types/555_"; "tests/corpus/index-types/556_" ]
+            "tests/corpus/index-types/554_"; "tests/corpus/index-types/555_"; "tests/corpus/index-types/556_"
+            "tests/corpus/index-types/551_"; "tests/corpus/index-types/558_"; "tests/corpus/index-types/559_"
+            "tests/corpus/index-types/560_"; "tests/corpus/index-types/561_"; "tests/corpus/index-types/562_"
+            "tests/corpus/index-types/568_" ]
       // ---- other instruments, never called for by a change
       left "--llvm-backend" []
       left "--llvm" []

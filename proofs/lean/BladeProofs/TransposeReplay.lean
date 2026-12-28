@@ -77,7 +77,7 @@ def outputPool (root high : Nat) : List op → Nat
   | [] => root
   | _ :: rest => outputPool (high + 1) (high + 1) rest
 
-private theorem fresh {ops : List op} (pos : 0 < ops.length) (root high : Nat) :
+theorem fresh {ops : List op} (pos : 0 < ops.length) (root high : Nat) :
     high < outputPool root high ops := by
   induction ops generalizing root high with
   | nil => simp at pos

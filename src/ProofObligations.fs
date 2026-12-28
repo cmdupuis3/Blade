@@ -33,7 +33,35 @@ type Splice =
       Outer: TransposeReplay.Side
       Storage: Stability }
 
+type Axis = { Key: IRId; Size: int64 }
+type Domain = Axis * Axis
+type Access = { Root: IRId; Swapped: bool }
+type Walk = { BaseId: IRId; Base: Domain; Loops: Domain; Read: Access }
+type Point =
+    { Output: Domain
+      Loops: Domain
+      Inputs: (Domain * Access) list
+      Reads: Access list }
+
+type Operator = Other | AddI64 | AddF64 | MulF64
+type FoldRule = Strict | WrapAdd | LicensedFloat
+type Fold =
+    { Walk: Walk
+      Rule: FoldRule
+      Op: Operator
+      Stored: bool
+      Writes: bool
+      ForeignRead: bool
+      Repro: bool
+      Total: bool
+      Mapped: bool
+      MapTotal: bool }
+
+type Guarantee = Exact | Licensed
+
 type Obligation =
+    | Pointwise of Point * Stability
+    | FoldAbsorption of Fold
     | TransposeNormalization of TransposeReplay.Witness
     | BindingCopy of Copy
     | NamedSplice of Splice
@@ -57,18 +85,20 @@ let transposes sites =
         | _, TransposeNormalization w -> Some w
         | _, BindingCopy c -> Some c.Chain
         | _, NamedSplice n -> Some n.Copy.Chain
-        | _, ReadOnlyAlias _ -> None)
+        | _, (ReadOnlyAlias _ | Pointwise _ | FoldAbsorption _) -> None)
 
 /// Only roots count towards coverage. Stable storage can be proved once
 /// for multiple consumers. Dependencies refer to already constructed nodes.
 type Claim =
     | StabilityCheck of Stability
+    | WalkCheck of Walk
     | Rewrite of Obligation
 
 type Node =
     { Id: int
       Site: int option
       Subject: string
+      Guarantee: Guarantee
       Claim: Claim
       Dependencies: int list }
 
@@ -78,7 +108,11 @@ let build (sites: Site list) =
     let copies = System.Collections.Generic.Dictionary<Binding, int>()
     let add subject site claim deps =
         let id = nodes.Count
-        nodes.Add { Id = id; Subject = subject; Site = site; Claim = claim; Dependencies = deps }
+        let guarantee =
+            match claim with
+            | Rewrite (FoldAbsorption { Rule = LicensedFloat }) -> Licensed
+            | _ -> Exact
+        nodes.Add { Id = id; Guarantee = guarantee; Subject = subject; Site = site; Claim = claim; Dependencies = deps }
         id
     let storage s =
         match stable.TryGetValue s with
@@ -90,6 +124,8 @@ let build (sites: Site list) =
     for i, (subject, o) in List.indexed (obligations sites) do
         let root = add subject (Some i) (Rewrite o)
         match o with
+        | Pointwise (_, s) -> root [ storage s ] |> ignore
+        | FoldAbsorption f -> root [ add subject None (WalkCheck f.Walk) [] ] |> ignore
         | TransposeNormalization _ -> root [] |> ignore
         | BindingCopy c -> copies[c.Binding] <- root []
         | NamedSplice n ->
@@ -100,6 +136,14 @@ let build (sites: Site list) =
             root (storage s :: prior) |> ignore
     List.ofSeq nodes
 
+/// A licensed result can never discharge an exact premise, even transitively.
+let guaranteesValid (nodes: Node list) =
+    let batch = Array.ofList nodes
+    batch |> Array.mapi (fun i n ->
+        n.Id = i && n.Dependencies |> List.forall (fun d ->
+            d >= 0 && d < i && (n.Guarantee = Licensed || batch[d].Guarantee = Exact)))
+    |> Array.forall id
+
 /// The canonical construction is also the validator at the serialization
 /// boundary. No missing, reordered, cyclic or cross-site proof edges.
 let validBatch (nodes: Node list) =
@@ -108,7 +152,7 @@ let validBatch (nodes: Node list) =
             match n.Site, n.Claim with
             | Some _, Rewrite o -> Some { Subject = n.Subject; Evidence = Supported o }
             | _ -> None)
-    build roots = nodes &&
+    guaranteesValid nodes && build roots = nodes &&
     (nodes |> List.forall (fun n ->
         match n.Claim with
         | Rewrite (BindingCopy c) | Rewrite (NamedSplice { Copy = c }) ->
@@ -143,6 +187,16 @@ let assess (check: Node list -> Result<unit, string>) (mode: Mode) (sites: Site 
                 | Ok () -> Checked
                 | Error why -> Failed why
     { Sites = sites; Nodes = nodes; Outcome = outcome }
+
+/// Credit only finished roots. A checked walk alone says nothing about
+/// the folded result, and a failed batch gets no partial credit.
+let guaranteeCounts (report: Report) =
+    match report.Outcome with
+    | Checked ->
+        let roots = report.Nodes |> List.filter _.Site.IsSome
+        let licensed = roots |> List.filter (fun n -> n.Guarantee = Licensed) |> List.length
+        roots.Length - licensed, licensed
+    | _ -> 0, 0
 
 let counts (report: Report) =
     let mutable eligible, unsupported, rejected = 0, 0, 0

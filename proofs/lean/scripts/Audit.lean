@@ -350,7 +350,15 @@ unsafe def main (args : List String) : IO UInt32 := do
                  `Blade.StorageReplay.accepted_stability,
                  `Blade.StorageReplay.accepted_alias,
                  `Blade.TransposeReplay.alias_after_copy,
-                 `Blade.TransposeReplay.accepted_splice] do
+                 `Blade.TransposeReplay.accepted_splice,
+                 `Blade.PayloadReplay.accepted_payload,
+                 `Blade.PayloadReplay.accepted_payload_splice,
+                 `Blade.PayloadReplay.alias_after_payload,
+                 `Blade.IndexDomain.accepted_walk,
+                 `Blade.ComputationReplay.strict_fold,
+                 `Blade.ComputationReplay.wrap_add,
+                 `Blade.ComputationReplay.licensed_fold,
+                 `Blade.ComputationReplay.accepted_point] do
     if !env.contains replay then
       findings := findings.push s!"missing compiler theorem {replay}"
     else

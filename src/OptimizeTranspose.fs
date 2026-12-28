@@ -151,6 +151,16 @@ let private recordApplied subject proof evidence =
     recordEvidence subject proof
     recordTransposeNF subject Blade.Effects.Applied evidence
 
+let private acceptComputation subject proof evidence =
+    match proof with
+    | ProofObligations.Rejected why ->
+        recordEvidence subject proof
+        recordTransposeNF subject (Blade.Effects.Declined $"IR replay rejected the replacement: {why}") evidence
+        false
+    | _ ->
+        recordApplied subject proof evidence
+        true
+
 /// A value that OWNS a freshly allocated pool no binding names, and is not
 /// deferred: the shared fresh-pool classification minus the deferred map
 /// forms (a deferred map is not stored; reading it re-runs its kernel on
@@ -684,7 +694,10 @@ type private TnContext =
       deferredOf: IRId -> IRExpr option
       isDeferredId: IRId -> bool
       foldLicence: string -> IRCallable option -> IRBinOp option -> bool -> Result<string, string>
-      absorbedRecord: string -> string -> string -> string -> IRIndexType -> IRIndexType -> string -> string -> bool }
+      storage: Set<IRId> -> ProofObligations.Stability
+      reproVetoed: IRCallable -> bool
+      absorbedRecord: string -> string -> string -> string -> IRIndexType -> IRIndexType -> string -> string ->
+                      (unit -> IRExpr * ProofObligations.Evidence) -> IRExpr option }
 
 /// The POINTWISE-MAP absorption of a transposed operand (lifted from normalizeTransposesModule, cleanup
 /// item 2): the setup through the context, the minted-kernel list as a parameter.
@@ -807,9 +820,11 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                 recordTransposeNF b.Name (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 v
             else
-                recordApplied b.Name (ProofObligations.Unsupported "producer fusion") ev
-                mintedKernels.Add((c.Id, lam))
-                IRCompute apply
+                let proof = ComputationReplay.point info c lam apply (ctx.storage seeds)
+                if acceptComputation b.Name proof ev then
+                    mintedKernels.Add((c.Id, lam))
+                    IRCompute apply
+                else v
         | IRMethodFor _, None, _ -> decline "the output is not a dense rank-2 array over two plain axes"
         | _, _, None -> decline "the map's kernel does not resolve to a callable"
         | _ -> decline "the map is not a method_for application"
@@ -930,6 +945,19 @@ let private tnRowFoldOfTranspose (ctx: TnContext) (mintedKernels: ResizeArray<IR
          | _ -> None)
     | _ -> None
 
+// These are compiler facts at this site. Lean independently checks which
+// facts each theorem needs. Strict replay does not require a total kernel.
+let private foldPolicy (ctx: TnContext) prms x inRepro seed kernel mapKernel refs : ComputationReplay.Policy =
+    let total (c: IRCallable) =
+        IRTotality.auditCallable ctx.resolveExpr ctx.deferredOf ctx.isDeferredId c [] |> Result.isOk
+    let writes (c: IRCallable) = ctx.mayWrite c.Body
+    { Stored = ctx.storedBase prms x |> Result.isOk
+      Writes = ctx.mayWrite seed || Option.exists writes kernel || Option.exists writes mapKernel
+      ForeignRead = ctx.readsForeign (seed :: refs)
+      Repro = inRepro || Blade.Toolchain.fpReproEnabled () || Option.exists ctx.reproVetoed kernel
+      Total = Option.forall total kernel
+      MapTotal = Option.forall total mapKernel }
+
 /// FORM B of the fold absorption, the fused terminal (lifted from normalizeTransposesModule, cleanup
 /// item 2): the setup through the context.
 let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: bool) (prms: Set<IRId>) (comp: IRExpr) (k: IRExpr) (seed: IRExpr) : IRExpr =
@@ -973,8 +1001,7 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
         | Error why, _ -> keep why
         | Ok baseHow, ArrayElem xat ->
             let traversal = $"the map iterates {nameOfExpr x} itself, so the fused fold reads it forward and contiguously in its ascending SOURCE order (the map kernel `{mk.SourceName}` is total, so moving its evaluations moves no failure)"
-            if not (absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal) then asWritten
-            else
+            absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal (fun () ->
                 let ident = coIterIdentityOf builder x
                 let outElem = match stripUnits mi.OutputType with ArrayElem oat -> oat.ElemType | t -> t
                 let out' =
@@ -982,7 +1009,11 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
                     | IRTUnitAnnotated (_, u) -> IRTUnitAnnotated (mkArrayArrow xat.IndexTypes outElem None, u)
                     | _ -> mkArrayArrow xat.IndexTypes outElem None
                 let mf' = { mf with Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ] }
-                IRReduceCompute (IRApplyCombinator { mi with Loop = IRMethodFor mf'; Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ]; OutputType = out' }, k, seed)
+                let candidate =
+                    IRReduceCompute (IRApplyCombinator { mi with Loop = IRMethodFor mf'; Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ]; OutputType = out' }, k, seed)
+                let facts = foldPolicy ctx prms x inRepro seed kernel (Some mk) [ k; mi.Kernel ]
+                candidate, ComputationReplay.foldCompute facts kernelOf mi k seed candidate)
+            |> Option.defaultValue asWritten
         | Ok _, _ -> keep "the transposed base has no array type"
     | _ -> asWritten
 
@@ -1029,6 +1060,13 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
         match rank2Dense (try typeOf x with _ -> IRTUnit) with
         | None -> keep "v1 absorbs a transpose into a fold only over a dense rank-2 operand (two plain axes)"
         | Some (ix0, ix1) ->
+        let project strict candidate =
+            let facts = foldPolicy ctx prms x inRepro seed kernel None (Option.toList kf)
+            let facts =
+                match op with
+                | Some (IRAdd | IRMul | IRAnd | IROr) | None -> facts
+                | _ -> { facts with Total = false }
+            ComputationReplay.foldNest facts strict kernelOf src tv body candidate
         match foldLicence kname kernel (if kf.IsNone then op else None) inRepro with
         | Error why ->
             // PM25 (round 4 wave 3, B2): the STRICT fold's EXACT CHAIN. A
@@ -1059,7 +1097,6 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                 recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 Some (IRLet (src, tv, body))
             else
-                recordApplied subject (ProofObligations.Unsupported "fold absorption") ($"transpose absorbed into {consumer} (strict exact chain)" :: ev)
                 let xRead = match x with IRVar _ -> x | _ -> IRVar (src, typeOf x)
                 let comb' = rebuildComb (IRIndex (xRead, [ IRVar (b, tb); IRVar (a, ta) ], None))
                 let nest' =
@@ -1069,7 +1106,9 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                                                   IRLit IRLitUnit)),
                            res)
                 let inner = IRLet (acc, seed, nest')
-                Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+                if acceptComputation subject (project true inner) ($"transpose absorbed into {consumer} (strict exact chain)" :: ev) then
+                    Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+                else Some (IRLet (src, tv, body))
         | Ok licence ->
         match admission {
                   do! tnFoldKernelResolves (kf.IsSome && kernel.IsNone) strictRule
@@ -1081,8 +1120,7 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
         | Error why -> keep why
         | Ok baseHow ->
         let traversal = $"the nest runs over {nameOfExpr x}'s own axes, outer {extentTxt ix0} x inner {extentTxt ix1}, reading it forward and contiguously in its ascending SOURCE order instead of the transposed copy's order"
-        if not (absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal) then Some (IRLet (src, tv, body))
-        else
+        absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal (fun () ->
             let xRead = match x with IRVar _ -> x | _ -> IRVar (src, typeOf x)
             let comb' = rebuildComb (IRIndex (xRead, [ IRVar (b, tb); IRVar (a, ta) ], None))
             let nest' =
@@ -1092,7 +1130,8 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                                               IRLit IRLitUnit)),
                        res)
             let inner = IRLet (acc, seed, nest')
-            Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+            (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner)), project false inner)
+        |> Option.orElseWith (fun () -> Some (IRLet (src, tv, body)))
     | _ -> None
 
 /// Rewrite every transpose chain of the module to its normal form (rule 1
@@ -1268,7 +1307,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             | Error why -> Error $"the kernel {kname} is licensed but not proved total ({why}): a reordered fold would change which failure fires first"
             | Ok () -> Ok $"the kernel {kname} is {licenceText c} (no `where repro`, no write, total), which admits any permutation of the fold's operands"
         | None, None -> Error $"the fold kernel does not resolve to a callable, so its licence cannot be read: {strictRule}"
-    let absorbedRecord (subject: string) (consumer: string) (baseTxt: string) (licence: string) (ix0: IRIndexType) (ix1: IRIndexType) (baseHow: string) (traversal: string) =
+    let absorbedRecord (subject: string) (consumer: string) (baseTxt: string) (licence: string) (ix0: IRIndexType) (ix1: IRIndexType) (baseHow: string) (traversal: string) make =
         let ev =
             [ traversal
               $"licence: {licence}, and this build reorders licensed folds (BLADE_FP_REPRO unset)"
@@ -1277,10 +1316,11 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
               "no transpose copy, no pool" ]
         if not enabled then
             recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
-            false
+            None
         else
-            recordApplied subject (ProofObligations.Unsupported "fold absorption") ($"transpose absorbed into {consumer}" :: ev)
-            true
+            let candidate, proof = make ()
+            if acceptComputation subject proof ($"transpose absorbed into {consumer}" :: ev) then Some candidate
+            else None
     // FORM A, THE RANK-K DESUGAR (TypeCheckInfer.inferReduceCore's
     // `rankKDesugar`): a full fold of a dense rank-2 array with literal
     // extents is a block `let __rksrc = transpose(X); let mut acc = seed;
@@ -1294,6 +1334,8 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
           kernelOf = kernelOf; mayWrite = mayWrite; readsForeign = readsForeign; rank2Dense = rank2Dense;
           extentTxt = extentTxt; nameOfExpr = nameOfExpr; storedBase = storedBase; strictRule = strictRule;
           resolveExpr = resolveExpr; deferredOf = deferredOf; isDeferredId = isDeferredId;
+          storage = (fun seeds -> { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds })
+          reproVetoed = reproVetoed
           foldLicence = foldLicence; absorbedRecord = absorbedRecord }
     let absorbFoldNest = tnAbsorbFoldNest ctx
     // FORM B, THE FUSED TERMINAL: `reduce(transpose(X), k, s, axes = 2)` with
@@ -1409,7 +1451,22 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                     { Binding = { Scope = modul.Name; Source = chain.Replacement.Root; Destination = dst }
                       Chain = chain }
                 if not enabled then outside "disabled"
-                elif nSwaps <> ops.Length then outside "payload action"
+                elif nSwaps <> ops.Length then
+                    match TransposeReplay.payloadEncoding base1, splice, destination, nf.IsEmpty with
+                    | Some encoding, None, Some dst, true ->
+                        TransposeReplay.checkPayload subject encoding dst None e nfExpr
+                        |> Result.map (fst >> copy dst >> ProofObligations.BindingCopy)
+                        |> checkedRewrite
+                    | Some TransposeReplay.Anti64, Some ([ mid ], seeds), Some dst, true when ops.Length = 2 ->
+                        TransposeReplay.checkPayload subject TransposeReplay.Anti64 dst (Some (mid, declarations[mid])) e nfExpr
+                        |> Result.bind (function
+                            | chain, Some (inner, outer) ->
+                                Ok (ProofObligations.NamedSplice
+                                        { Copy = copy dst chain; Inner = inner; Outer = outer
+                                          Storage = { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds } })
+                            | _ -> Error "missing payload splice")
+                        |> checkedRewrite
+                    | _ -> outside "payload action outside the supported binding identities"
                 elif not (TransposeReplay.denseRoot base1) then outside "base outside the dense variable fragment"
                 else
                     match splice, destination, nf.IsEmpty with

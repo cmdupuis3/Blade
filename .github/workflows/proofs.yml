@@ -8,7 +8,7 @@
 #
 # Also builds the Lean port (proofs/lean), runs its audit, and compares the
 # models with the compiler (`blade test proof-bridge`). Replay the actual
-# dense transpose rewrites from the compiler through the Lean kernel.
+# transpose rewrites from the compiler through the Lean kernel.
 #
 # Separate from ci.yml because it needs Rocq, or Lean and Mathlib, and runs only
 # when the proofs, their counted documentation or the compiler functions the
@@ -42,6 +42,7 @@ on:
       - 'src/LeanLayer.fs'
       - 'src/TransposeReplay.fs'
       - 'src/ProofObligations.fs'
+      - 'src/ComputationReplay.fs'
       - 'src/OptimizeTranspose.fs'
       - 'src/OptimizePlans.fs'
       - 'src/Types.fs'
@@ -56,6 +57,13 @@ on:
       - 'tests/corpus/index-types/554_*'
       - 'tests/corpus/index-types/555_*'
       - 'tests/corpus/index-types/556_*'
+      - 'tests/corpus/index-types/551_*'
+      - 'tests/corpus/index-types/558_*'
+      - 'tests/corpus/index-types/559_*'
+      - 'tests/corpus/index-types/560_*'
+      - 'tests/corpus/index-types/561_*'
+      - 'tests/corpus/index-types/562_*'
+      - 'tests/corpus/index-types/568_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -75,6 +83,7 @@ on:
       - 'src/LeanLayer.fs'
       - 'src/TransposeReplay.fs'
       - 'src/ProofObligations.fs'
+      - 'src/ComputationReplay.fs'
       - 'src/OptimizeTranspose.fs'
       - 'src/OptimizePlans.fs'
       - 'src/Types.fs'
@@ -89,6 +98,13 @@ on:
       - 'tests/corpus/index-types/554_*'
       - 'tests/corpus/index-types/555_*'
       - 'tests/corpus/index-types/556_*'
+      - 'tests/corpus/index-types/551_*'
+      - 'tests/corpus/index-types/558_*'
+      - 'tests/corpus/index-types/559_*'
+      - 'tests/corpus/index-types/560_*'
+      - 'tests/corpus/index-types/561_*'
+      - 'tests/corpus/index-types/562_*'
+      - 'tests/corpus/index-types/568_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -241,7 +257,7 @@ jobs:
           "$blade" plan --verify-transposes --json "$program" |
             jq -e '(.proof_coverage | .applied == 3 and .eligible == 3 and .kernel_checked == 3 and .unsupported == 0 and .rejected == 0) and
                    (.transpose_replays | (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
-                   all(.schema == 3 and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
+                   all(.schema == 4 and .guarantee == "exact" and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
           "$blade" --verify-lean check "$program"
           "$blade" emit "$program" --verify-lean -o "$RUNNER_TEMP/checked.cpp"
           "$blade" emit "$program" --no-verify-lean -o "$RUNNER_TEMP/ordinary.cpp"
@@ -257,6 +273,27 @@ jobs:
             jq -e '.transpose_replays | length == 2 and all(.kind == "binding-copy" and .status == "kernel-checked")'
           "$blade" plan --verify-lean --json tests/corpus/index-types/554_transpose_identity_nested_view_write.blade |
             jq -e '.proof_coverage | .status == "no-obligations" and .applied == 0'
+          for spec in 551:2 558:4 559:6 561:3 562:3 568:2; do
+            id=${spec%:*}
+            "$blade" plan --verify-lean --json tests/corpus/index-types/"$id"_transpose_*.blade |
+              jq -e --argjson count "${spec#*:}" '
+                (.proof_coverage | .kernel_exact == $count and .kernel_licensed == 0 and
+                 .kernel_checked == $count and .unsupported == 0 and .rejected == 0) and
+                (.transpose_replays | all(.schema == 4 and .guarantee == "exact") and
+                 all(. as $node | all(.depends_on[]; . < $node.node)))'
+          done
+          folds=tests/corpus/index-types/560_transpose_fold_absorbed_licensed.blade
+          "$blade" plan --verify-lean --json "$folds" |
+            jq -e '(.proof_coverage | .kernel_checked == 5 and .kernel_exact == 1 and .kernel_licensed == 4 and .unsupported == 0) and
+                   (.transpose_replays | ([.[] | select(.kind == "index-domain")] | length) == 5 and
+                    ([.[] | select(.guarantee == "licensed") | .subject] == ["s","s2","p","s3"]) and
+                    any(.subject == "si" and .guarantee == "exact" and .kind == "wrapping-fold") and
+                    all(.[] | select(.site != null); (.depends_on | length) == 1))'
+          BLADE_FP_REPRO=1 "$blade" plan --verify-lean --json "$folds" |
+            jq -e '(.proof_coverage | .kernel_exact == 4 and .kernel_licensed == 0 and .unsupported == 0) and
+                   (.transpose_replays | all(.[] | select(.site != null); .kind == "strict-fold" and .repro))'
+          "$blade" plan --no-verify-lean --json "$folds" |
+            jq -e '.proof_coverage | .status == "off" and .eligible == 5 and .kernel_exact == 0 and .kernel_licensed == 0'
           if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
             echo "Verification succeeded with no eligible rewrites"
             exit 1
@@ -271,7 +308,7 @@ jobs:
           program=tests/corpus/index-types/546_transpose_chain_composes.blade
           # An apparently successful checker with a missing response must fail closed.
           mkdir -p "$RUNNER_TEMP/incomplete"
-          printf '#!/bin/sh\necho "blade-transpose-v3 0"\n' > "$RUNNER_TEMP/incomplete/lake"
+          printf '#!/bin/sh\necho "blade-transpose-v4 0"\n' > "$RUNNER_TEMP/incomplete/lake"
           chmod +x "$RUNNER_TEMP/incomplete/lake"
           export PATH="$RUNNER_TEMP/incomplete:$PATH"
           "$blade" --no-verify-lean check "$program"
@@ -287,7 +324,8 @@ jobs:
             fi
             grep -F 'missing, duplicate or unexpected Lean replay results' "$RUNNER_TEMP/reason"
             if [[ $verb == plan ]]; then
-              jq -e '.ok == false and .proof_coverage.status == "failed" and .proof_coverage.kernel_checked == 0' "$RUNNER_TEMP/probe"
+              jq -e '.ok == false and .proof_coverage.status == "failed" and .proof_coverage.kernel_checked == 0 and
+                     .proof_coverage.kernel_exact == 0 and .proof_coverage.kernel_licensed == 0' "$RUNNER_TEMP/probe"
             else
               test ! -s "$RUNNER_TEMP/probe"
             fi
@@ -296,7 +334,7 @@ jobs:
 
           # Report every site, omitting only the shared stability prerequisite.
           shared=$(jq -r '[.transpose_replays[] | select(.kind == "named-splice")][0].depends_on[0]' "$RUNNER_TEMP/splice.json")
-          jq -r --argjson skip "$shared" '.transpose_replays[] | select(.node != $skip) | "blade-transpose-v3 \(.node)"' \
+          jq -r --argjson skip "$shared" '.transpose_replays[] | select(.node != $skip) | "blade-transpose-v4 \(.node)"' \
             "$RUNNER_TEMP/splice.json" > "$RUNNER_TEMP/partial-results"
           printf '#!/bin/sh\ncat "$RUNNER_TEMP/partial-results"\n' > "$RUNNER_TEMP/incomplete/lake"
           if "$blade" --verify-lean plan tests/corpus/index-types/556_transpose_named_chain_composes.blade --json > "$RUNNER_TEMP/probe"; then

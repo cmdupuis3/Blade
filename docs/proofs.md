@@ -181,6 +181,17 @@ modes. A rejected candidate leaves the original expression in place.
 | Dense swap identity at an assignable array binding | Equal reads and an independent copy made by the binding, even when the replacement contains no swaps |
 | Read-only alias of a stored array | The projected assignment links the two IDs. Every covered write preserves reads through either name |
 | Identity through one named dense intermediate | The intermediate and root stay stable. Reading the two actual chains gives the same result as the combined identity at the destination |
+| Stored payload cancellation | Bitwise equality after two Float64 sign flips on an antisymmetric array or two Complex128 conjugations on a Hermitian or dense array, including dense swaps. A single named negation can be spliced through stable storage |
+| Strict fold over a transpose | Same coordinates in the same order and the same seeded left fold, including the first failure |
+| Scalar arithmetic pointwise map | Same ordered operand list at each output cell, using the storage proof for transposed snapshots |
+| Reordered Int64 addition | Same sum including the seed, modulo 2⁶⁴ |
+| Licensed Float64 addition or multiplication | Reordering is permitted and the mapped operands have the same multiplicities with one common seed. The rounded result may differ |
+
+The last row is **licensed**. All other rows are **exact** for the stated
+property. An exact proof may depend only on exact proofs. The same restrictions
+on writes, foreign reads, totality and reproducible execution apply to both
+kinds of reordered fold. Under `BLADE_FP_REPRO=1`, Blade can still verify a
+strict traversal, including a partial kernel. It cannot certify a reordering.
 
 For example, after `let T2 = transpose(transpose(M, [0, 1]), [0, 1])`, a
 subsequent write to `M` must leave `T2` unchanged. The first proof removes the
@@ -210,8 +221,10 @@ in either mode and never earn proof credit. Only a complete successful batch
 earns `kernel_checked` credit. The status is `off`, `no-obligations`,
 `kernel-checked` or `failed`. A successful status covers just the eligible sites.
 
-**Reading the proof graph.** `transpose_replays` uses schema 3. Each entry
-has a compilation-local `node` ID, `kind`, theorem, status and `depends_on`
+**Reading the proof graph.** The successful `kernel_checked` count splits
+into `kernel_exact` and `kernel_licensed`. Both are zero when verification is
+off or the batch fails. `transpose_replays` uses schema 4. Each entry
+has a compilation-local `node` ID, `kind`, `guarantee`, theorem, status and `depends_on`
 list of earlier node IDs. A non-null `site` counts an eligible application.
 Supporting proofs have `site: null` and do not increase coverage. Each
 occurrence gets its own site even if the subject name repeats. For example,
@@ -233,6 +246,16 @@ storage and writer closures separately over projected IR facts. It checks
 that the closures include every required edge and exclude writes to protected
 storage. [TransposeReplay](../proofs/lean/BladeProofs/TransposeReplay.lean)
 composes the resulting stability proofs with swap and binding proofs.
+[PayloadReplay](../proofs/lean/BladeProofs/PayloadReplay.lean) models
+stored words and the absence of a stored cell at a structural zero. It composes
+with the copy, splice and alias proofs. [IndexDomain](../proofs/lean/BladeProofs/IndexDomain.lean)
+describes ordered rectangular axes by ID and extent, and proves the permutation
+for arbitrary sizes, including zero, without enumerating cells during replay.
+[ComputationReplay](../proofs/lean/BladeProofs/ComputationReplay.lean) uses
+this domain for both maps and folds. A fold consumes its walk proof as a
+dependency. For example, case 560 has four licensed roots, one exact root
+and five supporting walk proofs.
+
 The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib.
 
 **Trust boundary.** Blade supplies binding identity, types, eager allocation
@@ -240,9 +263,14 @@ and copy-on-bind policy, and the IR projection of references, captures,
 calls, executable extents, assignments and foreign uses. Write preservation
 assumes every actual write is covered by that projection. The model concerns
 logical values and pools. Physical allocation, lifetime management and
-backend code remain outside it. Other exclusions include payload actions
-such as conjugation, longer named paths, folds, fusion and aliases that
-require resolving a call's storage reach.
+backend code remain outside it. Blade also checks representation, kernel and
+seed identity, the relation of fresh loop binders to nominal axes, stored
+inputs, effects, totality and reproducibility settings. Lean checks the
+projected conditions for the selected theorem. The licensed theorem quantifies
+over a common total term function and proves no error bound or floating-point
+associativity. Longer named paths, dynamic or higher-rank fold domains, general
+map bodies, user-defined reorder laws and aliases requiring call storage
+analysis can still be outside the replay fragment.
 
 ---
 

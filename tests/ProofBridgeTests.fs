@@ -869,21 +869,21 @@ let private transposeReplays () : Group list =
     if not (OptimizePlans.plans ()).ProofSites.IsEmpty then
         bridgeFail "another compilation's replay leaked, or a writable identity was certified"
     // Repeated sites are distinct, even if their evidence text would coalesce.
-    let complete = "blade-transpose-v3 0\nblade-transpose-v3 1\n"
+    let complete = "blade-transpose-v4 0\nblade-transpose-v4 1\n"
     if Result.isError (LeanLayer.replayResult 2 (0, complete, ""))
        || Result.isOk (LeanLayer.replayResult 2 (1, complete, ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v3 0\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v4 0\n", ""))
        || Result.isOk (LeanLayer.replayResult 2 (0, complete + "blade-transpose-v1 2\n", ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v3 1", "v3 0"), "")) then
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v4 1", "v4 0"), "")) then
         bridgeFail "incorrect Lean replay completion check"
     let r = valid.Replacement
     let invalid =
         [ { r with Root = r.Root + 1 }
           { r with Axes = List.rev r.Axes }
-          { r with Swaps = List.rev r.Swaps }
-          { r with Swaps = [(0,3)] }
+          { r with Steps = List.rev r.Steps }
+          { r with Steps = [TransposeReplay.Exchange (0,3)] }
           { r with ResultAxes = [] }
-          { r with Swaps = [] } ]
+          { r with Steps = [] } ]
     [ { Name = "transposeReplays"; Link = "transpose-normal-form"; Observed = Compiler; LeanType = "Bool"
         Rows = [ for w in valid :: ws -> LeanLayer.replayTerm w, "true" ] }
       { Name = "transposeRefusals"; Link = "transpose-normal-form"; Observed = Pinned; LeanType = "Bool"
@@ -892,9 +892,49 @@ let private transposeReplays () : Group list =
             // A shared lie used to pass both equal-summary and equal-result checks.
             let badAxes (s: TransposeReplay.Side) = { s with Axes = [4;5;6]; ResultAxes = [4;5;6] }
             yield LeanLayer.replayTerm { actual with Source = badAxes actual.Source; Replacement = badAxes actual.Replacement }, "false"
-            let altered = { actual.Replacement with Swaps = [(0,1)] }
+            let altered = { actual.Replacement with Steps = [TransposeReplay.Exchange (0,1)] }
             yield LeanLayer.replayTerm { actual with Replacement = altered }, "false"
             for bad in invalid do yield LeanLayer.replayTerm { valid with Replacement = bad }, "false" ] } ]
+
+// Every exact root must keep its proof dependencies exact. A licensed
+// root can use an exact walk, and contributes only licensed credit.
+let private computationReplays capture =
+    let roots nodes = nodes |> List.filter (fun (n: ProofObligations.Node) -> n.Site.IsSome)
+    for id, count, theorem in
+        [ "551", 2, "alias_after_payload"; "558", 4, "accepted_payload_splice"
+          "559", 6, "accepted_payload"; "561", 3, "strict_fold"
+          "562", 3, "accepted_point"; "568", 2, "strict_fold" ] do
+        let nodes = capture id
+        let sites = roots nodes
+        if sites.Length <> count || (sites |> List.exists (fun n -> n.Guarantee <> ProofObligations.Exact)) ||
+           not ((LeanLayer.replayFile nodes).Contains (theorem: string)) then
+            bridgeFail $"{id}: lost an exact proof or dependency"
+    let batch = capture "560"
+    let sites = roots batch
+    let repro = Blade.Toolchain.fpReproEnabled ()
+    let expected = if repro then 4, 0 else 1, 4
+    let report outcome : ProofObligations.Report = { Sites = []; Nodes = batch; Outcome = outcome }
+    let counts = report >> ProofObligations.guaranteeCounts
+    if counts ProofObligations.Checked <> expected || counts ProofObligations.Disabled <> (0, 0) ||
+       counts (ProofObligations.Failed "partial replay") <> (0, 0) ||
+       not (sites |> List.forall (fun n ->
+            match n.Dependencies, n.Claim with
+            | [ dep ], ProofObligations.Rewrite (ProofObligations.FoldAbsorption f) ->
+                batch[dep].Claim = ProofObligations.WalkCheck f.Walk &&
+                (not repro || (f.Repro && f.Rule = ProofObligations.Strict))
+            | _ -> false)) then
+        bridgeFail "560: incorrect order proof or guarantee counts"
+    let exact = sites |> List.find (fun n -> n.Subject = "si")
+    let relabel i guarantee =
+        batch |> List.map (fun n -> if n.Id = i then { n with Guarantee = guarantee } else n)
+    let weakened = relabel exact.Dependencies.Head ProofObligations.Licensed
+    if ProofObligations.guaranteesValid weakened || ProofObligations.validBatch weakened then
+        bridgeFail "exact result accepted a licensed premise"
+    if not repro then
+        let generated = LeanLayer.replayFile batch
+        if not (generated.Contains "wrap_add" && generated.Contains "licensed_fold") ||
+           ProofObligations.validBatch (relabel sites.Head.Id ProofObligations.Exact) then
+            bridgeFail "licensed Float64 replay upgraded to equality"
 
 // Probe both stages of the production optimizer. A protected mutable
 // snapshot may lose its swaps but must still get a separate pool.
@@ -902,6 +942,7 @@ let private storageReplays () : Group list =
     let capture id =
         oneModule (corpusFile "index-types" id) |> ignore
         (OptimizePlans.plans ()).ProofSites |> List.rev |> ProofObligations.build
+    computationReplays capture
     let retained = capture "547"
     if retained.Length <> 2 || not (retained |> List.forall (fun n ->
         match n.Claim with
