@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.StructuralIdentity
 public import BladeProofs.TransformCore
 
@@ -253,7 +252,8 @@ theorem opaque_unique (xs rs : List (Option root)) (i j : ℕ) (L : i < j)
         have hx : extend rs (none : Option root) = rs ++ [none] := by simp [extend, number]
         rw [hx] at H
         have F := opaque_fresh xs (rs ++ [none]) j rs.length B H.symm
-        simp at F
+        simp only [List.length_append, List.length_singleton] at F
+        omega
       | succ i =>
         simp only [List.getElem?_cons_succ] at A B
         simp only [classify, List.getElem?_cons_succ]

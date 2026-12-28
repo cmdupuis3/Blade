@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.NormNum
+public import Mathlib.Tactic.Ring
 public import BladeProofs.IndexedAction
 public import BladeProofs.Materialization
 public import BladeProofs.DMWF

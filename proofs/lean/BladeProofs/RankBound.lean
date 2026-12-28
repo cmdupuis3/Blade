@@ -1,6 +1,11 @@
 module
 
-public import Mathlib
+public import Mathlib.LinearAlgebra.InvariantBasisNumber
+public import Mathlib.LinearAlgebra.Matrix.ToLin
+public import Mathlib.RingTheory.FiniteType
+public import Mathlib.Tactic.LinearCombination
+public import Mathlib.Tactic.Positivity
+public import Mathlib.Tactic.Ring
 public import BladeProofs.Binomial
 public import BladeProofs.Summary
 public import BladeProofs.MomentClosure

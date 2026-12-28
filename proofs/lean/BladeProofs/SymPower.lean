@@ -1,6 +1,9 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.BigOperators.Ring.Finset
+public import Mathlib.Algebra.BigOperators.Ring.List
+public import Mathlib.Data.Nat.Choose.Vandermonde
+public import Mathlib.Tactic.Ring
 public import BladeProofs.DMWF
 public import BladeProofs.Binomial
 

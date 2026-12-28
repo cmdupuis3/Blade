@@ -1,6 +1,8 @@
 module
 
-public import Mathlib
+public import Mathlib.Data.Nat.Choose.Basic
+public import Mathlib.Tactic.Ring
+public import BladeProofs.Basic
 
 @[expose] public section
 

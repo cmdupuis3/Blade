@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.Ring.Int.Defs
+public import Mathlib.Data.Int.Cast.Basic
 public import BladeProofs.DMWF
 public import BladeProofs.Shape
 public import BladeProofs.TrinityAsym

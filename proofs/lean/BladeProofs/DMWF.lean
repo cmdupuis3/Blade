@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import BladeProofs.Basic
 
 @[expose] public section
 

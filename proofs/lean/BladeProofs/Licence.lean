@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.IntervalCases
+public import Mathlib.Tactic.Ring
 public import BladeProofs.NumericContract
 public import BladeProofs.DMWF
 public import BladeProofs.Shape

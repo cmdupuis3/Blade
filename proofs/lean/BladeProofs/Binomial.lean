@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import Mathlib.Data.Nat.Choose.Basic
+public import Mathlib.Data.Sym.Card
 public import BladeProofs.DMWF
 
 @[expose] public section

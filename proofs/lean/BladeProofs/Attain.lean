@@ -1,6 +1,9 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.IntervalCases
+public import Mathlib.Tactic.Linarith
+public import Mathlib.Tactic.Push
+public import Mathlib.Tactic.Ring
 public import BladeProofs.DMWF
 public import BladeProofs.Binomial
 public import BladeProofs.MixedRadix

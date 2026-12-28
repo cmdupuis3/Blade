@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.BorrowIR
 public import BladeProofs.BorrowExecution
 

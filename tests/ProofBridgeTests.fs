@@ -412,7 +412,7 @@ let private actionOracles () : Group list =
     let shift = Array.mapi (+)
     let ops =
         [ "IndexedAction.operation.Reindex IndexedAction.exchange01", swap
-          "IndexedAction.operation.Sign Nat.bodd", sign
+          "IndexedAction.operation.Sign (fun n => Nat.testBit n 0)", sign
           "IndexedAction.operation.Offset (fun n => (n : ℤ))", shift ]
     let chains = [ 0 .. 2 ] |> List.collect (words ops)
     let encode (c: (string * (int[] -> int[])) list) = leanList (List.map fst c)

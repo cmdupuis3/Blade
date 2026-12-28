@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.Lowering
 
 @[expose] public section

@@ -1,6 +1,13 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.BigOperators.Ring.List
+public import Mathlib.Algebra.Order.BigOperators.Group.List
+public import Mathlib.Basic.Real.Basic
+public import Mathlib.Tactic.GCongr
+public import Mathlib.Tactic.Linarith
+public import Mathlib.Tactic.Positivity
+public import Mathlib.Tactic.Ring
+public import BladeProofs.Basic
 
 /-!
 # reals/BladeRoundingBound.v: a finite-precision error theorem

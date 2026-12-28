@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.Tauto
 public import BladeProofs.DMWF
 
 @[expose] public section

@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.Binomial
 public import BladeProofs.Summary
 public import BladeProofs.MomentClosure

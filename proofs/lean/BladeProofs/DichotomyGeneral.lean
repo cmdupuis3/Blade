@@ -1,6 +1,11 @@
 module
 
-public import Mathlib
+public import Mathlib.Data.List.Permutation
+public import Mathlib.LinearAlgebra.InvariantBasisNumber
+public import Mathlib.LinearAlgebra.Matrix.ToLin
+public import Mathlib.RingTheory.FiniteType
+public import Mathlib.Tactic.Push
+public import Mathlib.Tactic.Ring
 public import BladeProofs.Dichotomy
 public import BladeProofs.DichotomyTies
 

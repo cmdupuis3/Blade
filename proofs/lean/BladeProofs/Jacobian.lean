@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.BigOperators.Ring.Finset
 public import BladeProofs.Core
 
 @[expose] public section

@@ -1,6 +1,10 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.BigOperators.Group.List.Basic
+public import Mathlib.Data.List.Dedup
+public import Mathlib.Data.List.Nodup
+public import Mathlib.Data.List.Range
+public import BladeProofs.FiniteChecks
 
 @[expose] public section
 
@@ -21,6 +25,8 @@ kernel computations (`decide +kernel`).
 -/
 
 namespace Blade.Wreath
+
+open Blade.FiniteChecks
 
 /-- BladeWreath.v `permutes`: `s` permutes `[0, r)`, with a two-sided inverse on the range. -/
 def permutes (r : ℕ) (s : ℕ → ℕ) : Prop :=
@@ -498,10 +504,24 @@ theorem repeated6_add_stabilizer_is_wreath : stabilizer6 Nat.add R6 R6 = wreathS
 
 /-- BladeWreath.v `rank1_6_degenerates_to_s4`. -/
 theorem rank1_6_degenerates_to_s4 : (stabilizer6 Nat.mul U6 U6).length = 24 := by
+  suffices h : stabilizer6 Nat.mul U6 U6 = perms4 by rw [h]; rfl
+  unfold stabilizer6
+  apply List.filter_eq_self.mpr
+  apply List.all_eq_true.mp
+  iterate 3
+    apply all_parts 6
+    · decide +kernel
   decide +kernel
 
 /-- BladeWreath.v `additive_rank1_6_degenerates_to_s4`. -/
 theorem additive_rank1_6_degenerates_to_s4 : (stabilizer6 Nat.add V6 V6).length = 24 := by
+  suffices h : stabilizer6 Nat.add V6 V6 = perms4 by rw [h]; rfl
+  unfold stabilizer6
+  apply List.filter_eq_self.mpr
+  apply List.all_eq_true.mp
+  iterate 3
+    apply all_parts 6
+    · decide +kernel
   decide +kernel
 
 /-- BladeWreath.v `additive_locus_is_kernel_relative`. -/
@@ -530,8 +550,16 @@ theorem perms720_card : perms720.length = 720 := by decide +kernel
 /-- BladeWreath.v `perms720_are_bijections`. -/
 theorem perms720_are_bijections : perms720.all is_perm6 = true := by decide +kernel
 
+-- The twelve parts share the enclosing theorem's heartbeat budget. Give each
+-- part the default budget on average, here and in the four rank-three checks.
+set_option maxHeartbeats 2400000 in
 /-- BladeWreath.v `perms720_distinct`. -/
-theorem perms720_distinct : perms720.dedup.length = 720 := by decide +kernel
+theorem perms720_distinct : perms720.dedup.length = 720 := by
+  suffices h : perms720.Nodup by rw [List.dedup_eq_self.mpr h, perms720_card]
+  iterate 11
+    apply nodup_parts 60
+    · decide +kernel
+  decide +kernel
 
 /-- BladeWreath.v `first_block_stays`. -/
 def first_block_stays (p : List ℕ) : Bool := (p.take 3).all fun x => Nat.blt x 3
@@ -558,7 +586,12 @@ theorem wreath72_card : wreath72.length = 72 := by decide +kernel
 theorem block36_is_group : closed_under_pcomp block36 = true := by decide +kernel
 
 /-- BladeWreath.v `wreath72_is_group`. -/
-theorem wreath72_is_group : closed_under_pcomp wreath72 = true := by decide +kernel
+theorem wreath72_is_group : closed_under_pcomp wreath72 = true := by
+  unfold closed_under_pcomp
+  iterate 5
+    apply all_parts 12
+    · decide +kernel
+  decide +kernel
 
 /-- BladeWreath.v `block36_subgroup_of_wreath72`. -/
 theorem block36_subgroup_of_wreath72 : block36 ⊆ wreath72 := by
@@ -638,10 +671,15 @@ def stab_r3 (f : ℕ → ℕ → ℕ) (Atab Btab : ℕ → ℕ → ℕ → ℕ) 
 def stabilizer_r3 (f : ℕ → ℕ → ℕ) (Atab Btab : ℕ → ℕ → ℕ → ℕ) : List (List ℕ) :=
   perms720.filter (stab_r3 f Atab Btab)
 
+set_option maxHeartbeats 2400000 in
 /-- BladeWreath.v `repeated_r3_stabilizer_is_wreath`: at `r = 3`, with the argument repeated
 and a commutative kernel, the stabilizer among all 720 slot permutations is exactly the wreath
 group of order 72. -/
 theorem repeated_r3_stabilizer_is_wreath : stabilizer_r3 Nat.mul A3 A3 = wreath72 := by
+  unfold stabilizer_r3 wreath72
+  iterate 11
+    apply filter_parts 60
+    · decide +kernel
   decide +kernel
 
 /-- BladeWreath.v `repeated_r3_stabilizer_count`. -/
@@ -649,12 +687,22 @@ theorem repeated_r3_stabilizer_count : (stabilizer_r3 Nat.mul A3 A3).length = 72
   rw [repeated_r3_stabilizer_is_wreath]
   exact wreath72_card
 
+set_option maxHeartbeats 2400000 in
 /-- BladeWreath.v `repeated_r3_add_stabilizer_is_wreath`. -/
 theorem repeated_r3_add_stabilizer_is_wreath : stabilizer_r3 Nat.add A3 A3 = wreath72 := by
+  unfold stabilizer_r3 wreath72
+  iterate 11
+    apply filter_parts 60
+    · decide +kernel
   decide +kernel
 
+set_option maxHeartbeats 2400000 in
 /-- BladeWreath.v `distinct_r3_stabilizer_is_block_group`. -/
 theorem distinct_r3_stabilizer_is_block_group : stabilizer_r3 Nat.mul A3 B3 = block36 := by
+  unfold stabilizer_r3 block36
+  iterate 11
+    apply filter_parts 60
+    · decide +kernel
   decide +kernel
 
 /-- BladeWreath.v `distinct_r3_stabilizer_count`. -/
@@ -662,9 +710,14 @@ theorem distinct_r3_stabilizer_count : (stabilizer_r3 Nat.mul A3 B3).length = 36
   rw [distinct_r3_stabilizer_is_block_group]
   exact block36_card
 
+set_option maxHeartbeats 2400000 in
 /-- BladeWreath.v `noncomm_r3_loses_the_swap`: only the kernel changes; a noncommutative kernel
 loses exactly the block swap. -/
 theorem noncomm_r3_loses_the_swap : stabilizer_r3 (fun x y => x * x * y) A3 A3 = block36 := by
+  unfold stabilizer_r3 block36
+  iterate 11
+    apply filter_parts 60
+    · decide +kernel
   decide +kernel
 
 /-- BladeWreath.v `block36_lt_wreath72_lt_s6`. -/

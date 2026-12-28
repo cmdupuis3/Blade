@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.DMWF
 public import BladeProofs.Currying
 

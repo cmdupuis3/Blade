@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.Linarith
+public import Mathlib.Tactic.Ring
 public import BladeProofs.Binomial
 public import BladeProofs.Summary
 public import BladeProofs.MomentClosure

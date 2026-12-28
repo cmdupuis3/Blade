@@ -21,7 +21,9 @@ Run it from `proofs/lean`. The checks:
     ledger row; a link that names a Lean theorem names a `ported`, `subsumed` or `mathlib` row with
     that `lean_ref`; a link without one names a row that Lean has not checked.
 -/
-import Lean
+import Lean.Util.CollectAxioms
+import Lean.CoreM
+import Lean.Util.Path
 open Lean System
 
 namespace Audit
@@ -303,10 +305,13 @@ unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← getBuildDir)
   enableInitializersExecution
   let mods := files.map fun p => Name.str .anonymous "BladeProofs" ++ moduleOf srcRoot p
-  let imports : Array Import :=
-    #[({ module := `Mathlib } : Import)] ++ mods.map fun m => ({ module := m } : Import)
+  -- Load private declarations for every Blade module. Mathlib contributes
+  -- its public interface and exported axiom dependencies, as in a normal
+  -- module import. Loading its private implementation as well is expensive.
+  let imports : Array Import := mods.map fun m => { module := m, importAll := true }
   let env? ← try
-      pure (some (← importModules (loadExts := true) imports {} 0))
+      let env ← importModules (loadExts := true) (level := .exported) imports {} 0
+      pure (some (env.setExporting false))
     catch e =>
       IO.eprintln s!"{e}"
       pure none

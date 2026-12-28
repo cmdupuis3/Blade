@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.Ring
 public import BladeProofs.StructuralCalls
 public import BladeProofs.RelativeAction
 public import BladeProofs.IndexedAction

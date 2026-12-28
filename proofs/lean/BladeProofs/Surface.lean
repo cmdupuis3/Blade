@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.IntervalCases
 public import BladeProofs.DMWF
 public import BladeProofs.Shape
 public import BladeProofs.Trinity

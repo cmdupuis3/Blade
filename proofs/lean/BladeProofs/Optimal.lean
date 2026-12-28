@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Data.Fin.Tuple.Sort
 public import BladeProofs.DMWF
 public import BladeProofs.Binomial
 public import BladeProofs.MixedRadix

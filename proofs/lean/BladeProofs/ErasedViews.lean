@@ -1,6 +1,5 @@
 module
 
-public import Mathlib
 public import BladeProofs.StructuralCalls
 public import BladeProofs.SharedTransform
 public import BladeProofs.StructuralAB

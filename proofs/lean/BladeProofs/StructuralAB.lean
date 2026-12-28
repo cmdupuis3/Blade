@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.NormNum
 public import BladeProofs.StructuralIdentity
 public import BladeProofs.StructuralCalls
 public import BladeProofs.RelativeAction

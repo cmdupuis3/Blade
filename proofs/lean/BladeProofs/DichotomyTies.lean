@@ -1,7 +1,8 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.Ring
 public import BladeProofs.Dichotomy
+public import BladeProofs.FiniteChecks
 
 @[expose] public section
 
@@ -21,6 +22,8 @@ projections. The computed pins are kernel computations.
 -/
 
 namespace Blade.DichotomyTies
+
+open Blade.FiniteChecks
 
 open Blade.Dichotomy
 
@@ -535,6 +538,10 @@ theorem connected_2 : same_orbit_connected (cells6 2) (orbit_name 2) = true := b
 
 /-- BladeDichotomyTies.v `connected_23`. -/
 theorem connected_23 : same_orbit_connected cells23 paircodes3 = true := by
+  unfold same_orbit_connected
+  iterate 5
+    apply all_parts 36
+    · decide +kernel
   decide +kernel
 
 /-- BladeDichotomyTies.v `symb_value_by_name`: a symmetric tensor takes the same value at two
@@ -670,7 +677,13 @@ theorem check323 :
       (sorters_rule sl (lat x)).all fun sigma => (sorters (lon x)).all fun tau =>
         inb (target323 sl x sigma tau) cells23 &&
           nleqb (paircodes3 (target323 sl x sigma tau)) (paircodes3 x)) = true := by
-  decide +kernel
+  rw [List.all_cons, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true]
+  constructor
+  all_goals
+    iterate 11
+      apply all_parts 18
+      · decide +kernel
+    decide +kernel
 
 /-- BladeDichotomyTies.v `scheme323_sound`: under either parity-graded lat rule and any lon
 tie-break, every symmetric tensor at extent (2, 3) is read back exactly at every index from

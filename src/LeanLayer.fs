@@ -101,7 +101,7 @@ let find () : Result<Layer, string> =
     match locate () with
     | Error why -> Error why
     | Ok (lake, project) ->
-        let mathlib = Path.Combine(project, ".lake", "packages", "mathlib", ".lake", "build", "lib", "lean", "Mathlib.olean")
+        let mathlib = Path.Combine(project, ".lake", "packages", "mathlib", ".lake", "build", "lib", "lean", "Mathlib", "Init.olean")
         let built, sources = modules project
         if not (File.Exists mathlib) then
             Error "Mathlib's prebuilt objects are absent (`lake exe cache get` in proofs/lean fetches them)"

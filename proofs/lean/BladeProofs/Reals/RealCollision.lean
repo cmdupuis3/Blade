@@ -1,6 +1,11 @@
 module
 
-public import Mathlib
+public import Mathlib.Tactic.FieldSimp
+public import Mathlib.Tactic.Linarith
+public import Mathlib.Tactic.NormNum
+public import Mathlib.Tactic.Positivity
+public import Mathlib.Topology.Instances.Real.Lemmas
+public import Mathlib.Topology.Order.IntermediateValue
 public import BladeProofs.Binomial
 public import BladeProofs.Summary
 public import BladeProofs.MomentClosure

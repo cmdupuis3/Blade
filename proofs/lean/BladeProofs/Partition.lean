@@ -1,6 +1,10 @@
 module
 
-public import Mathlib
+public import Mathlib.Algebra.Order.BigOperators.Group.List
+public import Mathlib.Algebra.Order.Group.Nat
+public import Mathlib.Combinatorics.Enumerative.Stirling
+public import Mathlib.Tactic.Ring
+public import Mathlib.Tactic.Tauto
 public import BladeProofs.DMWF
 public import BladeProofs.Arrow
 public import BladeProofs.Lex

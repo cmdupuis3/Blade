@@ -1,6 +1,6 @@
 module
 
-public import Mathlib
+public import BladeProofs.Basic
 
 /-!
 # floats/BladeBinary64Witness.v

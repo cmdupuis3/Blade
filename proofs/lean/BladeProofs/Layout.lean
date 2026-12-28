@@ -1,6 +1,9 @@
 module
 
-public import Mathlib
+public import Mathlib.Data.List.Permutation
+public import Mathlib.Data.Nat.Factorial.Basic
+public import Mathlib.Tactic.Ring
+public import BladeProofs.Basic
 
 /-!
 # BladeLayout.v: striding parity, the layout group `B_d`, and its four characters

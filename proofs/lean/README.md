@@ -27,6 +27,12 @@ For the full tower and audit, run these commands in `proofs/lean`.
     lake exe cache get     # once: Mathlib's prebuilt objects, from cache.mathlib.org
     lake build             # every module under BladeProofs/
 
+On a machine with 16 GB of RAM, set `$env:LEAN_NUM_THREADS = '1'` in PowerShell
+before building the full library. This keeps large kernel computations from
+running at the same time. The permutation checks can take several minutes.
+`BladeProofs.FiniteChecks` splits these computations into smaller kernel proofs
+and includes the rest of the list in the final goal.
+
 Lean and Mathlib are pinned in `lean-toolchain` and `lakefile.toml` (v4.37.1). Do not run
 `lake update` unless you mean to move the pin.
 
@@ -68,10 +74,16 @@ These changes of encoding are the same in every file, and the notes do not repea
 
 ## Rules for a module
 
+Import the Mathlib modules a proof needs. The shared list lemmas and tactics live
+in `BladeProofs.Basic` and are re-exported by `BladeProofs.DMWF`. Importing the
+whole of Mathlib in every file makes even the small compiler models load the full
+analysis and algebra libraries. The audit checks citations against the modules
+imported by the proof library itself.
+
 ```lean
 module
 
-public import Mathlib
+public import Mathlib.Data.Sym.Card
 public import BladeProofs.DMWF
 
 @[expose] public section
