@@ -358,7 +358,12 @@ unsafe def main (args : List String) : IO UInt32 := do
                  `Blade.ComputationReplay.strict_fold,
                  `Blade.ComputationReplay.wrap_add,
                  `Blade.ComputationReplay.licensed_fold,
-                 `Blade.ComputationReplay.accepted_point] do
+                 `Blade.ComputationReplay.accepted_point,
+                 `Blade.IdentityReplay.accepted_key,
+                 `Blade.IdentityReplay.accepted_identity,
+                 `Blade.IdentityReplay.accepted_read,
+                 `Blade.IdentityReplay.accepted_materialization,
+                 `Blade.IdentityReplay.alias_after_materialization] do
     if !env.contains replay then
       findings := findings.push s!"missing compiler theorem {replay}"
     else

@@ -1,4 +1,4 @@
-import BladeProofs.PayloadReplay
+import BladeProofs.IdentityReplay
 import BladeProofs.ComputationReplay
 
 /- Counterexamples to treating an empty swap sequence as sufficient evidence
@@ -78,3 +78,45 @@ example : point.accepts [1] = true := by decide +kernel
 example : point.accepts [2] = false := by decide +kernel
 example : ({point with reads := point.reads.reverse} : Point).accepts [1] = false := by decide +kernel
 example : ({point with loops := rect} : Point).accepts [1] = false := by decide +kernel
+
+namespace IdentityChecks
+open Blade.IdentityReplay Blade.StorageReplay
+
+private def key : Certificate :=
+  ⟨0, 1, 1, .i64, ⟨1, [6], [6], [.Neg, .Neg]⟩, ⟨1, [6], [6], []⟩, [0], false, false⟩
+private def graph : Graph :=
+  ⟨[⟨1, [], [], true, false, false⟩, ⟨2, [1], [], true, false, false⟩], [], [], []⟩
+
+example : acceptsKey key = true := by decide +kernel
+example : acceptsKey { key with version := 2 } = false := by decide +kernel
+example : acceptsKey { key with negative := true } = false := by decide +kernel
+example : acceptsKey { key with permutation := [1] } = false := by decide +kernel
+example : acceptsKey { key with target := {key.target with axes := [7]} } = false := by decide +kernel
+example : acceptsKey { key with source := {key.source with steps := [.Conj, .Conj]} } = false := by decide +kernel
+example : selects key (.named 2 [.Neg]) [1, 2] = false := by decide +kernel
+example : selects key (.named 2 [.Neg, .Neg]) [1] = false := by decide +kernel
+example : selects key .mapped [1, 2] = false := by decide +kernel
+example : materializes key none = false := by decide +kernel
+example : materializes key (some 1) = false := by decide +kernel
+example : materializes key (some 2) = true := by decide +kernel
+example : readSite key graph [(2, [.Neg])] [.Neg] [1] = false := by decide +kernel
+example : readSite key graph [(2, [.Neg])] [.Neg] [2] = false := by decide +kernel
+example : readSite key graph [(2, [.Neg])] [.Neg] [1, 2] = true := by decide +kernel
+example : readSite key graph [(2, [.Neg])] [.Conj] [1, 2] = false := by decide +kernel
+example : readSite key graph [(3, [.Neg])] [.Neg] [1, 3] = false := by decide +kernel
+example : Blade.StorageReplay.accepts {graph with assigned := [2]} [1,2] = false := by decide +kernel
+
+private theorem stable : Stable graph [1, 2] := accepted_stability _ _ (by decide +kernel)
+private theorem typed : Persistent key (.named 2 [.Neg, .Neg]) graph [1, 2] :=
+  accepted_identity _ _ _ _ _ stable (by decide +kernel) (by decide +kernel) (by decide +kernel)
+example : Observed key graph [(2, [.Neg])] [.Neg] :=
+  accepted_read _ _ _ _ _ typed.1 stable (by decide +kernel)
+
+example : (neg .i64 (0x8000000000000000,0)).1 = 0x8000000000000000 := by decide +kernel
+example : (neg .i32 (0x80000000,0)).1 = 0x80000000 := by decide +kernel
+example : (neg .f64 (0,0)).1 = 0x8000000000000000 := by decide +kernel
+example : (neg .f32 (0,0)).1 = 0x80000000 := by decide +kernel
+example : star .c128 (neg .c128 (0,0)) = (0x8000000000000000,0) := by decide +kernel
+example : (none : Option (Value .f64)).map (neg .f64) = none := rfl
+
+end IdentityChecks

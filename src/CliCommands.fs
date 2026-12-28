@@ -72,7 +72,7 @@ let printUsage () =
     printfn "                                    list every optimization decision taken (rule, subject,"
     printfn "                                    applied/declined with reason, evidence) and the"
     printfn "                                    program's input manifest"
-    printfn "      --verify-transposes           Require at least one eligible Lean replay site"
+    printfn "      --verify-transposes           Require an eligible transpose rewrite"
     printfn "  doctor [--json]                   Report native-toolchain health: g++/OpenMP core"
     printfn "                                    (real compile+run), BLAS/LAPACK tier, NetCDF, MPI,"
     printfn "                                    CUDA, setup tools; exit 0 iff the g++ core works"
@@ -148,7 +148,7 @@ let printUsage () =
     printfn "                 Who computes gram(A, A) and `comm` row products when a BLAS library is on:"
     printfn "                 Blade's own tile (native, and auto unless the library is MKL) or the library."
     printfn "                 Results agree to rounding, not to the bit (BLADE_BLAS_PREFER)."
-    printfn "  --verify-lean | --no-verify-lean  Verify eligible transpose rewrites with Lean"
+    printfn "  --verify-lean | --no-verify-lean  Verify structural identities and eligible rewrites with Lean"
     printfn "                                    (check, plan, emit, compile, run; default off)"
     printfn "  --strict-pins  Fail the build on unpinned confirm-and-pin deductions"
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
@@ -1509,7 +1509,7 @@ let planFile mode (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath
                 printfn "inputs: %d (identity policy: `content` = folded at compile time, hashed; `version` = read at run time, size + mtime observed -- BLADE_RUN_RECORD=<path> writes the run record)" inputs.Length
                 for e in inputs do
                     printfn "  %s" (Blade.RunRecord.renderEntry e)
-            if verifyTransposes && replays.IsEmpty then
+            if verifyTransposes && (replays |> List.forall _.Site.IsNone) then
                 reportFailure "plan: transpose verification failed: no eligible transpose rewrites to check"
             else 0
 

@@ -1147,6 +1147,28 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     let chainOf = freshStoredChain modul
     let analysis = lazy (aliasAnalysis programFuncs foreignRefs modul)
     let closure = lazy (fst analysis.Value)
+    // Replay the type checker's selected value against the pre-rewrite IR.
+    // This separate channel also runs when the transpose gate is disabled.
+    let incoming, remaining =
+        (plans ()).IdentityInputs |> List.partition (fun item -> item.Scope = modul.Name)
+    let stability seeds : ProofObligations.Stability =
+        { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds }
+    if not incoming.IsEmpty then
+        let capture (item: StructuralReplay.Pending) : ProofObligations.Site =
+            let evidence =
+                match item.Proposal with
+                | Error why -> ProofObligations.Unsupported why
+                | Ok p ->
+                    match StructuralReplay.reconcile byId p with
+                    | None -> ProofObligations.Unsupported "typed view is not a direct lowered structural chain"
+                    | Some ids ->
+                        let seeds = Set.ofList ids
+                        match closure.Force() seeds with
+                        | Error why -> ProofObligations.Unsupported $"unproved IR storage interval: {why}"
+                        | Ok _ -> ProofObligations.Supported (ProofObligations.TypedIdentity (p, stability seeds))
+            { Subject = item.Subject; Evidence = evidence }
+        let proofs = List.map capture incoming
+        updatePlans (fun p -> { p with IdentityInputs = remaining; IdentitySites = List.rev proofs @ p.IdentitySites })
     // the names a cost line spells (P5 step 2): bindings, then parameters
     let tnfNameOf =
         let m =
@@ -1334,7 +1356,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
           kernelOf = kernelOf; mayWrite = mayWrite; readsForeign = readsForeign; rank2Dense = rank2Dense;
           extentTxt = extentTxt; nameOfExpr = nameOfExpr; storedBase = storedBase; strictRule = strictRule;
           resolveExpr = resolveExpr; deferredOf = deferredOf; isDeferredId = isDeferredId;
-          storage = (fun seeds -> { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds })
+          storage = stability
           reproVetoed = reproVetoed
           foldLicence = foldLicence; absorbedRecord = absorbedRecord }
     let absorbFoldNest = tnAbsorbFoldNest ctx
@@ -1450,10 +1472,38 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 let copy dst (chain: TransposeReplay.Witness) : ProofObligations.Copy =
                     { Binding = { Scope = modul.Name; Source = chain.Replacement.Root; Destination = dst }
                       Chain = chain }
+                let structural () =
+                    let path, watch =
+                        match splice, destination, nf.IsEmpty, base1 with
+                        | Some (ids, seeds), _, _, _ ->
+                            ids |> List.map (fun id -> id, declarations[id]), Some seeds
+                        | None, None, true, IRVar (id, _) when byId.ContainsKey id ->
+                            match chainOf byId[id] with
+                            | Ok (_, chain) -> [], Some (chain |> List.map _.Id |> Set.ofList)
+                            | Error _ -> [], None
+                        | _ -> [], None
+                    if nf.IsEmpty && destination.IsNone && watch.IsNone then
+                        outside "no stable storage for the read site"
+                    elif not path.IsEmpty && not nf.IsEmpty then
+                        outside "named chain with residual materialization"
+                    else
+                        match StructuralReplay.check modul.Name path e nfExpr with
+                        | Error StructuralReplay.OutsideFragment -> outside "unsupported structural operand"
+                        | Error (StructuralReplay.InvalidProjection problem) -> checkedRewrite (Error problem)
+                        | Ok (key, parts, tail) ->
+                            let binding : ProofObligations.Binding option =
+                                destination |> Option.map (fun dst ->
+                                    { Scope = modul.Name; Source = key.Version; Destination = dst })
+                            if binding |> Option.exists (fun b -> b.Destination = b.Source) then
+                                checkedRewrite (Error "the structural copy overwrites its own source")
+                            else
+                                checkedRewrite (Ok (ProofObligations.StructuralUse
+                                    { Key = key; Path = parts; Tail = tail; Storage = Option.map stability watch
+                                      Destination = binding }))
                 if not enabled then outside "disabled"
                 elif nSwaps <> ops.Length then
                     match TransposeReplay.payloadEncoding base1, splice, destination, nf.IsEmpty with
-                    | Some encoding, None, Some dst, true ->
+                    | Some encoding, None, Some dst, true when nNeg = 0 || encoding = TransposeReplay.Anti64 ->
                         TransposeReplay.checkPayload subject encoding dst None e nfExpr
                         |> Result.map (fst >> copy dst >> ProofObligations.BindingCopy)
                         |> checkedRewrite
@@ -1466,7 +1516,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                                           Storage = { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds } })
                             | _ -> Error "missing payload splice")
                         |> checkedRewrite
-                    | _ -> outside "payload action outside the supported binding identities"
+                    | _ -> structural ()
                 elif not (TransposeReplay.denseRoot base1) then outside "base outside the dense variable fragment"
                 else
                     match splice, destination, nf.IsEmpty with
@@ -1477,12 +1527,12 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                                 { Copy = copy dst chain; Inner = inner; Outer = outer
                                   Storage = { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds } })
                         |> checkedRewrite
-                    | Some _, _, _ -> outside "named binding splice outside a single copy-on-bind identity"
+                    | Some _, _, _ -> structural ()
                     | None, Some dst, true ->
                         TransposeReplay.checkCopy subject dst e nfExpr
                         |> Result.map (copy dst >> ProofObligations.BindingCopy)
                         |> checkedRewrite
-                    | None, None, true -> outside "last copy removed without a copy-on-bind destination"
+                    | None, None, true -> structural ()
                     | None, _, false ->
                         TransposeReplay.check subject e nfExpr
                         |> Result.map ProofObligations.TransposeNormalization

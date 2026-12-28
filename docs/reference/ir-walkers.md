@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-786 hand-written IR walkers in src/: 212 in state 2, 554 in state 3, 20 open findings, 0 unclassified.
+787 hand-written IR walkers in src/: 212 in state 2, 555 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -828,6 +828,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OrbitFold.fs | `strictWalk` | 34 | 3 | whitelist -- structural scatter whitelist collecting free scalars; default Some reason = refusal, so the strict plan declines (no unlisted node reaches emission uncollected) |
 | src/SameCellReturn.fs | `certify/spine` | 6 | 3 | spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false` |
 | src/SameCellReturn.fs | `certify/scalar` | 6 | 3 | whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate |
+| src/StructuralReplay.fs | `peel/loop` | 6 | 3 | spine -- stop at the first non-transform and check the leaf independently. |
 | src/TileKey.fs | `expr` | 72 | 2 | exhaustive (no default arm) |
 | src/TransposeReplay.fs | `project/walk` | 26 | 3 | spine -- reject anything other than transposes ending at a dense variable. |
 | src/TransposeReplay.fs | `payloadSide/walk` | 15 | 3 | spine -- recognize just the stored payload actions for this representation. |

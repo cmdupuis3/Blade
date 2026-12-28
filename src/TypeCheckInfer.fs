@@ -7494,6 +7494,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
     let pending0 = env.Shared.PendingArrowApps.Count
     let obligations0 = env.CurrentGenericObligations |> Option.map _.Count
     let decisions0 = Blade.Effects.Decisions.mark ()
+    let undoIdentities = env.Shared.RestoreIdentities()
     let subst0 = env.Shared.Subst.Snapshot()
     let arrowKeys0 = System.Collections.Generic.HashSet<string>(env.Shared.ArrowVariants.Keys)
     let shareKeys0 = System.Collections.Generic.HashSet<string>(env.Shared.SharingVariants.Keys)
@@ -7540,6 +7541,7 @@ and trialRestorePoint (env: TypeEnv) : unit -> unit =
         for kv in joinLegs0 do env.Shared.JoinLegLists[kv.Key] <- kv.Value
         restoreWarnings ()
         restoreSpanCells spans0
+        undoIdentities ()
         Blade.Effects.Decisions.rollback decisions0
         env.Shared.Subst.Restore subst0
         for k in List.ofSeq env.Shared.ArrowVariants.Keys do
@@ -7593,6 +7595,7 @@ and checkUnderDeclaredLayout (env: TypeEnv) (expected: IRType) (expr: Expr) : Ty
     let obligations0 = env.CurrentGenericObligations |> Option.map _.Count
     let before = snapshot ()
     let decisions0 = Blade.Effects.Decisions.mark ()
+    let undoIdentities = env.Shared.RestoreIdentities()
     // The substitution itself (Codex second look: a failed attempt's
     // unifications -- an unannotated parameter bound to the packed branch --
     // must not constrain the re-check), and with it every instance the attempt
@@ -7608,6 +7611,7 @@ and checkUnderDeclaredLayout (env: TypeEnv) (expected: IRType) (expr: Expr) : Ty
         let failed = snapshot ()
         restore before
         // ...and its `blade plan` records.
+        undoIdentities ()
         Blade.Effects.Decisions.rollback decisions0
         env.Shared.Subst.Restore subst0
         for k in List.ofSeq env.Shared.ArrowVariants.Keys do

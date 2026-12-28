@@ -12129,6 +12129,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // earlier program in this flow planned -- the test harness compiles hundreds
     // -- may reach this one), with the generators' BLAS / LAPACK gates as probes.
     Blade.OptimizePlans.beginOptimization Blade.LinAlgPatterns.blasAvailable Blade.LinAlgPatterns.lapackAvailable
+    Blade.OptimizePlans.updatePlans (fun p -> { p with IdentityInputs = program.StructuralIdentities })
     // The raw decl list callers hand us is the program they PARSED, not the
     // one `TypeCheck.typeCheck` desugared inside itself -- so the icechunk
     // checkout rewrite is applied again here, ahead of Phase 0's

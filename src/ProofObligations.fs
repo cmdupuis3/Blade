@@ -59,7 +59,18 @@ type Fold =
 
 type Guarantee = Exact | Licensed
 
+/// A stable read, a materialization, or both when a named splice
+/// also binds a fresh result. A plain read has no destination at all.
+type StructuralUse =
+    { Key: StructuralReplay.Certificate
+      Path: StructuralReplay.Path
+      Tail: StructuralTransform.TnfOp list
+      Storage: Stability option
+      Destination: Binding option }
+
 type Obligation =
+    | TypedIdentity of StructuralReplay.Proposal * Stability
+    | StructuralUse of StructuralUse
     | Pointwise of Point * Stability
     | FoldAbsorption of Fold
     | TransposeNormalization of TransposeReplay.Witness
@@ -85,13 +96,14 @@ let transposes sites =
         | _, TransposeNormalization w -> Some w
         | _, BindingCopy c -> Some c.Chain
         | _, NamedSplice n -> Some n.Copy.Chain
-        | _, (ReadOnlyAlias _ | Pointwise _ | FoldAbsorption _) -> None)
+        | _, (ReadOnlyAlias _ | Pointwise _ | FoldAbsorption _ | TypedIdentity _ | StructuralUse _) -> None)
 
 /// Only roots count towards coverage. Stable storage can be proved once
 /// for multiple consumers. Dependencies refer to already constructed nodes.
 type Claim =
     | StabilityCheck of Stability
     | WalkCheck of Walk
+    | KeyCheck of StructuralReplay.Certificate
     | Rewrite of Obligation
 
 type Node =
@@ -106,6 +118,7 @@ let build (sites: Site list) =
     let nodes = ResizeArray<Node>()
     let stable = System.Collections.Generic.Dictionary<Stability, int>()
     let copies = System.Collections.Generic.Dictionary<Binding, int>()
+    let keys = System.Collections.Generic.Dictionary<StructuralReplay.Certificate, int>()
     let add subject site claim deps =
         let id = nodes.Count
         let guarantee =
@@ -121,9 +134,28 @@ let build (sites: Site list) =
             let id = add "storage" None (StabilityCheck s) []
             stable.Add(s, id)
             id
-    for i, (subject, o) in List.indexed (obligations sites) do
-        let root = add subject (Some i) (Rewrite o)
+    let mutable next = 0
+    for subject, o in obligations sites do
+        let root deps =
+            let n = add subject (Some next) (Rewrite o) deps
+            next <- next + 1
+            n
         match o with
+        | TypedIdentity (p, s) ->
+            let node = add subject None (Rewrite o) [ storage s ]
+            keys.TryAdd(p.Certificate, node) |> ignore
+        | StructuralUse u ->
+            let key =
+                match keys.TryGetValue u.Key with
+                | true, id -> id
+                | _ ->
+                    let id = add subject None (KeyCheck u.Key) []
+                    keys.Add(u.Key, id)
+                    id
+            let node = root (key :: (u.Storage |> Option.map storage |> Option.toList))
+            match u.Destination with
+            | Some b when u.Key.Normal.IsEmpty -> copies[b] <- node
+            | _ -> ()
         | Pointwise (_, s) -> root [ storage s ] |> ignore
         | FoldAbsorption f -> root [ add subject None (WalkCheck f.Walk) [] ] |> ignore
         | TransposeNormalization _ -> root [] |> ignore
@@ -150,11 +182,32 @@ let validBatch (nodes: Node list) =
     let roots =
         nodes |> List.choose (fun n ->
             match n.Site, n.Claim with
+            | None, Rewrite (TypedIdentity _ as o)
             | Some _, Rewrite o -> Some { Subject = n.Subject; Evidence = Supported o }
             | _ -> None)
     guaranteesValid nodes && build roots = nodes &&
     (nodes |> List.forall (fun n ->
         match n.Claim with
+        | KeyCheck c -> StructuralReplay.valid c
+        | Rewrite (TypedIdentity (p, s)) ->
+            let c = p.Certificate
+            let watched id = List.contains id s.Seeds
+            StructuralReplay.valid c && watched c.Origin && watched c.Version &&
+            Option.forall watched p.Binding && Option.forall watched p.Through &&
+            StructuralReplay.validSelection c p.Selected &&
+            (match p.Selected with StructuralReplay.Named (id, _) -> watched id | _ -> true)
+        | Rewrite (StructuralUse u) ->
+            let k = u.Key
+            StructuralReplay.valid k && k.Origin = k.Version && k.Normal.Length < k.Steps.Length &&
+            not u.Tail.IsEmpty &&
+            ((u.Path |> List.collect snd) @ u.Tail = k.Steps) &&
+            (u.Destination |> Option.forall (fun b ->
+                b.Scope = k.Scope && b.Source = k.Version && b.Source <> b.Destination)) &&
+            (match u.Storage with
+             | None -> u.Path.IsEmpty && (u.Destination.IsSome || not k.Normal.IsEmpty)
+             | Some s ->
+                 k.Normal.IsEmpty && List.contains k.Version s.Seeds &&
+                 u.Path |> List.forall (fun (id, _) -> List.contains id s.Seeds))
         | Rewrite (BindingCopy c) | Rewrite (NamedSplice { Copy = c }) ->
             c.Binding.Source = c.Chain.Replacement.Root && c.Binding.Destination <> c.Binding.Source
         | _ -> true))
@@ -166,27 +219,30 @@ type Outcome =
     | Checked
     | Failed of string
 
-type Report = { Sites: Site list; Nodes: Node list; Outcome: Outcome }
+type Report = { Sites: Site list; Identities: Site list; Nodes: Node list; Outcome: Outcome }
 
-let assess (check: Node list -> Result<unit, string>) (mode: Mode) (sites: Site list) =
-    let nodes = build sites
+let assessWithIdentities (check: Node list -> Result<unit, string>) (mode: Mode) identities (sites: Site list) =
+    let all = identities @ sites
+    let nodes = build all
     let outcome =
         match mode with
         | Off -> Disabled
         | On ->
             let refusal =
-                sites |> List.tryPick (fun s ->
+                all |> List.tryPick (fun s ->
                     match s.Evidence with
                     | Rejected why -> Some $"{s.Subject}: {why}"
                     | _ -> None)
             match refusal, nodes with
-            | Some why, _ -> Failed $"IR check rejected a transpose rewrite at {why}"
+            | Some why, _ -> Failed $"IR check rejected an obligation at {why}"
             | None, [] -> NoObligations
             | None, batch ->
                 match check batch with
                 | Ok () -> Checked
                 | Error why -> Failed why
-    { Sites = sites; Nodes = nodes; Outcome = outcome }
+    { Sites = sites; Identities = identities; Nodes = nodes; Outcome = outcome }
+
+let assess check mode sites = assessWithIdentities check mode [] sites
 
 /// Credit only finished roots. A checked walk alone says nothing about
 /// the folded result, and a failed batch gets no partial credit.

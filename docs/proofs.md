@@ -182,6 +182,9 @@ modes. A rejected candidate leaves the original expression in place.
 | Read-only alias of a stored array | The projected assignment links the two IDs. Every covered write preserves reads through either name |
 | Identity through one named dense intermediate | The intermediate and root stay stable. Reading the two actual chains gives the same result as the combined identity at the destination |
 | Stored payload cancellation | Bitwise equality after two Float64 sign flips on an antisymmetric array or two Complex128 conjugations on a Hermitian or dense array, including dense swaps. A single named negation can be spliced through stable storage |
+| Type checker selects a structural identity | The written chain and the selected root, named view or mapped value have equal reads. Covered writes preserve the recorded bindings |
+| Dense structural chain | Composed swaps, negations and complex conjugations preserve all result bits under the recorded action, including absent cells. A shorter materialization retains a separate logical copy |
+| Identity inside a consumer | For every read-only consumer, reading the original chain through its recorded snapshots gives the same result as reading the replacement after any covered writes |
 | Strict fold over a transpose | Same coordinates in the same order and the same seeded left fold, including the first failure |
 | Scalar arithmetic pointwise map | Same ordered operand list at each output cell, using the storage proof for transposed snapshots |
 | Reordered Int64 addition | Same sum including the seed, modulo 2⁶⁴ |
@@ -200,13 +203,35 @@ proof about writes. That second proof can also apply to a plain alias with no
 transpose, or an alias over compact storage. A proof about the alias gives
 no credit for an unsupported transformation that produced its input.
 
+[IdentityReplay](../proofs/lean/BladeProofs/IdentityReplay.lean) models
+Float32 and Float64 negation as a sign-bit flip, Int32 and Int64 negation
+modulo the word width, and Complex64 and Complex128 actions on the two
+component words. This includes signed zero and the minimum signed integer.
+Conjugation flips only the imaginary sign. The dense model requires plain
+axes. The specialized compact cases above still use the payload proofs.
+
+**Reusing an identity.** The type checker records the module, alias class
+origin, root binder version, element layout, input and output axis IDs,
+ordered operations, normalized operations, permutation and residual actions.
+It also records the representative chosen for the operand. Lowering carries
+these facts with the typed program. Before normalization Blade traces the
+actual alias and named-view declarations back to their origin and checks the
+types, actions and protected IDs. Unmatched declarations or unproved storage
+intervals appear as exclusions. Speculative checks roll back their proposals.
+
+An optimizer use with an identical certificate consumes the equality part
+of the type-checker theorem. A different key needs its own proof. Reading
+through a named view additionally requires stability at the point of use.
+The storage proof can be shared only when the graph and protected IDs agree.
+No proof survives into a subsequent compilation.
+
 With verification on, Blade collects one ordered batch of typed obligations after
 IR validation. A repeated site gets a separate check. A rejected candidate,
 missing checker for an eligible batch, build failure or incomplete replay stops
 the command before backend selection, artifact output or executable cache lookup.
 The compiler writes its summary to stderr to preserve program and emitter output.
 A program with no eligible sites succeeds without starting Lean and reports that
-there was nothing to verify. To require at least one eligible site, use the
+there was nothing to verify. To require an eligible optimizer rewrite, use the
 stricter plan option, for example in CI.
 
 ```sh
@@ -214,7 +239,10 @@ blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_cha
 ```
 
 `blade plan --json` reports `proof_coverage` for `transpose-normal-form`.
-`applied` is the sum of `eligible` and `unsupported`. The `exclusions` list gives
+The nested `proof_coverage.structural_identity` reports the type checker's
+applications separately. A program can have typed proofs without any
+optimizer rewrites. Within each group, `applied` is the sum of `eligible` and
+`unsupported`. The `exclusions` list gives
 a subject and reason for each unsupported application or rejected candidate.
 Rejected candidates did not change the IR. Unsupported applications can proceed
 in either mode and never earn proof credit. Only a complete successful batch
@@ -223,12 +251,20 @@ earns `kernel_checked` credit. The status is `off`, `no-obligations`,
 
 **Reading the proof graph.** The successful `kernel_checked` count splits
 into `kernel_exact` and `kernel_licensed`. Both are zero when verification is
-off or the batch fails. `transpose_replays` uses schema 4. Each entry
+off or the batch fails. `transpose_replays` uses schema 5. Each entry
 has a compilation-local `node` ID, `kind`, `guarantee`, theorem, status and `depends_on`
-list of earlier node IDs. A non-null `site` counts an eligible application.
-Supporting proofs have `site: null` and do not increase coverage. Each
-occurrence gets its own site even if the subject name repeats. For example,
-this command checks six applications, using twelve nodes.
+list of earlier node IDs. A non-null `site` identifies an optimizer application
+and a non-null `identity_site` identifies a type-checker application. Both are
+null on supporting proofs. Each occurrence gets its own site even if the
+subject name repeats. For example, case 018 has five typed identities and
+two contextual reads. Each read has `reuses_typed_identity: true`. Its first
+dependency proves the typed identity and its second protects the snapshot.
+
+```sh
+blade plan --verify-lean --json tests/corpus/structural-identity/018_chain_over_named_view_is_root.blade
+```
+
+Case 556 has six optimizer applications.
 
 ```sh
 blade plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade
@@ -258,7 +294,8 @@ and five supporting walk proofs.
 
 The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib.
 
-**Trust boundary.** Blade supplies binding identity, types, eager allocation
+**Trust boundary.** Blade supplies the correspondence between typed operands,
+lowered declarations and snapshots, binding identity, types, eager allocation
 and copy-on-bind policy, and the IR projection of references, captures,
 calls, executable extents, assignments and foreign uses. Write preservation
 assumes every actual write is covered by that projection. The model concerns

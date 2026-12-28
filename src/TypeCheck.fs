@@ -2673,7 +2673,8 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             if isReplayDecl then
                 let w = Blade.TypeCheckInfer.warningChannelsRestorePoint currentEnv
                 let d0 = Blade.Effects.Decisions.mark ()
-                (fun () -> w (); Blade.Effects.Decisions.rollback d0)
+                let undoIdentities = currentEnv.Shared.RestoreIdentities()
+                (fun () -> w (); undoIdentities (); Blade.Effects.Decisions.rollback d0)
             else ignore
         // A user error the type lowering found where it has no error channel
         // (TypeEnv.TypeErrorRaised) is this declaration's error like any other.
@@ -3314,7 +3315,11 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             if Blade.Types.TypeOrigins.isMainModule i program.Modules.Length || moduleName = "" then None
             else Some moduleName
         let envWithExports = { env with ModuleExports = moduleExports; ModuleQualifier = qualifier; ProgramModules = program.Modules }
+        let identities = env.Shared.StructuralIdentities
+        let first = identities.Count
         let checkedModule = checkModule envWithExports modul
+        for j = first to identities.Count - 1 do
+            identities[j] <- Blade.StructuralReplay.inModule moduleName identities[j]
         let finalEnv = checkedModule.Env
         modules <- checkedModule :: modules
         // Build export from this module's checked environment. TYPES: every
@@ -3371,7 +3376,8 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     let warnings = env.Shared.Warnings |> Seq.toList
     // G190 (c): the declared `mut` positions, for lowering's storage check
     Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
-    ({ Modules = List.map fst finished; DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
+    ({ Modules = List.map fst finished; StructuralIdentities = List.ofSeq env.Shared.StructuralIdentities
+       DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
 

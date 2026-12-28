@@ -125,7 +125,13 @@ The workflow also compares verified and ordinary emission, checks coverage for
 named splices, payload cancellations, strict and reordered folds, pointwise
 gathers and independent mutable copies. Case 560 distinguishes the exact
 Int64 sum from four licensed Float64 folds and tests the reproducible build.
-The workflow also simulates a checker that returns only one of three results.
+Structural identity cases 012, 018 and 052 check typed-only coverage, shared
+premises for named reads and the separate alias proof for an integer copy.
+Case 057 in the bridge protects a writable copy. Case 066 composes complex
+negation, conjugation and swaps through one or two named intermediates.
+The workflow also drops a
+typed premise from an otherwise complete batch and checks that neither stage
+earns credit. It simulates a checker that returns only one result.
 All five compiler commands must refuse that incomplete batch before publishing
 output or running a program. Use `--verify-lean` for routine builds where a program
 with no eligible sites should succeed.

@@ -140,7 +140,7 @@ let internal replayTerm (w: TransposeReplay.Witness) =
 
 open Blade.ProofObligations
 
-let private marker i = $"blade-transpose-v4 {i}"
+let private marker i = $"blade-transpose-v5 {i}"
 
 let private leanGraph (g: Graph) =
     let flag b = if b then "true" else "false"
@@ -179,6 +179,18 @@ let private point (p: Point) =
     let reads = p.Reads |> List.map access |> String.concat ","
     $"(⟨{domain p.Output},{domain p.Loops},[{inputs}],[{reads}]⟩ : Blade.ComputationReplay.Point)"
 
+let private operations (ops: StructuralTransform.TnfOp list) =
+    let render = function
+        | StructuralTransform.TnfSwap (i,j) -> $".Swap {i} {j}"
+        | StructuralTransform.TnfNeg -> ".Neg"
+        | StructuralTransform.TnfConj -> ".Conj"
+    "[" + (ops |> List.map render |> String.concat ",") + "]"
+
+let private certificate scope (c: StructuralReplay.Certificate) =
+    let side word = $"⟨{c.Version},{numbers c.Axes},{numbers c.ResultAxes},{operations word}⟩"
+    let kind = (string c.Layout).ToLowerInvariant()
+    $"⟨{scope},{c.Origin},{c.Version},.{kind},{side c.Steps},{side c.Normal},{numbers c.Permutation},{flag c.Negative},{flag c.Conjugated}⟩"
+
 /// Named theorems make every dependency an actual Lean proof argument.
 let internal replayFile (nodes: Node list) =
     if not (validBatch nodes) then invalidArg "nodes" "invalid proof dependency graph"
@@ -186,7 +198,19 @@ let internal replayFile (nodes: Node list) =
     let graphs = System.Collections.Generic.Dictionary<Graph, int>()
     let lines = ResizeArray<string>()
     lines.Add "import BladeProofs.ComputationReplay"
-    lines.Add "import BladeProofs.PayloadReplay"
+    lines.Add "import BladeProofs.IdentityReplay"
+    lines.Add "open Blade.IdentityReplay"
+    let scopes = System.Collections.Generic.Dictionary<string, int>()
+    let keys = System.Collections.Generic.Dictionary<StructuralReplay.Certificate, string>()
+    let keyName (c: StructuralReplay.Certificate) =
+        match keys.TryGetValue c with
+        | true, name -> name
+        | _ ->
+            scopes.TryAdd(c.Scope, scopes.Count) |> ignore
+            let name = $"key{keys.Count}"
+            keys.Add(c, name)
+            lines.Add $"def {name} : Blade.IdentityReplay.Certificate := {certificate scopes[c.Scope] c}"
+            name
     lines.Add "open Blade.IndexDomain Blade.ComputationReplay Blade.PayloadReplay"
     lines.Add "open Blade.TransposeReplay Blade.StorageReplay"
     let graphName (s: Stability) =
@@ -201,6 +225,37 @@ let internal replayFile (nodes: Node list) =
         let prove conclusion term = lines.Add $"theorem step{n.Id} : {conclusion} := {term}"
         let decide = "(by decide +kernel)"
         match n.Claim, n.Dependencies with
+        | KeyCheck c, [] ->
+            let k = keyName c
+            prove $"Certified {k}" $"accepted_key {k} {decide}"
+        | Rewrite (TypedIdentity (p, s)), [ stable ] ->
+            let k = keyName p.Certificate
+            let g = graphName s
+            let ids = numbers s.Seeds
+            let choice =
+                match p.Selected with
+                | StructuralReplay.Root -> ".root"
+                | StructuralReplay.Mapped -> ".mapped"
+                | StructuralReplay.Named (id, ops) -> $"(.named ({id}) {operations ops})"
+            let args = $"{k} {choice} {g} {ids}"
+            prove $"Persistent {args}" $"accepted_identity {args} {ids} step{stable} {decide} {decide} {decide}"
+        | Rewrite (StructuralUse u), key :: _ ->
+            let k = keyName u.Key
+            let fact =
+                match batch[key].Claim with
+                | Rewrite (TypedIdentity _) -> $"step{key}.1"
+                | _ -> $"step{key}"
+            let dst = u.Destination |> Option.map (fun b -> $"(some ({b.Destination}))") |> Option.defaultValue "none"
+            let material = $"Materialized {k} {dst}"
+            let allocate = $"accepted_materialization {k} {dst} {fact} {decide}"
+            match u.Storage with
+            | None -> prove material allocate
+            | Some s ->
+                let path = u.Path |> List.map (fun (id, ops) -> $"({id},{operations ops})") |> String.concat ","
+                let args = $"{k} {graphName s} [{path}] {operations u.Tail}"
+                let read = $"accepted_read {args} {numbers s.Seeds} {fact} step{n.Dependencies[1]} {decide}"
+                if u.Destination.IsSome then prove $"({material}) ∧ Observed {args}" $"⟨{allocate},{read}⟩"
+                else prove $"Observed {args}" read
         | WalkCheck w, [] ->
             prove $"Corresponds {walk w}" $"accepted_walk {walk w} {decide}"
         | Rewrite (FoldAbsorption f), [ dep ] ->
@@ -234,6 +289,13 @@ let internal replayFile (nodes: Node list) =
             let alias = $"accepted_alias {g} {numbers s.Seeds} {ids} step{stable} {decide}"
             match prior with
             | [] -> prove $"AliasSafe {g} {ids}" alias
+            | [ i ] when (match batch[i].Claim with Rewrite (StructuralUse _) -> true | _ -> false) ->
+                match batch[i].Claim with
+                | Rewrite (StructuralUse u) ->
+                    let args = $"{keyName u.Key} ({b.Destination}) {g}"
+                    let proof = if u.Storage.IsSome then $"step{i}.1" else $"step{i}"
+                    prove $"AfterMaterialization {args}" $"alias_after_materialization {args} {proof} ({alias}) rfl"
+                | _ -> Blade.Failure.unreachable "proof replay" "missing structural materialization"
             | [ i ] ->
                 let c, proof =
                     match batch[i].Claim with
@@ -274,23 +336,36 @@ let private verifyTransposes (ws: Node list) : Result<unit, string> =
 /// The optimizer prepends entries. Freeze one ordered batch per compilation
 /// before choosing a backend, starting code generation or consulting a cache.
 let review mode =
-    let sites = (OptimizePlans.plans ()).ProofSites |> List.rev
+    let plans = OptimizePlans.plans ()
+    let sites = plans.ProofSites |> List.rev
+    let unlowered = plans.IdentityInputs |> List.map (fun p ->
+        { Subject = p.Subject; Evidence = Unsupported "module has no lowered structural identity site" })
+    let identities = List.rev plans.IdentitySites @ unlowered
     let check ws =
         try verifyTransposes ws
         with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
-    ProofObligations.assess check mode sites
+    ProofObligations.assessWithIdentities check mode identities sites
+
+let private identityCounts (report: Report) =
+    counts { report with Sites = report.Identities }
 
 let summary (report: ProofObligations.Report) =
     let eligible, unsupported, rejected = ProofObligations.counts report
     let result =
         match report.Outcome with
         | ProofObligations.Disabled -> $"{eligible} IR-checked"
+        | ProofObligations.Checked when eligible = 0 -> "no eligible rewrites"
         | ProofObligations.NoObligations -> "no eligible rewrites"
         | ProofObligations.Checked ->
             let exact, licensed = guaranteeCounts report
             $"{eligible} kernel-checked ({exact} exact, {licensed} licensed)"
         | ProofObligations.Failed _ -> "verification failed"
-    $"transpose-normal-form: {result}, {unsupported} unsupported, {rejected} rejected by the IR guard"
+    let line = $"transpose-normal-form: {result}, {unsupported} unsupported, {rejected} rejected by the IR guard"
+    if report.Identities.IsEmpty then line
+    else
+        let supported, excluded, invalid = identityCounts report
+        let verified = if report.Outcome = Checked then supported else 0
+        $"{line}. structural-identity: {verified} kernel-checked, {excluded} unsupported, {invalid} rejected"
 
 /// Every applied site is either an eligible witness or an explicit exclusion.
 /// A guard rejection did not alter the IR. A failed batch certifies no sites.
@@ -304,8 +379,8 @@ let coverageJson (report: ProofObligations.Report) =
         | ProofObligations.Checked -> "kernel-checked", eligible
         | ProofObligations.Failed _ -> "failed", 0
     let quote = Blade.Effects.Decisions.jsonString
-    let exclusions =
-        report.Sites |> List.choose (fun site ->
+    let exclusions (sites: Site list) =
+        sites |> List.choose (fun site ->
             let entry (status: string) why =
                 Some $"""{{"subject":{quote site.Subject},"status":"{status}","reason":{quote why}}}"""
             match site.Evidence with
@@ -313,10 +388,19 @@ let coverageJson (report: ProofObligations.Report) =
             | ProofObligations.Unsupported why -> entry "unsupported" why
             | ProofObligations.Rejected why -> entry "rejected" why)
         |> String.concat ","
-    $"""{{"scope":"transpose-normal-form","status":"{state}","applied":{eligible + unsupported},"eligible":{eligible},"kernel_checked":{checkedCount},"kernel_exact":{exact},"kernel_licensed":{licensed},"unsupported":{unsupported},"rejected":{rejected},"exclusions":[{exclusions}]}}"""
+    let supported, excluded, invalid = identityCounts report
+    let verified = if report.Outcome = Checked then supported else 0
+    let typedState =
+        match report.Outcome with
+        | Checked when supported = 0 -> "no-obligations"
+        | _ -> state
+    let state = if report.Outcome = Checked && eligible = 0 then "no-obligations" else state
+    let typed =
+        $"""{{"status":"{typedState}","applied":{supported + excluded},"eligible":{supported},"kernel_checked":{verified},"kernel_exact":{verified},"kernel_licensed":0,"unsupported":{excluded},"rejected":{invalid},"exclusions":[{exclusions report.Identities}]}}"""
+    $"""{{"scope":"transpose-normal-form","status":"{state}","applied":{eligible + unsupported},"eligible":{eligible},"kernel_checked":{checkedCount},"kernel_exact":{exact},"kernel_licensed":{licensed},"unsupported":{unsupported},"rejected":{rejected},"exclusions":[{exclusions report.Sites}],"structural_identity":{typed}}}"""
 
-/// A node without a site number is a supporting proof. Site numbers count
-/// applications, while node IDs count all proofs (including shared ones).
+/// Each stage numbers its own applications. Only nodes without either
+/// site number are supporting proofs. All nodes share the same DAG.
 let transposeJson (report: Report) =
     let quote = Blade.Effects.Decisions.jsonString
     let sideJson (s: TransposeReplay.Side) =
@@ -338,11 +422,43 @@ let transposeJson (report: Report) =
         | _ -> "ir-checked"
     let indices ((a, b): Domain) = $"[[{a.Key},{a.Size}],[{b.Key},{b.Size}]]"
     let read (a: Access) = $"""{{"root":{a.Root},"swapped":{flag a.Swapped}}}"""
+    let word (ops: StructuralTransform.TnfOp list) =
+        let render = function
+            | StructuralTransform.TnfSwap (i,j) -> $"[{i},{j}]"
+            | StructuralTransform.TnfNeg -> quote "negate"
+            | StructuralTransform.TnfConj -> quote "conjugate"
+        "[" + (List.map render ops |> String.concat ",") + "]"
+    let keyDetails (c: StructuralReplay.Certificate) =
+        $""","module":{quote c.Scope},"origin":{c.Origin},"version":{c.Version},"layout":"{c.Layout}","axes":{numbers c.Axes},"result_axes":{numbers c.ResultAxes},"steps":{word c.Steps},"normal":{word c.Normal},"permutation":{numbers c.Permutation},"negated":{flag c.Negative},"conjugated":{flag c.Conjugated}"""
+    let optionalId (id: int option) = id |> Option.map string |> Option.defaultValue "null"
     let batch = Array.ofList report.Nodes
+    let typedSites =
+        report.Nodes |> List.choose (fun n -> match n.Claim with Rewrite (TypedIdentity _) -> Some n.Id | _ -> None)
+        |> List.mapi (fun i n -> n, i) |> Map.ofList
     let entry (n: Node) =
         let guarantee = match n.Guarantee with Exact -> "exact" | Licensed -> "licensed"
         let kind, theoremName, property, details =
             match n.Claim with
+            | KeyCheck c ->
+                "structural-key", "IdentityReplay.accepted_key", "same reads at one binding version", keyDetails c
+            | Rewrite (TypedIdentity (p, s)) ->
+                let choice, selected =
+                    match p.Selected with
+                    | StructuralReplay.Root -> "root", []
+                    | StructuralReplay.Mapped -> "mapped", p.Certificate.Normal
+                    | StructuralReplay.Named (id, ops) -> $"named({id})", ops
+                "structural-identity", "IdentityReplay.accepted_identity", "stable structural value and normalized read",
+                keyDetails p.Certificate + $""","selected":"{choice}","selected_steps":{word selected},"binding":{optionalId p.Binding},"through":{optionalId p.Through},"seeds":{numbers s.Seeds}"""
+            | Rewrite (StructuralUse u) ->
+                let path = u.Path |> List.map (fun (id, ops) -> $"""{{"id":{id},"steps":{word ops}}}""") |> String.concat ","
+                let via = typedSites.ContainsKey n.Dependencies.Head
+                let info = keyDetails u.Key + $""","path":[{path}],"tail":{word u.Tail},"reuses_typed_identity":{flag via},"destination_id":{optionalId (u.Destination |> Option.map _.Destination)}"""
+                match u.Storage, u.Destination with
+                | Some _, Some _ ->
+                    "structural-splice", "IdentityReplay.accepted_read", "stable named read and fresh materialization",
+                    info + ""","copy_theorem":"Blade.IdentityReplay.accepted_materialization" """
+                | Some _, None -> "contextual-read", "IdentityReplay.accepted_read", "same input to every read-only consumer across covered writes", info
+                | None, _ -> "structural-copy", "IdentityReplay.accepted_materialization", "equal stored reads and a distinct logical copy", info
             | WalkCheck w ->
                 "index-domain", "IndexDomain.accepted_walk", "same source coordinates with multiplicity",
                 $""","root":{w.BaseId},"base":{indices w.Base},"loops":{indices w.Loops},"read":{read w.Read}"""
@@ -376,11 +492,13 @@ let transposeJson (report: Report) =
                     match n.Dependencies with
                     | [ _; i ] ->
                         match batch[i].Claim with
+                        | Rewrite (StructuralUse _) -> "IdentityReplay.alias_after_materialization"
                         | Rewrite (BindingCopy c) | Rewrite (NamedSplice { Copy = c }) when (encoding c).IsSome ->
                             "PayloadReplay.alias_after_payload"
                         | _ -> "TransposeReplay.alias_after_copy"
                     | _ -> "StorageReplay.accepted_alias"
                 "read-only-alias", thm, "same observations for all covered writes", binding b
-        let site = n.Site |> Option.map string |> Option.defaultValue "null"
-        $"""{{"node":{n.Id},"site":{site},"schema":4,"guarantee":"{guarantee}","kind":"{kind}","depends_on":{numbers n.Dependencies},"subject":{quote n.Subject},"status":"{status}","theorem":"Blade.{theoremName}","property":{quote property},"trusted":"IR projection, binding and type identity, allocation policy, write coverage, totality and reproducibility facts"{details}}}"""
+        let site = optionalId n.Site
+        let typed = optionalId (typedSites.TryFind n.Id)
+        $"""{{"node":{n.Id},"site":{site},"identity_site":{typed},"schema":5,"guarantee":"{guarantee}","kind":"{kind}","depends_on":{numbers n.Dependencies},"subject":{quote n.Subject},"status":"{status}","theorem":"Blade.{theoremName}","property":{quote property},"trusted":"IR projection, binding and type identity, allocation policy, write coverage, totality and reproducibility facts"{details}}}"""
     "[" + (report.Nodes |> List.map entry |> String.concat ",") + "]"

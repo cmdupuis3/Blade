@@ -869,12 +869,12 @@ let private transposeReplays () : Group list =
     if not (OptimizePlans.plans ()).ProofSites.IsEmpty then
         bridgeFail "another compilation's replay leaked, or a writable identity was certified"
     // Repeated sites are distinct, even if their evidence text would coalesce.
-    let complete = "blade-transpose-v4 0\nblade-transpose-v4 1\n"
+    let complete = "blade-transpose-v5 0\nblade-transpose-v5 1\n"
     if Result.isError (LeanLayer.replayResult 2 (0, complete, ""))
        || Result.isOk (LeanLayer.replayResult 2 (1, complete, ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v4 0\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v5 0\n", ""))
        || Result.isOk (LeanLayer.replayResult 2 (0, complete + "blade-transpose-v1 2\n", ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v4 1", "v4 0"), "")) then
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v5 1", "v5 0"), "")) then
         bridgeFail "incorrect Lean replay completion check"
     let r = valid.Replacement
     let invalid =
@@ -913,7 +913,7 @@ let private computationReplays capture =
     let sites = roots batch
     let repro = Blade.Toolchain.fpReproEnabled ()
     let expected = if repro then 4, 0 else 1, 4
-    let report outcome : ProofObligations.Report = { Sites = []; Nodes = batch; Outcome = outcome }
+    let report outcome : ProofObligations.Report = { Sites = []; Identities = []; Nodes = batch; Outcome = outcome }
     let counts = report >> ProofObligations.guaranteeCounts
     if counts ProofObligations.Checked <> expected || counts ProofObligations.Disabled <> (0, 0) ||
        counts (ProofObligations.Failed "partial replay") <> (0, 0) ||
@@ -936,12 +936,105 @@ let private computationReplays capture =
            ProofObligations.validBatch (relabel sites.Head.Id ProofObligations.Exact) then
             bridgeFail "licensed Float64 replay upgraded to equality"
 
+// Real typed decisions and optimizer roots must share a proof, but the
+// read and the separate allocator decision still need their own premises.
+let private structuralReplays () =
+    let capture id =
+        oneModule (corpusFile "structural-identity" id) |> ignore
+        LeanLayer.review ProofObligations.Off
+    let direct = capture "001"
+    let batch = direct.Nodes
+    let useNode = batch |> List.find (fun n -> n.Site.IsSome)
+    let key = batch[useNode.Dependencies.Head]
+    let p, graph =
+        match key.Claim with
+        | ProofObligations.Rewrite (ProofObligations.TypedIdentity (p, s)) -> p, s
+        | _ -> bridgeFail "001: expected a typed premise"
+    let u =
+        match useNode.Claim with
+        | ProofObligations.Rewrite (ProofObligations.StructuralUse u) -> u
+        | _ -> bridgeFail "001: expected an observed read"
+    if direct.Identities.Length <> 2 || useNode.Dependencies <> [key.Id; key.Dependencies.Head] ||
+       u.Destination.IsSome || u.Storage <> Some graph || u.Key <> p.Certificate ||
+       not ((LeanLayer.replayFile batch).Contains $"step{key.Id}.1") then
+        bridgeFail "001: the read lost its typed or storage prerequisite"
+    let change (node: ProofObligations.Node) =
+        batch |> List.map (fun n -> if n.Id = node.Id then node else n)
+    let replace useInfo =
+        change { useNode with Claim = ProofObligations.Rewrite (ProofObligations.StructuralUse useInfo) }
+    let wrong = { p with Selected = StructuralReplay.Named (u.Key.Version, [TnfSwap (0,1)]) }
+    let corrupt =
+        [ change { key with Guarantee = ProofObligations.Licensed }
+          change { key with Claim = ProofObligations.Rewrite (ProofObligations.TypedIdentity (wrong, graph)) }
+          change { useNode with Dependencies = [key.Id] }
+          change { useNode with Dependencies = List.rev useNode.Dependencies }
+          replace { u with Storage = None }
+          replace { u with Tail = [] }
+          replace { u with Key = { u.Key with Version = u.Key.Version + 1 } }
+          replace { u with Key = { u.Key with Scope = "Other" } }
+          replace { u with Key = { u.Key with Negative = true } }
+          replace { u with Key = { u.Key with Permutation = [1;0] } } ]
+    if not (ProofObligations.validBatch batch) || List.exists ProofObligations.validBatch corrupt then
+        bridgeFail "001: accepted a mismatched identity, storage premise or action"
+    // Rebuilding the DAG with a different module must mint a local key
+    // even when the IDs and all projected operations happen to coincide.
+    let other = { u with Key = { u.Key with Scope = "Other" } }
+    let independent = ProofObligations.build (direct.Identities @
+        [ { Subject = useNode.Subject; Evidence = ProofObligations.Supported (ProofObligations.StructuralUse other) } ])
+    let dep = (List.last independent).Dependencies.Head
+    match independent[dep].Claim with
+    | ProofObligations.KeyCheck k when k = other.Key -> ()
+    | _ -> bridgeFail "001: value proof escaped its module"
+
+    // Re-read the actual IR. A structurally equal but separately built
+    // root, or a path that points to the wrong binder, must be refused.
+    let m = oneModule (corpusFile "structural-identity" "001")
+    let q = m.Bindings |> List.find (fun b -> b.Name = "Q")
+    let leaf = IRVar (q.Id, q.Type)
+    let swap x = IRTranspose (x, 0, 1)
+    let project = StructuralReplay.check m.Name
+    let inner = swap leaf
+    let outer = swap (IRVar (q.Id + 1, typeOf inner))
+    let wrongLeaf = IRVar (q.Id, q.Type)
+    if Result.isError (project [(q.Id + 1, inner)] outer leaf) ||
+       Result.isOk (project [(q.Id + 2, inner)] outer leaf) ||
+       Result.isOk (project [] (swap inner) wrongLeaf) ||
+       Result.isOk (project [] (swap inner) (IRArrayNegate leaf)) then
+        bridgeFail "001: structural IR projection did not preserve the path, leaf and action"
+    let named = capture "018"
+    let paths = named.Nodes |> List.choose (fun n ->
+        match n.Claim with
+        | ProofObligations.Rewrite (ProofObligations.StructuralUse u) ->
+            match named.Nodes[n.Dependencies.Head].Claim with
+            | ProofObligations.Rewrite (ProofObligations.TypedIdentity (p, _)) ->
+                Some (List.map fst u.Path, Option.toList p.Through)
+            | _ -> None
+        | _ -> None)
+    if paths.Length <> 2 || paths |> List.exists (fun (a,b) -> a.IsEmpty || a <> b) then
+        bridgeFail "018: a named transpose or negation lost its snapshot"
+    let copies = capture "057"
+    let aliases = copies.Nodes |> List.choose (fun n ->
+        match n.Claim with
+        | ProofObligations.Rewrite (ProofObligations.ReadOnlyAlias _) -> Some n.Subject
+        | _ -> None)
+    if List.contains "C" aliases || not (List.contains "D" aliases) ||
+       not ((LeanLayer.replayFile copies.Nodes).Contains "after_materialization") then
+        bridgeFail "057: an integer value identity was confused with storage aliasing"
+    let typedOnly = capture "012"
+    if not typedOnly.Sites.IsEmpty || typedOnly.Identities.Length <> 2 ||
+       not (ProofObligations.validBatch typedOnly.Nodes) then
+        bridgeFail "012: standalone type-checker coverage changed"
+    oneModule "let plain = 1" |> ignore
+    if not (LeanLayer.review ProofObligations.Off).Nodes.IsEmpty then
+        bridgeFail "a certificate escaped its compilation"
+
 // Probe both stages of the production optimizer. A protected mutable
 // snapshot may lose its swaps but must still get a separate pool.
 let private storageReplays () : Group list =
     let capture id =
         oneModule (corpusFile "index-types" id) |> ignore
         (OptimizePlans.plans ()).ProofSites |> List.rev |> ProofObligations.build
+    structuralReplays ()
     computationReplays capture
     let retained = capture "547"
     if retained.Length <> 2 || not (retained |> List.forall (fun n ->

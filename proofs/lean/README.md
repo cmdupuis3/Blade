@@ -12,7 +12,10 @@ projected IR graph and compares shared reads to an independent copy.
 `TransposeReplay.lean` uses `SharedTransform.replay_sound` to check swaps and
 copy-on-bind identities. The proofs for named splices and subsequent aliases
 take the earlier proofs as arguments. `PayloadReplay.lean` composes sign-bit
-identities with those storage proofs. `IndexDomain.lean` describes named
+identities with those storage proofs. `IdentityReplay.lean` proves typed
+structural value identities, contextual reads through stable snapshots and
+independent materializations. The optimizer can consume a typed value proof
+before checking its own storage requirements. `IndexDomain.lean` describes named
 rectangles and ordered reads. `ComputationReplay.lean` checks pointwise maps,
 strict folds, modular addition and licensed floating-point permutations.
 Both the local replay project and the
