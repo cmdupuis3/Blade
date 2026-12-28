@@ -121,6 +121,11 @@ The proofs workflow also runs
 `blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade`.
 It requires three [kernel-checked rewrites](proofs.md#transpose-replay) in order, including the
 two identical swap chains at separate sites. This command fails if Lean is unavailable.
+The workflow also compares verified and ordinary emission, checks coverage for
+named splices and simulates a checker that returns only one of three results.
+All five compiler commands must refuse that incomplete batch before publishing
+output or running a program. Use `--verify-lean` for routine builds where a program
+with no eligible sites should succeed.
 
 ## Writing a test
 

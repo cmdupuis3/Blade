@@ -1010,9 +1010,8 @@ type OptimizerPlans =
       CallableLets: Map<IRId, IRId>
       /// OptimizeTranspose.fs, AliasElideTable: the elided `let X = Y` copies.
       AliasElide: Set<IRId>
-      /// Applied, non-spliced dense swap chains, newest first. Keep even
-      /// identical-looking sites distinct, independent of decision logging.
-      TransposeReplays: TransposeReplay.Witness list
+      /// Newest first, including decisions outside the replay fragment.
+      ProofSites: ProofObligations.Site list
       InPlace: InPlaceFamily
       Streaming: StreamingFamily
       /// OptimizeAssemblyDest.fs, AssemblyDestTable.
@@ -1065,7 +1064,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       CallElideRefs = None
       CallableLets = Map.empty
       AliasElide = Set.empty
-      TransposeReplays = []
+      ProofSites = []
       InPlace =
           { LuCompanion = { Factors = Set.empty; Solves = Map.empty; Lasts = Set.empty }
             GroupView = { Groups = Map.empty; Ungroups = Map.empty }

@@ -812,13 +812,35 @@ let private corpusFile (area: string) (id: string) : string =
 // against the production guard. Case 554 must retain its writable snapshot.
 let private transposeReplays () : Group list =
     let m = oneModule (corpusFile "index-types" "546")
-    let ws = (OptimizePlans.plans ()).TransposeReplays |> List.rev
+    let sites = (OptimizePlans.plans ()).ProofSites |> List.rev
+    let ws = ProofObligations.transposes sites
     let expected =
         [ "T3", [0,1; 0,1; 0,1], [(0,1)]
           "R", [0,1; 1,2; 0,1], [(0,2)]
           "t", [0,1; 1,2; 0,1], [(0,2)] ]
     if (ws |> List.map (fun w -> w.Subject, w.Source.Swaps, w.Replacement.Swaps)) <> expected then
         bridgeFail "index-types/546: missing, extra or incorrect transpose witnesses"
+    let mutable batches = []
+    let checkBatch batch =
+        batches <- batch :: batches
+        Ok ()
+    let unsupported : ProofObligations.Site = { Subject = "copy"; Evidence = ProofObligations.Unsupported "last copy" }
+    let rejected = { unsupported with Evidence = ProofObligations.Rejected "inconsistent IR" }
+    let assess = ProofObligations.assess checkBatch
+    if (assess ProofObligations.Off sites).Outcome <> ProofObligations.Disabled
+       || (assess ProofObligations.On []).Outcome <> ProofObligations.NoObligations
+       || (assess ProofObligations.On [ unsupported ]).Outcome <> ProofObligations.NoObligations then
+        bridgeFail "off or empty batches reported a proof"
+    match (assess ProofObligations.On (sites @ [ rejected ])).Outcome with
+    | ProofObligations.Failed _ when batches.IsEmpty -> ()
+    | _ -> bridgeFail "a guard rejection or disabled batch reached Lean"
+    let mixed = assess ProofObligations.On (sites @ [ unsupported; sites.Head ])
+    if mixed.Outcome <> ProofObligations.Checked || ProofObligations.counts mixed <> (4, 1, 0)
+       || batches <> [ ws @ [ ws.Head ] ] then
+        bridgeFail "replay lost an occurrence or silently dropped an unsupported site"
+    let failed = ProofObligations.assess (fun _ -> Error "failure") ProofObligations.On sites
+    if failed.Outcome <> ProofObligations.Failed "failure" || not ((LeanLayer.coverageJson failed).Contains "\"kernel_checked\":0") then
+        bridgeFail "a failed batch credited one or more sites"
     let a = m.Bindings |> List.find (fun b -> b.Name = "A")
     let root = IRVar (a.Id, a.Type)
     let chain steps = steps |> List.fold (fun node (i, j) -> IRTranspose (node, i, j)) root
@@ -844,14 +866,15 @@ let private transposeReplays () : Group list =
     if Result.isOk (TransposeReplay.check "empty" (chain [0,1; 0,1]) root) then
         bridgeFail "accepted removal of the final copy"
     oneModule (corpusFile "index-types" "554") |> ignore
-    if not (OptimizePlans.plans ()).TransposeReplays.IsEmpty then
+    if not (OptimizePlans.plans ()).ProofSites.IsEmpty then
         bridgeFail "another compilation's replay leaked, or a writable identity was certified"
     // Repeated sites are distinct, even if their evidence text would coalesce.
-    let complete = "blade-transpose-v1 0\nblade-transpose-v1 1\n"
+    let complete = "blade-transpose-v2 0\nblade-transpose-v2 1\n"
     if Result.isError (LeanLayer.replayResult 2 (0, complete, ""))
        || Result.isOk (LeanLayer.replayResult 2 (1, complete, ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v1 0\n", ""))
-       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v1 1", "v1 0"), "")) then
+       || Result.isOk (LeanLayer.replayResult 2 (0, "blade-transpose-v2 0\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete + "blade-transpose-v1 2\n", ""))
+       || Result.isOk (LeanLayer.replayResult 2 (0, complete.Replace("v2 1", "v2 0"), "")) then
         bridgeFail "incorrect Lean replay completion check"
     let r = valid.Replacement
     let invalid =
@@ -866,6 +889,9 @@ let private transposeReplays () : Group list =
       { Name = "transposeRefusals"; Link = "transpose-normal-form"; Observed = Pinned; LeanType = "Bool"
         Rows =
           [ let actual = ws[1]
+            // A shared lie used to pass both equal-summary and equal-result checks.
+            let badAxes (s: TransposeReplay.Side) = { s with Axes = [4;5;6]; ResultAxes = [4;5;6] }
+            yield LeanLayer.replayTerm { actual with Source = badAxes actual.Source; Replacement = badAxes actual.Replacement }, "false"
             let altered = { actual.Replacement with Swaps = [(0,1)] }
             yield LeanLayer.replayTerm { actual with Replacement = altered }, "false"
             for bad in invalid do yield LeanLayer.replayTerm { valid with Replacement = bad }, "false" ] } ]

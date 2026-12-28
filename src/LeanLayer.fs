@@ -1,8 +1,7 @@
 // Where the Lean proof layer is on this machine (docs/proofs.md "The Lean
 // layer"): the `lake` program, the project `proofs/lean`, Mathlib's prebuilt
 // objects and the built library. `blade doctor` reports it and `blade test
-// proof-bridge` and `blade plan --verify-transposes` run Lean through it.
-// The compiler needs no Lean installation to compile a program.
+// proof-bridge` and the verification flags run Lean through it.
 module Blade.LeanLayer
 
 open System
@@ -26,7 +25,7 @@ let private elanBin () : string =
     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".elan", "bin")
 
 /// The directory that holds `proofs/lean/lakefile.toml`, searched upward from
-/// the working directory and then from the binary.
+/// the binary and then from the working directory.
 let private projectDir () : string option =
     let rec up (dir: string) : string option =
         let candidate = Path.Combine(dir, "proofs", "lean")
@@ -35,7 +34,7 @@ let private projectDir () : string option =
             match Blade.Nullness.directoryOf dir with
             | Some parent when parent <> dir -> up parent
             | _ -> None
-    [ Directory.GetCurrentDirectory(); AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, '/') ]
+    [ AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, '/'); Directory.GetCurrentDirectory() ]
     |> List.tryPick up
 
 /// Run `lake <args>` in `project`, with elan's folder on the child's PATH
@@ -135,7 +134,7 @@ let private leanSide (side: TransposeReplay.Side) =
 let internal replayTerm (w: TransposeReplay.Witness) =
     $"Blade.TransposeReplay.accepts {leanSide w.Source} {leanSide w.Replacement}"
 
-let private marker i = $"blade-transpose-v1 {i}"
+let private marker i = $"blade-transpose-v2 {i}"
 
 /// Instantiate the soundness theorem for each actual pair. The kernel
 /// discharges the closed acceptance premise, without running native_decide.
@@ -143,15 +142,15 @@ let internal replayFile (ws: TransposeReplay.Witness list) =
     let lines =
         [ yield "import BladeProofs.TransposeReplay"
           for (i, w) in List.indexed ws do
-              yield $"example : Blade.TransposeReplay.ReadsAgree {leanSide w.Source} {leanSide w.Replacement} := by"
-              yield "  apply Blade.TransposeReplay.accepted_reads"
+              yield $"example : Blade.TransposeReplay.Normalization {leanSide w.Source} {leanSide w.Replacement} := by"
+              yield "  apply Blade.TransposeReplay.accepted_normalization"
               yield "  decide +kernel"
               yield $"#eval IO.println \"{marker i}\"" ]
     String.concat "\n" lines + "\n"
 
 let internal replayResult count (code: int, stdout: string, stderr: string) =
     let seen =
-        stdout.Split('\n') |> Array.map _.Trim() |> Array.filter (fun s -> s.StartsWith "blade-transpose-v1 ")
+        stdout.Split('\n') |> Array.map _.Trim() |> Array.filter (fun s -> s.StartsWith "blade-transpose-")
         |> Array.toList
     if code <> 0 then Error $"Lean exited with {code}: {(stdout + stderr).Trim()}"
     elif count = 0 || seen <> List.init count marker then Error "missing, duplicate or unexpected Lean replay results"
@@ -171,9 +170,52 @@ let verifyTransposes (ws: TransposeReplay.Witness list) : Result<unit, string> =
                 if File.Exists file then File.Delete file
                 dir.Delete())
 
+/// The optimizer prepends entries. Freeze one ordered batch per compilation
+/// before choosing a backend, starting code generation or consulting a cache.
+let review mode =
+    let sites = (OptimizePlans.plans ()).ProofSites |> List.rev
+    let check ws =
+        try verifyTransposes ws
+        with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
+    ProofObligations.assess check mode sites
+
+let summary (report: ProofObligations.Report) =
+    let eligible, unsupported, rejected = ProofObligations.counts report
+    let result =
+        match report.Outcome with
+        | ProofObligations.Disabled -> $"{eligible} IR-checked"
+        | ProofObligations.NoObligations -> "no eligible rewrites"
+        | ProofObligations.Checked -> $"{eligible} kernel-checked"
+        | ProofObligations.Failed _ -> "verification failed"
+    $"transpose-normal-form: {result}, {unsupported} unsupported, {rejected} rejected by the IR guard"
+
+/// Every applied site is either an eligible witness or an explicit exclusion.
+/// A guard rejection did not alter the IR. A failed batch certifies no sites.
+let coverageJson (report: ProofObligations.Report) =
+    let eligible, unsupported, rejected = ProofObligations.counts report
+    let state, checkedCount =
+        match report.Outcome with
+        | ProofObligations.Disabled -> "off", 0
+        | ProofObligations.NoObligations -> "no-obligations", 0
+        | ProofObligations.Checked -> "kernel-checked", eligible
+        | ProofObligations.Failed _ -> "failed", 0
+    let quote = Blade.Effects.Decisions.jsonString
+    let exclusions =
+        report.Sites |> List.choose (fun site ->
+            let entry (status: string) why =
+                Some $"""{{"subject":{quote site.Subject},"status":"{status}","reason":{quote why}}}"""
+            match site.Evidence with
+            | ProofObligations.Supported _ -> None
+            | ProofObligations.Unsupported why -> entry "unsupported" why
+            | ProofObligations.Rejected why -> entry "rejected" why)
+        |> String.concat ","
+    $"""{{"scope":"transpose-normal-form","status":"{state}","applied":{eligible + unsupported},"eligible":{eligible},"kernel_checked":{checkedCount},"unsupported":{unsupported},"rejected":{rejected},"exclusions":[{exclusions}]}}"""
+
 /// One entry per occurrence. Neither the human plan nor the decision
 /// collector's deduplicated text is used as an input to the checker.
-let transposeJson (verified: bool) (ws: TransposeReplay.Witness list) =
+let transposeJson (report: ProofObligations.Report) =
+    let ws = ProofObligations.transposes report.Sites
+    let verified = report.Outcome = ProofObligations.Checked
     let quote = Blade.Effects.Decisions.jsonString
     let sideJson (s: TransposeReplay.Side) =
         let swaps = s.Swaps |> List.map (fun (i, j) -> $"[{i},{j}]") |> String.concat ","
@@ -181,5 +223,5 @@ let transposeJson (verified: bool) (ws: TransposeReplay.Witness list) =
     let status = if verified then "kernel-checked" else "ir-checked"
     let entry i (w: TransposeReplay.Witness) =
         let elem = quote (Blade.IRPrint.ppIRType w.ElementType)
-        $"""{{"site":{i},"schema":1,"subject":{quote w.Subject},"element_type":{elem},"source":{sideJson w.Source},"replacement":{sideJson w.Replacement},"status":"{status}","theorem":"Blade.TransposeReplay.accepted_reads","property":"structural reads","trusted":"IR projection, type and binding identity"}}"""
+        $"""{{"site":{i},"schema":2,"subject":{quote w.Subject},"element_type":{elem},"source":{sideJson w.Source},"replacement":{sideJson w.Replacement},"status":"{status}","theorem":"Blade.TransposeReplay.accepted_normalization","property":"named axes, structural reads and fresh logical copies","trusted":"IR projection, type and binding identity, eager swap allocation"}}"""
     "[" + (ws |> List.mapi entry |> String.concat ",") + "]"

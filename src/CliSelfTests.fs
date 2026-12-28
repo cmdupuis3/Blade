@@ -594,6 +594,17 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
         (match parses "plan" [ "--verify-transposes"; "f.blade"; "--json" ], parses "run" [ "f.blade"; "--verify-transposes" ] with
          | Ok o, Error _ -> o.VerifyTransposes && o.Json && o.File = Some "f.blade"
          | _ -> false) ""
+    recordCase "flags: whole-program verbs opt into Lean or explicitly turn it off"
+        ([ "check"; "plan"; "emit"; "compile"; "run" ] |> List.forall (fun verb ->
+            match parses verb [ "--verify-lean"; "f.blade" ], parses verb [ "f.blade"; "--no-verify-lean" ], parses verb [ "f.blade" ] with
+            | Ok on, Ok off, Ok unset -> on.VerifyLean = Some true && off.VerifyLean = Some false && unset.VerifyLean = None
+            | _ -> false)) ""
+    recordCase "flags: conflicting Lean options and IDE verification are refused"
+        ([ "plan", [ "--no-verify-lean"; "--verify-transposes" ]
+           "plan", [ "--verify-transposes"; "--no-verify-lean" ]
+           "compile", [ "--verify-lean"; "--no-verify-lean" ]
+           "ide check", [ "--verify-lean" ] ]
+         |> List.forall (fun (verb, flags) -> Result.isError (parses verb ("f.blade" :: flags)))) ""
     recordCase "flags: ide check takes --json on either side of the file"
         (match parses "ide check" [ "f.blade"; "--json" ], parses "ide check" [ "--json"; "f.blade" ] with
          | Ok a, Ok b -> a.File = Some "f.blade" && b.File = Some "f.blade"

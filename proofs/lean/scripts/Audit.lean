@@ -345,7 +345,7 @@ unsafe def main (args : List String) : IO UInt32 := do
 
   -- The compiler's replay theorem originates in Lean. It has no Rocq
   -- migration row and must not rely on native evaluation or extra axioms.
-  let replay := `Blade.TransposeReplay.accepted_reads
+  let replay := `Blade.TransposeReplay.accepted_normalization
   if !env.contains replay then
     findings := findings.push s!"missing compiler theorem {replay}"
   else

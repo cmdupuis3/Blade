@@ -41,6 +41,7 @@ on:
       - 'src/ProofLinks.fs'
       - 'src/LeanLayer.fs'
       - 'src/TransposeReplay.fs'
+      - 'src/ProofObligations.fs'
       - 'src/OptimizeTranspose.fs'
       - 'src/OptimizePlans.fs'
       - 'src/Types.fs'
@@ -51,6 +52,7 @@ on:
       - 'Blade.fsproj'
       - 'tests/corpus/index-types/546_*'
       - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/556_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -69,6 +71,7 @@ on:
       - 'src/ProofLinks.fs'
       - 'src/LeanLayer.fs'
       - 'src/TransposeReplay.fs'
+      - 'src/ProofObligations.fs'
       - 'src/OptimizeTranspose.fs'
       - 'src/OptimizePlans.fs'
       - 'src/Types.fs'
@@ -79,6 +82,7 @@ on:
       - 'Blade.fsproj'
       - 'tests/corpus/index-types/546_*'
       - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/556_*'
       - 'src/StructuralTransform.fs'
       - 'src/IRStorage.fs'
       - 'src/Deduce.fs'
@@ -228,15 +232,55 @@ jobs:
           blade=./bin/Release/net10.0/Blade
           program=tests/corpus/index-types/546_transpose_chain_composes.blade
           "$blade" plan --verify-transposes --json "$program" |
-            jq -e '.transpose_replays |
-                   (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
-                   all(.schema == 1 and .status == "kernel-checked")'
+            jq -e '(.proof_coverage | .applied == 3 and .eligible == 3 and .kernel_checked == 3 and .unsupported == 0 and .rejected == 0) and
+                   (.transpose_replays | (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
+                   all(.schema == 2 and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
+          "$blade" --verify-lean check "$program"
+          "$blade" emit "$program" --verify-lean -o "$RUNNER_TEMP/checked.cpp"
+          "$blade" emit "$program" --no-verify-lean -o "$RUNNER_TEMP/ordinary.cpp"
+          cmp "$RUNNER_TEMP/checked.cpp" "$RUNNER_TEMP/ordinary.cpp"
+          "$blade" plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade |
+            jq -e '[.decisions[] | select(.rule == "transpose-normal-form" and .outcome == "applied") | .subject] as $applied |
+                   .proof_coverage | .status == "no-obligations" and .kernel_checked == 0 and
+                   .applied == .unsupported and .unsupported == ($applied | length) and
+                   ([.exclusions[].subject] | sort) == ($applied | sort) and
+                   (.exclusions | any(.reason == "named binding splice"))'
           if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
             echo "Verification succeeded with no eligible rewrites"
             exit 1
           fi
           jq -e '(.transpose_replays // []) == [] and
                  any(.decisions[]; .rule == "transpose-normal-form" and .reason == "disabled by BLADE_TRANSPOSE_ELIDE")' "$RUNNER_TEMP/disabled.json"
+
+      - name: Refuse backend output and execution on incomplete replay
+        shell: bash
+        run: |
+          blade=./bin/Release/net10.0/Blade
+          program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          # An apparently successful checker with a missing response must fail closed.
+          mkdir -p "$RUNNER_TEMP/incomplete"
+          printf '#!/bin/sh\necho "blade-transpose-v2 0"\n' > "$RUNNER_TEMP/incomplete/lake"
+          chmod +x "$RUNNER_TEMP/incomplete/lake"
+          export PATH="$RUNNER_TEMP/incomplete:$PATH"
+          "$blade" --no-verify-lean check "$program"
+          for verb in check plan emit compile run; do
+            flags=()
+            case "$verb" in
+              emit|compile) flags=(-o "$RUNNER_TEMP/refused.out") ;;
+              plan) flags=(--json) ;;
+            esac
+            if "$blade" --verify-lean "$verb" "$program" "${flags[@]}" > "$RUNNER_TEMP/probe" 2> "$RUNNER_TEMP/reason"; then
+              echo "Incomplete verification accepted by $verb"
+              exit 1
+            fi
+            grep -F 'missing, duplicate or unexpected Lean replay results' "$RUNNER_TEMP/reason"
+            if [[ $verb == plan ]]; then
+              jq -e '.ok == false and .proof_coverage.status == "failed" and .proof_coverage.kernel_checked == 0' "$RUNNER_TEMP/probe"
+            else
+              test ! -s "$RUNNER_TEMP/probe"
+            fi
+            test ! -e "$RUNNER_TEMP/refused.out"
+          done
 
       # Run the compiler-facing checks before downloading any Mathlib objects.
       - name: Check structural transforms with Lean alone

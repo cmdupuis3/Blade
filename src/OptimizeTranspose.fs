@@ -141,6 +141,16 @@ let private recordTransposeNF (subject: string) (outcome: Blade.Effects.Decision
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
+let private recordEvidence subject evidence =
+    let site : ProofObligations.Site = { Subject = subject; Evidence = evidence }
+    updatePlans (fun plans -> { plans with ProofSites = site :: plans.ProofSites })
+
+// Every applied transpose-normal-form decision accounts for its coverage,
+// including storage and fusion rules outside the dense-swap theorem.
+let private recordApplied subject proof evidence =
+    recordEvidence subject proof
+    recordTransposeNF subject Blade.Effects.Applied evidence
+
 /// A value that OWNS a freshly allocated pool no binding names, and is not
 /// deferred: the shared fresh-pool classification minus the deferred map
 /// forms (a deferred map is not stored; reading it re-runs its kernel on
@@ -618,7 +628,7 @@ type private TnfOutcome =
     | TnfKeep                                  // a one-node chain: nothing to compose
     | TnfAlready of shape: string * nfLen: int // its normal form is no shorter
     | TnfDecline of why: string * shape: string
-    | TnfApply of expr: IRExpr * shape: string * why: string
+    | TnfApply of expr: IRExpr * shape: string * why: string * proof: ProofObligations.Evidence
 
 /// The setup of `normalizeTransposesModule` that its three absorptions read, built once per call (cleanup
 /// item 2). Field names are the bindings' own, so the lifted bodies read them unchanged.
@@ -763,7 +773,7 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                 recordTransposeNF b.Name (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 v
             else
-                recordTransposeNF b.Name Blade.Effects.Applied ev
+                recordApplied b.Name (ProofObligations.Unsupported "producer fusion") ev
                 mintedKernels.Add((c.Id, lam))
                 IRCompute apply
         | IRMethodFor _, None, _ -> decline "the output is not a dense rank-2 array over two plain axes"
@@ -1015,7 +1025,7 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                 recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 Some (IRLet (src, tv, body))
             else
-                recordTransposeNF subject Blade.Effects.Applied ($"transpose absorbed into {consumer} (strict exact chain)" :: ev)
+                recordApplied subject (ProofObligations.Unsupported "fold absorption") ($"transpose absorbed into {consumer} (strict exact chain)" :: ev)
                 let xRead = match x with IRVar _ -> x | _ -> IRVar (src, typeOf x)
                 let comb' = rebuildComb (IRIndex (xRead, [ IRVar (b, tb); IRVar (a, ta) ], None))
                 let nest' =
@@ -1233,7 +1243,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
             false
         else
-            recordTransposeNF subject Blade.Effects.Applied ($"transpose absorbed into {consumer}" :: ev)
+            recordApplied subject (ProofObligations.Unsupported "fold absorption") ($"transpose absorbed into {consumer}" :: ev)
             true
     // FORM A, THE RANK-K DESUGAR (TypeCheckInfer.inferReduceCore's
     // `rankKDesugar`): a full fold of a dense rank-2 array with literal
@@ -1347,15 +1357,22 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             // Replay only this local rule (proof link transpose-normal-form).
             // Check actual source and rebuilt IR before committing the rewrite.
             // A splice changes the root, and an empty chain can change storage.
-            | Ok why when enabled && not spliced && not nf.IsEmpty && nSwaps = ops.Length
-                          && TransposeReplay.denseRoot base1 ->
-                match TransposeReplay.check subject e nfExpr with
-                | Error problem -> TnfDecline ($"IR replay rejected the replacement: {problem}", shape)
-                | Ok witness ->
-                    updatePlans (fun plans -> { plans with TransposeReplays = witness :: plans.TransposeReplays })
-                    let link = Blade.ProofLinks.evidence "transpose-normal-form"
-                    TnfApply (nfExpr, shape, $"{why}; IR replay checked the base, axes and permutation; {link}")
-            | Ok why -> TnfApply (nfExpr, shape, why)
+            | Ok why ->
+                let outside reason = TnfApply (nfExpr, shape, why, ProofObligations.Unsupported reason)
+                if spliced then outside "named binding splice"
+                elif nf.IsEmpty then outside "last copy removed"
+                elif nSwaps <> ops.Length then outside "payload action"
+                elif not (TransposeReplay.denseRoot base1) then outside "base outside the dense variable fragment"
+                elif not enabled then outside "disabled"
+                else
+                    match TransposeReplay.check subject e nfExpr with
+                    | Error problem ->
+                        recordEvidence subject (ProofObligations.Rejected problem)
+                        TnfDecline ($"IR replay rejected the replacement: {problem}", shape)
+                    | Ok witness ->
+                        let proof = ProofObligations.Supported (ProofObligations.TransposeNormalization witness)
+                        let link = Blade.ProofLinks.evidence "transpose-normal-form"
+                        TnfApply (nfExpr, shape, $"{why}; IR replay checked the base, axes and permutation; {link}", proof)
         // A fold of every row of a transpose, in a function body.
         let storedHere =
             lazy (
@@ -1471,12 +1488,12 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                     | None -> None
                     | Some (ops, rootExpr, ev, mids) ->
                         match outcome true copyBind ops rootExpr e with
-                        | TnfApply (nfExpr, shape, why) when enabled ->
-                            recordTransposeNF subject Blade.Effects.Applied [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
+                        | TnfApply (nfExpr, shape, why, proof) when enabled ->
+                            recordApplied subject proof [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
                             for m in mids do
                                 splicedThrough <- splicedThrough.Add (m, subject :: (Map.tryFind m splicedThrough |> Option.defaultValue []))
                             Some nfExpr
-                        | TnfApply (_, shape, why) ->
+                        | TnfApply (_, shape, why, _) ->
                             recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
                             Some (asWritten ())
                         | TnfDecline (why, shape) ->
@@ -1502,11 +1519,11 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | TnfDecline (why, shape) ->
                     recordTransposeNF subject (Blade.Effects.Declined why) [ shape ]
                     asWritten ()
-                | TnfApply (_, shape, why) when not enabled ->
+                | TnfApply (_, shape, why, _) when not enabled ->
                     recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") [ shape; why; tnfLegality; tnfCost ops0 base1 ]
                     asWritten ()
-                | TnfApply (nfExpr, shape, why) ->
-                    recordTransposeNF subject Blade.Effects.Applied [ shape; why; tnfLegality; tnfCost ops0 base1 ]
+                | TnfApply (nfExpr, shape, why, proof) ->
+                    recordApplied subject proof [ shape; why; tnfLegality; tnfCost ops0 base1 ]
                     nfExpr
             | IRCompute (IRApplyCombinator info) when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
             | IRApplyCombinator info when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
@@ -1635,7 +1652,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                         recordTransposeNF cb.Name (Blade.Effects.Declined $"`{cb.Name}` is kept: the print selection names it") [ ev ]
                         decided <- decided.Add cid
                     | [], Some _ ->
-                        recordTransposeNF cb.Name Blade.Effects.Applied
+                        recordApplied cb.Name (ProofObligations.Unsupported "unused binding elision")
                             [ $"`{cb.Name}` is elided: no reader is left, the print selection (BLADE_PRINT / --print) excludes it, and its value is a transpose chain of a stored array (no failure, no effect): no allocation, no copy"; ev ]
                         bindingsOut <- bindingsOut |> List.filter (fun b -> b.Id <> cid)
                         decided <- decided.Add cid
@@ -1822,7 +1839,7 @@ let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (m
         | Ok ev when not enabled -> recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ((what :: ev) @ extra)
         | Ok ev ->
             AliasElideTable.record aid
-            recordTransposeNF subject Blade.Effects.Applied ((what :: ev) @ extra)
+            recordApplied subject (ProofObligations.Unsupported "read-only alias") ((what :: ev) @ extra)
     let isArray (t: IRType) = match stripUnits t with ArrayElem _ -> true | _ -> false
     for b in modul.Bindings do
         match b.Value with

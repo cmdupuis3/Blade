@@ -162,32 +162,57 @@ examples. It reports the remaining groups and the full audit as skipped.
 
 ### Transpose replay
 
+Use `--verify-lean` before the command or among the file options on `check`,
+`plan`, `emit`, `compile` and `run`. Verification defaults to off. With
+`--no-verify-lean` or the default, Blade needs no Lean installation.
+
+```sh
+blade --verify-lean check program.blade
+blade plan program.blade --verify-lean --json
+blade compile --verify-lean program.blade -o program
+```
+
+**The current scope is local, dense transpose normalization.** For a shorter,
+nonempty chain of swaps on a single dense variable with plain axes, Blade checks
+the rebuilt IR against the source before committing the rewrite. It requires
+the same leaf occurrence, checks types and axis identities, and independently
+swaps slots to compare permutations. An IR guard rejection keeps the original
+expression. The guard runs in both modes.
+
+With verification on, Blade collects one ordered batch of typed obligations after
+IR validation. A repeated site gets a separate check. A rejected candidate,
+missing checker for an eligible batch, build failure or incomplete replay stops
+the command before backend selection, artifact output or executable cache lookup.
+The compiler writes its summary to stderr to preserve program and emitter output.
+A program with no eligible sites succeeds without starting Lean and reports that
+there was nothing to verify. To require at least one eligible site, use the
+stricter plan option, for example in CI.
+
 ```sh
 blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade
 ```
 
-For a shorter, nonempty swap chain over a single dense variable with plain axes, the
-optimizer checks the original and rebuilt IR before applying the rewrite. It requires
-the same leaf occurrence at the same evaluation site, checks types and axis identities,
-and independently swaps slots to compare the two permutations. A failed check keeps the
-original expression. This guard runs even when no plan is requested.
+`blade plan --json` reports `proof_coverage` for `transpose-normal-form`.
+`applied` is the sum of `eligible` and `unsupported`. The `exclusions` list gives
+a subject and reason for each unsupported application or rejected candidate.
+Rejected candidates did not change the IR. Unsupported applications can proceed
+in either mode and never earn proof credit. Only a complete successful batch
+earns `kernel_checked` credit. The status is `off`, `no-obligations`,
+`kernel-checked` or `failed`. A successful status covers just the eligible sites.
 
-`blade plan --json` lists each checked occurrence in `transpose_replays`, with swaps
-ordered innermost first. Site numbers are local to the compilation. The default status
-is `ir-checked`. With `--verify-transposes`, Blade batches all sites into one Lean file.
-For each pair the kernel checks acceptance and applies
-[`Blade.TransposeReplay.accepted_reads`](../proofs/lean/BladeProofs/TransposeReplay.lean)
-to establish equal structural reads for every base store and output coordinate.
-The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib. Lake rebuilds
-missing or outdated modules from the same sources used in the full proof library.
-Only a successful batch with a result for every site earns `kernel-checked`.
-No eligible sites, missing tools, build errors or any failed replay give a nonzero exit.
-Ordinary compilation needs no Lean installation.
+When present, `transpose_replays` lists each eligible occurrence (schema 2) with
+compilation-local site numbers and innermost swaps first. Its default status is
+`ir-checked`. For each pair, the kernel checks acceptance and applies
+[`Blade.TransposeReplay.accepted_normalization`](../proofs/lean/BladeProofs/TransposeReplay.lean).
+It checks how each side permutes the named axes, proves equal reads for every
+base store and output coordinate, and shows that both chains return a fresh
+logical pool under eager swap allocation. The [replay project](../proofs/lean/replay/lakefile.toml)
+needs no Mathlib. Lake rebuilds outdated modules from the full library's sources.
 
-The theorem relies on Blade to project the IR faithfully and identify the same binding
-version, element type and named axes. It says nothing about ownership, generated code
-or optimality. Both sides still make a copy. Eliminating the last copy, splicing through
-named bindings, packed axes and payload operations stay under their existing rules.
+The theorem relies on Blade's IR projection, binding identity and element types.
+It does not establish physical allocation, storage reuse, ownership or backend
+correctness. Removing the last copy, splicing through named bindings, packed
+axes, payload actions and fusion remain outside this check.
 
 ---
 

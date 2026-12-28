@@ -8,6 +8,9 @@ The Lean 4 port of the Rocq tower in `proofs/`, on Mathlib. One Lean module per 
 from StructuralCalls, RelativeAction and SharedTransform, in their original namespaces.
 `BladeProofs/TransposeReplay.lean` is a Lean-only addition. It specializes
 `SharedTransform.replay_sound` for the compiler's [transpose replay](../../docs/proofs.md#transpose-replay).
+The compiler's `--verify-lean` option instantiates `accepted_normalization`
+at each eligible site. This proves the named axis mapping and equality of
+structural reads, and preserves freshness in a logical eager allocation model.
 Both the replay module and the full audit check the theorem's dependencies against
 the permitted axioms, outside the Rocq migration ledger.
 

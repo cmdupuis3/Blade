@@ -286,6 +286,7 @@
     <Compile Include="src/OptimizeAnalysis.fs" />
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
     <Compile Include="src/TransposeReplay.fs" />
+    <Compile Include="src/ProofObligations.fs" />
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
     <!-- Integer ranges of IR expressions: the query (`intervalOf`, `kernelEnvs`) the generators may call,
