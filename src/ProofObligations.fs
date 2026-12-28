@@ -5,7 +5,7 @@ module Blade.ProofObligations
 
 open Blade.Types
 
-type Mode = Off | On
+type Mode = Off | On | RequireBackend
 
 type Row =
     { Key: IRId
@@ -227,7 +227,7 @@ let assessWithIdentities (check: Node list -> Result<unit, string>) (mode: Mode)
     let outcome =
         match mode with
         | Off -> Disabled
-        | On ->
+        | On | RequireBackend ->
             let refusal =
                 all |> List.tryPick (fun s ->
                     match s.Evidence with

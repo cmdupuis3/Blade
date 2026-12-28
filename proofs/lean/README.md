@@ -18,6 +18,10 @@ independent materializations. The optimizer can consume a typed value proof
 before checking its own storage requirements. `IndexDomain.lean` describes named
 rectangles and ordered reads. `ComputationReplay.lean` checks pointwise maps,
 strict folds, modular addition and licensed floating-point permutations.
+[BackendReplay.lean](BladeProofs/BackendReplay.lean) validates the complete
+[computation body](../../docs/proofs.md#backend-translation-validation) of
+supported C++ programs. It checks the emitted lines and proves a simulation
+of rectangular values by handles and flat pools after every statement.
 Both the local replay project and the
 full audit check dependencies against the permitted axioms. These additions
 live outside the Rocq migration ledger.

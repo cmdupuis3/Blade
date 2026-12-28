@@ -1,4 +1,5 @@
 import BladeProofs.IdentityReplay
+import BladeProofs.BackendReplay
 import BladeProofs.ComputationReplay
 
 /- Counterexamples to treating an empty swap sequence as sufficient evidence
@@ -120,3 +121,37 @@ example : star .c128 (neg .c128 (0,0)) = (0x8000000000000000,0) := by decide +ke
 example : (none : Option (Value .f64)).map (neg .f64) = none := rfl
 
 end IdentityChecks
+
+namespace BackendChecks
+open Blade.BackendReplay
+
+private def a : Ref := ⟨1, "A", .i64, .matrix 2 3⟩
+private def b : Ref := ⟨2, "B", .i64, .matrix 2 3⟩
+private def t : Ref := ⟨3, "T", .i64, .matrix 3 2⟩
+private def x : Ref := ⟨4, "x", .i64, .scalar⟩
+private def seed : Stmt :=
+  .literal a [⟨1,"1"⟩,⟨2,"1"⟩,⟨3,"1"⟩,⟨4,"1"⟩,⟨5,"1"⟩,⟨6,"1"⟩]
+private def snapshot (share : Bool) : List Stmt :=
+  [seed, .copy b a share, .store a 1 0 ⟨7,"1LL"⟩, .load x b 1 0]
+private def transposed : List Stmt :=
+  [seed, .transpose t a false, .load x t 2 0]
+
+-- The value of every literal is one. Losing a snapshot is still observable.
+example : agrees [] {} (snapshot true) = false := by decide +kernel
+example : agrees [] {} (snapshot false) = true := by decide +kernel
+example : agrees [] {} [seed, .copy b a true, .store b 1 0 ⟨7,"1LL"⟩] = false := by decide +kernel
+example : agrees [] {} [seed, .copy b a true, .load x b 0 2] = true := by decide +kernel
+example : agrees [] {} [seed, .load x a 0 3] = false := by decide +kernel
+example : agrees [] {} [seed, .transpose b a false] = false := by decide +kernel
+example : agrees [] {} [seed, seed] = false := by decide +kernel
+example : agrees [] {} [.copy b a true] = false := by decide +kernel
+example : agrees [] {} [seed, .transpose t a true, .load x t 2 0] = true := by decide +kernel
+example : copyOrder 3 2 true = [(0,0),(1,0),(2,0),(0,1),(1,1),(2,1)] := by decide +kernel
+example : (copyOrder 257 2 true).drop 512 = [(256,0),(256,1)] := by decide +kernel
+example : agrees [] {} transposed = true := by decide +kernel
+example : ((transposed.flatMap lower).foldlM execute {}).bind (fun m => pool m t)
+    = some [1, 4, 2, 5, 3, 6] := by decide +kernel
+example : body (snapshot true) ≠ body (snapshot false) := by decide +kernel
+example : render (.store a 1 0 ⟨7,"1LL"⟩) ≠ ["A[0LL][1LL] = 1LL;"] := by decide +kernel
+
+end BackendChecks

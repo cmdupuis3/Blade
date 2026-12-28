@@ -9,4 +9,4 @@ autoImplicit = false
 
 [[lean_lib]]
 name = "BladeProofs"
-globs = ["BladeProofs.TransformCore", "BladeProofs.StorageReplay", "BladeProofs.TransposeReplay", "BladeProofs.IndexDomain", "BladeProofs.ComputationReplay", "BladeProofs.PayloadReplay", "BladeProofs.IdentityReplay"]
+globs = ["BladeProofs.TransformCore", "BladeProofs.StorageReplay", "BladeProofs.TransposeReplay", "BladeProofs.IndexDomain", "BladeProofs.ComputationReplay", "BladeProofs.PayloadReplay", "BladeProofs.IdentityReplay", "BladeProofs.BackendReplay"]

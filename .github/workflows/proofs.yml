@@ -44,6 +44,12 @@ on:
       - 'src/ProofObligations.fs'
       - 'src/ComputationReplay.fs'
       - 'src/StructuralReplay.fs'
+      - 'src/BackendReplay.fs'
+      - 'src/CodeGen.fs'
+      - 'src/CodeGenBinding.fs'
+      - 'src/CodeGenExpr.fs'
+      - 'src/CodeGenLoopNest.fs'
+      - 'src/CodeGenState.fs'
       - 'src/TypedAst.fs'
       - 'src/TypeEnv.fs'
       - 'src/TypeCheckInfer.fs'
@@ -90,6 +96,12 @@ on:
       - 'src/ProofObligations.fs'
       - 'src/ComputationReplay.fs'
       - 'src/StructuralReplay.fs'
+      - 'src/BackendReplay.fs'
+      - 'src/CodeGen.fs'
+      - 'src/CodeGenBinding.fs'
+      - 'src/CodeGenExpr.fs'
+      - 'src/CodeGenLoopNest.fs'
+      - 'src/CodeGenState.fs'
       - 'src/TypedAst.fs'
       - 'src/TypeEnv.fs'
       - 'src/TypeCheckInfer.fs'
@@ -268,6 +280,26 @@ jobs:
             jq -e '(.proof_coverage | .applied == 3 and .eligible == 3 and .kernel_checked == 3 and .unsupported == 0 and .rejected == 0) and
                    (.transpose_replays | map(select(.site != null)) | (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
                    all(.schema == 5 and .guarantee == "exact" and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
+          # The IR proof gate runs first. Require the backend theorem on the
+          # exact computation that will be sent to the native compiler.
+          dense=tests/corpus/structural-identity/067_backend_dense_memory.blade
+          "$blade" --verify-backend emit "$dense" -o "$RUNNER_TEMP/dense.cpp" 2> "$RUNNER_TEMP/dense.log"
+          grep -F 'C++ computation: kernel-checked (8 statements' "$RUNNER_TEMP/dense.log"
+          "$blade" emit "$dense" --no-verify-lean -o "$RUNNER_TEMP/normal.cpp"
+          cmp "$RUNNER_TEMP/dense.cpp" "$RUNNER_TEMP/normal.cpp"
+          for rows in 0 1; do
+            BLADE_DIRECT_ROWS=$rows "$blade" emit --verify-backend tests/corpus/structural-identity/068_backend_direct_rows.blade -o "$RUNNER_TEMP/rows-$rows.cpp"
+          done
+          grep -F '__tdst[__tT_1 * 8 + __tT_0]' "$RUNNER_TEMP/rows-1.cpp"
+          grep -F 'T[__tT_1][__tT_0]' "$RUNNER_TEMP/rows-0.cpp"
+          "$blade" run --verify-backend tests/corpus/index-types/547_transpose_double_copy_independent.blade > "$RUNNER_TEMP/copied"
+          grep -F 'T2 = ' "$RUNNER_TEMP/copied"
+          if "$blade" emit "$program" --verify-backend -o "$RUNNER_TEMP/unsupported.cpp" 2> "$RUNNER_TEMP/unsupported.log"; then
+            echo "Strict mode accepted a partial computation"
+            exit 1
+          fi
+          grep -F 'unsupported backend computation' "$RUNNER_TEMP/unsupported.log"
+          test ! -e "$RUNNER_TEMP/unsupported.cpp"
           "$blade" --verify-lean check "$program"
           "$blade" emit "$program" --verify-lean -o "$RUNNER_TEMP/checked.cpp"
           "$blade" emit "$program" --no-verify-lean -o "$RUNNER_TEMP/ordinary.cpp"
@@ -365,6 +397,21 @@ jobs:
             else
               test ! -s "$RUNNER_TEMP/probe"
             fi
+            test ! -e "$RUNNER_TEMP/refused.out"
+          done
+
+          # This program has no optimizer or type-checker obligations. A
+          # spurious IR marker must never authorize publication of the C++.
+          printf 'let A: Array<Int64 like Idx<2>> = [1,2]\n' > "$RUNNER_TEMP/body.blade"
+          for verb in emit compile run; do
+            flags=()
+            if [[ "$verb" != run ]]; then flags=(-o "$RUNNER_TEMP/refused.out"); fi
+            if "$blade" --verify-backend "$verb" "$RUNNER_TEMP/body.blade" "${flags[@]}" > "$RUNNER_TEMP/probe" 2> "$RUNNER_TEMP/reason"; then
+              echo "Incomplete backend verification accepted by $verb"
+              exit 1
+            fi
+            grep -F 'missing, duplicate or unexpected Lean backend result' "$RUNNER_TEMP/reason"
+            test ! -s "$RUNNER_TEMP/probe"
             test ! -e "$RUNNER_TEMP/refused.out"
           done
 

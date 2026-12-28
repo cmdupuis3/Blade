@@ -300,7 +300,7 @@ and copy-on-bind policy, and the IR projection of references, captures,
 calls, executable extents, assignments and foreign uses. Write preservation
 assumes every actual write is covered by that projection. The model concerns
 logical values and pools. Physical allocation, lifetime management and
-backend code remain outside it. Blade also checks representation, kernel and
+backend code remain outside this IR proof. Blade also checks representation, kernel and
 seed identity, the relation of fresh loop binders to nominal axes, stored
 inputs, effects, totality and reproducibility settings. Lean checks the
 projected conditions for the selected theorem. The licensed theorem quantifies
@@ -308,6 +308,75 @@ over a common total term function and proves no error bound or floating-point
 associativity. Longer named paths, dynamic or higher-rank fold domains, general
 map bodies, user-defined reorder laws and aliases requiring call storage
 analysis can still be outside the replay fragment.
+
+### Backend translation validation
+
+For `emit`, `compile` and `run`, `--verify-lean` also checks eligible C++
+computations **after emission and before publication or executable cache
+lookup**. Unsupported programs get an explicit message on stderr and retain
+their IR checks. Use `--verify-backend` to require coverage. It enables the
+IR checks and refuses an unsupported backend or program. Both modes refuse
+a mismatched body, a failed proof or a missing verification result for an
+eligible computation. Verification defaults to off. The `check` and `plan`
+commands have no emitted computation to validate.
+
+```sh
+blade --verify-backend run tests/corpus/index-types/547_transpose_double_copy_independent.blade
+blade emit --verify-backend tests/corpus/structural-identity/067_backend_dense_memory.blade -o dense.cpp
+```
+
+[BackendReplay.fs](../src/BackendReplay.fs) projects the entire straight-line
+module from optimized IR. Closed scalar literals follow binding ID order.
+This allows static values read off a type to appear before the array they
+describe. The projection
+refuses any change in the relative order of the remaining statements.
+It extracts the computation from the returned translation unit, between the
+standard main prologue and timing epilogue.
+It strips blank lines, indentation, trailing spaces and comment-only lines.
+A changed statement, extra instruction, or missing boundary fails validation.
+Eligibility depends on the input IR and emission mode. An unexpected output
+cannot reduce the number of statements being verified.
+
+[BackendReplay.lean](../proofs/lean/BladeProofs/BackendReplay.lean) has two
+execution models. The IR binds immutable rectangular values and replaces one
+value on a store. The target binds handles to flat pools. A fresh allocation
+creates a new pool. A wrapper assignment shares the source pool.
+The transpose model follows both emitted loop orders. The ordinary nest
+walks source rows. The direct-row nest walks destination rows in blocks of
+up to 256 source rows and uses explicit flat offsets. Each destination cell
+must be written exactly once. The target checks offsets, lengths, initialization
+and handle lookup.
+
+The kernel checks two obligations together.
+
+- Rendering the target commands gives **every line** of the extracted body,
+  including the literal data, copy lengths, loop bounds, indices and stores.
+- Executing those commands simulates each IR statement. At every statement
+  boundary both executions succeed and all named values agree. Each input
+  cell and each stored literal gets a fresh symbol. The theorem quantifies
+  over all assignments to those symbols. Equal example values cannot hide a
+  wrong index. Case 547 exercises independent mutable copies. Case 067 also
+  exercises a shared wrapper, a rectangular transpose and scalar reads.
+
+The first fragment covers a single module with up to 24 statements and
+128 logical cells across all bindings. It accepts Int32, Int64, Float32
+and Float64 scalar literals, dense vectors and matrices with static positive
+extents, simple distinct C++ names, binding copies, aliases, direct matrix
+transposes, and in-bounds constant-index loads and literal stores. Literals
+must be representable by the supported finite tokens. Case 068 exercises
+32-bit initialization, a singleton array and both transpose loops. The
+bounds limit kernel reduction work during validation. They do not constrain
+ordinary compilation. Dynamic shapes, function calls, general arithmetic
+kernels, packed layouts and LLVM have no backend certificate.
+
+**Trust boundary.** The theorem relates the projected optimized IR to the
+modeled commands whose rendering matches the computation. It trusts Blade's
+IR projection, token spelling and body extraction, and assumes the semantics
+of the rendered C++ subset, including successful allocation, contiguous
+row-major storage, literal conversion and the runtime primitives. It does
+not prove the surrounding translation unit, output formatting, timing,
+external runtime or native compiler, nor does it validate the cached binary.
+IR rewrite coverage and backend coverage are separate properties.
 
 ---
 

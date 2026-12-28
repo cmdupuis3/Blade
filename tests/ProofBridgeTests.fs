@@ -1798,6 +1798,53 @@ let private audit (layer: LeanLayer.Layer) (check: string -> bool -> string -> u
             (if code = 0 then String.concat " | " lines
              else String.concat " | " (findings |> List.truncate 5) + " " + err.Trim())
 
+// Require a proof on the actual emission before exercising mutations.
+// A parser failure, missing Lake or a skipped projection isn't a successful
+// negative test. Only a kernel rejection of the supplied body counts.
+let private backendChecks (check: string -> bool -> string -> unit) =
+    let probe id area edits =
+        match Blade.Lowering.lower (corpusFile area id) with
+        | Error reason -> check $"backend {id}: lowered" false reason
+        | Ok ir ->
+            let cpp, _ = Blade.CodeGen.genSelfContainedProgramFromIR ir "proof_probe"
+            let verify = BackendReplay.verify ir
+            match verify cpp with
+            | BackendReplay.Failed why | BackendReplay.Outside why ->
+                check $"backend {id}: complete C++ computation" false why
+            | BackendReplay.Verified (n, _) ->
+                check $"backend {id}: complete C++ computation" true $"{n} statements"
+                for label, (before: string), (after: string) in edits do
+                    let changed = cpp.Replace(before, after)
+                    let rejected =
+                        match verify changed with
+                        | BackendReplay.Failed why -> why.StartsWith "Lean rejected the emitted computation"
+                        | _ -> false
+                    check $"backend {id}: refuses {label}" (changed <> cpp && rejected) ""
+            let boundary = BackendReplay.computation
+            let malformed =
+                [ cpp + "\n    auto __blade_t1 = TIME;\n"
+                  cpp.Replace("    try {", "    try {\n    // splice\\")
+                  cpp.Replace("    try {", "    try {\n    \"unexpected\";") ]
+            check $"backend {id}: rejects ambiguous boundaries and escaped lines"
+                (List.forall (boundary >> Result.isError) malformed) ""
+    probe "547" "index-types"
+        [ "a truncated copy", "T2_n, pool_base(T2.data)", "1, pool_base(T2.data)"
+          "a redirected store", "U[1LL][1LL] =", "M[1LL][1LL] =" ]
+    probe "067" "structural-identity"
+        [ "a wrong transpose coordinate", "C[__tC_1][__tC_0] =", "C[__tC_0][__tC_1] ="
+          "an unaccounted write", "double w = x[1LL];", "x[1LL] = 0.0; double w = x[1LL];" ]
+    // The flat-row lane uses an explicit source stride. On the nested lane,
+    // exchanging the two source coordinates must fail for the same reason.
+    let wrongCoordinate =
+        if OptimizeGates.directRowsEnabled () then
+            "wrong source stride", "__tsrc[__tT_0 * 2 + __tT_1]", "__tsrc[__tT_0 * 8 + __tT_1]"
+        else "wrong source coordinate", "A[__tT_0][__tT_1]", "A[__tT_1][__tT_0]"
+    probe "068" "structural-identity" [wrongCoordinate]
+    let complete = "blade-backend-v1 complete\n"
+    let accepts text = BackendReplay.acceptResult (0, text, "") |> Result.isOk
+    check "backend: requires one completion marker"
+        (accepts complete && not (accepts "" || accepts (complete + complete) || accepts "blade-backend-v2 complete")) ""
+
 let private runBridge () : BlockResult =
     let block = "Proof Bridge"
     printHeader "Proof Bridge (compiler decisions checked against the Lean models)"
@@ -1839,6 +1886,7 @@ let private runBridge () : BlockResult =
         resultLine Skip $"{rowCount} rows in {remaining.Length} groups not checked, and the audit not run" why
     match LeanLayer.current () with
     | Ok layer ->
+        backendChecks check
         let runFile file = LeanLayer.run layer [ "env"; "lean"; file ] 1800000
         checkWithLean { Header = leanHeader; RunFile = runFile } groups check
         audit layer check
@@ -1846,6 +1894,7 @@ let private runBridge () : BlockResult =
         match LeanLayer.replayRunner () with
         | Error _ -> skipFull groups why
         | Ok runFile ->
+            backendChecks check
             let core, rest = groups |> List.partition (fun g -> replayGroups.Contains g.Name)
             check "all replay groups are present" (core |> List.map _.Name |> Set.ofList = replayGroups) ""
             checkWithLean { Header = replayHeader; RunFile = runFile } core check

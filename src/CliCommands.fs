@@ -148,8 +148,9 @@ let printUsage () =
     printfn "                 Who computes gram(A, A) and `comm` row products when a BLAS library is on:"
     printfn "                 Blade's own tile (native, and auto unless the library is MKL) or the library."
     printfn "                 Results agree to rounding, not to the bit (BLADE_BLAS_PREFER)."
-    printfn "  --verify-lean | --no-verify-lean  Verify structural identities and eligible rewrites with Lean"
-    printfn "                                    (check, plan, emit, compile, run; default off)"
+    printfn "  --verify-lean | --no-verify-lean  Verify eligible IR and backend obligations"
+    printfn "                                    (check, plan, emit, compile, run, default off)"
+    printfn "  --verify-backend                  Require Lean validation of the emitted computation (emit, compile, run)"
     printfn "  --strict-pins  Fail the build on unpinned confirm-and-pin deductions"
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
     printfn "                 decision into source. check / compile / emit / run."
@@ -234,6 +235,7 @@ type internal VerbArgs =
       Json: bool
       VerifyTransposes: bool
       VerifyLean: bool option
+      VerifyBackend: bool
       Mpi: int option
       Memcheck: bool
       Cuda: bool
@@ -256,7 +258,7 @@ let internal supportsLean = function
     | "check" | "plan" | "emit" | "compile" | "run" -> true
     | _ -> false
 
-let internal isLeanFlag flag = flag = "--verify-lean" || flag = "--no-verify-lean"
+let internal isLeanFlag flag = flag = "--verify-lean" || flag = "--no-verify-lean" || flag = "--verify-backend"
 
 /// ONE parser for every file verb: flags in any order around the single
 /// source file, each verb accepting only the flags it has a meaning for.
@@ -265,10 +267,12 @@ let internal isLeanFlag flag = flag = "--verify-lean" || flag = "--no-verify-lea
 /// through to "unrecognized command" -- an error that names nothing.
 let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs, string> =
     let allowed =
-        if supportsLean verb then "--verify-lean" :: "--no-verify-lean" :: verbFlags verb
+        if verb = "emit" || verb = "compile" || verb = "run" then
+            "--verify-backend" :: "--verify-lean" :: "--no-verify-lean" :: verbFlags verb
+        elif supportsLean verb then "--verify-lean" :: "--no-verify-lean" :: verbFlags verb
         else verbFlags verb
     let empty =
-        { File = None; Output = None; Verbose = false; Json = false; VerifyTransposes = false; VerifyLean = None
+        { File = None; Output = None; Verbose = false; Json = false; VerifyTransposes = false; VerifyLean = None; VerifyBackend = false
           Mpi = None; Memcheck = false; Cuda = false; RunRecord = None }
     let accepted () =
         match allowed with
@@ -284,6 +288,11 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
                 Error $"unknown option '{f}' for `{verb}` ({accepted ()})"
         | "--verbose" :: tl -> go { o with Verbose = true } tl
         | "--json" :: tl -> go { o with Json = true } tl
+        | "--verify-backend" :: tl ->
+            if o.VerifyLean = Some false then Error "--verify-backend conflicts with --no-verify-lean"
+            elif o.VerifyBackend then Error "specify --verify-backend only once"
+            else go { o with VerifyBackend = true } tl
+        | "--no-verify-lean" :: _ when o.VerifyBackend -> Error "--verify-backend conflicts with --no-verify-lean"
         | flag :: tl when isLeanFlag flag ->
             let enabled = flag = "--verify-lean"
             if o.VerifyLean.IsSome then Error "specify --verify-lean or --no-verify-lean only once"
@@ -455,13 +464,34 @@ type BackendArtifact =
 let private authorize mode =
     match mode with
     | ProofObligations.Off -> Ok ()
-    | ProofObligations.On ->
+    | ProofObligations.On | ProofObligations.RequireBackend ->
         let report = LeanLayer.review mode
         match report.Outcome with
         | ProofObligations.Failed why -> Error (Blade.Diagnostics.DriverFailure.ofText $"Lean verification failed: {why}")
         | _ ->
             eprintfn "[Lean] %s" (LeanLayer.summary report)
             Ok ()
+
+// Validate the artifact that will actually be returned, before writing a
+// destination, staging a compile, consulting the cache or running a program.
+let private verifyArtifact mode ir artifact =
+    if mode = ProofObligations.Off then Ok artifact
+    else
+        let result =
+            match artifact with
+            | CppArtifact (text, _) -> BackendReplay.verify ir text
+            | LlvmArtifact _ -> BackendReplay.Outside "LLVM emission"
+        let refuse reason = Error (Blade.Diagnostics.DriverFailure.ofText $"Lean backend verification failed: {reason}")
+        match result with
+        | BackendReplay.Failed reason -> refuse reason
+        | BackendReplay.Outside reason when mode = ProofObligations.RequireBackend ->
+            refuse $"unsupported backend computation ({reason})"
+        | BackendReplay.Outside reason ->
+            eprintfn "[Lean] backend: unsupported (%s)" reason
+            Ok artifact
+        | BackendReplay.Verified (statements, cells) ->
+            eprintfn "[Lean] C++ computation: kernel-checked (%d statements, %d logical cells)" statements cells
+            Ok artifact
 
 /// Compile a .blade file through whichever back end the environment selects.
 ///
@@ -487,6 +517,7 @@ let private compileArtifactWithUnguarded mode (options: Blade.CodeGenState.Progr
             let toCpp () =
                 cppBackendOfIR options ir testName sm verbose timing swAll mark
                 |> Result.map CppArtifact
+                |> Result.bind (verifyArtifact mode ir)
             let fallback (reason: string) =
                 eprintfn "[blade] llvm lane refused: %s; falling back to C++" reason
                 toCpp ()
@@ -509,7 +540,7 @@ let private compileArtifactWithUnguarded mode (options: Blade.CodeGenState.Progr
                         | [] -> ()
                         | ks ->
                             eprintfn "[blade] llvm lane: %s (%s)" (EmitLlvm.ompCensusPhrase ()) (String.concat ", " ks)
-                        Ok (LlvmArtifact ll)
+                        verifyArtifact mode ir (LlvmArtifact ll)
 
 /// The artifact verbs' pipeline (emit, compile, run) as ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit):
 /// a BL7006 raised out of it, or swallowed by a catch-all inside it (front end, validation, either back end), is

@@ -136,6 +136,13 @@ All five compiler commands must refuse that incomplete batch before publishing
 output or running a program. Use `--verify-lean` for routine builds where a program
 with no eligible sites should succeed.
 
+The bridge also validates the emitted C++ for cases 547, 067 and 068. It changes
+a copy count, a write destination, a transpose coordinate and a stride, and inserts an
+extra write. Each changed body must reach Lean and be rejected. The proofs
+workflow compares verified and ordinary source and exercises failed backend
+verification on `emit`, `compile` and `run`. See
+[backend translation validation](proofs.md#backend-translation-validation).
+
 ## Writing a test
 
 One program per file, in the folder of its subject. The files are found, not listed.

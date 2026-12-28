@@ -225,7 +225,8 @@ let private dispatchInner (args: string[]) : int =
                 | Error why -> reportFailure $"BLADE_PRIVATE_SPOOL: {why} (expected root=<absolute local-drive dir>,mem=<size>,disk=<size>[,resident=<size>]; unset or off = no grant)"
                 | Ok policy -> body { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = policy }
             let mode =
-                if o.VerifyLean = Some true || o.VerifyTransposes then ProofObligations.On
+                if o.VerifyBackend then ProofObligations.RequireBackend
+                elif o.VerifyLean = Some true || o.VerifyTransposes then ProofObligations.On
                 else ProofObligations.Off
             match verb, o.File with
             | _, None -> usageFailure $"{verb} needs a source file (e.g. {verb} prog.blade)"
