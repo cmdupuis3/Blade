@@ -60,7 +60,7 @@ let internal isHostBackend = function BkSerial | BkOmp -> true | _ -> false
 let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (pragmaIndent: string) : string =
     match bindings with
     | [] -> ""
-    | _ :: rest ->
+    | outer :: rest ->
         // BUILD KNOB, same rule as genNestPragma (which the non-staggered arm
         // defers to and which is gated on its own): both spellings below open a
         // team, so a serial-emission build returns "" and the caller's marker
@@ -72,7 +72,7 @@ let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (prag
                 b.BoundDependencies.IsEmpty && b.StrictOffset = 0
             let hasTriangularBelow = rest |> List.exists (fun b -> not (isRectangular b))
             if hasTriangularBelow then
-                $"BLADE_OMP_PARALLEL_FOR_DYNAMIC\n{pragmaIndent}"
+                $"{dynamicRowsPragma outer}\n{pragmaIndent}"
             else
                 $"BLADE_OMP_PARALLEL_FOR\n{pragmaIndent}"
 
@@ -237,6 +237,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 
     let compoundArrays = compoundArrayNamesOf primary.Bindings
     let mutable atOuterLevel = true
+    let mutable blockScopes = 0
 
     // G7 prologue: ONE team around the whole shared traversal. Rank-1 real
     // operands of the swept level are read through per-worker restrict pool
@@ -320,6 +321,17 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
     let (boundDecls, boundNames) = hoistNestBounds primary leafCgs compoundArrays (mpiSlabVar.IsSome || joined.IsSome)
     for d in boundDecls do lines <- lines @ [ind depth + d]
 
+    // The level whose operands' rows are read as runs of their pools (CodeGenLoopNest.directRowPeel).
+    let directRowLevel =
+        if mpiSlabVar.IsSome || not (Map.isEmpty streamed) then None else Some (primary.Bindings.Length - 1)
+    let directRowNames =
+        leafCgs
+        |> List.collect (fun cg ->
+            cg.Bindings |> List.indexed
+            |> List.collect (fun (j, b) -> if directRowLevel = Some j then b.Elements |> List.filter (directRowCandidate b) |> List.map _.ArrayName else []))
+        |> List.distinct
+    recordDirectRows primary.OutputName directRowNames
+
     for j in 0 .. primary.Bindings.Length - 1 do
         let pBinding = primary.Bindings[j]
         // Nest-level OpenMP pragma at the outermost level only, gated by the
@@ -378,6 +390,19 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                 match Map.tryFind j boundNames with
                 | Some bound -> genForLoopHeaderTo bound pBinding
                 | None -> genForLoopHeader compoundArrays pBinding
+        // A blocked sweep: the maps' blocks ahead of this loop's (one level, blockedRides)
+        let riders = if j = 0 && primary.Bindings.Length = 1 then blockedRiders () else None
+        let header =
+            match riders with
+            | Some _ -> $"for (size_t {pBinding.IndexName} = __bk; {pBinding.IndexName} < __be; {pBinding.IndexName}++) {{"
+            | None -> header
+        (match riders with
+         | Some st ->
+            let (lo, hi) = if joined.IsSome then ("__rlo", "__rhi") else ("0", $"{st.Plan.Cells}UL")
+            lines <- lines @ blockedOpen st depth lo hi
+            depth <- depth + 1
+            blockScopes <- blockScopes + 1
+         | None -> ())
         let simdLine =
             match joined, simdFold with
             | Some plan, _ when j = 0 ->
@@ -435,7 +460,11 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                         let rawRow =
                             Set.contains (j, elem.ArrayPosition) (leafRestrictSites[li])
                             && not (Set.contains (j, elem.ArrayName, elem.RankComponent) blockedRawKeys)
-                        let (code0, name0) = genElementBindingPeel rawRow binding elem cur
+                        // One text for every leaf that peels this array here: the choice asks the level and the
+                        // operand only, never the leaf.
+                        let direct = directRowLevel = Some j && directRowPeel binding elem
+                        let (code0, name0) =
+                            if direct then genDirectRowPeel binding elem cur else genElementBindingPeel rawRow binding elem cur
                         let (code, newName) =
                             match Map.tryFind name0 declaredNames with
                             | Some prior when prior <> code0 ->
@@ -486,7 +515,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                 lines <- lines @ [ind depth + assign]
 
     // Close all loops
-    for _ in primary.Bindings do
+    for _ in 1 .. primary.Bindings.Length + blockScopes do
         depth <- depth - 1
         lines <- lines @ [ind depth + "}"]
 
@@ -526,6 +555,12 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 /// G503: a joined traversal pays for every leaf, each at its own depth.
 /// Do not multiply a shallow leaf by the deepest leaf's trip count.
 let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
+    blockedRides leafCgs (match joinThread with Some (Ok _) -> true | _ -> false)
+        (streamed.IsEmpty && mpiSlabVar.IsNone && not hostParallel && not (ompTestModeEnabled ()) && not (workspaceCensusEnabled ()))
+        (match joinThread, simdFold with
+         | Some (Ok _), _ -> "one team, a chunk a thread"
+         | _, Some _ -> "simd reduction"
+         | _ -> "a serial chain per leg")
     let test =
         if not streamed.IsEmpty || mpiSlabVar.IsSome || ompTestModeEnabled () || workspaceCensusEnabled ()
            || not (hostParallel || (match joinThread with Some (Ok _) -> true | _ -> false))
@@ -671,6 +706,104 @@ let joinedFoldForm (plan: JoinedFoldChunkPlan) : string =
         $"threaded(Path B joined chunks, {plan.Legs.Length} builtin {plan.Op} legs, simd-reduction within each chunk)"
     else
         $"threaded(Path B joined chunks, {plan.Legs.Length} builtin {plan.Op} legs, serial within each chunk: BLADE_FOLD_LANES=0/off (A/B knob))"
+
+/// A REDUCTION JOIN IN INTERLEAVED CHAINS (blade_fold::sum_leg / pick_leg): one level, every leg a licensed (+) or (*)
+/// or a maximum / minimum. The legs' terms are computed once per index, as in the serial nest (whose body this is, each
+/// accumulation turned into a local), then every leg puts its term into its own 32 chains. A maximum's value is the
+/// serial chain's, so a join of them alone runs so in every build.
+/// `legs`: accumulator, fold kernel, its C++ type, the wrapper that combines the seed with a sum. None keeps the caller's
+/// form: another shape, a leg without either form, under 64 cells, BLADE_FOLD_TERMS=0.
+let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCodeGen list) (legs: (string * IRCallable * string * string) list)
+                 (outerNames: Map<int, string>) (indent: int) : (string * string list) option =
+    let ind n = String.replicate n "    "
+    let chains = 32
+    let levelOf (cg: LoopNestCodeGen) = match cg.Bindings with [ lvl ] when laneableFoldLevel cg lvl && (domainPlanOfLevel lvl).IsNone -> Some lvl | _ -> None
+    let formOf (_, callable, elemStr, _) =
+        match pickFoldOf callable elemStr "n" with
+        | Some kind -> Some (Choice2Of2 kind)
+        | None ->
+            if fpReassocEnabled () && foldReorderLicensed callable then fpReassocSimdOp callable elemStr |> Option.map Choice1Of2
+            else None
+    let forms = legs |> List.map formOf
+    match allCgs with
+    | first :: _ when Blade.OptimizeGates.foldTermsEnabled () && foldLanesMode () <> FoldLanesOff && Map.isEmpty streamed
+                      && not (ompTestModeEnabled ()) && forms |> List.forall Option.isSome
+                      && allCgs |> List.forall (fun cg -> (levelOf cg).IsSome && not cg.OmpRequested) ->
+        let lvl = (levelOf first).Value
+        let bound = genLoopBoundExpr (compoundArrayNamesOf first.Bindings) lvl
+        (match System.Int64.TryParse bound with
+         | true, n when n < 64L -> None
+         | _ ->
+            // the serial nest with every leg's term a constant of the iteration, its loop header and end taken off
+            let termOf (cg: LoopNestCodeGen) =
+                match legs |> List.tryFindIndex (fun (acc, _, _, _) -> acc = cg.OutputName) with
+                | Some i when cg.ShareDecl.IsNone ->
+                    let (_, _, elemStr, _) = legs[i]
+                    { cg with FoldWrapper = None; ShareDecl = Some elemStr; OutputName = $"__jt{i}" }
+                | _ -> cg
+            let nest = genFusedLoopNestStreamedJoinedCore None None streamed (allCgs |> List.map termOf) outerNames 0 false None |> List.map _.Trim()
+            match nest |> List.tryFindIndex (fun l -> l.StartsWith "for (size_t ") with
+            | Some h when List.last nest = "}" && (nest |> List.filter (fun l -> l.StartsWith "for (")).Length = 1 ->
+                let body = nest |> List.skip (h + 1) |> List.take (nest.Length - h - 2)
+                let bodyLine = String.concat " " body
+                if body |> List.exists (fun l -> l.Contains "//") then None
+                else
+                let narrowest = if legs |> List.exists (fun (_, _, t, _) -> t = "double" || t = "int64_t") then "double" else "float"
+                let decl i (acc: string, _, elemStr: string, _) =
+                    match forms[i] with
+                    | Some (Choice1Of2 op) -> $"blade_fold::sum_leg<'{op}', {chains}, {elemStr}> __jc{i};"
+                    | Some (Choice2Of2 kind) -> $"blade_fold::pick_leg<{kind}, {chains}, {elemStr}> __jc{i}({acc});"
+                    | None -> ""
+                let last i (acc: string, _, elemStr: string, wrapper: string) =
+                    match forms[i] with
+                    | Some (Choice1Of2 _) -> $"{acc} = {wrapper}({acc}, __jr{i});"
+                    | _ -> $"{acc} = __jc{i}.finish(__jr{i}, __jn, [&](size_t {lvl.IndexName}) -> {elemStr} {{ {bodyLine} return __jt{i}; }});"
+                let tail i (_, _, _, _) =
+                    match forms[i] with
+                    | Some (Choice1Of2 op) -> $"__jr{i} = __jr{i} {op} __jt{i};"
+                    | _ -> $"__jr{i} = __jc{i}.step(__jr{i}, __jt{i});"
+                let label =
+                    let names =
+                        forms |> List.map (function
+                            | Some (Choice1Of2 op) -> op
+                            | Some (Choice2Of2 kind) -> (if kind < 4 then "maximum" else "minimum")
+                            | None -> "?")
+                    $"""chains({chains}) for each of {legs.Length} legs ({String.concat ", " names})"""
+                (foldLanesUsedCell ()).Value <- true
+                let i0, i1, i2, i3 = ind indent, ind (indent + 1), ind (indent + 2), ind (indent + 3)
+                // A blocked sweep (OptimizeBlockedSweep) opens this loop over blocks and computes the maps' cells
+                // of each ahead of it. The chains see the same cells in the same order, so no bit moves; `finish`
+                // may read every cell again, and may: the maps are stored whole.
+                blockedRides allCgs false (not (workspaceCensusEnabled ())) label
+                let riders = blockedRiders ()
+                let upTo, inner = match riders with Some _ -> "__be", "    " | None -> "__jn", ""
+                let simd = if chains > 16 then "BLADE_FOLD_JOIN_SIMD" else "BLADE_FOLD_SHORT_SIMD"
+                Some (label,
+                      [ $"{i0}/* reduction join: {label} */"
+                        $"{i0}{{"
+                        $"{i1}const size_t __jn = {bound};" ]
+                      @ (legs |> List.mapi (fun i l -> i1 + decl i l))
+                      @ [ $"{i1}size_t __jb = 0;" ]
+                      @ (match riders with Some st -> blockedOpen st (indent + 1) "0" "__jn" | None -> [])
+                      @ ([ $"{i1}for (; {upTo} - __jb >= {chains}; __jb += {chains}) {{"
+                           $"{i2}{simd}({narrowest})"
+                           $"{i2}for (int __jk = 0; __jk < {chains}; __jk++) {{"
+                           $"{i3}const size_t {lvl.IndexName} = __jb + (size_t)__jk;" ]
+                         @ (body |> List.map (fun l -> i3 + l))
+                         @ (legs |> List.mapi (fun i _ -> $"{i3}__jc{i}.put(__jk, __jt{i});"))
+                         @ [ $"{i2}}}"
+                             $"{i1}}}" ]
+                         |> List.map (fun l -> inner + l))
+                      @ (if riders.IsSome then [ $"{i1}}}" ] else [])
+                      @ (legs |> List.mapi (fun i (_, _, t, _) -> $"{i1}{t} __jr{i} = __jc{i}.total();"))
+                      @ [ $"{i1}for (size_t {lvl.IndexName} = __jb; {lvl.IndexName} < __jn; {lvl.IndexName}++) {{" ]
+                      @ (body |> List.map (fun l -> i2 + l))
+                      @ (legs |> List.mapi (fun i l -> i2 + tail i l))
+                      @ [ $"{i1}}}" ]
+                      @ (legs |> List.mapi (fun i l -> i1 + last i l))
+                      @ [ $"{i0}}}" ])
+            | _ -> None)
+    | _ -> None
 
 /// The ordinary (no streamed sources) fused-nest emitter.
 let genFusedLoopNest (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =

@@ -1,0 +1,13 @@
+// TEST: Tuple membership compares components
+let a: Array<(Int64, Int64) like Idx<2>> = [(2, 0), (0, 1)]
+let first = contains(a, a(0))
+let last = contains(a, a(1))
+let absent = contains(a, (Int64(2), Int64(1)))
+// EXPECT: first = true
+// EXPECT: last = true
+// EXPECT: absent = false
+let b: Array<((Int64, Float64), Bool) like Idx<2>> = [((1, 2.5), true), ((3, 4.5), false)]
+let nested = contains(b, b(1))
+let differs = contains(b, ((Int64(3), Float64(4.5)), true))
+// EXPECT: nested = true
+// EXPECT: differs = false

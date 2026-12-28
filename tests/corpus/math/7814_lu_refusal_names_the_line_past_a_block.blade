@@ -1,0 +1,9 @@
+// TEST: lu of a size with blocks names the line of a singular matrix (aborts)
+// ABORT: error[BL8007]
+// ABORT: lu(A): the matrix is SINGULAR
+// ABORT: .blade:8
+// The matrix of math/7813. n = 60 takes the native body's blocked form; math/085 is the 3 x 3 case.
+import math as m
+type N = Idx<60>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> Float64(Int64(j) + 1) * (if Int64(i) % 2 == 0 then Float64(1.0) else Float64(2.0)) |> compute
+let f = m.lu(A)

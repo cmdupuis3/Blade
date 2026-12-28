@@ -72,6 +72,19 @@ let paramProvenanceToken (funcName: string) (paramName: string) : string =
 // (`registerAdBody`), idempotently, before any declaration is checked.
 let adBodyConjunct = "__ad_body"
 
+/// `where __native_body(kernel)`: the math and spectra elaborators' mark on a
+/// synthesized kernel. The Blade body is the definition; a licensed C++ build may run the native
+/// one (blade_dense.hpp, blade_fft.hpp) in its place (CodeGen.nativeFuncBody).
+let nativeBodyConjunct = "__native_body"
+
+let registerNativeBody () : unit =
+    registerConstraint nativeBodyConjunct
+        { Describe = "internal: a library kernel with a native body"
+          Validate = fun _ _ _ -> Ok ()
+          EnterBody = fun _ _ -> ()
+          ExitBody = fun _ _ -> ()
+          Discharge = fun _ _ _ -> Ok () }
+
 let private adBodyDepth = System.Threading.AsyncLocal<int ref | null>()
 let private adBodyCell () : int ref =
     match adBodyDepth.Value with

@@ -58,7 +58,9 @@ What was learned on the way:
 - **Packed storage has no bad sizes.** Dense arrays slow down at powers of two; the triangle's rows all
   differ in length, so nothing lines up. Sizes 2003, 2016 and 2048 took the same time per cell.
 - **For small arrays of high rank, setting up the row pointers costs more than the arithmetic.** At rank 4
-  it was about 40% of the run. Removing them means teaching every reader the position formula.
+  it was about 40% of the run. All row pointers of an array have since been put in one block of memory:
+  setting up and releasing a 20^4 symmetric array fell from 11 to 2.3 microseconds. Removing them
+  altogether means teaching every reader the position formula.
 
 ## Not built
 

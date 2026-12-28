@@ -1,0 +1,9 @@
+// KERNEL: s1|total
+// PRINT: total
+let static n: Int64 = 20001
+let static w: Int64 = 101
+type P = Idx<n>
+static struct Band { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where abs(i - j) <= w
+let x = method_for(range<P>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+let b = method_for(range<Band>) <@> lambda(i, j) -> x((i : P)) * x((j : P)) + 0.5 |> compute
+let total = reduce(method_for(range<Band>) <@> lambda(i, j) -> b((i, j)) * x((i : P)) * x((j : P)), (+))

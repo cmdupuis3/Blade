@@ -1,0 +1,20 @@
+== haloadjoint.base-stored.x: checksum = 982246.5022190826 peak 57.4 MB
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      5 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.base-llvm-stored.x: checksum = 982246.502219084 peak 55.7 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      5 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== recur.base-stored.x: checksum = 5495637.675343812 peak 49.4 MB
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end
+      1 [pagewatch]      0.15 MB block,      0.16 MB written, live at the end
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+== recur.base-llvm-stored.x: checksum = 5495637.675343813 peak 47.8 MB
+      1 [pagewatch]      0.15 MB block,      0.16 MB written, live at the end
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+== hashjoin.base-stored.x: checksum = 2251884269.0 peak 4.1 MB
+      2 [pagewatch]      0.01 MB block,      0.01 MB written, live at the end
+      1 [pagewatch]      0.01 MB block,      0.01 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, live at the end
+      1 [pagewatch]      0.04 MB block,      0.04 MB written, live at the end
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end

@@ -286,6 +286,17 @@ static const char *patname[3]={"uniform (control)","late-short (adversarial)","m
 static int cmpd(const void*a,const void*b){ double x=*(const double*)a,y=*(const double*)b; return x<y?-1:x>y; }
 static double median(double *t,int n){ qsort(t,n,sizeof(double),cmpd); return t[n/2]; }
 
+/* Measure every timed output against the ordered double fold, outside the timer.
+ * The uniform benchmark admits a 1e-9 absolute error for reassociation. */
+typedef struct { int differs; double worst; } check_t;
+static void check_scan(check_t *check, const double *got, const double *ref, int G) {
+    check->differs |= !bitsame(got,ref,G);
+    for(int g=0;g<G;++g){
+        double err=fabs(got[g]-ref[g]);
+        if(!isfinite(err) || err>check->worst) check->worst=isfinite(err)?err:INFINITY;
+    }
+}
+
 int main(int argc, char **argv){
     const char *mode = (argc>1)? argv[1] : "verify";
 
@@ -341,6 +352,8 @@ int main(int argc, char **argv){
     if(!strcmp(mode,"bench")){
         idx_t N = (argc>2)? atoi(argv[2]) : (1<<20)+4099;
         int reps = (argc>3)? atoi(argv[3]) : 13;
+        if(reps<1 || reps>64 || N<34) return 1;
+        int failed = 0;
         int Gs[] = {17, 1021, 16381, 131071, 262143, 350891, 525337};
         printf("bench N=%d, medians over %d interleaved reps, ns/element\n", (int)N, reps);
         printf("  %-8s %9s %9s %9s %9s %9s %9s  %s\n","G",
@@ -355,24 +368,33 @@ int main(int argc, char **argv){
             rng_s = 0xABCDEF0123456789ull ^ (uint64_t)G;
             gen(v,off,N,G,0);
             double t1[64],t2[64],t3[64],t4[64],t5[64],t6[64];
+            double *ref=_mm_malloc((size_t)G*sizeof(double),64);
+            ref_sc(v,off,G,ref);
+            check_t checks[6] = {0};
             double sink=0.0;
             for(int r=0;r<reps;++r){
                 double a,b;
                 a=now_s(); BARRIER(); ref_sc(v,off,G,o);        BARRIER(); b=now_s(); t1[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[0],o,ref,G);
                 a=now_s(); BARRIER(); pfx_mat(v,off,G,N,S,o);   BARRIER(); b=now_s(); t2[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[1],o,ref,G);
                 a=now_s(); BARRIER(); pfx_run(v,off,G,o);       BARRIER(); b=now_s(); t3[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[2],o,ref,G);
                 a=now_s(); BARRIER(); seg_seq(v,off,G,o);       BARRIER(); b=now_s(); t4[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[3],o,ref,G);
                 a=now_s(); BARRIER(); pfx_simd4(v,off,G,N,S,o); BARRIER(); b=now_s(); t6[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[4],o,ref,G);
                 a=now_s(); BARRIER(); seg_simd4(v,off,G,N,o);   BARRIER(); b=now_s(); t5[r]=b-a; sink+=o[G/2];
+                check_scan(&checks[5],o,ref,G);
             }
-            /* the repair must be the serial fold bit for bit; the simd scan reassociates */
-            { double *r=_mm_malloc((size_t)G*8,64); double w=0, w2=0;
-              ref_sc(v,off,G,r); seg_seq(v,off,G,o);
-              if(!bitsame(o,r,G)) printf("  WRONG seg_seq\n");
-              seg_simd4(v,off,G,N,o); for(int g=0;g<G;++g) w=fmax(w,fabs(o[g]-r[g]));
-              pfx_simd4(v,off,G,N,S,o); for(int g=0;g<G;++g) w2=fmax(w2,fabs(o[g]-r[g]));
-              if(!(w<1e-9) || !(w2<1e-9)) printf("  WRONG simd scan %g %g\n",w,w2);
-              _mm_free(r); }
+            _mm_free(ref);
+            for(int i=0;i<6;++i){
+                int exact = i==0 || i==3;
+                if((exact && checks[i].differs) || !(checks[i].worst<1e-9)){
+                    printf("  WRONG G=%d column=%d max_abs=%.17g\n",G,i,checks[i].worst);
+                    failed=1;
+                }
+            }
             double m1=median(t1,reps)/N*1e9, m2=median(t2,reps)/N*1e9,
                    m3=median(t3,reps)/N*1e9, m4=median(t4,reps)/N*1e9,
                    m5=median(t5,reps)/N*1e9, m6=median(t6,reps)/N*1e9;
@@ -380,9 +402,13 @@ int main(int argc, char **argv){
             double besttrap = (m2<m3)?m2:m3; if(m6<besttrap) besttrap=m6;
             printf("  %-8d %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f  %6.2fx    %6.2fx  [sink %.3g]\n",
                    G,m1,m2,m3,m4,m6,m5, m6/m5, besttrap/bestsafe, sink);
+            printf("CHECK %d",G);
+            for(int i=0;i<6;++i)
+                printf(" %s:%.17g",checks[i].differs?"NO":"yes",checks[i].worst);
+            printf("\n");
             _mm_free(v);_mm_free(off);_mm_free(S);_mm_free(o);
         }
-        return 0;
+        return failed;
     }
     printf("usage: %s verify|accuracy|bench [N] [reps]\n", argv[0]);
     return 1;

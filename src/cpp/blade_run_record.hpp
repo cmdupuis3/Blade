@@ -57,6 +57,12 @@
 #include <atomic>
 // Runtime components that report into the record test for this (blade_member.h).
 #define BLADE_RUN_RECORD_HPP 1
+// The program's own operator new[] and delete[] (nested_array_utilities.hpp, WHERE A FRESH
+// BLOCK LIES): here, because every generated program includes this header once and no
+// standalone runtime test, which may count new[] itself, includes it.
+#if defined(BLADE_POOL_NEW_OPERATORS)
+BLADE_POOL_NEW_OPERATORS
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -310,6 +316,14 @@ namespace blade_rr {
 #endif
   }
 
+  // This can run in a destructor or in the runtime's failure hook. Do not
+  // re-enter either path when a requested record cannot be delivered.
+  [[noreturn]] BLADE_RR_COLD inline void record_error(const char* dest) {
+    std::fprintf(stderr, "BLADE_RUN_RECORD: could not write run record to %s\n", dest);
+    std::fflush(nullptr);
+    std::_Exit(EXIT_FAILURE);
+  }
+
   // Assemble and write the record. `rank` is the MPI rank (0 for a
   // non-MPI program); only rank 0 writes.
   BLADE_RR_COLD inline void write(const char* program, const char* blade_version, bool uses_rng,
@@ -317,7 +331,7 @@ namespace blade_rr {
     const char* dest = std::getenv("BLADE_RUN_RECORD");
     if (!dest || !*dest || rank != 0) return;
     std::FILE* f = std::fopen(dest, "wb");
-    if (!f) return;
+    if (!f) record_error(dest);
     std::fputs("{\"blade_run_record\":1,\"program\":", f);
     json_string(f, program);
     std::fputs(",\"status\":", f);
@@ -454,7 +468,8 @@ namespace blade_rr {
     }
     if (extra_members) extra_members(f);
     std::fputs("}\n", f);
-    std::fclose(f);
+    const bool failed = std::ferror(f) != 0;
+    if (std::fclose(f) != 0 || failed) record_error(dest);
   }
 
   // A file-scope instance of this writes the record: from its destructor when

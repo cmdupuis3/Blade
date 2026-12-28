@@ -201,8 +201,7 @@ let categoryTests (dirName: string) : (string * string) list =
 /// number is a multiple of `smokeStride`. The rule reads only file names, so
 /// the sample is the same on every machine and moves only when the corpus
 /// does; a new directory is represented the moment it exists (its first
-/// file), and the corpus-wiring block fails if one is not. About 370 programs
-/// of the corpus's ~4750 at stride 15.
+/// file), and the corpus-wiring block fails if one is not.
 let smokeStride = 15
 
 /// One directory's part of the sample, names as written.

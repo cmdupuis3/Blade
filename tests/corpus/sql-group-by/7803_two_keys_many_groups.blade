@@ -1,0 +1,25 @@
+// TEST: Two keys, one of them a float, over more groups than the first table holds; rows
+// with a negative component belong to no group
+// k1 = i mod 13 - 1 (so -1 for one row in 13), k2 = (i mod 7) / 2 as a float. The
+// 13 * 7 = 91 pairs repeat with period 91; dropping k1 = -1 leaves 84 groups of
+// 9100 / 91 = 100 rows. Group 0 is the first kept row's, i = 1: the rows
+// 1, 92, 183, ..., with sum 100 * 1 + 91 * 4950 = 450550.
+let k1 = method_for(0..9100) <@> lambda(i) -> Int64(i) % 13 - 1 |> compute
+let k2 = method_for(0..9100) <@> lambda(i) -> Float64(Int64(i) % 7) / 2.0 |> compute
+let v = method_for(0..9100) <@> lambda(i) -> Int64(i) |> compute
+let gk = group_keys(k1, k2)
+let g = group_by(v, gk)
+let sums = method_for(g) <@> lambda(r) -> reduce(r, (+)) |> compute
+let sizes = extents(gk)
+let ng = extents(sums)
+let s0 = sums(0)
+let row0_second = g(0, 1)
+let kept = reduce(sizes, (+))
+let largest = reduce(sizes, lambda(a, b) -> if a > b then a else b)
+let dropped = group_bucket(gk)(13)
+// EXPECT: ng = 84
+// EXPECT: s0 = 450550
+// EXPECT: row0_second = 92
+// EXPECT: kept = 8400
+// EXPECT: largest = 100
+// EXPECT: dropped = -1

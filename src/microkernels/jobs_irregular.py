@@ -49,8 +49,24 @@ def segfold(out):
 
 def segscan(out):
     arms = ("ref_sc", "pfx_mat", "pfx_run", "seg_seq", "pfx_simd4", "seg_simd4")
-    return [row(a, x, "elem", sub=f"G={v[0]}", bits="yes" if a in ("ref_sc", "seg_seq") else "NO")
-            for v in (l.split() for l in out.splitlines() if re.match(r"  \d+\s+[\d.]+\s", l)) for a, x in zip(arms, v[1:7])]
+    checks = {}
+    for line in out.splitlines():
+        if line.startswith("CHECK "):
+            _, g, *measurements = line.split()
+            bad(g in checks or len(measurements) != len(arms), "malformed scan check")
+            checks[g] = measurements
+    rows = []
+    for line in out.splitlines():
+        if not re.match(r"  \d+\s+[\d.]+\s", line):
+            continue
+        g, *values = line.split()
+        bad(g not in checks or len(values) < 6, "missing scan check or timings")
+        for arm, ns, measurement in zip(arms, values, checks.pop(g)):
+            bits, error = measurement.split(":")
+            bad(bits not in ("yes", "NO") or not 0 <= float(error) < 1e-9, "invalid scan result")
+            rows.append(row(arm, ns, "elem", sub=f"G={g}", bits=bits, note=f"max_abs={error}"))
+    bad(bool(checks) or not rows, "missing scan timing")
+    return rows
 
 # ------------------------------------------------------------------- compaction
 def compact(out):

@@ -9,6 +9,7 @@
 // semantics for ragged operands are a rewrite-spec question.
 // REJECT-AT: codegen
 // WARN-CODEGEN: mixing ragged operands with other arrays
+// ERROR-CONTAINS: mixing ragged operands with other arrays
 // The gate announces itself as a codegen warning before it plants the #error,
 // so the refusal this probe pins arrives on both channels.
 // Annotated RAGGED (019's closed form): unannotated, rows 2, 1 now infer

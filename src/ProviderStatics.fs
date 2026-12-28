@@ -98,42 +98,42 @@ let netcdfSpec : Blade.ProviderRegistry.ProviderSpec = {
     LinkNeeds = "libnetcdf (NETCDF_DIR)"
 }
 
-/// Fold memoization: several resolveStatics passes run per compilation, so
-/// the payload is read and provenance recorded ONCE, keyed on (provider,
-/// path, var, versionStamp) -- a long-lived process re-reads only when the
-/// store actually changed.
+/// The payload and its manifest metadata travel through the same cache entry.
+/// A hit must report exactly the shape and identity used by the original fold.
+type FoldedInput =
+    { Provider: string
+      Path: string
+      Variable: string
+      Hash: string
+      Elem: string
+      DimLengths: int list }
+
 let private foldCache =
-    System.Collections.Concurrent.ConcurrentDictionary<string * string * string * int64, Result<StaticValue, string>>()
+    System.Collections.Concurrent.ConcurrentDictionary<string * string * string * int64, Result<StaticValue * FoldedInput, string>>()
 
-/// The content hash each cached fold was taken over, keyed as `foldCache` is,
-/// so a cache HIT can still be logged with its identity.
-let private foldHashes =
-    System.Collections.Concurrent.ConcurrentDictionary<string * string * string * int64, string>()
-
-/// Per-compilation log of folded inputs -- `(provider, path, variable,
-/// sha256)` -- the manifest's `content`-identity entries (Blade.RunRecord).
+/// Per-compilation log of folded inputs (Blade.RunRecord).
 /// Reset by `TypeCheck.typeCheck` at the start of every program and drained
 /// by the plan verb and by codegen's assembly, so a harness compiling many
 /// programs in one process attributes each fold to its own program. A cache
 /// hit logs too: the fold IS an input of this program whether or not the
 /// bytes were re-read. Async-local like Effects.Decisions.
-let private foldLog = System.Threading.AsyncLocal<ResizeArray<string * string * string * string> | null>()
+let private foldLog = System.Threading.AsyncLocal<ResizeArray<FoldedInput> | null>()
 let resetFoldLog () = foldLog.Value <- ResizeArray()
-let drainFoldLog () : (string * string * string * string) list =
+let drainFoldLog () : FoldedInput list =
     match foldLog.Value with
     | null -> []
     | l ->
         let xs = List.ofSeq l
         l.Clear()
         xs
-let private logFold (entry: string * string * string * string) =
+let private logFold (entry: FoldedInput) =
     let log =
         match foldLog.Value with
         | null -> let l = ResizeArray() in foldLog.Value <- l; l
         | l -> l
     if not (log.Contains entry) then log.Add entry
 
-let private readAndFoldUncached (provider: string) (path: string) (varName: string) (key: string * string * string * int64) : Result<StaticValue, string> =
+let private readAndFoldUncached (provider: string) (path: string) (varName: string) : Result<StaticValue * FoldedInput, string> =
     match Blade.ProviderRegistry.tryFind provider with
     | None ->
         Error $"provider '{provider}' is not registered -- was ProviderStatics.install () run?"
@@ -156,11 +156,13 @@ let private readAndFoldUncached (provider: string) (path: string) (varName: stri
             | None ->
                 let h = spec.Fingerprint path
                 provenance.Add((path, varName, h))
-                foldHashes[key] <- h
                 eprintfn "[provenance] folded %s from %s@%s" varName path (h.Substring(0, min 12 h.Length))
-                match data.Payload with
-                | Blade.ProviderRegistry.PFloats xs -> Ok (shapeValue data.DimLengths (fun i -> SVFloat xs[i]))
-                | Blade.ProviderRegistry.PInts xs -> Ok (shapeValue data.DimLengths (fun i -> SVInt xs[i]))
+                let elem, value =
+                    match data.Payload with
+                    | Blade.ProviderRegistry.PFloats xs -> "Float64", shapeValue data.DimLengths (fun i -> SVFloat xs[i])
+                    | Blade.ProviderRegistry.PInts xs -> "Int64", shapeValue data.DimLengths (fun i -> SVInt xs[i])
+                Ok (value, { Provider = provider; Path = path; Variable = varName; Hash = h
+                             Elem = elem; DimLengths = data.DimLengths })
 
 let private readAndFold (provider: string) (path: string) (varName: string) : Result<StaticValue, string> =
     let stamp =
@@ -170,11 +172,11 @@ let private readAndFold (provider: string) (path: string) (varName: string) : Re
     // Keyed on the RESOLVED path: one relative path names different stores
     // under different source directories in a long-lived process.
     let key = (provider, Blade.ProviderRegistry.SourceBase.resolve path, varName, stamp)
-    let r = foldCache.GetOrAdd(key, fun _ -> readAndFoldUncached provider path varName key)
-    (match r, foldHashes.TryGetValue key with
-     | Ok _, (true, h) -> logFold (provider, path, varName, h)
-     | _ -> ())
-    r
+    foldCache.GetOrAdd(key, fun _ -> readAndFoldUncached provider path varName)
+    |> Result.map (fun (value, input) ->
+        // Different source spellings can resolve to one cache key.
+        logFold { input with Path = path }
+        value)
 
 /// Axis extents of a store: dim name -> extent, read from the provider's
 /// own metadata module -- the same read TypeCheck performs at `let store =

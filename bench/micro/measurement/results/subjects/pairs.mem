@@ -1,0 +1,8 @@
+pairdist: MB: pairdist.base.x 28, pairdist.cpp256.x 28, pairdist.cpp.x 28, pairdist.llvm.x 26, pairdist.gf16.x 27, pairdist.gf16w.x 27, pairdist.ifx.x 27, pairdist.ifxw.x 27
+tree (small): MB: tree.base.x 5, tree.cpp256.x 5, tree.cpp.x 5, tree.llvm.x 3, tree.gcc.x 3, tree.gccw.x 3, tree.clang.x 3, tree.clangw.x 3
+heat (small): MB: heat.base.x 4, heat.cpp256.x 4, heat.cpp.x 4, heat.llvm.x 2, heat.gcc.x 2, heat.gccw.x 2, heat.clang.x 2, heat.clangw.x 2
+recur_ring (small): MB: recur_ring.base.x 4, recur_ring.cpp256.x 4, recur_ring.cpp.x 4, recur_ring.llvm.x 3, recur_ring.gf16.x 3, recur_ring.gf16w.x 3, recur_ring.ifx.x 4, recur_ring.ifxw.x 4
+edit_wide (small): MB: edit_wide.base.x 4, edit_wide.cpp256.x 4, edit_wide.cpp.x 4, edit_wide.llvm.x 2, edit_wide.gcc.x 2, edit_wide.gccw.x 2, edit_wide.clang.x 2, edit_wide.clangw.x 2
+gs_long (small): MB: gs_long.base.x 6, gs_long.cpp256.x 6, gs_long.cpp.x 6, gs_long.llvm.x 4, gs_long.gcc.x 4, gs_long.gccw.x 4, gs_long.clang.x 4, gs_long.clangw.x 4
+gs_small (small): MB: gs_small.base.x 8, gs_small.cpp256.x 8, gs_small.cpp.x 8, gs_small.llvm.x 7, gs_small.gcc.x 7, gs_small.gccw.x 7, gs_small.clang.x 7, gs_small.clangw.x 7
+7 groups, 6 too small to judge, 0 arms under 3/4 of their group's largest peak

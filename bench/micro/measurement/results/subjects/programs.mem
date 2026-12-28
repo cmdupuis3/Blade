@@ -1,0 +1,9 @@
+l96: MB: l96.base 24, l96.blade 24, l96.gcc 21, l96.clang 21, l96.gf 22, l96.ifx 23
+burgers (small): MB: burgers.base 4, burgers.blade 4, burgers.gcc 2, burgers.clang 2
+lyap: MB: lyap.base 44, lyap.blade 44, lyap.gcc 41, lyap.clang 41
+qg (small): MB: qg.base 6, qg.blade 6, qg.gcc 3, qg.clang 3, qg.gcc-packed 3
+cg50: MB: cg50.base 50, cg50.blade 5 <, cg50.gcc 2 <, cg50.clang 2 <
+cg (small): MB: cg.blade 8, cg.gcc 3, cg.clang 3
+nbody (small): MB: nbody.base 4, nbody.blade 4, nbody.gcc 2, nbody.clang 2, nbody.clang-licensed 2
+heat (small): MB: heat.base 4, heat.blade 4
+8 groups, 5 too small to judge, 3 arms under 3/4 of their group's largest peak

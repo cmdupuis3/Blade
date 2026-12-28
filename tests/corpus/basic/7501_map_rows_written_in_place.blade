@@ -1,0 +1,35 @@
+// TEST: Map Rows Written In Place
+// ============================================================================
+// A map whose kernel returns a computed row called it, copied the row into the
+// output and freed it, once per row. The kernel's second body now writes the
+// output's row itself (rule `row-dest`, BLADE_ROW_DEST), for a row of any fixed
+// length; before, a row above 64 cells was a heap block each time. The values
+// are the copy's: `over` replaces the array its own kernel reads, so the row it
+// reads must not be the row it writes, and `turned` reads its row backwards.
+// ============================================================================
+type I = Idx<3>
+type J = Idx<4>
+type L = Idx<100>
+let a: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j) |> compute
+
+let shifted = method_for(a) <@> lambda(row: Array<Float64 like J>) -> row * 2.0 - row(1) |> compute
+// EXPECT: shifted = [[-1.0, 1.0, 3.0, 5.0], [3.0, 5.0, 7.0, 9.0], [7.0, 9.0, 11.0, 13.0]]
+
+let turned = method_for(a) <@> lambda(row: Array<Float64 like J>) -> (method_for(range<J>) <@> lambda(j) -> row((3 - Int64(j) : J)) + row(j)) |> compute
+// EXPECT: turned = [[3.0, 3.0, 3.0, 3.0], [11.0, 11.0, 11.0, 11.0], [19.0, 19.0, 19.0, 19.0]]
+
+function centred(x: Array<Float64 like I, J>) -> Array<Float64 like I, J> =
+    method_for(x) <@> lambda(row: Array<Float64 like J>) -> row - reduce(row, (+)) / 4.0 |> compute
+let c = centred(a)
+// EXPECT: c = [[-1.5, -0.5, 0.5, 1.5], [-1.5, -0.5, 0.5, 1.5], [-1.5, -0.5, 0.5, 1.5]]
+
+let mut over: Array<Float64 like I, J> = a + 1.0
+over = method_for(over) <@> lambda(row: Array<Float64 like J>) -> row / row(0) |> compute
+over = method_for(over) <@> lambda(row: Array<Float64 like J>) -> row - row(3) |> compute
+let ends = method_for(range<I>) <@> lambda(i) -> over(i, 0) * 1.0 + over(i, 3) |> compute
+// EXPECT: ends = [-3.0, -0.6, -0.3333333333333333]
+
+let wide: Array<Float64 like I, L> = method_for(range<I>, range<L>) <@> lambda(i, l) -> Float64(Int64(i) + Int64(l)) |> compute
+let scaled = method_for(wide) <@> lambda(row: Array<Float64 like L>) -> row * row(2) + row(99) |> compute
+let sums = reduce(scaled, (+))
+// EXPECT: sums = [19800.0, 25150.0, 30700.0]

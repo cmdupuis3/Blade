@@ -29,7 +29,7 @@
 //   COMPILER-BUG  a lane stops with an internal error, or g++ / clang rejects
 //                 the generated code (BL9001, BL9002);
 //   MISMATCH      a lane prints another value than the model, or fails;
-//   PRINT-SET     the lanes print different sets of bindings;
+//   PRINT-SET     a lane omits, adds or repeats a binding;
 //   refused       the front end refuses the program: counted by code, since the
 //                 generator does not know every rule. `--refusals` shrinks and
 //                 prints each one: a refusal of a right program is a finding too.
@@ -228,6 +228,8 @@ type Stmt =
     { Lines: string list
       Run: Env -> Env
       Names: string list
+      /// An uncomputed top-level binding to observe after its generated uses.
+      WaitingName: string option
       Reduced: Lazy<Stmt seq> }
 
 let private leaf (ty: Ty) (text: string) (eval: Env -> Value) : Expr =
@@ -264,22 +266,26 @@ let private beside (e: Expr) : string = e.Literal |> Option.defaultValue e.Text
 let private bind (name: string) (v: Value) (env: Env) : Env = Map.add name (ref v) env
 
 /// `let x = e` in one of its spellings: `make e` gives the lines.
-let rec private letOf (name: string) (make: Expr -> string list) (e: Expr) : Stmt =
+let rec private letBinding (deferred: bool) (name: string) (make: Expr -> string list) (e: Expr) : Stmt =
     { Lines = make e
       Run = fun env -> bind name (e.Eval env) env
       Names = [ name ]
-      Reduced = lazy (e.Smaller.Value |> Seq.filter (fun s -> not s.Waiting || e.Waiting) |> Seq.map (letOf name make)) }
+      WaitingName = if deferred && e.Waiting then Some name else None
+      Reduced = lazy (e.Smaller.Value |> Seq.filter (fun s -> not s.Waiting || e.Waiting) |> Seq.map (letBinding deferred name make)) }
+
+let private letOf name make e = letBinding false name make e
 
 /// A statement over an expression that names nothing (an assignment).
 let rec private effectOf (lines: Expr -> string list) (effect: Env -> Value -> unit) (e: Expr) : Stmt =
     { Lines = lines e
       Run = fun env -> effect env (e.Eval env); env
       Names = []
+      WaitingName = None
       Reduced = lazy (e.Smaller.Value |> Seq.filter (fun s -> not s.Waiting) |> Seq.map (effectOf lines effect)) }
 
 /// A statement that is one fixed text over the names in scope.
 let private fixedStmt (names: string list) (lines: string list) (run: Env -> Env) : Stmt =
-    { Lines = lines; Run = run; Names = names; Reduced = lazy Seq.empty }
+    { Lines = lines; Run = run; Names = names; WaitingName = None; Reduced = lazy Seq.empty }
 
 /// Every list one element shorter, then every list with one element reduced.
 let private shorter (stmts: Stmt list) : Stmt list seq =
@@ -308,6 +314,7 @@ let rec private functionOf (name: string) (parameters: (string * Ty) list) (body
                 result.Eval (runAll body inner)
             bind name (Func f) env
       Names = []
+      WaitingName = None
       Reduced =
         lazy (seq {
             for b in shorter body do yield functionOf name parameters b result
@@ -319,6 +326,7 @@ let rec private blockOf (name: string) (body: Stmt list) (result: Expr) : Stmt =
     { Lines = [ $"let {name}: {tyText result.Ty} = {{" ] @ indent (body |> List.collect _.Lines) @ [ "    " + result.Text; "}" ]
       Run = fun env -> bind name (result.Eval (runAll body env)) env
       Names = [ name ]
+      WaitingName = None
       Reduced =
         lazy (seq {
             for b in shorter body do yield blockOf name b result
@@ -717,7 +725,7 @@ let private letStmt (s: Scope) (ty: Ty) (depth: int) : Stmt * Scope =
     if e.Waiting then
         // left waiting, or computed
         if s.Rng.Next 3 = 0 then
-            (letOf name (fun e -> [ $"let {name} = {e.Text}" ]) e, after s name e true)
+            (letBinding true name (fun e -> [ $"let {name} = {e.Text}" ]) e, after s name e true)
         else
             let make (e: Expr) = if e.Waiting then [ $"let {name} = {e.Text} |> compute" ] else [ $"let {name} = {e.Text}" ]
             (letOf name make e, after s name e false)
@@ -837,6 +845,7 @@ let rec private statement (s: Scope) : Stmt * Scope =
             { Lines = [ $"let ({a}, {b}) = {e.Text}" ]
               Run = fun env -> (match e.Eval env with T [ x; y ] -> env |> bind a x |> bind b y | _ -> raise OutOfRange)
               Names = [ a; b ]
+              WaitingName = None
               Reduced = lazy (Seq.map make e.Smaller.Value) }
         (make e, s |> withVar a f64 false |> withVar b i64 false)
     weighted rng
@@ -926,6 +935,7 @@ and private functionIdiom (s: Scope) : Stmt * Scope =
                         let x = asFn (g.Eval env) [ F (float k) ]
                         env |> bind a x |> bind b (asFn (h.Eval env) [ x ])
                       Names = [ a; b ]
+                      WaitingName = None
                       Reduced = lazy Seq.empty }
                 ({ stmt g h with
                     Reduced = lazy (seq {
@@ -943,6 +953,7 @@ and private functionIdiom (s: Scope) : Stmt * Scope =
                           $"let {a} = {p}.f({p}.k)" ]
                       Run = fun env -> env |> bind a (asFn (g.Eval env) [ F (float k + 1.0) ])
                       Names = [ a ]
+                      WaitingName = None
                       Reduced = lazy (Seq.map stmt g.Smaller.Value) }
                 (stmt g, withVar a f64 false s)) ]
 
@@ -969,11 +980,14 @@ and private structIdiom (s: Scope) : Stmt * Scope =
                  withVar b f64 false s))
           1, (fun () ->
                 let (p, a) = (fresh s "span", fresh s "s")
-                (fixedStmt [ a ]
+                (fixedStmt [ p; a ]
                     [ $"struct Span{p} {{ lo: Int64, hi: Int64 }} where lo <= hi"
                       $"let {p} = Span{p} {{ lo = {k}, hi = {k + 2} }}"
                       $"let {a} = {p}.hi - {p}.lo" ]
-                    (bind a (I 2L)),
+                    (fun env ->
+                        env
+                        |> bind p (R ($"Span{p}", [ "lo", I (int64 k); "hi", I (int64 k + 2L) ]))
+                        |> bind a (I 2L)),
                  withVar a i64 false s))
           2, (fun () ->
                 let (m, f, a) = (fresh s "state", fresh s "push", fresh s "s")
@@ -1046,7 +1060,9 @@ and private everyday (s: Scope) : Stmt * Scope =
                     (fun env ->
                         let r = rows m env
                         let g i j = Array.map2 (*) r[i] r[j] |> Array.sum
-                        env |> bind name (Func (fun _ -> raise OutOfRange)) |> bind (name + "s") (F (g 1 2 + g 2 0))),
+                        // A symmetric matrix prints the upper triangle, row by row.
+                        let triangle = A [| for i in 0 .. r.Length - 1 -> vecOf [ for j in i .. r.Length - 1 -> g i j ] |]
+                        env |> bind name triangle |> bind (name + "s") (F (g 1 2 + g 2 0))),
                  withVar (name + "s") f64 false s))
           // (the result has an axis of its own: it does not meet the others)
           1, (fun () -> let name = fresh s "o" in (fixedStmt [ name ] [ $"let {name} = sort({a}, lambda(v) -> v)" ] (fun env -> bind name (vecOf (cells a env |> Array.sort)) env), s))
@@ -1075,7 +1091,7 @@ and private everyday (s: Scope) : Stmt * Scope =
           1, (fun () -> one vec "a" $"method_for(range<I>) <@> lambda(i) -> if {a}(i) > {k}.0 then {a}(i) else {b}(i) |> compute" (fun env -> vecOf (Array.map2 (fun x y -> if x > float k then x else y) (cells a env) (cells b env))))
           2, (fun () ->
                 let (keys, groups, sums) = (fresh s "keys", fresh s "groups", fresh s "a")
-                (fixedStmt [ sums ]
+                (fixedStmt [ groups; sums ]
                     [ $"let {keys} = group_keys(ks)"
                       $"let {groups} = group_by({a}, {keys})"
                       $"let {sums} = method_for({groups}) <@> lambda(r) -> reduce(r, (+)) |> compute" ]
@@ -1084,7 +1100,12 @@ and private everyday (s: Scope) : Stmt * Scope =
                         // row with a negative key is in none (docs/features/sql.md)
                         let ks = asA env["ks"].Value |> Array.map asI
                         let pairs = Array.zip ks (cells a env)
-                        bind sums (vecOf [ for k in ks |> Array.distinct |> Array.filter (fun k -> k >= 0L) -> pairs |> Array.filter (fst >> (=) k) |> Array.sumBy snd ]) env), s))
+                        let grouped =
+                            [| for k in Array.distinct ks do
+                                   if k >= 0L then yield pairs |> Array.choose (fun (key, x) -> if key = k then Some x else None) |]
+                        env
+                        |> bind groups (A (grouped |> Array.map (fun row -> vecOf row)))
+                        |> bind sums (vecOf (grouped |> Array.map Array.sum))), s))
           2, (fun () ->
                 let (d, t, v) = (fresh s "dist", fresh s "time", fresh s "speed")
                 let xs = List.init 5 (fun _ -> rng.Next(-2, 5))
@@ -1167,6 +1188,9 @@ let render (header: string) (stmts: Stmt list) (values: (string * string) list) 
     for (n, text) in prelude do
         if used.Contains n || (n = "Reading" && not (Set.isEmpty (Set.intersect used (set [ "Valid"; "Both"; "Missing" ])))) then line text
     for l in body do line l
+    // A waiting array only prints once forced. All generated axes are nonempty.
+    // Index after the generated uses so these still exercise deferred execution.
+    for n in stmts |> List.choose _.WaitingName do line $"let _ = {n}(0)"
     for (n, v) in values do line $"// EXPECT: {n} = {v}"
     sb.ToString()
 
@@ -1186,17 +1210,24 @@ type LaneResult =
 
 let laneNames = [ "interp"; "cpp"; "llvm"; "repro"; "nogates" ]
 
-/// Numbers in a printed value, compared to 1e-9 relative; the text around them
-/// exactly. (A zero's sign is not compared: the licensed folds may change it.)
+/// Keep the model's absolute/relative tolerance for floats. Integer tokens
+/// and the surrounding text must agree exactly.
 let private numbers = Regex(@"(?<![\w.])-?\d+(\.\d+)?([eE][-+]?\d+)?")
 
 let sameValue (a: string) (b: string) : bool =
+    let sameToken (x: string) (y: string) =
+        match Blade.Tests.Expect.isFloatSpelled x, Blade.Tests.Expect.isFloatSpelled y with
+        | false, false -> Blade.Tests.Expect.sameInteger x y
+        | true, true ->
+            let parse (s: string) = Double.Parse(s, Globalization.CultureInfo.InvariantCulture)
+            let u, v = parse x, parse y
+            Double.IsFinite u && Double.IsFinite v && abs (u - v) <= 1.0e-9 * max 1.0 (max (abs u) (abs v))
+        | _ -> false
+    let tokens (s: string) = numbers.Matches s |> Seq.map _.Value |> List.ofSeq
     a = b
-    || (let shape (s: string) = numbers.Replace(s, "#")
-        let values (s: string) = numbers.Matches s |> Seq.map (fun m -> Double.Parse(m.Value, Globalization.CultureInfo.InvariantCulture)) |> List.ofSeq
-        let (va, vb) = (values a, values b)
-        shape a = shape b && va.Length = vb.Length
-        && List.forall2 (fun x y -> abs (x - y) <= 1.0e-9 * max 1.0 (max (abs x) (abs y))) va vb)
+    || (numbers.Replace(a, "#") = numbers.Replace(b, "#")
+        && (let xs, ys = tokens a, tokens b
+            xs.Length = ys.Length && List.forall2 sameToken xs ys))
 
 let private withEnv (pins: (string * string option) list) (f: unit -> 'a) : 'a =
     let prior = pins |> List.map (fun (k, _) -> (k, Environment.GetEnvironmentVariable k))
@@ -1222,12 +1253,8 @@ let private compiledLane (name: string) (source: string) (dir: string) : LaneRes
     | Ok _, Ok (0, out) -> Printed (Blade.Tests.BorrowOracle.printedEntries out)
     | Ok _, Ok (_, out) -> Stopped (codeIn out)
     | Ok _, Error e when isSkipNote e -> Declined e
-    | Ok _, Error _ when r.EmittedErrorGuard ->
-        // the generator's own refusal, by its text in the emitted program
-        let why =
-            r.CppFile |> Option.bind (fun f -> File.ReadLines f |> Seq.tryFind (fun l -> l.TrimStart().StartsWith "#error"))
-            |> Option.defaultValue "#error"
-        Declined (Regex.Replace(why.Trim(), @"\(while emitting .*", ""))
+    | Ok _, Error _ when not r.GuardDiagnostics.IsEmpty ->
+        Declined (Regex.Replace(r.GuardDiagnostics.Head, @"\(while emitting .*", ""))
     | Ok _, Error e ->
         match r.CompileResult with
         | Error ce when isSkipNote ce -> Declined ce
@@ -1265,6 +1292,7 @@ type Outcome =
     | Refused of string list
     /// The lanes that declined, with why.
     | Agrees of (string * string) list
+    | AllDeclined of (string * string) list
     | CompilerBug of lane: string * why: string
     | Mismatch of lane: string * why: string
     | PrintSet of string
@@ -1275,6 +1303,32 @@ let private refusal (source: string) : string list option =
             match fst (Blade.Lowering.lowerFileDiag (Path.Combine(Directory.GetCurrentDirectory(), "__program_gen__.blade")) source) with
             | Error ds -> Some (ds |> List.map _.Code |> List.distinct)
             | Ok _ -> None))
+
+/// The model determines the complete set of observations independently of
+/// which lanes accepted the program. Never fold duplicate prints into a map.
+let internal judgeLanes (values: (string * string) list) (results: (string * LaneResult) list) =
+    let expected = Map.ofList values
+    let names = Map.keys expected |> Set.ofSeq
+    let wrong (lane, result) =
+        match result with
+        | Stopped code -> Some (Mismatch (lane, $"{lane} stops ({code}); the program has a value"))
+        | Broken why -> Some (CompilerBug (lane, why))
+        | Declined _ -> None
+        | Printed entries ->
+            let seen = entries |> List.map fst |> Set.ofList
+            if seen.Count <> entries.Length then Some (PrintSet $"{lane} prints a binding more than once")
+            elif names <> seen then
+                Some (PrintSet $"""{lane} missing: {String.concat ", " (names - seen)}; unexpected: {String.concat ", " (seen - names)}""")
+            else
+                entries |> List.tryPick (fun (n, v) ->
+                    let want = expected[n]
+                    if sameValue want v then None
+                    else Some (Mismatch (lane, $"`{n}` is `{v}` on {lane}, `{want}` by the model")))
+    match List.tryPick wrong results with
+    | Some issue -> issue
+    | None ->
+        let declined = results |> List.choose (fun (lane, r) -> match r with Declined why -> Some (lane, firstErrorLine why) | _ -> None)
+        if declined.Length = results.Length then AllDeclined declined else Agrees declined
 
 /// Judge one program on `lanes`.
 let checkProgram (lanes: string list) (dir: string) (name: string) (stmts: Stmt list) : Outcome =
@@ -1289,27 +1343,7 @@ let checkProgram (lanes: string list) (dir: string) (name: string) (stmts: Stmt 
             | None -> Refused codes
         | None ->
             let results = lanes |> List.map (fun lane -> (lane, runLane lane name source dir))
-            let expected = Map.ofList values
-            let wrong (lane, result) =
-                match result with
-                | Stopped code -> Some (Mismatch (lane, $"{lane} stops ({code}); the program has a value"))
-                | Printed entries ->
-                    entries |> List.tryPick (fun (n, v) ->
-                        match Map.tryFind n expected with
-                        | Some want when not (sameValue want v) -> Some (Mismatch (lane, $"`{n}` is `{v}` on {lane}, `{want}` by the model"))
-                        | _ -> None)
-                | Broken _ | Declined _ -> None
-            let broken = results |> List.tryPick (fun (lane, r) -> match r with Broken why -> Some (CompilerBug (lane, why)) | _ -> None)
-            match List.tryPick wrong results, broken with
-            | Some m, _ -> m
-            | None, Some b -> b
-            | None, None ->
-                let sets = results |> List.choose (fun (lane, r) -> match r with Printed es -> Some (lane, es |> List.map fst |> Set.ofList) | _ -> None)
-                match sets with
-                | (l1, s1) :: rest when rest |> List.exists (fun (_, s) -> s <> s1) ->
-                    let (l2, s2) = rest |> List.find (fun (_, s) -> s <> s1)
-                    PrintSet $"""only {l1}: {String.concat ", " (s1 - s2)}; only {l2}: {String.concat ", " (s2 - s1)}"""
-                | _ -> Agrees (results |> List.choose (fun (lane, r) -> match r with Declined why -> Some (lane, firstErrorLine why) | _ -> None))
+            judgeLanes values results
 
 /// Do two verdicts name the same kind of fault, in the same lane? For a
 /// compiler bug the message must agree too, names and numbers apart: a shrink
@@ -1385,6 +1419,7 @@ let runProgramGen (o: Options) : BlockResult =
         let declined = Collections.Generic.Dictionary<string, int>()
         let count (d: Collections.Generic.Dictionary<string, int>) key = d[key] <- (match d.TryGetValue key with | true, n -> n + 1 | _ -> 1)
         let mutable agree = 0
+        let mutable unexecuted = 0
         let mutable refusals = 0
         let mutable discarded = 0
         let findings = ResizeArray<string * string * Stmt list>()
@@ -1412,8 +1447,10 @@ let runProgramGen (o: Options) : BlockResult =
                     let small = shrink (check []) found stmts 400
                     printfn "  %s is refused (%s):" name (String.concat ", " codes)
                     for l in (render "" small []).TrimEnd('\n').Split('\n') |> Array.tail do printfn "        %s" l
-            | Agrees lanes ->
-                agree <- agree + 1
+            | Agrees lanes | AllDeclined lanes ->
+                match found with
+                | Agrees _ -> agree <- agree + 1
+                | _ -> unexecuted <- unexecuted + 1
                 for (lane, why) in lanes do count declined $"{lane}: {why}"
             // the faulty lane alone: a trial then costs one lane
             | CompilerBug (lane, why) -> report "COMPILER-BUG" why (if List.contains lane o.Lanes then [ lane ] else []) 150
@@ -1432,11 +1469,11 @@ let runProgramGen (o: Options) : BlockResult =
                 printfn "    %s -- %s" name detail
                 for l in (render "" small (modelOf small |> Option.defaultValue [])).TrimEnd('\n').Split('\n') |> Array.tail do printfn "        %s" l
         printFooter "Program Generator"
-            [ $"{agree} passed"; $"{findings.Count} failed"; $"{refusals} refused"; $"{discarded} out of range" ]
+            [ $"{agree} passed"; $"{findings.Count} failed"; $"{refusals} refused"; $"{discarded} out of range"; $"{unexecuted} all lanes declined" ]
         { Block = "Program Generator"
           Passed = agree
           Failed = findings.Count
-          Skipped = refusals + discarded
+          Skipped = refusals + discarded + unexecuted
           FailedNames = [ for (n, _, _) in findings -> n ] }
 
 /// The words after `test program-gen`. Returns the process exit code.

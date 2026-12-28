@@ -25,6 +25,19 @@ open Blade.IR
 // cast, lgamma/digamma, an unproven subscript, a write, an unresolved call,
 // any array-level form -- declines with its name.
 
+/// `x / n` and `x % n` by an integer literal n other than 0 and -1 cannot fail (BL8013
+/// is the zero divisor, and only -1 overflows). The whitelist refuses every integer
+/// division all the same, and its tests pin that. A pass that asks "can this
+/// cell fail?" only to MOVE the cell may audit this copy instead, in which such
+/// a division stands as a product of the same operands and type.
+let literalDivisorsAsProducts (e: IRExpr) : IRExpr =
+    e |> mapIRExpr (function
+        | IRBinOp (mode, (IRDiv | IRMod), a, (IRLit (IRLitInt n) as d), loc) when n <> 0L && n <> -1L -> IRBinOp (mode, IRMul, a, d, loc)
+        | other -> other)
+/// `resolve` for such an audit: every callable it finds, with those divisions replaced.
+let resolveLiteralDivisors (resolve: IRExpr -> IRCallable option) (k: IRExpr) : IRCallable option =
+    resolve k |> Option.map (fun c -> { c with Body = literalDivisorsAsProducts c.Body })
+
 /// Literal integer arithmetic (the narrow evaluator IRPrint.tryEvalIntIR
 /// implements; repeated here because this module compiles before IRPrint).
 // WALKER: whitelist -- literal integer arithmetic; default None = "not static", safe because sameIndex then answers false (subscript unproven -> Error) and rangeIx None (inner fold declined)
@@ -299,7 +312,7 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
                    | _ -> refuse "integer ^ with a possibly negative exponent")
               | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe | IRAnd | IROr -> ok ()
               // the binary math NAMES are enumerated: only these two are audited total
-              | IRMath2 ("atan2" | "log_base") when isReal ea && isReal eb -> ok ()
+              | IRMath2 ("atan2" | "log_base" | "libm.log_base") when isReal ea && isReal eb -> ok ()
               | _ -> Error $"the body applies `{(operatorFunctionName op)}` outside the row-slot whitelist")
          | _ -> Error "the body has array-level arithmetic (only scalar arithmetic is admitted)")
     | IRCompute _ | IRApplyCombinator _ when moduleMap.IsSome -> rowOf e |> Result.map (fun (_, _, steps) -> steps)
@@ -326,10 +339,12 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
              Error "body may panic (float -> int cast)"
          | IRNeg when real -> go a
          | IRNot when operand = Some ETBool -> go a
-         | IRMath f when real && totalMath.Contains f -> go a
+         | IRMath f when real && totalMath.Contains (mathBaseName f) -> go a
          | IRCast ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64), _) when real -> go a
          | _ -> refuseOp ())
     | IRIf (c, a, b) -> all [ c; a; b ]
+    // a number out of a struct the body holds (a parameter record): a plain load (gap G1263)
+    | IRFieldAccess (IRVar _, _) when (scalarElem (typeOf e)).IsSome -> Ok 1L
     | IRFma (a, b, c) -> all [ a; b; c ]
     // ONE addressed sample of a parameterless family (round 4 wave 4 B6):
     // blade_rand::uniform_at_one / normal_at_one (and the interpreter mirror)

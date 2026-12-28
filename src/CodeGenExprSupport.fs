@@ -160,7 +160,8 @@ let renderMath2 (name: string) (lStr: string) (rStr: string) : string =
     // contract, docs/formalism.md section 2.4; blade_runtime.hpp).
     let q (fn: string) = if inCudaDeviceDialect () then fn else "blade_libm::" + fn
     match name with
-    | "log_base" -> $"""({(q "log")}({lStr}) / {(q "log")}({rStr}))"""
+    | "log_base" when not (inCudaDeviceDialect ()) -> $"(blade_own::log({lStr}) / blade_own::log({rStr}))"
+    | "log_base" | "libm.log_base" -> $"""({(q "log")}({lStr}) / {(q "log")}({rStr}))"""
     | _ -> $"{(q name)}({lStr}, {rStr})"
 
 /// Convert unary operator to C++ string
@@ -184,7 +185,7 @@ let unaryOpToCpp = function
     // Interp/Numerics.fs lgammaLanczos / digammaSeries.
     | IRMath "lgamma" -> "blade_rt::lgamma"
     | IRMath "digamma" -> "blade_rt::digamma"
-    | IRMath name -> "std::" + name  // function-call form via the generic
+    | IRMath name -> "std::" + mathBaseName name  // function-call form via the generic
                                      // `op(expr)` unary arm
     // Explicit numeric cast. Complex targets use the constructor form
     // (std::complex<T>(x) -- also the licensed spelling for the EXPLICIT
@@ -222,6 +223,12 @@ let rec scalarElemOf (t: IRType) : ElemType option =
 let libmRuntimeNames : Set<string> =
     Set.ofList [ "exp"; "log"; "log10"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"
                  "asin"; "acos"; "atan" ]
+
+/// The functions with a VECTOR FORM in src/cpp/blade_vecmath.h, by libm's names: `pow` is `^` with a floating
+/// exponent (IRElemPow over reals), `atan2` is `IRMath2 "atan2"`, the others are `IRMath name`. A loop that calls one of them can still be
+/// vectorized; any other name of `libmRuntimeNames` keeps it scalar.
+let vectorMathFunctions : string list =
+    [ "exp"; "log"; "pow"; "sin"; "cos"; "tanh"; "sinh"; "cosh"; "log10"; "atan"; "atan2" ]
 
 /// The COMPLEX intrinsics, likewise the run-time library's (blade_runtime.hpp
 /// binds each to its C99 function -- cexp, clog, csqrt, ..., catan -- behind
@@ -312,7 +319,7 @@ let withI64SplitScope (on: bool) (f: unit -> 'a) : 'a =
 
 /// Is `vid` the cell loop of a product recurrence's front interior (TypeCheckDomainInduction, rule `rec-front-interior`)? Its
 /// body has no branch and no dependence between cells, so it takes the split: the plain conversion would keep it scalar.
-let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontInteriors.Contains vid
+let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontInteriors.ContainsKey vid
 
 /// Render a function-call unary op, choosing the spelling by operand type and
 /// active dialect. Host rendering is unaryOpToCpp verbatim. In the CUDA device
@@ -332,11 +339,11 @@ let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : str
             | IRReal -> $"({inner}).real()"
             | IRImag -> $"({inner}).imag()"
             | IRArg -> $"thrust::arg({inner})"
-            | IRMath name -> $"thrust::{name}({inner})"
+            | IRMath name -> $"thrust::{mathBaseName name}({inner})"
             | _ -> $"{(unaryOpToCpp op)}({inner})"
         else
             match op with
-            | IRMath name -> $"{name}({inner})"
+            | IRMath name -> $"{mathBaseName name}({inner})"
             | _ -> $"{(unaryOpToCpp op)}({inner})"
     else
         match op, scalarElemOf operandTy with
@@ -367,15 +374,18 @@ let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : str
         // section 2.4), mirrored by Interp/Numerics.evalMath. Real sqrt/floor/
         // ceil keep std::: correctly rounded, so a fold is the run-time value,
         // and sqrt must stay the vectorizable builtin.
-        | IRMath name, et when libmRuntimeNames.Contains name
+        // exp in the default regime is Blade's own (blade_math.h), as Numerics.math1.
+        | IRMath name, et when isOwnMath name && not (et |> Option.exists isComplexElem) ->
+            $"blade_own::{name}({inner})"
+        | IRMath name, et when libmRuntimeNames.Contains (mathBaseName name)
                                && not (et |> Option.exists isComplexElem) ->
-            $"blade_libm::{name}({inner})"
+            $"blade_libm::{mathBaseName name}({inner})"
         // A transcendental on a COMPLEX operand: blade_libm::'s complex
         // overloads, the C99 library function behind the same barrier (the
         // contract covers complex intrinsics too; complex<float> evaluates in
         // double and rounds each component once).
-        | IRMath name, Some et when isComplexElem et && complexLibmRuntimeNames.Contains name ->
-            $"blade_libm::{name}({inner})"
+        | IRMath name, Some et when isComplexElem et && complexLibmRuntimeNames.Contains (mathBaseName name) ->
+            $"blade_libm::{mathBaseName name}({inner})"
         // A Complex64's magnitude and phase follow the same rule: evaluated
         // over the Complex128 widening (the interpreter's complexAbs / atan2
         // in double), the magnitude rounded once to its Float32 node type --
@@ -428,6 +438,10 @@ let emitBinOpWithComplexCoercion
             | ETComplex64, (IRMul | IRDiv) when isComplexElem le && isComplexElem re && not (inCudaDeviceDialect ()) ->
                 let fn = if op = IRMul then "c64_mul" else "c64_div"
                 $"blade_arith::{fn}({lC}, {rC})"
+            // A Complex128 product under a name: `x * y` itself, NaN recovery included, and
+            // the spelling a replayed block swaps for the naive product (replayedLoop).
+            | ETComplex128, IRMul when isComplexElem le && isComplexElem re && not (inCudaDeviceDialect ()) ->
+                $"blade_arith::c128_mul({lC}, {rC})"
             | ETComplex64, IRDiv when isComplexElem re && not (inCudaDeviceDialect ()) ->
                 $"blade_arith::c64_div(std::complex<float>({lC}), {rC})"
             | _ -> $"({lC} {(binToCpp op)} {rC})"
@@ -437,8 +451,7 @@ let emitBinOpWithComplexCoercion
 /// The integer literal an operand IS, if it is one (`3`, `-1`).
 let private intLiteralOf (e: IRExpr) : int64 option =
     match e with
-    | IRLit (IRLitInt n) -> Some n
-    | IRUnaryOp (IRCast ((ETNat32 | ETNat64), _), IRLit (IRLitInt n)) when n >= 0L -> Some n
+    | SizedIntLit n -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
 
@@ -521,7 +534,7 @@ let renderContractBinOp
     | IRCaret when inCudaDeviceDialect () ->
         match scalarElemOf (inferTy l), scalarElemOf (inferTy r), intLiteralOf r with
         | Some le, Some re, Some n when isInt le && isInt re && n >= 0L ->
-            let w = wOf le re
+            let w = if le = ETInt32 || le = ETNat32 then "32" else "64"
             Some $"blade_dev_ipow{w}({lStr}, {rStr})"
         | _ -> None
     // (the device library's own fmod, one overload per width)
@@ -546,8 +559,16 @@ let renderContractBinOp
                 Some $"static_cast<{baseCpp}>(blade_arith::ipow_nn<uint64_t>(static_cast<uint64_t>({lStr}), {rStr}))"
             | _ -> Some $"static_cast<{baseCpp}>(blade_rt::ipow64(static_cast<int64_t>({lStr}), {rStr}, {at}))"
         | Some le, Some re when isInt le && isInt re ->
-            let w = wOf le re
+            let w = if op = IRCaret then (if le = ETInt32 then "32" else "64") else wOf le re
             match op, intLiteralOf r with
+            // A dividend proved non-negative divides unsigned (rule `sign-free-division`):
+            // the same quotient and remainder without the correction for a negative
+            // dividend. g++ finds that only where it still sees the operand's range, which
+            // it loses in the body of a parallel loop (an outlined function).
+            | (IRDiv | IRMod), Some n when n > 0L && loc.SignFree ->
+                let sym = if op = IRDiv then "/" else "%"
+                if w = "64" then Some $"static_cast<int64_t>(static_cast<uint64_t>({lStr}) {sym} {n}ULL)"
+                else Some $"static_cast<int32_t>(static_cast<uint32_t>({lStr}) {sym} {n}U)"
             | (IRDiv | IRMod), Some n when n <> 0L && n <> -1L -> None
             | IRDiv, _ -> Some $"blade_rt::idiv{w}({lStr}, {rStr}, {at})"
             | IRMod, _ -> Some $"blade_rt::imod{w}({lStr}, {rStr}, {at})"
@@ -584,8 +605,11 @@ let renderContractBinOp
                     Some $"blade_libm::pow({(coerceComplexOperand resElem le lStr)}, {(coerceComplexOperand resElem re rStr)})"
                 | _ -> None
             elif not (isReal le && isReal re) then None
-            elif le = ETFloat64 || re = ETFloat64 then Some $"blade_arith::fpow({lStr}, {rStr})"
-            else Some $"blade_arith::fpowf({lStr}, {rStr})"
+            else
+                // Blade's own pow, or the platform's where the lowering marked the call
+                let ns = if loc.PlatformMath then "blade_arith" else "blade_own"
+                if le = ETFloat64 || re = ETFloat64 then Some $"{ns}::fpow({lStr}, {rStr})"
+                else Some $"{ns}::fpowf({lStr}, {rStr})"
         | _ -> None
     | _ -> None
 
@@ -658,6 +682,28 @@ let litToCpp (lit: IRLit) : string =
 let isFreeableDenseArrayType (at: IRArrayType) : bool =
     not (isCompoundArrayType at) && not (isSparseArrayType at)
     && not (isRaggedArrayType at) && not (isDepIdxArrayType at)
+
+/// The C++ address of the block that `leading` subscripts select from a dense array of `rank` axes: the pool's base and
+/// one stride a subscript, in place of a walk through the row tables. The one spelling of a flat address in the C++ lane.
+///
+/// The caller owes two proofs. The axes are plain (`isPlainDenseAxis`). And the array has its first row: the row table of
+/// a streamed source's window does not (CodeGenCuda, `__rows`), nor does an array whose first axis has no cell, so the
+/// address belongs inside a loop over that axis.
+///
+/// The strides are read from `extents`, not taken from the type: a declared length does not prove how many cells an
+/// array has (compiler-guide, "Optimizer passes"). Where the extents table is in sight, g++ folds them.
+let denseBlockAddress (cppName: string) (rank: int) (leading: string list) : string =
+    if leading.IsEmpty || leading.Length >= rank then
+        Blade.Failure.internalError "C++ generator (flat address)" "a block needs at least one leading subscript and one axis left"
+    let stride k = [ for d in k + 1 .. rank - 1 -> $"{cppName}.extents[{d}]" ] |> String.concat " * "
+    let baseCell = cppName + ".data" + String.replicate (rank - 1) "[0]"
+    leading |> List.mapi (fun k i -> $"({i}) * {stride k}") |> List.fold (fun acc term -> $"{acc} + {term}") baseCell
+
+/// `denseBlockAddress` from the array's type: None unless every axis is plain.
+let denseBlockAddressOf (arr: IRArrayType) (cppName: string) (leading: string list) : string option =
+    let rank = arr.IndexTypes.Length
+    if arr.IsVirtual || leading.IsEmpty || leading.Length >= rank || not (List.forall isPlainDenseAxis arr.IndexTypes) then None
+    else Some (denseBlockAddress cppName rank leading)
 
 /// Sparse wrappers whose flat data and key table can be freed together.
 /// This is a layout check only: callers must also prove FreshPool and no escape.
@@ -775,18 +821,22 @@ let ownedMoveRuns (target: IRExpr) (value: IRExpr) : bool =
 ///   std::array<size_t, RANK> <idxName>_extents = { <maskName>.extents[0], ... };
 ///   size_t <idxName>_grid = <maskName>.extents[0] * ... ;
 ///   bool* <idxName>_pool = nested_array_utilities::pool_base(<maskName>.data);
-///   std::vector<bool> <idxName>_maskvec(<idxName>_pool, <idxName>_pool + <idxName>_grid);
-///   compound_index_t<RANK>* <idxName> = new compound_index_t<RANK>("<idxName>", <idxName>_extents, <idxName>_maskvec);
+///   compound_index_t<RANK>* <idxName> = new compound_index_t<RANK>("<idxName>", <idxName>_extents, <idxName>_pool);
+///
+/// `walked`: a loop runs over the index itself (range<CompoundIdx<m>>), so the
+/// tuple table is built at construction. Every other index builds it on its
+/// first use, and most programs have none.
 ///
 /// Flattening relies on allocate<>'s single-contiguous-pool invariant: pool_base
-/// gives the row-major (DFS) flat buffer that compound_index_t's enumerate()
-/// also walks, so the mask bit order matches the index's tuple enumeration.
+/// gives the row-major (DFS) flat buffer whose cells compound_index_t's bits
+/// number, so the mask bit order matches the index's tuple enumeration.
 /// Returns (emitted lines, index variable name). Heap-allocated; the caller owns
 /// bundling it into a Compound<T,RANK> wrapper (P0b).
-let genCompoundIndexFromMask (maskName: string) (rank: int) (idxName: string) : string list * string =
+let genCompoundIndexFromMask (walked: bool) (maskName: string) (rank: int) (idxName: string) : string list * string =
     let extentTerms = [ for d in 0 .. rank - 1 -> $"{maskName}.extents[{d}]" ]
     let extentsInit = String.concat ", " extentTerms
     let gridExpr = String.concat " * " extentTerms
+    let walkedArg = if walked then $", compound_index_t<{rank}>::walked" else ""
     let lines =
         if rank = 1 then
             // RANK-1 COMPACTION (bench gap G9): the specialization
@@ -802,14 +852,12 @@ let genCompoundIndexFromMask (maskName: string) (rank: int) (idxName: string) : 
             [ $$"""std::array<size_t, {{rank}}> {{idxName}}_extents = { {{extentsInit}} };"""
               $"size_t {idxName}_grid = {gridExpr};"
               $"bool* {idxName}_pool = nested_array_utilities::pool_base({maskName}.data);"
-              $"std::vector<bool> {idxName}_maskvec({idxName}_pool, {idxName}_pool + {idxName}_grid);"
-              $"compound_index_t<{rank}>* {idxName} = new compound_index_t<{rank}>(\"{idxName}\", {idxName}_extents, {idxName}_maskvec);" ]
+              $"compound_index_t<{rank}>* {idxName} = new compound_index_t<{rank}>(\"{idxName}\", {idxName}_extents, {idxName}_pool{walkedArg});" ]
     (lines, idxName)
 
 /// `blade plan`'s line for how a `compound(dense, mask)` binding is
 /// REPRESENTED (rule `compound`): a rank-1 mask takes the compaction
-/// representation (`applied`); a rank-k mask keeps the hashed index
-/// (`declined`, with the reason). Both lanes build the same representation
+/// representation, a rank-k mask the mask's own bits with a count per word. Both lanes build the same representation
 /// for everything the LLVM lane accepts (it refuses every compound that is
 /// not a rank-1, trailing-free compaction), so the record holds for either.
 let recordCompoundRepresentation (subject: string) (leadRank: int) (trailingDims: int) : unit =
@@ -819,9 +867,8 @@ let recordCompoundRepresentation (subject: string) (leadRank: int) (trailingDims
             [ "representation: rank-1 compaction (count pass + branchless kept-position fill, gather by position; no hash table; keyed reads by binary search over the kept positions)"
               $"rank-1 mask over one dense axis; {trail}" ]
     else
-        recordCodegenDecision "compound" subject
-            (Blade.Effects.Declined $"hashed SparseIdx: a rank-{leadRank} mask has no closed-form rank, so compound_index_t<{leadRank}> keeps one tuple->rank hash entry per present cell")
-            [ $"representation: hashed SparseIdx (compound_index_t<{leadRank}>, lex-sorted tuple table + reverse hash)"
+        recordCodegenDecision "compound" subject Blade.Effects.Applied
+            [ $"representation: mask bits with a kept-cell count per word (compound_index_t<{leadRank}>; a keyed read is two loads and a popcount; no hash table; the tuple table is built on its first use)"
               $"rank-{leadRank} mask; {trail}" ]
 
 /// Both the packed key builder and the streaming nest use signed Euclidean bounds.
@@ -838,6 +885,8 @@ let domainQuotientCpp (d: int64) (x: string) =
 ///
 ///   SkStatic entries -- the key table is a compile-time constant; emit it as a
 ///       braced vector literal. No runtime array is consulted (desync-proof).
+///   SkDomain plan -- a closed form: one run of the last field per solution of the
+///       outer ones.
 ///   SkRuntime keys   -- loop the named keys array (rank-1, std::tuple elements
 ///       for arity >= 2, plain integers for a rank-1 sparse) into the vector.
 ///       `keysName` is the resolved C++ name of that array. A coordinate held
@@ -847,14 +896,18 @@ let domainQuotientCpp (d: int64) (x: string) =
 /// order). The index is heap-allocated; duplicate keys throw at construction
 /// (sparse_index_t's ctor). Caller owns dealloc registration.
 let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) (rank: int) (idxName: string) : string list =
+    // Keys known here are the same at every evaluation: the table is `static`, built
+    // the first time the site runs, and each evaluation takes a share of it. (A map
+    // in a kernel used to rebuild it, one hash node a key, for every outer cell.)
+    let shared = $"sparse_index_t<{rank}>* {idxName} = nested_array_utilities::share_sparse_index(&{idxName}__table);"
     match source with
     | SkStatic entries ->
         let rows =
             entries
             |> List.map (fun e -> $$"""{ {{(e |> List.map string |> String.concat ", ")}} }""")
             |> String.concat ", "
-        [ $$"""std::vector<std::array<size_t, {{rank}}>> {{idxName}}_keys = { {{rows}} };"""
-          $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys));" ]
+        [ $$"""static sparse_index_t<{{rank}}> {{idxName}}__table("{{idxName}}", std::vector<std::array<size_t, {{rank}}>>{ {{rows}} });"""
+          shared ]
     | SkDomain plan ->
         // Closed-form enumeration (docs/plans/structural/06): nested loops,
         // level k over [lo_k, hi_k] with the ends affine in the earlier
@@ -872,18 +925,25 @@ let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) 
             match b |> List.map affine with
             | [] -> if isLower then "INT64_MIN" else "INT64_MAX"
             | first :: rest -> rest |> List.fold (fun acc t -> $"{fn}({acc}, {t})") first
+        let last = r - 1
         let opens =
-            plan.Levels |> List.mapi (fun k lvl ->
-                let ind = String.replicate k "    "
+            List.take last plan.Levels |> List.mapi (fun k lvl ->
+                let ind = String.replicate (k + 1) "    "
                 $"{ind}for (int64_t {var k} = {boundExpr true lvl.Lo}; {var k} <= {boundExpr false lvl.Hi}; ++{var k}) {{")
-        let push =
-            let comps = [ for k in 0 .. r - 1 -> $"(size_t){var k}" ] |> String.concat ", "
-            $"""{String.replicate r "    "}{idxName}_keys.push_back({{ {comps} }});"""
-        let closes = [ for k in r - 1 .. -1 .. 0 -> String.replicate k "    " + "}" ]
+        let ind = String.replicate r "    "
+        let prefix = [ for k in 0 .. last - 1 -> $"(size_t){var k}" ] @ [ "0" ] |> String.concat ", "
+        let closes = [ for k in last .. -1 .. 1 -> String.replicate k "    " + "}" ]
+        let run = $"sparse_index_t<{rank}>::key_run"
         [ $"// enumerable domain {plan.Name}: {plan.Card} solution(s) in closed form, lex order (docs/plans/structural/06)"
-          $"std::vector<std::array<size_t, {rank}>> {idxName}_keys; {idxName}_keys.reserve({plan.Card});" ]
-        @ opens @ [ push ] @ closes
-        @ [ $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys), sparse_index_t<{rank}>::contiguous_runs);" ]
+          $"static sparse_index_t<{rank}> {idxName}__table(\"{idxName}\", []() {{"
+          $"    std::vector<{run}> __runs;" ]
+        @ opens
+        @ [ $"{ind}const int64_t __lo = {boundExpr true plan.Levels[last].Lo}, __hi = {boundExpr false plan.Levels[last].Hi};"
+            $"{ind}if (__lo <= __hi) __runs.push_back({{ {{ {{ {prefix} }} }}, __lo, __hi }});" ]
+        @ closes
+        @ [ "    return __runs;"
+            "}());"
+            shared ]
     | SkRuntime (_, labels) ->
         match keysName with
         | Some kn ->
@@ -1421,8 +1481,23 @@ let genCallableWrapper (names: Map<IRId, string>) (suffix: string) (callable: IR
     let regularArgs = callable.Params |> List.map (_.Name)
     let captureArgs = captureForwardArgs names callable.Captures
     let allArgs = (regularArgs @ captureArgs) |> String.concat ", "
+    // A `where repro` kernel is a noinline function (BLADE_REPRO_FN), so a fold paid a call for every cell. Inside a
+    // function that carries the same attribute a kernel that IS one operation on its two parameters is written out: one
+    // rounding either way, and with contraction off around it nothing can fuse with it.
+    let oneOperation =
+        match callable.Params, callable.Body with
+        | [ p0; p1 ], IRBinOp (_, (IRAdd | IRMul as op), IRVar (a, _), IRVar (b, _), _)
+            when callable.IsRepro && callable.Captures.IsEmpty && (emission ()).Unit.ReproAttrDepth.Value > 0
+                 && a = p0.VarId && b = p1.VarId
+                 && (match stripUnits p0.Type, stripUnits p1.Type with
+                     | IRTScalar (ETFloat64 | ETFloat32 as x), IRTScalar y -> x = y
+                     | _ -> false) ->
+            let opStr = if op = IRAdd then "+" else "*"
+            Some $"({p0.Name} {opStr} {p1.Name})"
+        | _ -> None
+    let result = oneOperation |> Option.defaultValue $"{safeName}({allArgs})"
     let code =
-        [$$"""auto {{wrapperName}} = [&]({{paramSig}}) { return {{safeName}}({{allArgs}}); };"""]
+        [$$"""auto {{wrapperName}} = [&]({{paramSig}}) { return {{result}}; };"""]
     (code, wrapperName)
 
 /// The emission state's `Facts.FreshReturnFacts` (CppEmission, CodeGenState.fs).
@@ -2742,6 +2817,109 @@ let foldKernelBuiltinOp (callable: IRCallable) : IRBinOp option =
          | _ -> None)
     | _ -> None
 
+/// A fold kernel over (accumulator a, cell x) that PICKS one of the two by one
+/// comparison: a maximum, a minimum, in any spelling (either comparison, either
+/// order of its operands or of its arms). The answer is the kind number of
+/// blade_select_fold.h:
+///
+///   0  a > x ? a : x     2  x > a ? x : a     4  a < x ? a : x     6  x < a ? x : a
+///   1  a >= x ? a : x    3  x >= a ? x : a    5  a <= x ? a : x    7  x <= a ? x : a
+///
+/// The two columns differ on a NaN (0, 1, 4, 5 take the cell, the others keep the
+/// accumulator) and the two rows on +0 against -0.
+/// Folding with such a kernel needs NO licence: the runtime form has the serial
+/// chain's bits, NaNs and the zero's sign included.
+let foldKernelPick (callable: IRCallable) : int option =
+    match callable.Params, callable.Body with
+    | [ p0; p1 ], IRIf (IRBinOp (_, op, l, r, _), t, e) ->
+        let slotOf (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> if id = p0.VarId then Some 0 elif id = p1.VarId then Some 1 else None
+            | IRParam (_, idx, _) -> if idx = p0.Index then Some 0 elif idx = p1.Index then Some 1 else None
+            | _ -> None
+        // `chosen` op' `other`, the comparison read from the side of the `then` arm
+        let flipped = match op with IRGt -> Some IRLt | IRGe -> Some IRLe | IRLt -> Some IRGt | IRLe -> Some IRGe | _ -> None
+        let same = flipped |> Option.map (fun _ -> op)
+        let scalar (ty: IRType) =
+            match stripUnits ty with
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+            | _ -> false
+        (match slotOf l, slotOf r, slotOf t, slotOf e with
+         | Some sl, Some sr, Some st, Some se when sl <> sr && st <> se && scalar p0.Type && stripUnits p0.Type = stripUnits p1.Type ->
+             (if sl = st then same else flipped)
+             |> Option.bind (fun cmp ->
+                 let cellFirst = if st = 1 then 2 else 0
+                 match cmp with
+                 | IRGt -> Some (cellFirst + 0)
+                 | IRGe -> Some (cellFirst + 1)
+                 | IRLt -> Some (cellFirst + 4)
+                 | IRLe -> Some (cellFirst + 5)
+                 | _ -> None)
+         | _ -> None)
+    | _ -> None
+
+/// A fold kernel over tuples that PICKS one of its two whole arguments by comparing one component, as the library's
+/// argmax does: `if x[0] > best[0] then x else best`. The answer is the comparison's kind (`foldKernelPick`'s numbers,
+/// read on that component), whether the kernel also lets the first NaN win (`|| (x[0] != x[0] && best[0] == best[0])`,
+/// kinds 2 and 6 only), and the component. The fold then is a search for one cell: the tuple need be built only there.
+type PickBy = { Kind: int; NanFirst: bool; Component: int }
+
+let foldKernelPickBy (callable: IRCallable) : PickBy option =
+    match callable.Params, callable.Body with
+    | [ p0; p1 ], IRIf (cond, t, e) ->
+        let whole (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> if id = p0.VarId then Some 0 elif id = p1.VarId then Some 1 else None
+            | _ -> None
+        let part (e: IRExpr) =
+            match e with
+            | IRTupleProj (v, k, _) -> whole v |> Option.map (fun slot -> (slot, k))
+            | _ -> None
+        let scalarAt (k: int) =
+            match stripUnits p0.Type with
+            | IRTTuple ts when k < ts.Length && ts |> List.forall (fun t -> (stripUnits t).IsIRTScalar) ->
+                (match stripUnits ts[k] with
+                 | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+                 | _ -> false)
+            | _ -> false
+        let comparison (cmp: IRExpr) =
+            match cmp, whole t, whole e with
+            | IRBinOp (_, op, l, r, _), Some st, Some se when st <> se ->
+                (match part l, part r with
+                 | Some (sl, kl), Some (sr, kr) when sl <> sr && kl = kr && scalarAt kl ->
+                     let side = if sl = st then Some op else (match op with IRGt -> Some IRLt | IRGe -> Some IRLe | IRLt -> Some IRGt | IRLe -> Some IRGe | _ -> None)
+                     let cellFirst = if st = 1 then 2 else 0
+                     (match side with
+                      | Some IRGt -> Some (cellFirst + 0, kl)
+                      | Some IRGe -> Some (cellFirst + 1, kl)
+                      | Some IRLt -> Some (cellFirst + 4, kl)
+                      | Some IRLe -> Some (cellFirst + 5, kl)
+                      | _ -> None)
+                 | _ -> None)
+            | _ -> None
+        // x[k] != x[k] && best[k] == best[k], in either order
+        let firstNan (k: int) (e: IRExpr) =
+            let selfTest op slot (e: IRExpr) =
+                match e with
+                | IRBinOp (_, o, l, r, _) -> o = op && part l = Some (slot, k) && part r = Some (slot, k)
+                | _ -> false
+            match e with
+            | IRBinOp (_, IRAnd, a, b, _) ->
+                (selfTest IRNeq 1 a && selfTest IREq 0 b) || (selfTest IRNeq 1 b && selfTest IREq 0 a)
+            | _ -> false
+        if stripUnits p0.Type <> stripUnits p1.Type then None
+        else
+            match comparison cond with
+            | Some (kind, k) -> Some { Kind = kind; NanFirst = false; Component = k }
+            | None ->
+                match cond with
+                | IRBinOp (_, IROr, cmp, nan, _) ->
+                    (match comparison cmp with
+                     | Some ((2 | 6 as kind), k) when firstNan k nan -> Some { Kind = kind; NanFirst = true; Component = k }
+                     | _ -> None)
+                | _ -> None
+    | _ -> None
+
 /// Gap G42: a projection chain (`t[1]`, `t[0][1]`, flat or structural steps)
 /// rooted at a binding the C++ lane holds as a FLAT tuple (flatTupleIdsCell)
 /// -> (root, the flat position of the selected part's first leaf, the selected
@@ -3328,52 +3506,51 @@ let private roundUpTo (width: int64) (n: int64) : int64 = (n + width - 1L) / wid
 /// the matmul emitter decides at compile time on the literal extents, and the
 /// header carries no runtime copy to drift from it.
 ///
-/// Float64: crossovers measured against the i-t-j loop. M below ~18 or K below
-/// ~16 wastes most of a 6 x 8 tile or pays a C load/store per few MACs, and
-/// under ~32K MACs packing does not amortize. Small N is fine (the loop is at
-/// its worst there).
-///
-/// Float32: a cost model in MACs. The loop runs twice as many lanes, so it is
-/// hard to beat on a short row; the tile pays 0.4 of a loop MAC per PADDED
-/// cell, 3.2 per packed cell, 2 per output cell and a fixed 800. Fitted to 301
-/// shapes (m 4..101, k 4..201, n 3..307; g++ 14, one thread, Emerald Rapids)
-/// under the 8 x 48 tile, the 6 x 16 tile and the 6 x 16 tile for znver3. Of
-/// the 157 shapes it takes, 8 run slower than 0.9 of the loop on one of them,
-/// the worst 0.71.
-let packedGemmWorth (elemStr: string) (m: int64) (k: int64) (n: int64) : bool =
-    if elemStr = "float" then
-        let mPad, nPad = roundUpTo 6L m, roundUpTo 16L n
-        5L * m * k * n > 2L * k * mPad * nPad + 16L * k * (mPad + nPad) + 10L * mPad * nPad + 4000L
-    else
-        m >= 18L && k >= 16L && m * n * k >= 32768L
+/// The tile has the extents in its type, reads A in place and packs B only from
+/// 24 rows on, so it beats the i-t-j loop almost from the start. Measured on 616
+/// shapes (m 3..24, k 2..24, n 1..33; g++ 14, one thread, Emerald Rapids) in
+/// Float64 under the AVX-512 tile, the 32-byte tile and the 32-byte tile for
+/// znver3, and in Float32 under AVX-512: of the 530 shapes the rule takes, 4 run
+/// slower than 0.9 of the loop on one of them (k = 2 each time), the geometric
+/// mean is 2.7 to 3.9 times faster. One row, or one column, is a product with a
+/// vector and stays with the loop.
+let packedGemmWorth (m: int64) (k: int64) (n: int64) : bool =
+    m >= 3L && n >= 2L && m * k * n >= 48L
 
 /// Is the same tile (`?gemm_nt`) worth it for gram(A, B) over two arrays, m
 /// rows by p rows over k samples? THE one statement of the rule, on the literal
-/// extents. A cost model in MACs, because the jam it replaces is much faster
-/// than matmul's loop: the tile pays for its PADDED cells, for packing both
-/// operands, for touching the output and a fixed cost. Fitted to 1001 shapes
-/// for Float64 (m 1..301, k 4..1001, p 2..303) and 560 for Float32, with g++
-/// 14 and one thread on Emerald Rapids, under all three tile texts: AVX-512,
-/// 32-byte, and 32-byte for x86-64-v3-class targets. Float64: of the 306
-/// shapes it takes, 5 run slower than 0.9 of the jam on one of them, the worst
-/// 0.72. Float32: 2 of 332, the worst 0.79. Below 6 rows, or 6 columns (4 for
-/// Float32), the tile is mostly padding.
+/// extents. A cost model in tenths of a MAC, because the jam it replaces is much
+/// faster than matmul's loop: the tile pays for packing B's transpose (padded
+/// to whole vectors), for touching the output and a fixed cost. Fitted to 560
+/// shapes (m 3..24, k 2..24, p 2..33) on the same four builds as
+/// `packedGemmWorth`, minding the worst of them: the worst shape taken runs at
+/// 0.6 of the jam in Float64 (32-byte tile, k = 4) and at 0.25 in Float32.
 let packedGramWorth (elemStr: string) (m: int64) (k: int64) (p: int64) : bool =
-    let mPad = roundUpTo 6L m
-    if elemStr = "float" then
-        let pPad = roundUpTo 16L p
-        m >= 6L && p >= 4L
-        && 10L * m * k * p > k * mPad * pPad + 15L * k * (mPad + pPad) + 20L * mPad * pPad + 15000L
-    else
-        let pPad = roundUpTo 8L p
-        m >= 6L && p >= 6L
-        && 5L * m * k * p > k * mPad * pPad + 10L * k * (mPad + pPad) + 10L * mPad * pPad + 5000L
+    let (pack, fixedCost, width) = if elemStr = "float" then (10L, 800L, 16L) else (8L, 200L, 8L)
+    let pPad = roundUpTo width p
+    m >= 3L && p >= 2L
+    && 10L * m * k * p > pack * k * pPad + 32L * m * pPad + fixedCost
+
+/// Does a two-operand contraction (`LinAlgPatterns.classifyContraction`) go to
+/// the register tile (`blade_pgemm::contract`): m broadcast rows, k summed terms,
+/// n columns stored side by side? It is matmul's product, or gram's when the
+/// vectorized operand is read by rows (`byRows`), and has that rule.
+let contractionWorth (elemStr: string) (byRows: bool) (m: int64) (k: int64) (n: int64) : bool =
+    if byRows then packedGramWorth elemStr m k n else packedGemmWorth m k n
 
 /// The tile's shape as `blade plan` states it: the C++ compiler's target
 /// decides (blade_tiles.h), so the emitter names both.
 let registerTileText (elemStr: string) : string =
     if elemStr = "float" then "6x16 register tile, 8x48 with AVX-512"
     else "6x8 register tile, 8x24 with AVX-512"
+
+/// Inside a `where repro` body of a build that contracts, products are rounded
+/// before they are added (the emitted function carries fp-contract=off), and a tile
+/// lives outside that function. The rectangular tile has a form that rounds them
+/// itself (`SEP`, blade_packed_gemm.hpp); the triangular tiles do not and decline.
+let tileMustRound () : bool =
+    Blade.LinAlgPatterns.reproScopeActive () && not (Blade.Knobs.fpContractOff ())
+let tileMustRoundText = "inside a `where repro` body every product is rounded before it is added, and this tile would fuse the two"
 
 /// What the packed-triangle tile replaces. The three run at very different
 /// speeds, so each has its own crossover.
@@ -3839,12 +4016,219 @@ let foldVecExpr (subject: string) (where: string) (elemStr: string) (k: int) (ki
     | Ok n -> (shortFoldCall elemStr n kind ptrs, $"inline chain({n}) {(foldVecKindName kind)}")
     | Error _ -> (foldVecCall elemStr k kind ptrs nExpr, foldVecLabel kind k)
 
+// ---- Folds in blade_fold::terms and blade_fold::pick -------------------------
+
+/// The literal length in a C++ bound, when it is one.
+let private literalLength (nExpr: string) : int64 option =
+    let digits = if nExpr.StartsWith "(size_t)" then nExpr.Substring 8 else nExpr.TrimEnd('U', 'L')
+    match System.Int64.TryParse digits with
+    | true, n -> Some n
+    | _ -> None
+
+/// The kind of a fold that takes the picking form (`foldKernelPick`): the
+/// kernel's, over an element the runtime has vectors for, unless the length is
+/// known to be under 32, where the plain chain is as fast (31 cells: 11 ns
+/// against 9, and 13 against 13 over cells written just before).
+let pickFoldOf (callable: IRCallable) (elemStr: string) (nExpr: string) : int option =
+    if not (Blade.OptimizeGates.pickFoldsEnabled ()) || not (simdReducibleElem elemStr) then None
+    else
+        match literalLength nExpr with
+        | Some n when n < 32L -> None
+        | _ -> foldKernelPick callable
+
+/// THE ROWS A LOOP READS BY ITS OWN INDEX. In a body that says `m1[i][j] * v[j]`, j the loop's index, `m1[i]` is one
+/// load of a row pointer that g++ does not take out of the loop: it then reads the contiguous row with gathers and keeps
+/// the accumulator in memory (bench gap G1254). Answers the declarations `const auto* __rowk = m1[i];` to put ahead of
+/// the loop and the body over them.
+///
+/// Works on the rendered text, whose reads are exact: only a read `NAME[lead]..[idx]` whose leading subscripts are
+/// plain names is taken, so one that carries a check (rendered as a call or a conditional) stays where it is; a leading
+/// name declared by the loop's own peels or inside the body stays too. The row table is written only where its array is
+/// made, so reading it ahead of the loop is the same read.
+///
+/// `vectors`: the emitted names of stored rank-1 arrays the body reads. Their cells' address comes out of the loop too,
+/// whatever the subscript: read through the wrapper it is loaded at every step (and gathered from, bench band).
+let hoistRowReads (tag: string) (idxNames: string list) (vectors: string list) (peels: string list) (body: string) : string list * string =
+    let ident = @"[A-Za-z_]\w*"
+    let declared (name: string) =
+        let decl = System.Text.RegularExpressions.Regex(@"(?:\bauto|\w>?)[&*\s]+(?:BLADE_RESTRICT\s+)?" + System.Text.RegularExpressions.Regex.Escape name + @"\s*(?:=|\{|\)|,)")
+        decl.IsMatch body || (peels |> List.exists decl.IsMatch)
+    if idxNames.IsEmpty && vectors.IsEmpty then ([], body)
+    else
+        // no index of the loop's own: `(?!)` matches nothing, so no row is taken
+        let idx = if idxNames.IsEmpty then "(?!)" else idxNames |> List.map System.Text.RegularExpressions.Regex.Escape |> String.concat "|"
+        let read = System.Text.RegularExpressions.Regex(@"(?<![\w.>\]])(" + ident + @"(?:\[" + ident + @"\])+)\[(" + idx + @")\](?!\s*(?:=[^=]|\[))")
+        let names = System.Collections.Generic.Dictionary<string, string>()
+        let body' =
+            read.Replace(body, fun (m: System.Text.RegularExpressions.Match) ->
+                let row = m.Groups[1].Value
+                let parts = row.Split([| '['; ']' |], System.StringSplitOptions.RemoveEmptyEntries)
+                if parts |> Array.exists (fun p -> List.contains p idxNames || declared p) then m.Value
+                else
+                    let local =
+                        match names.TryGetValue row with
+                        | true, l -> l
+                        | _ ->
+                            let l = $"__row{tag}{names.Count}"
+                            names[row] <- l
+                            l
+                    $"{local}[{m.Groups[2].Value}]")
+        let mutable text = body'
+        let vectorDecls =
+            [ for v in List.distinct vectors do
+                let head = System.Text.RegularExpressions.Regex(@"(?<![\w.>\]])" + System.Text.RegularExpressions.Regex.Escape v + @"\[")
+                if head.IsMatch text && not (declared v) then
+                    let local = $"__row{tag}v{names.Count}"
+                    names[v] <- local
+                    text <- head.Replace(text, local + "[")
+                    yield $"const auto* {local} = &{v}[0];" ]
+        ([ for kv in names do if not (List.contains kv.Key vectors) then yield $"const auto* {kv.Value} = {kv.Key};" ] @ vectorDecls, text)
+
+/// The emitted names of the plain dense rank-1 arrays `body` reads cells of.
+let vectorsRead (names: Map<IRId, string>) (body: IRExpr) : string list =
+    let found = ResizeArray<string>()
+    body |> iterIRExpr (fun e ->
+        match e with
+        | IRIndex (IRVar (id, t), [ _ ], _) ->
+            (match stripUnits t, Map.tryFind id names with
+             | ArrayElem at, Some n when not at.IsVirtual && at.IndexTypes.Length = 1 && at.IndexTypes.Head.IxKind = IxKPlain
+                                         && at.IndexTypes.Head.Symmetry = SymNone && at.IndexTypes.Head.Rank = 1 -> found.Add n
+             | _ -> ())
+        | _ -> ())
+    List.ofSeq found |> List.distinct
+
+/// The census name of a picking form.
+let pickFoldLabel (kind: int) : string =
+    let word = if kind < 4 then "maximum" else "minimum"
+    $"{word} in vectors, the serial chain's bits"
+
+/// A length known to be short of 128 cells: 32-byte vectors (blade_fold::pick_short).
+let private shortPick (nExpr: string) : bool =
+    match literalLength nExpr with
+    | Some n -> n < 128L
+    | None -> false
+
+/// `acc` after the stored cells p[0 .. n). The cell `acc` came from may be among them: picking it twice changes nothing,
+/// and the vectors then start where the array does.
+let pickFoldCells (elemStr: string) (kind: int) (acc: string) (ptr: string) (nExpr: string) : string =
+    if shortPick nExpr then $"blade_fold::pick_short<{kind}, {elemStr}>(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t __rk) -> {elemStr} {{ return ({ptr})[__rk]; }})"
+    else $"blade_fold::pick<{kind}>::cells(({elemStr})({acc}), {ptr}, (size_t)({nExpr}))"
+
+/// `acc` after the terms `prelude; return body;` of the index `idx` = 0 .. n - 1,
+/// each evaluated once, in order.
+let pickFoldTerms (elemStr: string) (kind: int) (acc: string) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    let form = if shortPick nExpr then $"pick_short<{kind}, {elemStr}>" else $"pick<{kind}>::fold"
+    $"blade_fold::{form}(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+
+/// An array that a plain copy of a few cells fills: a subset, a join, a copy, a map that answers its argument. g++ writes
+/// such a copy in pieces that overlap at the end, and a vector load across two of them waits for both to reach the cache
+/// (45 cells: 20 ns; a scalar load does not wait). A fold right behind it keeps its scalar lanes.
+let filledByShortCopy (arr: IRExpr) (nExpr: string) : bool =
+    let copies (v: IRExpr) =
+        match v with
+        | IRSubset _ | IRJoin _ | IRCompute (IRSubset _ | IRJoin _) -> true
+        | IRVar (_, ty) -> (match stripUnits ty with ArrayElem _ -> true | _ -> false)
+        | IRApplyCombinator info | IRCompute (IRApplyCombinator info) ->
+            (match resolveCallable info.Kernel with
+             | Some { Params = [ p ]; Body = IRVar (id, _) } -> id = p.VarId
+             | _ -> false)
+        | _ -> false
+    shortPick nExpr
+    && (match arr with
+        | IRVar (id, _) -> (match Map.tryFind id (programLetValuesCell ()).Value with Some v -> copies v | None -> false)
+        | IRSubset _ | IRJoin _ -> true
+        | _ -> false)
+
+/// Arithmetic on literals and scalar names, or a name itself: nothing here can fail, write or run a map, so it may be
+/// evaluated fewer times, or later, than written.
+// WALKER: whitelist -- the listed scalar arithmetic; default false = "may fail, call or write", so the caller keeps the written form
+let rec cannotFail (e: IRExpr) : bool =
+    match e with
+    | IRLit _ -> true
+    | IRVar (_, t) | IRParam (_, _, t) -> (match stripUnits t with IRTScalar _ | IRTIdxTagged _ -> true | _ -> false)
+    | IRBinOp (_, (IRAdd | IRSub | IRMul), l, r, _) -> cannotFail l && cannotFail r
+    | IRTupleProj (v, _, _) -> (match v with IRVar _ -> true | _ -> false)
+    | _ -> false
+
+/// `foldKernelPickBy` under the gate, with the C++ type of the compared component.
+let pickByFoldOf (callable: IRCallable) : (PickBy * string) option =
+    if not (Blade.OptimizeGates.pickFoldsEnabled ()) then None
+    else
+        foldKernelPickBy callable
+        |> Option.bind (fun p ->
+            match stripUnits callable.Params.Head.Type with
+            | IRTTuple ts -> Some (p, irTypeToCpp (stripUnits ts[p.Component]))
+            | _ -> None)
+
+let pickByLabel (p: PickBy) : string =
+    let word = if p.Kind < 4 then "largest" else "smallest"
+    $"search for the {word} by component {p.Component} in vectors, the serial chain's cell"
+
+/// The number of interleaved chains of a licensed fold in blade_fold::terms:
+/// 32 (four 64-byte vectors of double, eight of 32 bytes), 16 under 128 terms
+/// where the ends would cost more than the chains gain. None under 24, where one
+/// simd accumulator is as fast, or with BLADE_FOLD_TERMS=0 / BLADE_FOLD_LANES=0.
+/// Measured on Emerald Rapids at 251, 2003 and 100003 terms against 16 and 64
+/// (bench/notes/perf-review-2026-12-26.md, section 13).
+let termsFoldChains (nExpr: string) : int option =
+    if not (Blade.OptimizeGates.foldTermsEnabled ()) || foldLanesMode () = FoldLanesOff then None
+    else
+        match literalLength nExpr with
+        | Some n when n < 24L -> None
+        | Some n when n < 128L -> Some 16
+        | _ -> Some 32
+
+let termsFoldLabel (chains: int) : string = $"chains({chains}) over terms"
+
+/// The licensed fold of the terms, from the operator's identity. `narrowest` is the narrowest element the terms read:
+/// a loop that widens Float32 cells runs one narrow vector at a time, two wide ones.
+let termsFoldCall (elemStr: string) (narrowest: string) (op: string) (chains: int) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    let types = if narrowest = elemStr then elemStr else $"{elemStr}, {narrowest}"
+    $"blade_fold::terms<'{op}', {chains}>::fold<{types}>((size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+
+/// The narrowest cell among a level's stored operands, when it is narrower than the accumulator.
+let narrowestCell (elemStr: string) (lvl: LoopIndexBinding) : string =
+    let wide = elemStr = "double" || elemStr = "int64_t"
+    lvl.Elements
+    |> List.tryPick (fun e -> match irTypeToCpp e.ArrayElemType with ("float" | "int32_t" as t) when wide && e.Virtual.IsRealArray -> Some t | _ -> None)
+    |> Option.defaultValue elemStr
+
+/// A fold with `||` or `&&` over truth values: `any`, `all`. The operator's kernel, over an element of `bool`.
+let truthFoldOf (callable: IRCallable) (elemStr: string) : IRBinOp option =
+    if elemStr <> "bool" || not (Blade.OptimizeGates.foldTermsEnabled ()) then None
+    else match foldKernelBuiltinOp callable with Some (IRAnd | IROr as op) -> Some op | _ -> None
+
+let truthFoldLabel = "search for the deciding truth value, block by block"
+
+/// `any` / `all` over stored truth values, after the seed.
+let truthFoldCells (op: IRBinOp) (seed: string option) (ptr: string) (nExpr: string) : string =
+    let decided = if op = IROr then "blade_fold::seek<true>::cells" else "!blade_fold::seek<false>::cells"
+    let search = $"{decided}({ptr}, (size_t)({nExpr}))"
+    match seed with
+    | Some s -> $"""({s}) {(if op = IROr then "||" else "&&")} {search}"""
+    | None -> search
+
+/// The flag type of such a search over a level's operands: as wide as the cells compared.
+let truthFoldFlag (lvl: LoopIndexBinding) : string =
+    let wide = lvl.Elements |> List.exists (fun e -> match irTypeToCpp e.ArrayElemType with "double" | "int64_t" -> true | _ -> false)
+    if wide then "int64_t" else "int32_t"
+
+/// The same over terms, which nothing in them must keep from being skipped.
+let truthFoldTerms (op: IRBinOp) (flag: string) (acc: string) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    let decided, join = if op = IROr then "blade_fold::seek<true>::fold", "||" else "!blade_fold::seek<false>::fold", "&&"
+    $"{acc} {join} {decided}<{flag}>((size_t)({nExpr}), [&](size_t {idx}) -> bool {{ {pre}return {body}; }})"
+
 /// Is `lvl` a plain rectangular sweep a fold may take a lane / simd / vector
 /// form over -- no bound dependencies, no strict offset, not a fused joint
 /// level, not a tabulated (compound / sparse) axis, no Reynolds body, no MPI
-/// slab, no halo-window slot? ONE predicate for the one-level licensed arm of
-/// `genReduceComputeBinding` and for the Path B chunk plan (M14), so the
-/// serial and the threaded forms admit exactly the same levels.
+/// slab, no window over a compound axis? (A DENSE halo's level is a plain
+/// sweep: the window's centre is the counter plus a constant.) ONE predicate
+/// for the one-level licensed arm of `genReduceComputeBinding` and for the
+/// Path B chunk plan (M14), so the serial and the threaded forms admit
+/// exactly the same levels.
 let laneableFoldLevel (cg: LoopNestCodeGen) (lvl: LoopIndexBinding) : bool =
     lvl.BoundDependencies.IsEmpty && lvl.StrictOffset = 0
     && lvl.FusedRank.IsNone
@@ -3855,7 +4239,7 @@ let laneableFoldLevel (cg: LoopNestCodeGen) (lvl: LoopIndexBinding) : bool =
     && (lvl.Elements
         |> List.forall (fun e ->
             match e.SlotTag with
-            | Some t -> not (t.StartsWith "__halowin")
+            | Some t -> not (t.StartsWith Blade.Types.haloWinTagPrefix) || t.StartsWith (Blade.Types.haloWinTagPrefix + "d:")
             | None -> true))
 
 /// The factor list of a DOT-CLASS kernel body over `lvl`'s peels: the body is

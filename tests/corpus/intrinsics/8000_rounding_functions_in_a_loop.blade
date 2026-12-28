@@ -1,0 +1,40 @@
+// TEST: sqrt, floor, ceil and abs over whole arrays, at both float widths
+// The LLVM lane maps the four to its own intrinsics, so a loop over them can
+// be vectorized. The lengths cover several vectors and a rest, and the values
+// cover both signs, a signed zero, a value past 2^53, a subnormal and the root
+// of a negative number, which is not a number.
+type I = Idx<37>
+let v = method_for(range<I>) <@> lambda(i) -> (Float64(i) - 18.0) * 0.75 |> compute
+let f = method_for(v) <@> lambda(x) -> floor(x) |> compute
+let c = method_for(v) <@> lambda(x) -> ceil(x) |> compute
+let a = method_for(v) <@> lambda(x) -> abs(x) |> compute
+let r = method_for(a) <@> lambda(x) -> sqrt(x) * sqrt(x) |> compute
+let sf = reduce(f, (+))
+let sc = reduce(c, (+))
+let sa = reduce(a, (+))
+let sr = reduce(method_for(zip(r, a)) <@> lambda(p, q) -> if abs(p - q) < 0.00000000001 then 1.0 else 0.0, (+))
+let defined = reduce(method_for(v) <@> lambda(x) -> if sqrt(x) >= 0.0 then 1 else 0, (+))
+let w = method_for(v) <@> lambda(x) -> Float32(x) |> compute
+let fw = reduce(method_for(w) <@> lambda(x) -> floor(x) + ceil(x) + abs(x), (+))
+let rw = reduce(method_for(w) <@> lambda(x) -> sqrt(x * x) - abs(x), (+))
+let edge: Array<Float64 like Idx<4>> = [-0.0, 9007199254740994.0, 0.000000000000000000001, -2.5]
+let ef = method_for(edge) <@> lambda(x) -> floor(x) |> compute
+let ec = method_for(edge) <@> lambda(x) -> ceil(x) |> compute
+let neg_zero = 1.0 / ceil(edge(0))
+// EXPECT: v = [-13.5, -12.75, -12.0, -11.25, -10.5, -9.75, -9.0, -8.25, -7.5, -6.75, -6.0, -5.25, -4.5, -3.75, -3.0, -2.25, -1.5, -0.75, 0.0, 0.75, 1.5, 2.25, 3.0, 3.75, 4.5, 5.25, 6.0, 6.75, 7.5, 8.25, 9.0, 9.75, 10.5, 11.25, 12.0, 12.75, 13.5]
+// EXPECT: f = [-14.0, -13.0, -12.0, -12.0, -11.0, -10.0, -9.0, -9.0, -8.0, -7.0, -6.0, -6.0, -5.0, -4.0, -3.0, -3.0, -2.0, -1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0, 6.0, 7.0, 8.0, 9.0, 9.0, 10.0, 11.0, 12.0, 12.0, 13.0]
+// EXPECT: c = [-13.0, -12.0, -12.0, -11.0, -10.0, -9.0, -9.0, -8.0, -7.0, -6.0, -6.0, -5.0, -4.0, -3.0, -3.0, -2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0, 6.0, 7.0, 8.0, 9.0, 9.0, 10.0, 11.0, 12.0, 12.0, 13.0, 14.0]
+// EXPECT: a = [13.5, 12.75, 12.0, 11.25, 10.5, 9.75, 9.0, 8.25, 7.5, 6.75, 6.0, 5.25, 4.5, 3.75, 3.0, 2.25, 1.5, 0.75, 0.0, 0.75, 1.5, 2.25, 3.0, 3.75, 4.5, 5.25, 6.0, 6.75, 7.5, 8.25, 9.0, 9.75, 10.5, 11.25, 12.0, 12.75, 13.5]
+// EXPECT: r = [13.5, 12.75, 12.0, 11.25, 10.5, 9.75, 9.0, 8.25, 7.5, 6.75, 6.0, 5.25, 4.5, 3.75, 3.0, 2.25, 1.5, 0.75, 0.0, 0.75, 1.5, 2.25, 3.0, 3.75, 4.5, 5.25, 6.0, 6.75, 7.5, 8.25, 9.0, 9.75, 10.5, 11.25, 12.0, 12.75, 13.5]
+// EXPECT: sf = -14.0
+// EXPECT: sc = 14.0
+// EXPECT: sa = 256.5
+// EXPECT: sr = 37.0
+// EXPECT: defined = 19
+// EXPECT: w = [-13.5, -12.75, -12.0, -11.25, -10.5, -9.75, -9.0, -8.25, -7.5, -6.75, -6.0, -5.25, -4.5, -3.75, -3.0, -2.25, -1.5, -0.75, 0.0, 0.75, 1.5, 2.25, 3.0, 3.75, 4.5, 5.25, 6.0, 6.75, 7.5, 8.25, 9.0, 9.75, 10.5, 11.25, 12.0, 12.75, 13.5]
+// EXPECT: fw = 256.5
+// EXPECT: rw = 0.0
+// EXPECT: edge = [-0.0, 9.00719925474099e+15, 1e-21, -2.5]
+// EXPECT: ef = [-0.0, 9.00719925474099e+15, 0.0, -3.0]
+// EXPECT: ec = [-0.0, 9.00719925474099e+15, 1.0, -2.0]
+// EXPECT: neg_zero = -inf

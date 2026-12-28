@@ -83,8 +83,8 @@ let rows : Row list =
       left "diff-oracle" []
       left "timing" [] ]
     @ whole
-        [ "smoke"; "strict-pins"; "validation-codes"; "ring-prover"; "proof-links"; "corpus-wiring"; "surfacing"; "surface"
-          "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"
+        [ "smoke"; "harness-integrity"; "strict-pins"; "validation-codes"; "ring-prover"; "proof-links"; "corpus-wiring"; "surfacing"; "surface"
+          "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"; "vector-math"
           "doctor"; "closure-capture"; "setup"; "multifile"; "module-resolve"; "shapespec"; "flatpath"
           "instance-guards"; "access"; "private-memo-plan"; "zarr-sample"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"
           "gr-render"; "unify"; "validate-arrow"; "type-structure"; "attrs"; "subst"; "shape"; "spans"

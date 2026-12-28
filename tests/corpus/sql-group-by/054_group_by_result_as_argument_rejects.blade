@@ -1,6 +1,7 @@
 // TEST: GroupBy Result Passed As A Function Argument (rejects)
 // REJECT-AT: codegen
 // WARN-CODEGEN: a group_by result cannot be passed as a function argument
+// ERROR-CONTAINS: a group_by result cannot be passed as a function argument
 // A group_by result is a row-pointer table whose row LENGTHS live in the
 // producing group_keys' side state (ngroups / offsets). Capturing it in a
 // lambda forwards that state (034, functions/068); passing it as an ARGUMENT

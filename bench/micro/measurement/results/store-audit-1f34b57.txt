@@ -1,0 +1,151 @@
+######## gram
+== gram.base-llvm.x: checksum = 160344246688.8883 peak 28.4 MB
+      1 [pagewatch]      4.18 MB block,      4.18 MB written, live at the end
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, live at the end
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, live at the end
+== gram.base.x: checksum = 160344246688.88934 peak 30.4 MB
+      1 [pagewatch]      4.10 MB block,      4.10 MB written, then freed
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, live at the end
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, live at the end
+== gram.final-llvm.x: checksum = 160344246688.8882 peak 28.4 MB
+      1 [pagewatch]      4.18 MB block,      4.18 MB written, live at the end
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, live at the end
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, live at the end
+== gram.final.x: checksum = 160344246688.88934 peak 27.1 MB
+      1 [pagewatch]      0.61 MB block,      0.61 MB written, then freed
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, live at the end
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, live at the end
+== gram.gfortran.x: checksum = 1.6034424668888913E+011 peak 49.4 MB
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, then freed
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, then freed
+      1 [pagewatch]     12.27 MB block,     12.27 MB written, then freed
+      1 [pagewatch]     12.32 MB block,     12.32 MB written, then freed
+== gram.ifx.x: checksum = 1.6034424668888910E+011 peak 49.9 MB
+      1 [pagewatch]      9.78 MB block,      9.79 MB written, then freed
+      1 [pagewatch]     12.23 MB block,     12.23 MB written, then freed
+      1 [pagewatch]     12.27 MB block,     12.27 MB written, then freed
+      1 [pagewatch]     12.32 MB block,     12.32 MB written, then freed
+######## antisym
+== antisym.base-llvm.x: checksum = 57760462.71060873 peak 22.7 MB
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, live at the end
+      1 [pagewatch]      7.35 MB block,      7.35 MB written, live at the end
+      1 [pagewatch]      7.54 MB block,      7.54 MB written, live at the end
+== antisym.base.x: checksum = 57760462.710608706 peak 24.8 MB
+      2 [pagewatch]      3.74 MB block,      3.75 MB written, then freed
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, live at the end
+      1 [pagewatch]      7.35 MB block,      7.35 MB written, live at the end
+== antisym.final-llvm.x: checksum = 57760462.71060883 peak 22.6 MB
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, live at the end
+      1 [pagewatch]      7.35 MB block,      7.35 MB written, live at the end
+      1 [pagewatch]      7.54 MB block,      7.54 MB written, live at the end
+== antisym.final.x: checksum = 57760462.710608706 peak 19.0 MB
+      1 [pagewatch]      0.35 MB block,      0.36 MB written, then freed
+      2 [pagewatch]      0.73 MB block,      0.73 MB written, then freed
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, live at the end
+      1 [pagewatch]      7.35 MB block,      7.35 MB written, live at the end
+== antisym.gfortran.x: checksum = 5.7760462710608885E+007 peak 30.5 MB
+      2 [pagewatch]      3.67 MB block,      3.68 MB written, then freed
+      2 [pagewatch]      3.69 MB block,      3.69 MB written, then freed
+      2 [pagewatch]      3.70 MB block,      3.70 MB written, then freed
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, then freed
+== antisym.ifx.x: checksum = 5.7760462710608885E+007 peak 31.0 MB
+      2 [pagewatch]      3.67 MB block,      3.68 MB written, then freed
+      2 [pagewatch]      3.69 MB block,      3.69 MB written, then freed
+      2 [pagewatch]      3.70 MB block,      3.70 MB written, then freed
+      1 [pagewatch]      5.50 MB block,      5.50 MB written, then freed
+######## haloadjoint
+== haloadjoint.base-llvm.x: checksum = 982246.502219084 peak 55.7 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      5 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.base.x: checksum = 982246.5022190826 peak 57.4 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      5 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.final-llvm-stored.x: checksum = 982246.5022190826 peak 47.8 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      4 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.final-llvm.x: checksum = 982246.5022190826 peak 40.2 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.final-stored.x: checksum = 982246.5022190826 peak 49.5 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      4 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.final.x: checksum = 982246.5022190826 peak 41.9 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.gfortran.x: checksum = 9.8224650221908384E+005 peak 33.7 MB
+      4 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== haloadjoint.ifx.x: checksum = 9.8224650221908372E+005 peak 34.2 MB
+      4 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+######## recur
+== recur.base-llvm.x: checksum = 5495637.675343813 peak 2.5 MB
+      1 [pagewatch]      0.31 MB block,      0.31 MB written, then freed
+== recur.base.x: checksum = 5495637.675343812 peak 4.3 MB
+      1 [pagewatch]      0.31 MB block,      0.31 MB written, then freed
+== recur.final-llvm-stored.x: checksum = 5495637.675343812 peak 47.8 MB
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+== recur.final-llvm.x: checksum = 5495637.675343812 peak 2.5 MB
+      1 [pagewatch]      0.31 MB block,      0.31 MB written, then freed
+== recur.final-stored.x: checksum = 5495637.675343812 peak 49.6 MB
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+== recur.final-window0.x: checksum = 5495637.675343812 peak 4.3 MB
+      1 [pagewatch]      0.31 MB block,      0.31 MB written, then freed
+== recur.final.x: checksum = 5495637.675343812 peak 4.3 MB
+      1 [pagewatch]      0.31 MB block,      0.31 MB written, then freed
+== recur.gfortran.x: checksum = 5.4956376753438115E+006 peak 48.8 MB
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+== recur.ifx.x: checksum = 5.4956376753438115E+006 peak 49.3 MB
+      1 [pagewatch]     45.95 MB block,     45.96 MB written, then freed
+######## pm50_stride
+== pm50_stride.base-llvm.x: checksum = 33154165.596272785 peak 47.9 MB
+      1 [pagewatch]     45.78 MB block,     45.78 MB written, live at the end
+== pm50_stride.base.x: checksum = 33154165.596269347 peak 95.7 MB
+      2 [pagewatch]     45.78 MB block,     45.78 MB written, live at the end
+== pm50_stride.final-llvm.x: checksum = 33154165.596272863 peak 47.9 MB
+      1 [pagewatch]     45.78 MB block,     45.78 MB written, live at the end
+== pm50_stride.final.x: checksum = 33154165.596272863 peak 95.6 MB
+      2 [pagewatch]     45.78 MB block,     45.78 MB written, live at the end
+######## groupagg
+== groupagg.base-llvm.x: checksum = 1984333478.124723 peak 32.6 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg.base.x: checksum = 1984333478.124723 peak 34.0 MB
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      1 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg.final-llvm.x: checksum = 1984333478.124723 peak 17.4 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+== groupagg.final-old.x: checksum = 1984333478.124723 peak 34.0 MB
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      1 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg.final.x: checksum = 1984333478.124723 peak 19.4 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+== groupagg.gfortran.x: checksum = 1.9843334781247230E+009 peak 18.1 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg.ifx.x: checksum = 1.9843334781247230E+009 peak 18.5 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+######## groupagg_dyn
+== groupagg_dyn.base-llvm.x: checksum = 1984333478.124723 peak 32.7 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg_dyn.base.x: checksum = 1984333478.124723 peak 34.0 MB
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      1 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg_dyn.final-llvm.x: checksum = 1984333478.1247234 peak 17.4 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+== groupagg_dyn.final-old.x: checksum = 1984333478.124723 peak 34.0 MB
+      1 [pagewatch]      3.81 MB block,      3.82 MB written, then freed
+      3 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+      1 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg_dyn.final.x: checksum = 1984333478.124723 peak 19.5 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, live at the end
+== groupagg_dyn.gfortran.x: checksum = 1.9843334781247230E+009 peak 18.1 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+== groupagg_dyn.ifx.x: checksum = 1.9843334781247230E+009 peak 18.7 MB
+      2 [pagewatch]      7.63 MB block,      7.63 MB written, then freed
+######## hashjoin
+== hashjoin.base-llvm.x: checksum = 2251884269.0 peak 4.2 MB
+== hashjoin.base.x: checksum = 2251884269.0 peak 4.2 MB
+== hashjoin.final-llvm.x: checksum = 2251884269.0 peak 4.1 MB
+== hashjoin.final-stored.x: checksum = 2251884269.0 peak 4.2 MB
+== hashjoin.final.x: checksum = 2251884269.0 peak 4.2 MB
+== hashjoin.gfortran.x: checksum = 2.2518842690000000E+009 peak 3.1 MB
+== hashjoin.ifx.x: checksum = 2.2518842690000000E+009 peak 3.6 MB

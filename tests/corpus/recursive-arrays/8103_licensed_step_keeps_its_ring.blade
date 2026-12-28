@@ -1,0 +1,22 @@
+// TEST: Licensed Step Keeps Its Ring
+// ============================================================================
+// A `where omp` map as the step of a recurrence whose rows are read one at a
+// time keeps the two-row ring of the serial build (rule `rec-print-replay`,
+// `blade plan`): every step opens its own team either way, so nothing is gained
+// by storing all rows. The rows printed are those of the unlicensed recurrence.
+// ============================================================================
+type I = Idx<5>
+type S = Idx<4>
+function step(u: Array<Float64 like I>) -> Array<Float64 like I> =
+    method_for(u) <@> lambda(v) where omp -> v * 0.5 + 1.0 |> compute
+let u0 = method_for(range<I>) <@> lambda(i) -> Float64(i) * 8.0 |> compute
+let rec x: Array<Float64 like S, I> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: u0
+    | prefix :: n -> prefix :: step(prefix(n - 1))
+let last = x(3)
+let total = reduce(last, (+))
+// EXPECT: x = [[0.0, 8.0, 16.0, 24.0, 32.0], [1.0, 5.0, 9.0, 13.0, 17.0], [1.5, 3.5, 5.5, 7.5, 9.5], [1.75, 2.75, 3.75, 4.75, 5.75]]
+// EXPECT: last = [1.75, 2.75, 3.75, 4.75, 5.75]
+// EXPECT: total = 18.75

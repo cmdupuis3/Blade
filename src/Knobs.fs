@@ -180,7 +180,7 @@ let memcheck =
     knob "BLADE_MEMCHECK" Policy [ Compiler ] "off"
         [ v "1 / on" "the ASan-instrumented Debug profile (clang64 preferred, MSVC fallback)"; v "0 / off" "the release profile" ]
         Untouched EnvOnly true
-        "The ASan-instrumented Debug build profile (clang64 preferred, MSVC fallback); `blade run --memcheck` sets it."
+        "The C++ ASan-instrumented Debug build profile (clang64 preferred, MSVC fallback); `blade run --memcheck` sets it."
 let ompThreads =
     knob "BLADE_OMP_THREADS" Policy [ Compiler ] "thread pragmas emitted"
         [ v "1 / 0 / off / false" "suppresses OpenMP thread-pragma emission (`1` is the count one)"
@@ -198,6 +198,12 @@ let fpRepro =
         [ v "1 / on" "the reproducible build: every fold keeps the ascending serial association the interpreter evaluates" ]
         Cleared EnvOnly true
         "The reproducible build: every fold keeps the ascending serial association the interpreter evaluates."
+let math =
+    knob "BLADE_MATH" Policy [ Compiler ] "own"
+        [ v "own" "exp, log, sin, cos and `^` of real numbers are Blade's own functions: the same digits on every system, vectors in a loop (the default)"
+          v "libm" "the platform libm's value, as under `where repro` and BLADE_FP_REPRO=1" ]
+        Cleared EnvOnly true
+        "Whose exp, log, sin, cos and `^`: Blade's own functions, or the platform libm's, which `where repro` and BLADE_FP_REPRO=1 always take."
 let fpReassoc =
     knob "BLADE_FP_REASSOC" Policy [ Compiler ] "on: the licensed fast fold forms"
         [ v "0 / off" "the compatibility spelling of BLADE_FP_REPRO=1"
@@ -213,7 +219,10 @@ let adHaloGather =
         "The reverse-mode rule of a halo stencil map: the gather adjoint, or (0/off) lowered into the construction loop and scattered."
 let adGatherFuse =
     gateOn "BLADE_AD_GATHER_FUSE" []
-        "Runs a sole-halo stencil's gather adjoint taps as ONE loop over the input ordinal instead of one pass per tap."
+        "Runs a sole-halo stencil's gather adjoint taps as ONE loop over the input ordinal, unguarded where every window exists, instead of one guarded pass per tap."
+let adFold =
+    gateOn "BLADE_AD_FOLD" []
+        "A gradient's whole sums stay folds: the forward `reduce(d, (+))`, and one number instead of a cotangent buffer that would hold it in every cell."
 let adCheckpoint =
     gateOptIn "BLADE_AD_CHECKPOINT"
         [ v "1 / on / auto" "checkpoint a tape over 4096 cells, K = ceil(sqrt(T - 1))"
@@ -243,12 +252,24 @@ let poolReuse =
 let poolEarlyRelease =
     gateOn "BLADE_POOL_EARLY_RELEASE" []
         "Early pool release: a scratch pool is released right after its last use instead of at scope exit."
+let signFreeDivision =
+    gateOn "BLADE_SIGN_FREE_DIVISION" []
+        "Integer `/` and `%` by a positive literal divide unsigned where the dividend is proved non-negative."
+let collapseRows =
+    gateOn "BLADE_COLLAPSE_ROWS" []
+        "A fully licensed rectangular nest threads its outer levels only, when they alone have 128 iterations, so the innermost loop vectorizes."
+let rangeProof =
+    gateOn "BLADE_RANGE_PROOF" []
+        "Drops a run-time check (a subscript or cast in range, BL8006) that index sets, loop bounds and branch conditions prove."
 let hoist =
     gateOn "BLADE_HOIST" []
         "Kernel-invariant hoisting: an invariant subexpression or array call is evaluated once before the nest."
 let hotRow =
     gateOn "BLADE_HOT_ROW" []
         "Hot-row fold scheduling: a later row fold runs right behind each row inside the producer's outer loop."
+let checkReplay =
+    gateOn "BLADE_CHECK_REPLAY" []
+        "Check replay: a map whose cells hold run-time checks runs as vector blocks with a failure flag; a flagged block runs again as written."
 let cellEpilogue =
     gateOn "BLADE_CELL_EPILOGUE" [ v "lanes" "reserved for the licensed row arm (B2l, not built): on plus a recorded decline" ]
         "Cell epilogues: a scalar consumer fold runs inside its producer's cell loop instead of re-reading the stored output."
@@ -296,7 +317,7 @@ let epilogueLegs =
     gateOn "BLADE_EPILOGUE_LEGS" [ mirror "1" "also retain the kept one-level inline (warns BL7005)" ]
         "Producer-input legs: sibling folds over a producer's inputs ride its loop; an explicit 1 also keeps the inline."
 let groupAgg =
-    gateOn "BLADE_GROUP_AGG" [ v "licensed" "experimental: a licensed fold takes the ascending chain (an association change)" ]
+    gateOn "BLADE_GROUP_AGG" []
         "Aggregate-only grouping: one pass over the rows in a function body instead of the CSR, gather and peels."
 let computeElide =
     gateOn "BLADE_COMPUTE_ELIDE" [ mirror "chain" "also the deferred chain to fold" ]
@@ -324,6 +345,9 @@ let siblingMaps =
     gateOn "BLADE_SIBLING_MAPS"
         [ mirror "nostream" "resident groups only (the streamed halo kind declined)"; v "streamed" "reads as on" ]
         "Sibling maps: two to eight stored maps over one input index space share one traversal."
+let blockedSweep =
+    gateOn "BLADE_BLOCKED_SWEEP" []
+        "Blocked sweeps: stored maps a reduction join folds are computed inside its loop, a block of cells at a time."
 let joinProducer =
     gateOn "BLADE_JOIN_PRODUCER" []
         "The join producer: a producer read only by one reduction join is evaluated once per coordinate, not stored."
@@ -375,10 +399,9 @@ let assemblyDest =
 let rowDest =
     gateOn "BLADE_ROW_DEST" []
         "Row destination: a recursion step's final map writes the trajectory row itself instead of a pool that is copied and freed."
-let modeProductDest =
-    gateOptIn "BLADE_MODE_PRODUCT_DEST"
-        [ mirror "1" "in place (`1` / `on`)"; v "0 / off" "the flat work array and its reshape" ]
-        "Opt-in: m.mode_product fills its rank-N result in place instead of a flat work array and its reshape."
+let wrapSplit =
+    gateOn "BLADE_WRAP_SPLIT" []
+        "Wrap split: the innermost loop of a map that reads `x((i + c) % n)` is cut at the wraps, and its long interior reads `x(i + c)`."
 let haloCache =
     gateOn "BLADE_HALO_CACHE" [ mirror "stencil" "the certified stencil route only" ]
         "The halo chunk cache: each chunk of a streamed Zarr axis is fetched exactly once per evaluation on the certified routes."
@@ -403,9 +426,28 @@ let privateMirror =
 let shortFolds =
     gateOn "BLADE_SHORT_FOLDS" []
         "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
+let directRows =
+    gateOn "BLADE_DIRECT_ROWS" []
+        "Direct rows: a nest's innermost loop reads a plain dense operand's rows as runs of its pool, not through the row table, so it can vectorize."
+let vectorMath =
+    gateOn "BLADE_VECTOR_MATH" []
+        "Vector math: eleven libm functions run four or eight cells at a time in a vectorized loop, with the bits of the platform's scalar functions."
+let pickFolds =
+    gateOn "BLADE_PICK_FOLDS" []
+        "Maximum and minimum folds: a fold kernel that picks one of its arguments by a comparison runs in vectors, with the serial chain's bits."
+let foldTerms =
+    gateOn "BLADE_FOLD_TERMS" []
+        "Folds over terms that are not stored: a licensed (+) or (*) runs in 32 interleaved chains, over a nest as over one level."
+let columnFolds =
+    gateOn "BLADE_COLUMN_FOLDS" []
+        "Column folds: a map over columns whose kernel folds one runs row by row, each output's chain as written; a transpose made only for it is not built."
 let stackCells =
     gateOn "BLADE_STACK_CELLS" []
         "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
+let copyElide =
+    gateOptIn "BLADE_COPY_ELIDE"
+        [ v "1 / on" "elide"; v "0 / off" "every copy is made" ]
+        "Opt-in copy elision: inside a function, `let b = a` over an array that nobody writes while b lives is a second name, not a copy."
 let ownedMove =
     gateOn "BLADE_OWNED_MOVE" []
         "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
@@ -447,8 +489,14 @@ let orbitFold =
     armOn "BLADE_ORBIT_FOLD" []
         "A licensed (+) fold over a compact array's logical cells is one orbit-class pass over the packed pool."
 let domainDiagonal =
-    armOn "BLADE_DOMAIN_DIAGONAL" []
-        "A licensed fold over a band domain walks it by diagonal in unit-stride runs; 0/off is the row-major nest."
+    armOn "BLADE_DOMAIN_DIAGONAL" [ v "single" "one diagonal per inner run, not four (the C++ lane)" ]
+        "A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest."
+let walkedReads =
+    armOn "BLADE_WALKED_READS" []
+        "A loop over a key set reads an array stored over the same key set by position, with no key lookup; 0/off looks every key up."
+let nativeBodies =
+    armOn "BLADE_NATIVE_BODIES" []
+        "Licensed builds run math's dense solvers (blade_dense.hpp) and spectra's transforms (blade_fft.hpp) natively; 0/off compiles their Blade source."
 let foldLanes =
     armOn "BLADE_FOLD_LANES" [ v "4 / 8" "force that lane count K (default 8)" ]
         "The explicit K-lane vector form of a licensed dot-class fold; 0/off is the single-accumulator form."
@@ -483,6 +531,13 @@ let fpContract =
         Cleared EnvOnly true
         "The g++ -ffp-contract= mode (default fast); off is the per-build reproducible mode; the LLVM lane follows the same default."
 
+let vectorWidth =
+    knob "BLADE_VECTOR_WIDTH" Policy [ Compiler ] "auto: 512-bit vectors per loop, where the target gains"
+        [ v "auto" "the default: long unit-stride maps take 512 bits on a CPU with AVX512-BF16, all else the compiler's choice"
+          v "256" "the compiler's own preference everywhere"
+          v "512" "512-bit vectors preferred in the whole program" ]
+        Cleared EnvOnly true
+        "The vector width of generated loops: chosen per loop (auto), or one preference for the whole program (256, 512)."
 let gccPermGuard =
     knob "BLADE_GCC_PERM_GUARD" Policy [ Compiler ] "on with g++ 15 and later"
         [ v "off / 0" "neither guard: no flag, and no pragma in the runtime header" ]
@@ -499,7 +554,7 @@ let printSelection =
     knob "BLADE_PRINT" EmissionForm [ Compiler ] "every top-level binding"
         [ v "<names>" "only these bindings (comma or space separated; an imported binding qualified, `Lib.y`)" ]
         Cleared EnvOnly true
-        "Which top-level bindings the program prints; set by `--print a,b` on any verb, read by both lanes."
+        "Which top-level bindings the program prints; set by `--print a,b` except on `blade test`, read by both lanes."
 let printForm =
     knob "BLADE_PRINT_FORM" EmissionForm [ Compiler ] "test in-process; display for run / compile / emit / plan"
         [ v "test" "the spelling every pin, doc fence and differential gate reads"
@@ -527,7 +582,7 @@ let runRecord =
     knob "BLADE_RUN_RECORD" Instrumentation [ CompiledProgram ] "unset: no record"
         [ v "<path>" "write the JSON run record there at exit" ]
         Cleared EnvOnly true
-        "The path the compiled program writes its JSON run record to at exit; `blade run --run-record` sets it."
+        "The path the C++ program writes its JSON run record to at exit; `blade run --run-record` sets it."
 let poolRetain =
     knob "BLADE_POOL_RETAIN" Policy [ Compiler ] "default: 32 MB blocks / 64 MB budget"
         [ v "default" "the default"
@@ -538,6 +593,32 @@ let poolRetain =
           v "<other>" "the default, with a warning" ]
         (ClearedAndPinned "default") Persisted true
         "The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache."
+let poolHuge =
+    knob "BLADE_POOL_HUGE" Policy [ Compiler ] "4: blocks of 4 MB and more"
+        [ v "<MB>" "ask from this size, 1 to 1048576"
+          v "0 / off" "never ask"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "Linux: the smallest fresh storage block the runtime asks huge pages for (madvise)."
+let poolMid =
+    knob "BLADE_POOL_MID" Policy [ Compiler ] "on: 1 KB to 16 KB"
+        [ v "1 / on" "keep them (the default)"
+          v "0 / off" "blocks below 16 KB go back to the heap"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "The pool's middle band: freed blocks of 1 KB to 16 KB are kept for the next request, 16 at most (C++ lane: a thread)."
+let poolAlign =
+    knob "BLADE_POOL_ALIGN" Policy [ Compiler ] "1024: blocks of 1 KB and more; 4096 with BLADE_POOL_MID=0"
+        [ v "<bytes>" "align from this size, 64 to 1073741824"
+          v "0 / off" "leave the address to new[] (16 bytes)"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "Linux, C++ lane: the smallest fresh storage block laid on a 64-byte boundary (the LLVM lane aligns every block)."
+let poolPoison =
+    knob "BLADE_POOL_POISON" Instrumentation [ Compiler ] "off"
+        [ v "1 / on" "fill every array's storage with NaN bytes before the program gets it, in both compiled lanes" ]
+        Untouched EnvOnly true
+        "Test instrument: a cell that a program reads and never wrote shows in its values. `blade test` keeps it."
 let workspaceCensus =
     knob "BLADE_WORKSPACE_CENSUS" Instrumentation [ Compiler ] "off: no census code"
         [ v "1 / on" "count per-worker scratch of threaded sites into the run record's `workspace` member" ]
@@ -725,19 +806,19 @@ let grDir =
 /// Every knob, in the order of the notes table, the undocumented ones
 /// last.
 let all : Knob list =
-    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
-      adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
-      fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; cellEpilogue; compactionFusion
+    [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; math; fpReassoc
+      adHaloGather; adGatherFuse; adFold; adCheckpoint; adReplayPrune; blockFloat
+      signFreeDivision; collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
-      decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
+      decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps; blockedSweep
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
-      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
+      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; wrapSplit; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; shortFolds; stackCells; foldRowSlots; orbitScatter; orbitPull
-      orbitActions; joinThreads; march; fpContract; gccPermGuard; stdlib; printSelection; printForm; printBits
-      tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
+      orbitFold; domainDiagonal; walkedReads; nativeBodies; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
+      tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolMid; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease
@@ -923,6 +1004,22 @@ let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
 /// `-ffp-contract=<mode>`.
 let fpContractMode () : string =
     Parse.fpContractMode (raw fpContract)
+
+/// The three settings of BLADE_VECTOR_WIDTH.
+type VectorWidth =
+    | WidthAuto
+    | Width256
+    | Width512
+
+/// BLADE_VECTOR_WIDTH's setting. Unset, empty and any unknown word are `auto`.
+let vectorWidthMode () : VectorWidth =
+    match raw vectorWidth with
+    | null -> WidthAuto
+    | v ->
+        match v.Trim() with
+        | "256" -> Width256
+        | "512" -> Width512
+        | _ -> WidthAuto
 
 /// BLADE_GCC_PERM_GUARD's setting, trimmed and lower-cased; unset, empty or all
 /// blanks is "" (the default: by the version of g++, Build.permutationGuardFlags).

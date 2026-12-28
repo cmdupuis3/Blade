@@ -1,0 +1,2 @@
+integer division: Blade old, Blade new, gcc, gcc 16, clang ( (small): MB: build.QOY02O/idiv_old 4, build.QOY02O/idiv_new 4, build.QOY02O/idiv_gcc 2, build.QOY02O/idiv_gcc16 2, build.QOY02O/idiv_clang 2, build.QOY02O/idiv_big_old 4, build.QOY02O/idiv_big_new 4, build.QOY02O/idiv_big_gcc 2, build.QOY02O/idiv_big_gcc16 2, build.QOY02O/idiv_big_clang 2
+1 groups, 1 too small to judge, 0 arms under 3/4 of their group's largest peak

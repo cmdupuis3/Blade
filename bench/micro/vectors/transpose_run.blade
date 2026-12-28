@@ -1,0 +1,10 @@
+// transpose of a 203 x 157 matrix, 1001 times (rule direct-rows; BLADE_DIRECT_ROWS=0 is the copy through the row tables).
+type M = Idx<203>
+type N = Idx<157>
+type R = Idx<1001>
+let a: Array<Float64 like M, N> = method_for(range<M, N>) <@> lambda(i, j) -> Float64(Int64(i) * 157 + Int64(j)) |> compute
+function flip(a: Array<Float64 like M, N>, k: Int64) -> Float64 = {
+    let t = transpose(a, [0, 1])
+    t((k % 157 : N), (k % 203 : M)) + t(156, 202)
+}
+let total = reduce(method_for(range<R>) <@> lambda(r) -> flip(a, Int64(r)), (+))

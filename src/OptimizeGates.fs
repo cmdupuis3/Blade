@@ -37,11 +37,27 @@ let earlyPoolReleaseEnabled () = gateOn Blade.Knobs.poolEarlyRelease
 /// BLADE_HOIST") with the values it would have moved out of the nest.
 let hoistEnabled () = gateOn Blade.Knobs.hoist
 
+/// BLADE_SIGN_FREE_DIVISION=0|off keeps every integer division signed (`OptimizeRanges.markSignFreeModule`).
+let signFreeDivisionEnabled () = gateOn Blade.Knobs.signFreeDivision
+
+/// BLADE_COLLAPSE_ROWS=0|off collapses every licensed level of a rectangular nest, the innermost one too
+/// (`CodeGenLoopNest.genNestPragma`).
+let collapseRowsEnabled () = gateOn Blade.Knobs.collapseRows
+/// BLADE_RANGE_PROOF=0|off keeps every run-time check (`OptimizeRanges.proveRangeChecksModule`): the analysis
+/// still runs, and a declaration whose checks it would have dropped records `range-proof` DECLINED.
+let rangeProofEnabled () = gateOn Blade.Knobs.rangeProof
+
 /// BLADE_HOT_ROW=0|off disables hot-row fold scheduling (`planHotRowFolds`):
 /// the analysis still runs, and a producer/row-fold pair it would have
 /// scheduled records `hot-row-fold` DECLINED ("disabled by BLADE_HOT_ROW");
 /// nothing reaches the side table, so both emitters keep the two-pass form.
 let hotRowEnabled () = gateOn Blade.Knobs.hotRow
+
+/// BLADE_CHECK_REPLAY=0|off: a map whose cells hold run-time checks (a float to
+/// integer cast, an integer division) stays one scalar loop
+/// (CodeGenLoopNest.replayedLoop, rule `check-replay v1`). The same values and
+/// the same failure either way.
+let checkReplayEnabled () = gateOn Blade.Knobs.checkReplay
 
 /// BLADE_CELL_EPILOGUE (round-2 cell epilogues, plan rule `cell-epilogue`):
 /// a scalar consumer fold runs INSIDE its producer's cell loop instead of
@@ -230,6 +246,13 @@ let siblingMapsEnabled () = gateOn Blade.Knobs.siblingMaps
 /// default (resident groups only; a knob mirror); `streamed` reads as on.
 let siblingMapsStreamedEnabled () =
     Blade.Knobs.word Blade.Knobs.siblingMaps <> Some "nostream"
+/// BLADE_BLOCKED_SWEEP=0|off keeps every stored map its own pass (perf review a1,
+/// rule `blocked-sweep`; `OptimizeBlockedSweep`), and the calls its groups are found
+/// behind stay calls (call elision's stored inline). Unset = on.
+let blockedSweepEnabled () = gateOn Blade.Knobs.blockedSweep
+/// The cells of one block. Eight streams of 8 bytes fill 32 KB of the first-level
+/// cache at this length; a map of one block or less has nothing to gain.
+let blockedSweepCells = 512L
 /// BLADE_CALL_ELIDE=0|off keeps every call as a call (`elideCallsModule`, the
 /// P4 entry): the admission still runs and a call it would have jointly
 /// lowered records `call-elision` DECLINED ("disabled by BLADE_CALL_ELIDE").
@@ -290,12 +313,38 @@ let foldLanesSwitchedOff () =
 /// The same bits either way.
 let shortFoldsEnabled () = gateOn Blade.Knobs.shortFolds
 
+/// BLADE_DIRECT_ROWS=0|off: a nest's innermost loop loads each row's pointer
+/// from the row table; unset = on, the row is addressed as a run of the pool
+/// (CodeGenLoopNest.directRowPeel, rule `direct-rows v1`). The same values.
+let directRowsEnabled () = gateOn Blade.Knobs.directRows
+/// BLADE_VECTOR_MATH=0|off: the generated C++ leaves blade_vecmath.h out, and a
+/// loop over exp, log, pow, sin, cos, tanh, sinh, cosh, log10, atan or atan2 calls the
+/// scalar libm cell by cell;
+/// unset = on (CodeGen.vectorMathIncludes, rule `vector-math v1`). The same
+/// bits either way: the header's bodies are the platform's own algorithms.
+let vectorMathEnabled () = gateOn Blade.Knobs.vectorMath
+
+/// BLADE_PICK_FOLDS=0|off: a fold whose kernel is a maximum or a minimum runs
+/// cell by cell; unset = on, blade_select_fold.h's vectors
+/// (CodeGenExprSupport.foldKernelPick). The same bits either way.
+let pickFoldsEnabled () = gateOn Blade.Knobs.pickFolds
+
+/// BLADE_FOLD_TERMS=0|off: a licensed (+) or (*) over terms that are not stored
+/// keeps the forms before it (one simd accumulator on one level, the serial
+/// chain over a nest); unset = on, blade_fold::terms' interleaved chains.
+let foldTermsEnabled () = gateOn Blade.Knobs.foldTerms
+
+/// BLADE_COLUMN_FOLDS=0|off: a map over columns whose kernel folds one strides
+/// (or transposes) as written; unset = on, the row-by-row form
+/// (CodeGenLoopNest.tryGenColumnFoldNest). The same bits either way.
+let columnFoldsEnabled () = gateOn Blade.Knobs.columnFolds
+
 /// Every gate of this layer (charter rule 3), in one place: the optimizer
 /// differential (`blade test opt-diff`, tests/OptDiff.fs) turns ALL of them
 /// off for its reference lane, so a new pass's gate belongs in this list the
 /// day the pass lands -- a gate missing here is a pass the differential
 /// cannot see.
-let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_MODE_PRODUCT_DEST"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS" ]
+let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CHECK_REPLAY"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_BLOCKED_SWEEP"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_WRAP_SPLIT"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_PICK_FOLDS"; "BLADE_FOLD_TERMS"; "BLADE_COLUMN_FOLDS"; "BLADE_DIRECT_ROWS"; "BLADE_VECTOR_MATH"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS"; "BLADE_RANGE_PROOF"; "BLADE_AD_FOLD"; "BLADE_COLLAPSE_ROWS"; "BLADE_COPY_ELIDE"; "BLADE_SIGN_FREE_DIVISION" ]
 
 /// A gate's KNOB MIRROR: a value that keeps a pass's PREVIOUS version, or
 /// selects an opt-in variant (not the pass off), for the passes whose forms
@@ -306,7 +355,7 @@ let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE
 /// against its predecessor as well as against no optimizer at all (the
 /// all-off comparison alone never runs the predecessor). Each gate here is
 /// also in `optimizerGates`.
-let optimizerGateMirrors : (string * string) list = [ ("BLADE_COMPACTION_FUSION", "b4"); ("BLADE_COMPACTION_FUSION", "gather"); ("BLADE_COMPACTION_FUSION", "unshared"); ("BLADE_EPILOGUE_LEGS", "1"); ("BLADE_POOL_REUSE", "literal"); ("BLADE_SINK_STREAM", "always"); ("BLADE_SIBLING_FOLDS", "strict"); ("BLADE_SIBLING_FOLDS", "top"); ("BLADE_COMPUTE_ELIDE", "chain"); ("BLADE_MODE_PRODUCT_DEST", "1"); ("BLADE_HALO_CACHE", "stencil"); ("BLADE_SIBLING_MAPS", "nostream"); ("BLADE_DECOMPACT_FOLD", "top"); ("BLADE_AD_CHECKPOINT", "3"); ("BLADE_STREAM_GROUP_AGG", "1"); ("BLADE_AD_REPLAY_PRUNE", "1") ]
+let optimizerGateMirrors : (string * string) list = [ ("BLADE_COMPACTION_FUSION", "b4"); ("BLADE_COMPACTION_FUSION", "gather"); ("BLADE_COMPACTION_FUSION", "unshared"); ("BLADE_EPILOGUE_LEGS", "1"); ("BLADE_POOL_REUSE", "literal"); ("BLADE_SINK_STREAM", "always"); ("BLADE_SIBLING_FOLDS", "strict"); ("BLADE_SIBLING_FOLDS", "top"); ("BLADE_COMPUTE_ELIDE", "chain"); ("BLADE_HALO_CACHE", "stencil"); ("BLADE_SIBLING_MAPS", "nostream"); ("BLADE_DECOMPACT_FOLD", "top"); ("BLADE_AD_CHECKPOINT", "3"); ("BLADE_STREAM_GROUP_AGG", "1"); ("BLADE_AD_REPLAY_PRUNE", "1") ]
 
 /// The decline reason for a LICENSED row prodsum (B2r applies only where
 /// the build keeps the serial association). `lanes` RESERVES the opt-in

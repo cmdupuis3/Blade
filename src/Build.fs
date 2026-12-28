@@ -202,8 +202,8 @@ let private marchFlag () =
     | v -> $" -march={v.Trim()}"
 
 /// The `-ffp-contract=` fragment (leading space included).
-let private fpContractFlag () =
-    $" -ffp-contract={Knobs.fpContractMode ()}"
+let private fpContractFlag (mode: string) =
+    $" -ffp-contract={mode}"
 
 /// The first line of `g++ --version`, "" when g++ does not answer. Memoized for the process, as `gppIdentity`
 /// (which reads it) is.
@@ -242,10 +242,13 @@ let internal gppMajorOf (versionLine: string) : int option =
 /// faulty pass off in the source, for programs compiled by hand). The same option on Blade's own command line covers
 /// the code of the standard headers that come before that pragma. For g++ 15 and later, no upper bound: no fixed
 /// release is known. BLADE_GCC_PERM_GUARD=off drops both guards.
+/// The option turns the pass off for the whole unit, so the define beside it tells the header to leave its pragma out:
+/// g++ compiles a program less well when that pragma reaches it through the precompiled prelude (gap G1154:
+/// bench/rvsearch 2.05 s against 1.5 s).
 let internal permutationGuardFlagsFor (setting: string) (major: int option) : string =
     match setting, major with
     | ("off" | "0"), _ -> " -DBLADE_KEEP_FORWPROP"
-    | _, Some n when n >= 15 -> " -fno-tree-forwprop"
+    | _, Some n when n >= 15 -> " -fno-tree-forwprop -DBLADE_KEEP_FORWPROP"
     | _ -> ""
 
 /// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802; the default g++ of Ubuntu 26.04 is 15.2).
@@ -253,30 +256,54 @@ let internal permutationGuardFlagsFor (setting: string) (major: int option) : st
 /// permutation of a product for the product, so the program computes `(a*b) * (a*b) -+ c`, without a message. The
 /// pattern asks for `fast`, so `on` (contraction inside one expression only) never reaches it. The flag comes after
 /// `fpContractFlag`'s, and the last one counts. The header has the same guard for programs compiled by hand;
-/// -DBLADE_KEEP_FP_CONTRACT tells it that this command line has decided. BLADE_GCC_PERM_GUARD=off drops this one too.
-let internal contractGuardFlagsFor (setting: string) (mode: string) (version: (int * int) option) : string =
+/// For GCC 15.0 through 15.2 the driver always defines BLADE_KEEP_FP_CONTRACT
+/// so a precompiled header cannot override its decision (G1154).
+let private contractPolicyFor (setting: string) (mode: string) (version: (int * int) option) =
     match version with
     | Some (15, minor) when minor < 3 ->
         match setting, mode with
-        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT"
-        | _, "fast" -> " -ffp-contract=on"
-        | _ -> " -DBLADE_KEEP_FP_CONTRACT"
-    | _ -> ""
+        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT", mode
+        | _, "fast" -> fpContractFlag "on" + " -DBLADE_KEEP_FP_CONTRACT", "on"
+        | _ -> " -DBLADE_KEEP_FP_CONTRACT", mode
+    | _ -> "", mode
+
+let internal contractGuardFlagsFor setting mode version =
+    contractPolicyFor setting mode version |> fst
 
 /// The guards against the permutation faults of the g++ on PATH.
+let private guardsFor setting mode version =
+    let guard, effective = contractPolicyFor setting mode version
+    permutationGuardFlagsFor setting (version |> Option.map fst) + guard, effective
+
 let internal permutationGuardFlags () : string =
-    let setting = Knobs.gccPermGuardMode ()
-    let version = gppVersionOf gppVersionLine.Value
-    permutationGuardFlagsFor setting (version |> Option.map fst)
-    + contractGuardFlagsFor setting (Knobs.fpContractMode ()) version
+    guardsFor (Knobs.gccPermGuardMode ()) (Knobs.fpContractMode ()) (gppVersionOf gppVersionLine.Value) |> fst
+
+/// BLADE_VECTOR_WIDTH=512: the preference for the whole program (leading space
+/// included). `auto` needs no flag: the generator asks loop by loop. x86 only,
+/// where g++ knows the option.
+let private vectorWidthFlag () =
+    let x86 =
+        match System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
+        | System.Runtime.InteropServices.Architecture.X64 | System.Runtime.InteropServices.Architecture.X86 -> true
+        | _ -> false
+    match Knobs.vectorWidthMode () with
+    | Knobs.Width512 when x86 -> " -mprefer-vector-width=512"
+    | _ -> ""
 
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
 /// trapping and wrapv flags are unconditional), and the permutation guards on a
 /// g++ that needs them. Re-evaluated per call so harness env pins take effect.
-let optFlags () =
-    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + permutationGuardFlags ()
+let internal optFlagsAndContractFor setting mode version =
+    let guards, effective = guardsFor setting mode version
+    let flags = "-O3" + marchFlag () + fpContractFlag mode + " -fno-math-errno -fno-trapping-math -fwrapv" + vectorWidthFlag () + guards
+    flags, effective
+
+let private optFlagsAndContract () =
+    optFlagsAndContractFor (Knobs.gccPermGuardMode ()) (Knobs.fpContractMode ()) (gppVersionOf gppVersionLine.Value)
+
+let optFlags () = optFlagsAndContract () |> fst
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).
@@ -329,6 +356,14 @@ let llvmOptFlags () = "-O3" + marchFlag () + " -fno-math-errno -fwrapv"
 /// vectorizer's cost model still decides per loop. Passed on the program's own
 /// `.ll` compile only -- the shim and the tile core are C and keep their flags.
 let llvmOrderedReductionsFlag = " -mllvm -force-ordered-reductions"
+
+/// Turn a loop nest over a whole dense array into one loop. This lane's arrays
+/// are one block, row after row, so a cell's place in `a * c + b` is the same
+/// running number in every operand; the short rows of a 59 x 17 array no longer
+/// cost a loop start and a scalar rest each. LLVM has the pass and leaves it
+/// off; it runs it before unrolling and vectorizing, and only on a nest whose
+/// indices appear together as `row * length + column`. Program `.ll` only.
+let llvmLoopFlattenFlag = " -mllvm -enable-loop-flatten"
 
 type HostPlatform = PWindows | PLinux | PMacOS
 
@@ -1617,13 +1652,13 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         // The run record's build policy and library routes (blade_run_record.hpp
         // stringizes these). On the COMMAND LINE, not in the emitted text, so
         // the .cpp stays environment-free; the executable cache keys on args.
+        let hostFlags, fpc = optFlagsAndContract ()
         let rrDefines =
             let tok (frag: string) =
                 match frag.IndexOf '=' with
                 | -1 -> "off"
                 | i -> frag.Substring(i + 1).Trim()
             let march = (let f = marchFlag () in if f = "" then "off" else tok f)
-            let fpc = tok (fpContractFlag ())
             let flag (b: bool) = if b then "1" else "0"
             $" -DBLADE_RR_MARCH={march} -DBLADE_RR_FPC={fpc} -DBLADE_RR_REASSOC={flag (Blade.CodeGenState.fpReassocEnabled ())} -DBLADE_RR_BLAS={flag wantsBlas} -DBLADE_RR_LAPACK={flag wantsLapack} -DBLADE_RR_CUBLAS={flag (not (List.isEmpty deviceInputs))}"
         // Revision reuse: a program with a tiled binding (the include line is
@@ -1632,14 +1667,14 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         let tileDefines =
             if cppText.Contains "#include \"blade_tilecache.hpp\"" then
                 (match tileCacheDir () with Some d -> evictTileCache d | None -> ())
-                let tid = toolchainIdentity (optFlags () + " " + ompFlag)
+                let tid = toolchainIdentity (hostFlags + " " + ompFlag)
                 $" -DBLADE_TOOLCHAIN_ID={tid}"
             else ""
         // Split at the output: `compileHalf` is everything that decides how a
         // header is compiled (the precompiled prelude is built with exactly
         // it); `args` is the same text as before the split, so the executable
         // cache's keys are unchanged.
-        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
+        let compileHalf = $"-std=c++17 {hostFlags}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
         let linkHalf = $" -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
         let args = compileHalf + linkHalf
         
@@ -1904,6 +1939,7 @@ let internal llvmShimDefines () : string =
     Blade.Toolchain.warnPoolRetention retention
     let pool =
         Blade.Toolchain.poolRetentionDefines retention
+        @ (Blade.Toolchain.poolPlacementDefines (Blade.Toolchain.poolPlacement ()) |> List.filter (fun (name, _) -> name <> "BLADE_POOL_ALIGN_MIN"))
         |> List.map (fun (name, bytes) -> $" -D{name}={bytes}")
         |> String.concat ""
     (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1 -DBLADE_POOL_CENSUS=1" else "") + pool
@@ -1993,6 +2029,54 @@ let internal clangSlpFlagFor (major: int option) : string =
 let internal clangSlpFlag (clang: string) : string =
     let struct (_, major) = clangFactsOf clang
     clangSlpFlagFor major
+
+let private clangMacros = System.Collections.Concurrent.ConcurrentDictionary<struct (string * string), Set<string>>()
+
+/// The macros clang predefines for the target this lane compiles for
+/// (`-march=` included): what a runtime header would test with `#if`. One run
+/// of the preprocessor per clang and setting; empty on failure.
+let private clangTargetMacros (clang: string) : Set<string> =
+    let march = marchFlag ()
+    clangMacros.GetOrAdd(struct (clang, march), fun _ ->
+        try
+            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
+            // features.h (by way of math.h) says whether the C library is glibc
+            let psi = ProcessStartInfo(clang, $"-E -dM{march} -x c -include math.h {devNull}")
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            let err = Blade.Runtime.readToEndOffPool proc.StandardError
+            let out = proc.StandardOutput.ReadToEnd()
+            proc.WaitForExit(10000) |> ignore
+            err.Wait()
+            out.Split('\n')
+            |> Array.choose (fun l -> match l.Split(' ', 3) with | [| "#define"; name; _ |] | [| "#define"; name |] -> Some name | _ -> None)
+            |> Set.ofArray
+        with _ -> Set.empty)
+
+/// The vector forms blade_vecmath.h has on clang's target, as cells per call:
+/// none, four (AVX2 and FMA) or four and eight (AVX-512). The header's own test.
+let internal clangVecmathLanes (clang: string) : int list =
+    let has = clangTargetMacros clang
+    if not (List.forall has.Contains [ "__linux__"; "__GLIBC__"; "__x86_64__"; "__AVX2__"; "__FMA__" ]) then []
+    elif has.Contains "__AVX512F__" then [ 4; 8 ]
+    else [ 4 ]
+
+/// 512-bit vectors for the program's own code (BLADE_VECTOR_WIDTH). LLVM, like
+/// g++, prefers 256 bits on every Intel CPU with AVX-512, by the tuning feature
+/// `prefer-256-bit`; a `.ll` takes no `-mprefer-vector-width` (that is an
+/// option of the C front end), so the feature is taken off instead. `auto`: on
+/// a target with AVX512-BF16, the C++ lane's rule (blade_portability.hpp). For the whole program, where the C++ lane chooses
+/// loop by loop: g++ loses on a loop that reads across rows, because it finds
+/// each row through a table of pointers; this lane's arrays are flat.
+let internal clangWidthFlag (clang: string) : string =
+    let target (macro: string) = (clangTargetMacros clang).Contains macro
+    match Knobs.vectorWidthMode () with
+    | Knobs.Width512 when target "__x86_64__" -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | Knobs.WidthAuto when target "__AVX512BF16__" -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | _ -> ""
 
 
 /// Build the BLADE_LLVM lane's runtime shim into `outputDir`, returning the
@@ -2132,7 +2216,7 @@ let private llvmTilesKey (clang: string) (flags: string) (srcText: string) (hdrT
 let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
     let dir = Path.GetFullPath outputDir
     let src = Path.Combine(dir, EmitLlvm.tilesSourceFileName)
-    let hdrs = [ EmitLlvm.tilesHeaderFileName; EmitLlvm.tilesCoreHeaderFileName ] |> List.map (fun h -> Path.Combine(dir, h))
+    let hdrs = [ EmitLlvm.tilesHeaderFileName; EmitLlvm.tilesCoreHeaderFileName; EmitLlvm.pickHeaderFileName ] |> List.map (fun h -> Path.Combine(dir, h))
     if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
         Error (BuildFailure.toolMissing "llvm tile core" $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
@@ -2154,6 +2238,72 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
                 elif File.Exists tmp then Ok (tmp, key)
                 else Error (BuildFailure.fileStepFailed obj "vanished" $"llvm tile core object vanished after compiling {src}")
 
+/// Build (or reuse) the bitcode of blade_llvm_inline.c in `outputDir`: the
+/// runtime calls the program makes once per cell, linked into its module
+/// before clang optimizes it. Content-addressed like the tile object.
+let private buildLlvmInlineBitcode (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
+    let dir = Path.GetFullPath outputDir
+    let src = Path.Combine(dir, EmitLlvm.inlineSourceFileName)
+    let hdrs = EmitLlvm.shimIncludedHeaders |> List.map (fun h -> Path.Combine(dir, h))
+    if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
+        Error (BuildFailure.toolMissing "llvm inline runtime" $"llvm inline runtime source missing at {src} (EmitLlvm.deployShim should have written it)")
+    else
+        let flags = $"-c -emit-llvm -x c -std=c11 {(llvmOptFlags ())}{(clangSlpFlag clang)}"
+        let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
+        let bc = Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.inlineSourceFileName + "-" + key.Substring(0, 16) + ".bc")
+        if File.Exists bc then Ok (bc, key)
+        else
+            let tmp = bc + "." + Guid.NewGuid().ToString("N") + ".tmp"
+            match runProc clang $"{flags} -I \"{dir}\" -o \"{tmp}\" \"{src}\"" 120000 with
+            | Error e -> Error e
+            | Ok () ->
+                (try File.Move(tmp, bc, true) with _ -> ())
+                if File.Exists bc then Ok (bc, key)
+                elif File.Exists tmp then Ok (tmp, key)
+                else Error (BuildFailure.fileStepFailed bc "vanished" $"llvm inline runtime vanished after compiling {src}")
+
+/// Build (or reuse) the object of the math functions the program calls
+/// (blade_llvm_vecmath.c, one BLADE_VEC_<FN> each) in `outputDir`.
+let private buildLlvmVecmathObject (clang: string) (outputDir: string) (functions: string list) : Result<string * string, BuildFailure> =
+    let dir = Path.GetFullPath outputDir
+    let src = Path.Combine(dir, EmitLlvm.vecmathSourceFileName)
+    let hdrs = EmitLlvm.vecmathIncludedHeaders |> List.map (fun h -> Path.Combine(dir, h))
+    if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
+        Error (BuildFailure.toolMissing "llvm vector math" $"llvm vector math source missing at {src} (EmitLlvm.deployShim should have written it)")
+    else
+        let defines = functions |> List.map (fun fn -> $" -DBLADE_VEC_{fn.ToUpperInvariant ()}") |> String.concat ""
+        // no contraction: the bodies write out every fused operation themselves
+        let flags = $"-c -x c -std=gnu11 {(llvmOptFlags ())} -ffp-contract=off{(clangSlpFlag clang)}{defines}"
+        let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
+        let obj = Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.vecmathSourceFileName + "-" + key.Substring(0, 16) + Platforms.objExtension)
+        if File.Exists obj then Ok (obj, key)
+        else
+            let tmp = obj + "." + Guid.NewGuid().ToString("N") + ".tmp"
+            match runProc clang $"{flags} -I \"{dir}\" -o \"{tmp}\" \"{src}\"" 120000 with
+            | Error e -> Error e
+            | Ok () ->
+                (try File.Move(tmp, obj, true) with _ -> ())
+                if File.Exists obj then Ok (obj, key)
+                elif File.Exists tmp then Ok (tmp, key)
+                else Error (BuildFailure.fileStepFailed obj "vanished" $"llvm vector math object vanished after compiling {src}")
+
+/// What the emitted module does not say, because it depends on the target: the
+/// vector forms of the math functions it calls. LLVM looks for them by name in
+/// the module, and drops a declaration nothing uses unless it is kept.
+let internal vecmathDeclarations (lanes: int list) (functions: string list) : string =
+    if List.isEmpty lanes || List.isEmpty functions then ""
+    else
+        let forms = [ for fn in functions do for n in lanes -> fn, n ]
+        let declared =
+            forms |> List.map (fun (fn, n) ->
+                let v = $"<{n} x double>"
+                let args = if EmitLlvm.vecmathIsBinary fn then $"{v}, {v}" else v
+                $"declare {v} @{EmitLlvm.vecmathVector fn n}({args}) nofree nosync nounwind willreturn memory(none)")
+        let kept = forms |> List.map (fun (fn, n) -> $"ptr @{EmitLlvm.vecmathVector fn n}") |> String.concat ", "
+        String.concat "\n"
+            ([ ""; "; the vector forms on this target (Build.vecmathDeclarations)" ] @ declared
+             @ [ $"@llvm.compiler.used = appending global [{forms.Length} x ptr] [{kept}], section \"llvm.metadata\""; "" ])
+
 /// Compile and link a `.ll` the LLVM lane emitted into an executable.
 ///
 /// ONE clang invocation does the whole back half -- textual IR in, native
@@ -2166,22 +2316,53 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
 /// eviction) so a rebuild of unchanged source is a file copy on both lanes —
 /// the plan's "no exe cache inverts the 4.5x on warm rebuilds" gap, closed.
 let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, BuildFailure> =
+    if CodeGen.memcheckEnabled () then
+        Error (BuildFailure.skipped "LLVM does not support --memcheck (Debug + AddressSanitizer). Disable BLADE_LLVM.")
+    else
     match resolveClang () with
     | None -> Error (BuildFailure.skipped "BLADE_LLVM is on but no clang was found (set BLADE_LLVM_CLANG)")
     | Some clang ->
         let dir = Path.GetFullPath outputDir
-        let llFull = Path.GetFullPath llFile
+        let llFull, vecmathFunctions =
+            let given = Path.GetFullPath llFile
+            let text = try File.ReadAllText given with _ -> ""
+            let functions =
+                EmitLlvm.vecmathFunctions
+                |> List.filter (fun fn -> text.Contains $"@{EmitLlvm.vecmathScalar fn}(")
+            match vecmathDeclarations (if functions.IsEmpty then [] else clangVecmathLanes clang) functions with
+            | "" -> given, functions
+            | more ->
+                let full = Path.Combine(dir, Blade.Nullness.fileStem llFile + ".target.ll")
+                File.WriteAllText(full, text + more)
+                full, functions
         let exeFull = Path.Combine(dir, Blade.Nullness.fileStem llFile + Platforms.exeExtension)
         // The tile core (M6) links only into programs that call it; its key
         // joins the exe cache key below (the object path in `args` lives in a
         // per-run directory, so the KEY is what identifies it).
         let tiles =
             let usesTiles =
-                try (let t = File.ReadAllText llFull in EmitLlvm.tilesSymbols |> List.exists (fun s -> t.Contains ("@" + s))) with _ -> false
+                try (let t = File.ReadAllText llFull in EmitLlvm.tilesObjectSymbols |> List.exists (fun s -> t.Contains ("@" + s))) with _ -> false
             if usesTiles then buildLlvmTilesObject clang dir |> Result.map Some else Ok None
-        match tiles with
-        | Error e -> Error e
-        | Ok tiles ->
+        let inlined =
+            let callsOne =
+                EmitLlvm.factEnabled EmitLlvm.factInline
+                && (try (let t = File.ReadAllText llFull in EmitLlvm.inlineSymbols |> List.exists (fun s -> t.Contains ("@" + s + "("))) with _ -> false)
+            if callsOne then buildLlvmInlineBitcode clang dir |> Result.map Some else Ok None
+        let vecmath =
+            if vecmathFunctions.IsEmpty then Ok None
+            else buildLlvmVecmathObject clang dir vecmathFunctions |> Result.map Some
+        match tiles, inlined, vecmath with
+        | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+        | Ok tiles, Ok inlined, Ok vecmath ->
+        let vecmathArg, vecmathIdentity =
+            match vecmath with
+            | Some (obj, key) -> $" \"{obj}\"", $"\nvecmath:{key}"
+            | None -> "", ""
+        // (its path lives in a per-run directory: the key identifies it)
+        let inlineArg, inlineIdentity =
+            match inlined with
+            | Some (bc, key) -> $" -Xclang -mlink-builtin-bitcode -Xclang \"{bc}\"", $"\ninline:{key}"
+            | None -> "", ""
         let tilesArg, tilesIdentity =
             match tiles with
             | Some (obj, key) -> $" \"{obj}\"", $"\ntiles:{key}"
@@ -2189,8 +2370,9 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         match buildLlvmShim clang dir with
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
+            let flatten = if EmitLlvm.factEnabled EmitLlvm.factFlatten then llvmLoopFlattenFlag else ""
             let args =
-                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
+                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{(clangWidthFlag clang)}{llvmOrderedReductionsFlag}{flatten} -Wno-override-module{inlineArg} -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{vecmathArg}{clangLibmArg}"
             // A key that cannot be built (unreadable .ll) just skips the
             // cache, never the compile.
             let cacheSlot =
@@ -2199,7 +2381,13 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
                 | Some cdir ->
                     try
                         let llText = File.ReadAllText llFull
-                        Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
+                        // The paths of the extra link inputs lie in this run's own
+                        // folder; their keys are in the identity below.
+                        let keyArgs =
+                            [ inlineArg; tilesArg; vecmathArg ]
+                            |> List.filter (fun a -> a <> "")
+                            |> List.fold (fun (t: string) a -> t.Replace(a, "")) args
+                        Some (cdir, llvmExeCacheKey clang keyArgs llText (shimIdentity + tilesIdentity + inlineIdentity + vecmathIdentity) shimObj exeFull llFull)
                     with _ -> None
             match cacheSlot with
             | Some (cdir, key) when tryExeCacheHit cdir key exeFull -> Ok exeFull
@@ -2329,7 +2517,7 @@ let describeCrashExitAfter (exitCode: int) (programOutput: string) : string opti
 /// builds in a private scratch directory but runs the program where its SOURCE
 /// lives, so relative data paths keep resolving exactly as they did when the
 /// executable was written beside the source.
-let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
+let internal runExecutableInWithRecord (recordPath: string option) (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
     try
         let exeFullPath = Path.GetFullPath(exeFile)
         let psi = ProcessStartInfo(exeFullPath)
@@ -2339,6 +2527,7 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cwd
         prependNetcdfBin psi
+        recordPath |> Option.iter (fun p -> psi.Environment["BLADE_RUN_RECORD"] <- p)
         
         use proc = Blade.Nullness.startProcess psi
         // Drain both streams on dedicated threads -- never the thread pool (Runtime.readToEndOffPool)
@@ -2386,6 +2575,9 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
             Error (BuildFailure.runTimedOut (timeoutMs / 1000) $"{printedOut}; {printedErr}")
     with ex ->
         Error (BuildFailure.runException ex.Message)
+
+let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableInWithRecord None cwd exeFile
 
 /// Run a compiled executable in its own directory (the harness contract).
 let runExecutable (exeFile: string) : Result<int * string, BuildFailure> =
@@ -2450,7 +2642,7 @@ let hasMpiLink : Lazy<bool> =
 /// Run a compiled MPI executable under `mpiexec -n <ranks>`. Same
 /// stream/timeout discipline as runExecutable; mpiexec propagates a failing
 /// rank's exit code. 60s timeout (multi-process startup is slower than a bare exe).
-let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
+let internal runExecutableMpiInWithRecord (recordPath: string option) (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
     match mpiexecPath.Value with
     | None -> Error (BuildFailure.toolMissing "mpiexec" $"mpiexec not found ({Platforms.mpiRuntimeHint})")
     | Some mpiexec ->
@@ -2463,6 +2655,7 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cwd
             prependNetcdfBin psi
+            recordPath |> Option.iter (fun p -> psi.Environment["BLADE_RUN_RECORD"] <- p)
             // The rank count is the user's own: Open MPI refuses more ranks than
             // cores unless told otherwise (its 4.x name, then its 5.x name), and
             // MS-MPI and MPICH do not. A value the user set stays.
@@ -2483,6 +2676,9 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
                 Error (BuildFailure.mpiRunTimedOut ())
         with ex ->
             Error (BuildFailure.runException ex.Message)
+
+let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableMpiInWithRecord None cwd ranks exeFile
 
 /// `runExecutableMpiIn` in the executable's own directory.
 let runExecutableMpi (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =

@@ -1,0 +1,6 @@
+type I = Idx<1501>
+type J = Idx<2003>
+let a = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.001 + 1.0 |> compute
+let b = method_for(range<J>) <@> lambda(j) -> Float64(j) * 0.002 - 1.0 |> compute
+let m = method_for(a, b) <@> lambda(x, y) where omp(x: 1, y: 1) -> x * y + 0.5 * x - y |> compute
+let s = reduce(m(7), (+))

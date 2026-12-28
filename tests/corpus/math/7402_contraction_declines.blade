@@ -1,0 +1,29 @@
+// TEST: sums of products that are not a contraction of whole axes keep the loop nest
+// contraction v1 declines: the innermost output axis in both operands, a shifted
+// subscript, an axis read twice, a seed other than zero, a matrix-vector product, a
+// factor that changes with the cell. The values are those of the nest (python
+// reference, integer-valued).
+type I = Idx<19>
+type T = Idx<23>
+type J = Idx<31>
+type G = Idx<5>
+let a: Array<Float64 like I, T> = method_for(range<I, T>) <@> lambda(i, t) -> Float64((3 * Int64(i) + 5 * Int64(t)) % 7) - 3.0 |> compute
+let b: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> Float64((2 * Int64(t) + Int64(j)) % 9) - 4.0 |> compute
+let r: Array<Float64 like J, T> = method_for(range<J, T>) <@> lambda(j, t) -> Float64((2 * Int64(t) + Int64(j)) % 9) - 4.0 |> compute
+let u: Array<Float64 like G, I, T> = method_for(range<G, I, T>) <@> lambda(g, i, t) -> Float64((Int64(g) + 3 * Int64(i) + 5 * Int64(t)) % 7) - 3.0 |> compute
+
+let d1 = method_for(range<I, T>) <@> lambda(i, t) -> reduce(method_for(range<G>) <@> lambda(g) -> u(g, i, t) * u(g, i, t), (+), 0.0) |> compute
+let e1 = d1(18, 22) * 100.0 + d1(3, 1)
+// EXPECT: e1 = 2315.0
+let d2 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(method_for(range<Idx<22>>) <@> lambda(t) -> a(i, (t : T)) * b((t + 1 : T), j), (+), 0.0) |> compute
+let e2 = d2(18, 30) * 100.0 + d2(3, 1)
+// EXPECT: e2 = 207.0
+let d3 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 1.0) |> compute
+let e3 = d3(18, 30) * 100.0 + d3(3, 1)
+// EXPECT: e3 = -3687.0
+let d4 = method_for(range<I>) <@> lambda(i) -> prodsum(a(i), r(4)) |> compute
+let e4 = d4(18) * 100.0 + d4(3)
+// EXPECT: e4 = -3600.0
+let d5 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 0.0) * a(i, 2) |> compute
+let e5 = d5(18, 30) * 100.0 + d5(3, 1)
+// EXPECT: e5 = 7624.0

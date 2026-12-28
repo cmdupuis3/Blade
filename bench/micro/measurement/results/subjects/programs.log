@@ -1,0 +1,74 @@
+== l96
+-- l96.base: first = 0.14520015992260238 last = 5.811276287311818 
+-- l96.blade: first = 0.14520015992260238 last = 5.811276287311818 
+-- l96.gcc: first = 0.145200159922602 last = 5.81127628731182 
+-- l96.clang: first = 0.145200159922602 last = 5.81127628731182 
+-- l96.gf: f_est =    7.9996664763855740       0.14520015992260238        5.8112762873118182      
+-- l96.ifx: f_est =    7.99965503062138       0.145200160046144      5.81127712157927      
+    28.278 ms median      27.930 min      32.122 max  spread  14.8%  x 1.000 of first   l96.base
+    12.247 ms median      12.160 min      13.109 max  spread   7.7%  x 0.433 of first   l96.blade
+    11.975 ms median      11.387 min      12.155 max  spread   6.4%  x 0.423 of first   l96.gcc
+    12.835 ms median      12.348 min      13.652 max  spread  10.2%  x 0.454 of first   l96.clang
+    12.647 ms median      12.274 min      14.716 max  spread  19.3%  x 0.447 of first   l96.gf
+    12.080 ms median      11.779 min      12.480 max  spread   5.8%  x 0.427 of first   l96.ifx
+== burgers
+-- burgers.base: c_learned = 0.03461368559583748 err_model = 8.266044764933405e-07 err_nomodel = 1.156666448892473e-06 
+-- burgers.blade: c_learned = 0.034613685595836476 err_model = 8.266044764941059e-07 err_nomodel = 1.1566664488933755e-06 
+-- burgers.gcc: c_learned = 0.0346136855958356 err_model = 8.26604476493631e-07 err_nomodel = 1.15666644889281e-06 
+-- burgers.clang: c_learned = 0.0346136855958375 err_model = 8.2660447649334e-07 err_nomodel = 1.15666644889247e-06 
+    28.909 ms median      28.834 min      31.752 max  spread  10.1%  x 1.000 of first   burgers.base
+    14.724 ms median      14.694 min      14.746 max  spread   0.4%  x 0.509 of first   burgers.blade
+    14.381 ms median      14.347 min      14.597 max  spread   1.7%  x 0.497 of first   burgers.gcc
+    14.340 ms median      14.306 min      14.439 max  spread   0.9%  x 0.496 of first   burgers.clang
+== lyap
+-- lyap.base: total = -40.00880421025105 leading = 1.684314573175884 
+-- lyap.blade: total = -40.00880421025104 leading = 1.6843145731758842 
+-- lyap.gcc: total = -40.0088042102511 leading = 1.68431457317588 
+-- lyap.clang: total = -40.008804210251 leading = 1.68431457317588 
+   354.023 ms median     351.412 min     406.870 max  spread  15.7%  x 1.000 of first   lyap.base
+   128.639 ms median     126.798 min     130.204 max  spread   2.6%  x 0.363 of first   lyap.blade
+    80.705 ms median      79.112 min      83.742 max  spread   5.7%  x 0.228 of first   lyap.gcc
+    98.845 ms median      98.421 min     100.517 max  spread   2.1%  x 0.279 of first   lyap.clang
+== qg
+-- qg.base: ll = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, -32.0, -31.0
+-- qg.blade: ll = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, -32.0, -31.0
+-- qg.gcc: energy = 1.23140117141706 enstrophy = 31.791254058012 p0 = -0.568360284854533 p1 = -8.2150975991696 
+-- qg.clang: energy = 1.23140117141706 enstrophy = 31.7912540580121 p0 = -0.568360284854829 p1 = -8.21509759916834 
+-- qg.gcc-packed: energy = 1.23140117141706 enstrophy = 31.791254058012 p0 = -0.568360284854724 p1 = -8.21509759916953 
+   273.062 ms median     272.573 min     300.803 max  spread  10.3%  x 1.000 of first   qg.base
+   149.154 ms median     148.543 min     154.774 max  spread   4.2%  x 0.546 of first   qg.blade
+   201.446 ms median     200.331 min     203.496 max  spread   1.6%  x 0.738 of first   qg.gcc
+   219.629 ms median     218.996 min     220.738 max  spread   0.8%  x 0.804 of first   qg.clang
+   133.235 ms median     132.075 min     134.287 max  spread   1.7%  x 0.488 of first   qg.gcc-packed
+== cg50
+-- cg50.base: norm = 9755925.722175155 center = 112.66969235610698 residual = 9.90776241388453e-11 
+-- cg50.blade: norm = 9755925.722175155 center = 112.66969235610696 residual = 9.907762413884537e-11 
+-- cg50.gcc: norm = 9755925.72217515 center = 112.669692356107 residual = 9.9077624138844e-11 
+-- cg50.clang: norm = 9755925.72217515 center = 112.669692356107 residual = 9.90776241388438e-11 
+   663.420 ms median     662.656 min     674.364 max  spread   1.8%  x 1.000 of first   cg50.base
+     1.197 ms median       1.161 min       1.338 max  spread  14.8%  x 0.002 of first   cg50.blade
+     0.438 ms median       0.427 min       0.462 max  spread   8.1%  x 0.001 of first   cg50.gcc
+     0.436 ms median       0.417 min       0.471 max  spread  12.3%  x 0.001 of first   cg50.clang
+== cg
+-- cg.blade: norm = 385154868.7446981 center = 137.4114411694561 residual = 9.52032073623823e-11 
+-- cg.gcc: norm = 385154868.744698 center = 137.411441169456 residual = 9.52032073623793e-11 
+-- cg.clang: norm = 385154868.744697 center = 137.411441169456 residual = 9.5203207362381e-11 
+    32.990 ms median      31.665 min      33.911 max  spread   6.8%  x 1.000 of first   cg.blade
+    13.542 ms median      13.501 min      13.570 max  spread   0.5%  x 0.410 of first   cg.gcc
+    10.788 ms median      10.722 min      10.846 max  spread   1.1%  x 0.327 of first   cg.clang
+== nbody
+-- nbody.base: e_end = 0.06537576253393633 x_end = 0.2005513956757312 z_sum = 0.5834257617509438 
+-- nbody.blade: e_end = 0.06537576253393634 x_end = 0.2005513956757312 z_sum = 0.5834257617509437 
+-- nbody.gcc: e_end = 0.0653757625339364 x_end = 0.200551395675731 z_sum = 0.583425761750943 
+-- nbody.clang: e_end = 0.0653757625339364 x_end = 0.200551395675731 z_sum = 0.583425761750943 
+-- nbody.clang-licensed: e_end = 0.0653757625339364 x_end = 0.200551395675731 z_sum = 0.583425761750943 
+    25.640 ms median      25.573 min      25.741 max  spread   0.7%  x 1.000 of first   nbody.base
+    25.409 ms median      25.373 min      25.626 max  spread   1.0%  x 0.991 of first   nbody.blade
+    15.109 ms median      15.075 min      15.131 max  spread   0.4%  x 0.589 of first   nbody.gcc
+    31.249 ms median      31.179 min      32.145 max  spread   3.1%  x 1.219 of first   nbody.clang
+    16.640 ms median      16.630 min      16.678 max  spread   0.3%  x 0.649 of first   nbody.clang-licensed
+== heat
+-- heat.base: checksum = 1986.8664921666286 
+-- heat.blade: checksum = 1986.866492166628 
+     5.393 ms median       5.323 min       5.546 max  spread   4.1%  x 1.000 of first   heat.base
+     3.025 ms median       2.999 min       3.070 max  spread   2.3%  x 0.561 of first   heat.blade

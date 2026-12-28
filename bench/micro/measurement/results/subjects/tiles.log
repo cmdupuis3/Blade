@@ -1,0 +1,66 @@
+== gram
+    43.477 ms median      40.187 min      44.066 max  spread   8.9%  x 1.000 of first   gram.blade.out
+   104.885 ms median     104.316 min     105.773 max  spread   1.4%  x 2.412 of first   gram.gf
+    99.738 ms median      94.579 min     101.162 max  spread   6.6%  x 2.294 of first   gram.ifx
+    45.509 ms median      43.953 min      46.987 max  spread   6.7%  x 1.047 of first   gram.c
+== antisym
+    22.739 ms median      21.052 min      23.731 max  spread  11.8%  x 1.000 of first   antisym.blade.out
+    46.018 ms median      43.663 min      46.934 max  spread   7.1%  x 2.024 of first   antisym.gf
+    41.933 ms median      40.884 min      43.308 max  spread   5.8%  x 1.844 of first   antisym.ifx
+    22.496 ms median      21.955 min      23.424 max  spread   6.5%  x 0.989 of first   antisym.c
+== comoment3
+     7.493 ms median       7.348 min       7.670 max  spread   4.3%  x 1.000 of first   comoment3.blade.out
+    13.017 ms median      12.826 min      13.226 max  spread   3.1%  x 1.737 of first   comoment3.gf
+    13.502 ms median      13.299 min      14.027 max  spread   5.4%  x 1.802 of first   comoment3.ifx
+    10.796 ms median      10.602 min      11.025 max  spread   3.9%  x 1.441 of first   comoment3.c
+== tensorop
+    13.631 ms median      11.888 min      14.642 max  spread  20.2%  x 1.000 of first   tensorop.blade.out
+    24.454 ms median      23.590 min      26.691 max  spread  12.7%  x 1.794 of first   tensorop.gf
+    25.159 ms median      24.143 min      27.435 max  spread  13.1%  x 1.846 of first   tensorop.ifx
+    15.318 ms median      14.590 min      18.053 max  spread  22.6%  x 1.124 of first   tensorop.c
+== groupagg
+     5.694 ms median       4.906 min       6.331 max  spread  25.0%  x 1.000 of first   groupagg.blade.out
+     7.051 ms median       6.781 min       7.355 max  spread   8.1%  x 1.238 of first   groupagg.gf
+     8.004 ms median       7.370 min       8.571 max  spread  15.0%  x 1.406 of first   groupagg.ifx
+     6.057 ms median       5.892 min       6.820 max  spread  15.3%  x 1.064 of first   groupagg.c
+== groupagg_dyn
+    11.364 ms median      11.032 min      11.697 max  spread   5.9%  x 1.000 of first   groupagg_dyn.blade.out
+    23.242 ms median      22.977 min      23.389 max  spread   1.8%  x 2.045 of first   groupagg_dyn.gf
+    24.867 ms median      23.932 min      25.260 max  spread   5.3%  x 2.188 of first   groupagg_dyn.ifx
+     8.857 ms median       8.030 min       9.912 max  spread  21.3%  x 0.779 of first   groupagg_dyn.c
+== hashjoin
+     0.083 ms median       0.077 min       0.100 max  spread  27.6%  x 1.000 of first   hashjoin.blade.out
+     0.064 ms median       0.057 min       0.080 max  spread  35.9%  x 0.766 of first   hashjoin.gf
+     0.066 ms median       0.063 min       0.090 max  spread  41.0%  x 0.798 of first   hashjoin.ifx
+     0.060 ms median       0.054 min       0.067 max  spread  21.9%  x 0.727 of first   hashjoin.c
+== maskagg
+     4.475 ms median       3.168 min       4.783 max  spread  36.1%  x 1.000 of first   maskagg.blade.out
+     4.312 ms median       3.796 min       4.980 max  spread  27.5%  x 0.964 of first   maskagg.gf
+     5.196 ms median       4.983 min       5.542 max  spread  10.7%  x 1.161 of first   maskagg.ifx
+     3.532 ms median       3.333 min       4.066 max  spread  20.8%  x 0.789 of first   maskagg.c
+     1.141 ms median       1.091 min       1.300 max  spread  18.3%  x 1.000 of first   mm
+== mm_3_5_7
+    18.409 ms median      17.708 min      23.084 max  spread  29.2%  x 1.000 of first   mm_3_5_7.loop
+    13.225 ms median      12.490 min      15.437 max  spread  22.3%  x 0.718 of first   mm_3_5_7.tile
+== mm_8_8_8
+    45.205 ms median      45.052 min      47.489 max  spread   5.4%  x 1.000 of first   mm_8_8_8.loop
+     9.008 ms median       8.821 min      13.711 max  spread  54.3%  x 0.199 of first   mm_8_8_8.tile
+== mm_16_16_16
+    73.269 ms median      73.161 min      76.950 max  spread   5.2%  x 1.000 of first   mm_16_16_16.loop
+     9.813 ms median       9.752 min       9.919 max  spread   1.7%  x 0.134 of first   mm_16_16_16.tile
+== n=8
+    26.987 ms median      26.765 min      30.044 max  spread  12.2%  x 1.000 of first   m8
+    54.599 ms median      54.512 min      55.030 max  spread   0.9%  x 2.023 of first   f8
+    48.032 ms median      47.883 min      48.300 max  spread   0.9%  x 1.780 of first   i8
+== n=10
+    31.658 ms median      31.523 min      31.795 max  spread   0.9%  x 1.000 of first   m10
+    48.344 ms median      48.030 min      48.479 max  spread   0.9%  x 1.527 of first   f10
+    38.390 ms median      37.551 min      41.756 max  spread  11.0%  x 1.213 of first   i10
+== n=24
+    28.014 ms median      27.931 min      30.383 max  spread   8.8%  x 1.000 of first   m24
+    71.961 ms median      71.848 min      72.070 max  spread   0.3%  x 2.569 of first   f24
+    66.615 ms median      66.446 min      66.907 max  spread   0.7%  x 2.378 of first   i24
+    13.422 ms median      13.273 min      13.520 max  spread   1.8%  x 1.000 of first   sv_fun
+    15.648 ms median      13.286 min      16.325 max  spread  19.4%  x 1.166 of first   sv_dc
+    37.063 ms median      35.572 min      38.325 max  spread   7.4%  x 2.761 of first   sv_dense
+    17.495 ms median      17.380 min      21.425 max  spread  23.1%  x 1.303 of first   spmv

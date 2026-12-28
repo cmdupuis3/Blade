@@ -7,9 +7,8 @@
 //
 // Under the aggregate-only grouping (Blade.Optimize.planGroupAggregate, gap G71) the one
 // pass finds each row's group with ONE find-or-insert in the C core's key -> group map
-// (blade_member.h) instead of the CSR's three hash operations per row. The default
-// (licensed) build declines it for the licensed builtin `+` folds; BLADE_FP_REPRO=1 and
-// BLADE_GROUP_AGG=licensed take it. Serial.
+// (blade_member.h) instead of the CSR's three hash operations per row. Every
+// build takes it; BLADE_GROUP_AGG=0 gives the CSR. Serial.
 
 type Ix = Idx<1000003>   // SIZE n
 // G is the dynamic keys' source range only: no grouping is declared over it.

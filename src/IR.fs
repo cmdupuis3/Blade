@@ -55,26 +55,58 @@ type IRBinOpMode =
 ///
 /// Zero run-time cost: the location is two constants emitted into the cold
 /// panic branch the guard already had; the hot path is unchanged.
+///
+/// It also carries ONE PROOF about an integer `/` or `%` by a positive literal:
+/// `SignFree` = the dividend is never negative at any run of this node (rule
+/// `sign-free-division`, OptimizeRanges.markSignFreeModule), so a generator may
+/// divide unsigned. That mark IS part of the identity: two divisions of the
+/// same text, one proved and one not, must never be merged.
 [<AllowNullLiteral>]
-type SrcLoc(span: Blade.Ast.Span) =
+type SrcLoc(span: Blade.Ast.Span, signFree: bool, platformMath: bool) =
+    new(span: Blade.Ast.Span) = SrcLoc(span, false, false)
+    new(span: Blade.Ast.Span, signFree: bool) = SrcLoc(span, signFree, false)
     member _.Span = span
+    member _.SignFree = signFree
+    /// On a `^` with a floating exponent: the platform libm's pow, not Blade's own (what `libmMark` is to the names of
+    /// `IRMath`). Part of the identity, as SignFree is.
+    member _.PlatformMath = platformMath
     /// The anonymous location: no file, no line. Synthesized nodes (an
     /// optimizer's rebuild, an elaborator's generated arithmetic) carry it.
     static member Nowhere = SrcLoc(Blade.Ast.noSpan)
     static member Of(span: Blade.Ast.Span) = SrcLoc(span)
-    override _.Equals(_: obj) = true
-    override _.GetHashCode() = 0
+    override _.Equals(other: obj) =
+        match other with
+        | :? SrcLoc as o -> o.SignFree = signFree && o.PlatformMath = platformMath
+        | _ -> not signFree && not platformMath
+    override _.GetHashCode() = (if signFree then 1 else 0) + (if platformMath then 2 else 0)
     override _.ToString() =
         match span.File with
         | Some f when span.StartLine > 0 -> $"{f}:{span.StartLine}"
         | _ -> if span.StartLine > 0 then $"line {span.StartLine}" else "<no location>"
     interface System.IComparable with
-        member _.CompareTo(_: obj) = 0
+        member _.CompareTo(other: obj) =
+            match other with
+            | :? SrcLoc as o -> compare (signFree, platformMath) (o.SignFree, o.PlatformMath)
+            | _ -> compare (signFree, platformMath) (false, false)
     // Its key text (StableKey.text) is its location, as the percent-A keys it
     // replaced printed it: a key over-distinguishes locations (never merges two
     // values a cache keeps apart), so the caches keyed on types dedupe as before.
     interface Blade.StableKey.IStableKey with
-        member this.StableKeyText = "@" + Blade.StableKey.quote (this.ToString())
+        member this.StableKeyText = (if signFree then "@+" else "@") + (if platformMath then "p" else "") + Blade.StableKey.quote (this.ToString())
+
+/// The functions Blade defines itself (src/BladeMath.fs, src/cpp/blade_math.h): in `IRMath name` the plain name is
+/// Blade's function. The lowering puts `libmMark` before the name of a call that keeps the platform libm's value: one in
+/// a `where repro` function, and every call under BLADE_FP_REPRO=1 or BLADE_MATH=libm. The mark is part of the name, so
+/// it survives inlining and no pass merges the two. Over a COMPLEX operand both names are the C library's function.
+let [<Literal>] libmMark = "libm."
+let ownMathNames : string list = Blade.BladeMath.names
+let mathBaseName (name: string) : string = if name.StartsWith libmMark then name.Substring libmMark.Length else name
+/// Is this call Blade's own function (over a real operand)?
+let isOwnMath (name: string) : bool = List.contains name ownMathNames
+/// The name the lowering gives a call of `name`.
+let markMath (inRepro: bool) (name: string) : string =
+    // (`log_base` is a quotient of two logs: marked, both are the libm's)
+    if (List.contains name ownMathNames || name = "log_base") && (inRepro || Blade.Toolchain.platformMath ()) then libmMark + name else name
 
 /// Unary operations
 type IRUnaryOp =
@@ -507,6 +539,10 @@ and IRCallable = {
     // AntisymGroups by the ONE construction site that has the clause
     // (Lowering.lowerTypedFuncDecl); every other site leaves it false.
     IsRepro: bool
+    // The library kernel this function is the source of (`inv`, `det`, ...;
+    // Constraints.nativeBodyConjunct): a licensed C++ build may run its native
+    // body instead (CodeGen.nativeFuncBody). Grafted and inherited like IsRepro.
+    NativeBody: string option
     Captures: CaptureInfo list
     // Per-parameter SIGN parity of the body (KspOdd/KspEven/KspUnknown, in
     // declaration order), consumed by `deduceWreathTie`'s soundness gate.
@@ -1020,6 +1056,18 @@ let fitsInt32 (n: int64) : bool =
 
 /// The same for a `Nat32` partner.
 let fitsNat32 (n: int64) : bool = n >= 0L && n <= int64 System.UInt32.MaxValue
+
+/// An integer literal, also one under the cast that gives it its width: lowering writes
+/// the 5 of `x32 % 5` as `Int32(5)`. A cast that would change the number is no literal.
+[<return: Struct>]
+let (|SizedIntLit|_|) (e: IRExpr) : int64 voption =
+    match e with
+    | IRLit (IRLitInt n) -> ValueSome n
+    | IRUnaryOp (IRCast (ETInt64, _), IRLit (IRLitInt n)) -> ValueSome n
+    | IRUnaryOp (IRCast (ETInt32, _), IRLit (IRLitInt n)) when fitsInt32 n -> ValueSome n
+    | IRUnaryOp (IRCast (ETNat32, _), IRLit (IRLitInt n)) when fitsNat32 n -> ValueSome n
+    | IRUnaryOp (IRCast (ETNat64, _), IRLit (IRLitInt n)) when n >= 0L -> ValueSome n
+    | _ -> ValueNone
 
 /// Compute the promoted element type for two numeric types per section 3.4.2.
 /// Returns None if the types are incompatible for promotion. Index nominal
@@ -2405,6 +2453,7 @@ let mkCallable
         // Grafted by Lowering.lowerTypedFuncDecl (the one site with the
         // clause), like AntisymGroups below.
         IsRepro = false
+        NativeBody = None
         Captures = captures
         // Like AntisymGroups: grafted on by the one construction site that has
         // it (Lowering.lowerTypedLambda, from the typechecked kernel's
@@ -3121,6 +3170,7 @@ let kernelSubscriptsRank2 (e: IRExpr) : bool =
         match n with
         | IRIndex (_, idxs, _) when idxs.Length >= 2 -> true
         | IRIndex (IRIndex _, _, _) -> true   // curried A(i)(j)
+        | IRIndex (_, IRTuple (_ :: _ :: _) :: _, _) -> true   // a keyed read, stored row by row
         | _ -> false)
 
 /// Rebuild a node around replacement children (same count/order as
@@ -3214,7 +3264,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
     // integer (MIN / -1 wraps) -- so the `x / 2.0` and `n / 2` idioms stay
     // fusible; a float one with a computed divisor only costs a fusion.
     | IRBinOp (_, (IRDiv | IRMod), _, IRLit (IRLitFloat _ | IRLitFloat32 _), _) -> false
-    | IRBinOp (_, (IRDiv | IRMod), _, IRLit (IRLitInt n), _) -> n = 0L
+    | IRBinOp (_, (IRDiv | IRMod), _, SizedIntLit n, _) -> n = 0L
     | IRBinOp (_, (IRDiv | IRMod), _, _, _) -> true
     // Integer `^` with a negative exponent aborts (BL8013). A literal
     // exponent that is a nonnegative integer or any float cannot, which

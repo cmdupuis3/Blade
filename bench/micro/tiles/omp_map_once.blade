@@ -1,0 +1,9 @@
+import math as m
+type I = Idx<97>
+type T = Idx<101>
+type J = Idx<103>
+let A: Array<Float64 like I, T> = method_for(range<I, T>) <@> lambda(i, t) -> Float64((Int64(i) * 7 + Int64(t) * 13) % 101) / 101.0 |> compute
+let B: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> Float64((Int64(t) * 11 + Int64(j) * 5) % 97) / 97.0 |> compute
+let P = method_for(range<I, J>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<T>) <@> lambda(t) -> A(i, t) * B(t, j), (+), 0.0) |> compute
+let s = reduce(P, (+), axes = 2)
+let c = P(48, 51)

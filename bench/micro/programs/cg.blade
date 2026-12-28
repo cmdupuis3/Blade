@@ -1,0 +1,44 @@
+// Conjugate gradients for the 2-D Poisson equation (5-point Laplacian, Dirichlet), written the way
+// examples/11 writes its solver: a let rec over the iterations, whose slice stacks the solution, the
+// residual and the direction, with a `while` guard.
+type Y = Idx<150>
+type X = Idx<150>
+type Iter = Idx<601>
+type Field = Array<Float64 like Y, X>
+type Part = Idx<3>
+
+function laplace(p: Field) -> Field =
+    method_for(range<Y>, range<X>) <@> lambda(i, j) -> {
+        let north = if i == 0 then 0.0 else p(i - 1, j)
+        let south = if i == 149 then 0.0 else p(i + 1, j)
+        let west = if j == 0 then 0.0 else p(i, j - 1)
+        let east = if j == 149 then 0.0 else p(i, j + 1)
+        4.0 * p(i, j) - north - south - west - east
+    } |> compute
+
+function dot2(a: Field, b: Field) -> Float64 = reduce(a * b, (+), axes = 2)
+
+function solve(b: Field, tol: Float64) -> Array<Float64 like Part, Y, X> = {
+    let start: Field = zero |> compute
+    let rec cg: Array<Float64 like Iter, Part, Y, X> =
+        match cg with
+        | zero -> zero
+        | zero :: s -> zero :: stack(start, b, b)
+        | prefix :: n while dot2(prefix(n - 1, 1), prefix(n - 1, 1)) > tol -> prefix :: {
+            let x = prefix(n - 1, 0)
+            let r = prefix(n - 1, 1)
+            let p = prefix(n - 1, 2)
+            let ap = laplace(p)
+            let rr = dot2(r, r)
+            let alpha = rr / dot2(p, ap)
+            let r2 = r - alpha * ap |> compute
+            stack(x + alpha * p, r2, r2 + (dot2(r2, r2) / rr) * p)
+        }
+    cg((600 : Iter)) |> compute
+}
+
+let (norm, center, residual) = {
+    let b: Field = method_for(range<Y>, range<X>) <@> lambda(i, j) -> sin(0.05 * Float64(Int64(i))) * cos(0.03 * Float64(Int64(j))) |> compute
+    let s = solve(b, 1.0e-10)
+    (dot2(s(0), s(0)), s(0, 75, 75), dot2(s(1), s(1)))
+}

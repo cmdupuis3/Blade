@@ -793,39 +793,52 @@ type PinWalks () =
     let excluded = lazy (interpExcluded |> List.collect (fst >> category) |> List.map fst |> Set.ofList)
     // (the test, the seconds of its walk, its verdict: the failure, or was it judged)
     let walks = System.Collections.Concurrent.ConcurrentBag<struct (string * float * Result<string, string>)>()
-    let judge (source: string) (result: FullTestResult) (program: IRProgram) : Result<string, string> =
+    let judge (name: string) pins abortPins plans (program: IRProgram) : Result<string, string> =
         let limits = { Blade.Interp.Value.defaultLimits with MaxSteps = pinWalkSteps }
-        let r = withLoweredPlans result.LoweredPlans (fun () -> Run.runProgram program result.TestName limits)
+        let r = withLoweredPlans plans (fun () -> Run.runProgram program name limits)
         match planTransportProblem r with
         | Some problem -> Error problem
         | None when r.StepBudgetExceeded -> Ok "over budget"
         | None when r.ExitCode = Run.ExitUnsupported ->
             let feature = unsupportedFeature r
-            (match expectedUnsupported.TryFind result.TestName with
+            (match expectedUnsupported.TryFind name with
              | Some prefix when feature.StartsWith prefix -> Ok "unsupported"
              | _ -> Error ($"interp-unsupported: {feature}"))
-        | None when isAbortProbe result ->
-            if r.ExitCode <> 0 && abortPinsHold r.Stderr result.AbortExpectation then Ok "held"
+        | None when name.EndsWith "(aborts)" ->
+            if expectedAbort abortPins r.ExitCode r.Stderr then Ok "held"
             else Error (sprintf "interp did not abort with pinned message (exit %d): %s" r.ExitCode (firstLine r.Stderr))
         | None when r.ExitCode <> 0 -> Error ($"interp exited {r.ExitCode}: {firstLine r.Stderr}")
         | None ->
-            checkExpectedValues (parseExpectedValues source) r.Stdout
+            checkExpectedValues pins r.Stdout
             |> Result.map (fun () -> "held")
             |> Result.mapError (String.concat "; ")
+    let walk name pins abortPins plans program =
+        let watch = System.Diagnostics.Stopwatch.StartNew ()
+        let verdict =
+            try Blade.Runtime.runOnLargeStack (fun () -> judge name pins abortPins plans program)
+            with ex when not (Blade.Failure.mustSurface ex) -> Error ($"the walk raised: {ex.Message}")
+        walks.Add (struct (name, watch.Elapsed.TotalSeconds, verdict))
     member _.Walk (source: string) (result: FullTestResult) : unit =
         match result.IRResult with
         | Ok program when not (isRejectProbe result || excluded.Value.Contains result.TestName) && classify result <> Fail ->
-            let watch = System.Diagnostics.Stopwatch.StartNew ()
-            let verdict =
-                try Blade.Runtime.runOnLargeStack (fun () -> judge source result program)
-                with ex -> Error ($"the walk raised: {ex.Message}")
-            walks.Add (struct (result.TestName, watch.Elapsed.TotalSeconds, verdict))
+            walk result.TestName (parseExpectedValues source) result.AbortExpectation result.LoweredPlans program
         | _ -> ()
+    /// Called in the flow in which the multi-file runner lowered the whole program.
+    member _.WalkModule name pins abortPins program =
+        walk name pins abortPins (Blade.OptimizePlans.plans ()) program
+    member internal _.Verdicts = walks.ToArray () |> Array.map (fun (struct (_, _, r)) -> r)
     /// The block of every walk made so far.
-    member _.Report () : BlockResult =
-        printHeader "Interpreter Pins (the corpus run's programs, interpreted against their pins)"
-        let blockName = "Interp Pins"
-        let all = walks.ToArray () |> Array.sortBy (fun (struct (name, _, _)) -> name)
+    member private _.Summary blockName (eligible: string list option) : BlockResult =
+        printHeader blockName
+        let executed = walks.ToArray ()
+        let missing =
+            match eligible with
+            | None -> [||]
+            | Some names ->
+                let seen = executed |> Array.map (fun (struct (name, _, _)) -> name) |> Set.ofArray
+                [| for name in names do
+                       if not (seen.Contains name) then yield struct (name, 0.0, Error "no interpreter walk for this pinned group") |]
+        let all = Array.append executed missing |> Array.sortBy (fun (struct (name, _, _)) -> name)
         let count (v: string) = all |> Array.sumBy (fun (struct (_, _, r)) -> if r = Ok v then 1 else 0)
         let failures = all |> Array.choose (fun (struct (name, _, r)) -> match r with Error e -> Some (name, e) | Ok _ -> None)
         for (name, e) in failures do resultLine Fail name e
@@ -833,5 +846,11 @@ type PinWalks () =
         printfn "  %d walk(s), %.1f s summed; %d over the %d-step budget (left to `blade test interp`)" all.Length seconds (count "over budget") pinWalkSteps
         let skipped = count "over budget" + count "unsupported"
         let held = count "held"
+        match eligible with
+        | Some names ->
+            printfn "  %d eligible, %d executed, %d declined, %d failed" names.Length executed.Length skipped failures.Length
+        | None -> ()
         printFooter blockName [ $"{held} passed"; $"{failures.Length} failed"; $"{skipped} skipped" ]
         { Block = blockName; Passed = held; Failed = failures.Length; Skipped = skipped; FailedNames = failures |> Array.map fst |> List.ofArray }
+    member this.Report () = this.Summary "Interp Pins" None
+    member this.ReportModules names = this.Summary "Interp Module Pins" (Some names)

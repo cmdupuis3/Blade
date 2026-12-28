@@ -1,0 +1,60 @@
+// TEST: a recursion's step reads earlier rows in place and frees what it made
+// Gaps G1313 and G1317: `let r = prefix(n - 1, 1)` is no copy while the step writes row n only, and the arrays a step
+// makes are freed when the step ends, not when the function returns. A `while` guard, a stack, an assignment inside a step.
+type Y = Idx<9>
+type X = Idx<11>
+type Iter = Idx<61>
+type Field = Array<Float64 like Y, X>
+type Part = Idx<3>
+function laplace(p: Field) -> Field =
+    method_for(range<Y>, range<X>) <@> lambda(i, j) -> {
+        let north = if i == 0 then 0.0 else p(i - 1, j)
+        let south = if i == 8 then 0.0 else p(i + 1, j)
+        let west = if j == 0 then 0.0 else p(i, j - 1)
+        let east = if j == 10 then 0.0 else p(i, j + 1)
+        4.0 * p(i, j) - north - south - west - east
+    } |> compute
+function dot2(a: Field, b: Field) -> Float64 = reduce(a * b, (+), axes = 2)
+function solve(b: Field, tol: Float64) -> Array<Float64 like Part, Y, X> = {
+    let start: Field = zero |> compute
+    let rec cg: Array<Float64 like Iter, Part, Y, X> =
+        match cg with
+        | zero -> zero
+        | zero :: s -> zero :: stack(start, b, b)
+        | prefix :: n while dot2(prefix(n - 1, 1), prefix(n - 1, 1)) > tol -> prefix :: {
+            let x = prefix(n - 1, 0)
+            let r = prefix(n - 1, 1)
+            let p = prefix(n - 1, 2)
+            let ap = laplace(p)
+            let rr = dot2(r, r)
+            let alpha = rr / dot2(p, ap)
+            let r2 = r - alpha * ap |> compute
+            stack(x + alpha * p, r2, r2 + (dot2(r2, r2) / rr) * p)
+        }
+    cg((60 : Iter)) |> compute
+}
+// the row before the last one, and a copy that is written
+function lagged(k: Float64) -> Float64 = {
+    let rec w: Array<Float64 like Iter, X> =
+        match w with
+        | zero -> zero
+        | zero :: s -> zero :: (Float64(range<X>) * k |> compute)
+        | prefix :: n -> prefix :: {
+            let a = prefix(n - 1)
+            let b = prefix(n - 2)
+            let mut c = prefix(n - 1)
+            c(0) = c(0) + 1.0
+            a * 0.5 + b * 0.25 + c * 0.125
+        }
+    reduce(w(60), (+)) + w(3, 2)
+}
+let (error, center) = {
+    let b: Field = method_for(range<Y>, range<X>) <@> lambda(i, j) -> Float64(Int64(i) + 1) * Float64(Int64(j) + 2) |> compute
+    let s = solve(b, 1.0e-20)
+    let back = b - laplace(s(0)) |> compute
+    (dot2(back, back) < 1.0e-16, floor(s(0, 4, 5) * 1000.0))
+}
+let l = floor(lagged(3.0) * 1000000.0)
+// EXPECT: error = true
+// EXPECT: center = 301675.0
+// EXPECT: l = 4599106.0

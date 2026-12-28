@@ -852,7 +852,11 @@ let runCellEpilogueTests () : BlockResult =
          let m = Text.RegularExpressions.Regex.Match(l, k + @"=(\d+)")
          if m.Success then int64 (m.Groups[1].Value) else -1L
      // ---- memfree/027 ----
-     (let name = "memfree/027 (G54): fold-captured function local freed at scope exit; C++ frees, LLVM frees + order, ASan census"
+     // Elementwise fusion works at any rank since lane b1's 6a5017ed: `t` (7 x 5) is computed inside
+     // `y`'s loop and has no pool. This case is about two pools and the order they are freed in, so
+     // it runs without fusion; memfree/031 below is the same function with fusion, with one pool.
+     (use _fusion = pinEnv "BLADE_FUSION" "0"
+      let name = "memfree/027 (G54): fold-captured function local freed at scope exit; C++ frees, LLVM frees + order, ASan census"
       match srcOf "memfree/027_fold_captured_function_local_freed.blade" with
       | None -> fail name "corpus file not found"
       | Some src ->
@@ -948,7 +952,10 @@ let runCellEpilogueTests () : BlockResult =
      for (rel, fname, (wantAllocs, wantFrees), want) in
            [ ("memfree/029_scalar_return_call_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
              ("memfree/030_tail_call_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 0.0"; "v = 180.0" ])
-             ("memfree/031_return_position_fold_kernel_capture_freed.blade", "kernel", (2, 2), [ "k2 = 57155.0"; "total = 2834895.0" ])
+             // (1, 1) since elementwise fusion works at any rank (6a5017ed), as in functions/860 below:
+             // `t` is computed inside `y`'s loop, so the kernel owns one pool (`y`), freed once;
+             // it was (2, 2) with `t` stored.
+             ("memfree/031_return_position_fold_kernel_capture_freed.blade", "kernel", (1, 1), [ "k2 = 57155.0"; "total = 2834895.0" ])
              ("memfree/032_return_fold_plus_stored_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
              ("memfree/033_kernel_referenced_twice_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
              ("memfree/034_return_fold_writing_kernel_keeps_capture.blade", "kernel", (1, 0), [ "r = 40.0"; "v = 38.0" ])

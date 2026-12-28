@@ -163,6 +163,19 @@ let private requireScalar (what: string) (t: IRType) : Sc =
 let private factFnAttrs = "fnattrs"
 let private factParamAttrs = "paramattrs"
 let private factFmf = "fmf"
+/// The math library's calls: sqrt / floor / ceil / abs are LLVM's own
+/// intrinsics, every other call is `memory(none)`.
+let private factLibm = "libm"
+/// The arithmetic contract's helpers (blade_idiv, blade_f2i64, blade_fpow, ...)
+/// as definitions inside the module instead of calls into the shim.
+let private factArith = "arith"
+/// The cells of a recurrence's front are independent (LlvmLoops.noteLoops).
+let private factIndependent = "independent"
+/// The runtime calls made once per cell are inlined (blade_llvm_inline.c;
+/// read by Build.compileLlvmProgram).
+let factInline = "inline"
+/// Loop nests over whole dense arrays become one loop (Build.llvmLoopFlattenFlag).
+let factFlatten = "flatten"
 
 /// Is this fact class licensed to emit? A FUNCTION, never a module-level
 /// `let`, for the reason `Build.llvmEnabled` and `CodeGenState.fpReassocEnabled`
@@ -225,9 +238,42 @@ let tilesSymbol = "blade_dsyrk_tri_f64"
 let antisymTileSymbol = "blade_dantisym_tri_f64"
 /// The rank-3 simplex's entry point (Float64, packed SymIdx<3>; M8).
 let simplexTileSymbol = "blade_dsym3_tri_f64"
-/// Every entry point of the core: a `.ll` calling any of them links the
-/// object (Build.compileLlvmProgram).
+/// The maximum / minimum folds of blade_select_fold.h, which the same object holds.
+let pickHeaderFileName = "blade_select_fold.h"
+let pickSymbolPrefix = "blade_pick_"
+/// Every entry point of the core, the arithmetic of the tiles.
 let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
+/// What a `.ll` calls out of that object, names or the start of them: a `.ll`
+/// calling any links the object (Build.compileLlvmProgram).
+let tilesObjectSymbols = tilesSymbols @ [ pickSymbolPrefix ]
+
+/// The runtime calls made once per cell, as C clang inlines into the program
+/// (src/cpp/blade_llvm_inline.c); its symbols: a `.ll` calling one links it.
+let inlineSourceFileName = "blade_llvm_inline.c"
+let inlineSymbols = [ "blade_gkmap_group_llvm"; "blade_gkmap_record_llvm"; "blade_member_has_i64"; "blade_compact1_rank" ]
+
+/// The math functions with a vector form (src/cpp/blade_llvm_vecmath.c over the
+/// C++ lane's blade_vecmath.h): the scalar symbol the `.ll` calls, the vector
+/// symbol of `lanes` cells (the names of the x86-64 vector ABI), and the
+/// attribute that joins them at the call. The attribute alone changes nothing:
+/// Build.compileLlvmProgram declares the vector symbols where the target has
+/// them, and only then can clang use them.
+let vecmathSourceFileName = "blade_llvm_vecmath.c"
+let vecmathIncludedHeaders = [ "blade_vecmath.h"; "blade_vecmath_body.h"; "blade_math.h"; "blade_math_body.h"; "blade_math_constants.h" ]
+/// Blade's own functions (blade_math.h) stand beside the libm's under `own_<fn>`, in the same file.
+let [<Literal>] private ownPrefix = "own_"
+let vecmathFunctions = Blade.CodeGenExprSupport.vectorMathFunctions @ (Blade.IR.ownMathNames |> List.map (fun fn -> ownPrefix + fn))
+let vecmathIsBinary (fn: string) = List.contains fn [ "pow"; "atan2"; ownPrefix + "pow" ]
+let vecmathScalar (fn: string) = (if fn.StartsWith ownPrefix then "blade_" else "blade_libm_") + fn
+let vecmathVector (fn: string) (lanes: int) =
+    let isa = if lanes = 8 then "e" else "d"
+    let args = if vecmathIsBinary fn then "vv" else "v"
+    let name = if fn.StartsWith ownPrefix then vecmathScalar fn else fn
+    $"_ZGV{isa}N{lanes}{args}_{name}"
+let private vecmathAttr (fn: string) : string =
+    let args = if vecmathIsBinary fn then "vv" else "v"
+    let form (lanes: int) = $"_ZGV_LLVM_N{lanes}{args}_{vecmathScalar fn}({vecmathVector fn lanes})"
+    $" \"vector-function-abi-variant\"=\"{form 4},{form 8}\""
 
 /// The `-ffp-contract=` the tile object is compiled with: the C spelling of
 /// THIS lane's per-instruction `contract` policy (`contractLicensed`), so the
@@ -297,7 +343,7 @@ let sym3TileScratchCells (p: int64) (n: int64) (kc: int64) : int64 =
 let private grpFnTerminating = 0      // no recursion anywhere in the module
 let private grpFnNoRecurse = 1        // this function does not self-call, but some function does
 let private grpFnRecursive = 2        // this function self-calls
-let private grpExternReturns = 3      // the shim's printers and libm: effects, but always returns
+let private grpExternReturns = 3      // the shim's printers: effects, but always returns
 let private grpShimAlloc = 4          // the pool allocator
 let private grpShimPanic = 5          // the panic path
 let private grpShimFree = 6           // the pool deallocator (obviously not `nofree`)
@@ -305,6 +351,8 @@ let private grpShimArith = 7          // arithmetic-contract helpers: may panic 
 let private grpTileCore = 8           // blade_llvm_tiles.c: pure, serial, argument memory only (M6)
 let private grpShimArgRead = 9        // shim lookups that only READ argument memory (blade_compact1_rank)
 let private grpShimRead = 10          // shim lookups that only READ memory, through pointers they load too (blade_member_has_i64)
+
+let private grpLibm = 11              // libm's functions of their arguments: nothing in Blade reads errno
 
 let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     // Blade has no exceptions (nounwind: deletes all Windows SEH lowering)
@@ -326,8 +374,7 @@ let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     if g = grpFnTerminating then drop (dropWr "mustprogress nofree norecurse nosync nounwind willreturn")
     elif g = grpFnNoRecurse then drop "nofree norecurse nosync nounwind"
     elif g = grpFnRecursive then drop "nofree nosync nounwind"
-    // The shim's printers do I/O and libm may set errno, so neither gets a
-    // `memory(...)` claim -- only the two properties both really have. Their
+    // The shim's printers do I/O, so they get no `memory(...)` claim. Their
     // `nofree` is a claim about the SYMBOL, not the module, and stays true.
     elif g = grpExternReturns then "nofree nounwind willreturn"
     // NOT `willreturn`: the allocator's out-of-memory arm calls blade_panic,
@@ -353,6 +400,9 @@ let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     // no threads, and returns on every input (a bounded scan, a bit test, or
     // a probe sequence that meets an empty slot at load <= 1/2).
     elif g = grpShimRead then "mustprogress nofree nosync nounwind willreturn memory(read)"
+    // A libm function writes errno and the floating-point status flags, and no
+    // Blade program can read either: its value is a function of its arguments.
+    elif g = grpLibm then "mustprogress nofree nosync nounwind willreturn memory(none)"
     else ""
 
 /// The run-time extents of the plain ranges an expression holds (`0..n`): an
@@ -1288,6 +1338,9 @@ and private CtxModule =
       /// closure (by reference): what a fold over it hands domainFoldOrder, the
       /// order decision the C++ lane and `blade plan` share.
       DomainMapBodies: Dictionary<obj, IRExpr>
+      /// A dense map whose innermost loop is cut at its wraps (OptimizeWrapSplit), keyed by its AVirt producer
+      /// closure (by reference): the pieces of that loop, and the cell the closure takes a piece's kernel from.
+      WrapSplits: Dictionary<obj, Blade.OptimizeWrapSplit.SplitPiece list * IRExpr option ref>
       /// Callable id -> the module bindings it can read, transitively
       /// (computeModuleReads). Consulted at a call site -- everything the
       /// callee reads must already be published -- and at a function's entry,
@@ -1683,6 +1736,7 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) (move
             BindingValues = Map.empty
             DeferredLetValues = Dictionary()
             DomainMapBodies = Dictionary(HashIdentity.Reference)
+            WrapSplits = Dictionary(HashIdentity.Reference)
             ModuleReads = Dictionary()
             PublishWanted = HashSet()
             Published = Dictionary()
@@ -1764,6 +1818,15 @@ let private paramAttr () : string =
 // Fast-math flags
 // ---------------------------------------------------------------------------
 
+/// Is a `where repro` callable among the ones being emitted -- the function itself, a kernel inlined in place, a
+/// lambda lifted from one (it carries the demand)? Such a body runs its folds first to last and rounds every operation
+/// on its own (formalism 2.4), whatever the build's regime (gap G1250).
+let private inReproBody (c: Ctx) : bool =
+    c.Scope.CallableStack |> List.exists (fun id ->
+        match Map.tryFind id c.Mod.Callables with
+        | Some cl -> cl.IsRepro
+        | None -> false)
+
 /// The flag text one arithmetic instruction is born with, in LLVM's canonical
 /// order, with the leading space `BinInstr.Flags` expects.
 ///
@@ -1776,13 +1839,14 @@ let private paramAttr () : string =
 ///     both before it will split the chain into lanes.
 ///   * `contract` -- unless `BLADE_FP_CONTRACT` turns it off (the g++ lane's
 ///     default; see `contractLicensed`).
+/// Neither reaches a `where repro` body (`inReproBody`).
 /// Integer instructions get nothing: `nsw`/`nuw` would be a WRAPAROUND claim
 /// this lane has not proved (Blade's Int64 arithmetic wraps -- in the C++
 /// lane because Build.optFlags passes `-fwrapv`, in the interpreter because
 /// .NET integer arithmetic is unchecked -- and no overflow analysis exists to
 /// say otherwise).
 let private fmfFor (c: Ctx) (ty: Sc) : string =
-    if not (isFloatSc ty) || not (factEnabled factFmf) then ""
+    if not (isFloatSc ty) || not (factEnabled factFmf) || inReproBody c then ""
     else
         let parts =
             [ if c.Scope.FoldFmf then
@@ -1872,7 +1936,7 @@ let private shimTable : Map<string, ShimFn> =
           // ... and their Int32 twins (blade_rt::idiv32 / imod32 / ipow32 / f2i32).
           "blade_idiv32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_imod32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
-          "blade_ipow32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_ipow32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_f2i32", { Ret = "i32"; RetAttrs = ""; Args = [ "double"; "ptr"; "i64" ]; Group = grpShimArith }
           // ... and the unsigned ones (blade_rt::idivn / imodn / f2in, blade_arith::ipow_nn).
           "blade_idivn64", { Ret = "i64"; RetAttrs = ""; Args = [ "i64"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
@@ -1933,8 +1997,135 @@ let shimPanicSymbols : Set<string> =
     |> Map.filter (fun _ f -> f.Group = grpShimPanic || f.Group = grpShimArith)
     |> Map.keys |> Set.ofSeq
 
+/// A double as its EXACT bit pattern. `.ll` accepts `double 0x<16 hex>`, and
+/// that spelling is the only one immune to the decimal round-trip question
+/// the C++ lane had to solve separately (floatToCppLiteral's "R" format).
+let private f64Const (x: float) =
+    sprintf "0x%016X" (uint64 (BitConverter.DoubleToInt64Bits x))
+
+/// A float constant: `.ll` spells a `float` literal as the 16-hex-digit
+/// DOUBLE pattern of its (exactly representable) value, so this is the
+/// widened float's bit pattern -- a `float 0x...` the parser accepts only
+/// because the value round-trips through float32.
+let private f32Const (x: float32) = f64Const (float x)
+
+/// The zero of a numeric scalar, as an operand token.
+let private zeroOf = function
+    | ScF64 -> f64Const 0.0
+    | ScF32 -> f32Const 0.0f
+    | _ -> "0"
+
+/// Intern a string as a private constant and return its symbol. `ptr` is the
+/// symbol itself under opaque pointers -- no getelementptr needed.
+let private stringGlobal (c: Ctx) (s: string) : string =
+    match c.Out.StringPool.TryGetValue s with
+    | true, g -> g
+    | _ ->
+        let bytes = Encoding.UTF8.GetBytes s
+        let name = $"@.blade.str.{c.Out.StringPool.Count}"
+        let sb = StringBuilder()
+        for b in bytes do
+            // `\` and `"` would end the token; anything outside printable
+            // ASCII goes out as \XX so the file stays byte-exact.
+            if b >= 0x20uy && b < 0x7Fuy && b <> 0x22uy && b <> 0x5Cuy then sb.Append(char b) |> ignore
+            else sb.AppendFormat("\\{0:X2}", b) |> ignore
+        sb.Append("\\00") |> ignore
+        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
+        c.Out.StringPool[s] <- name
+        name
+
+/// Does a call of libm's `fn` name its vector forms (BLADE_VECTOR_MATH)?
+let private usesVecmath (fn: string) : bool =
+    factEnabled factLibm && Blade.OptimizeGates.vectorMathEnabled () && List.contains fn vecmathFunctions
+
+let private vecmathDeclaration (c: Ctx) (fn: string) : string =
+    let args = String.concat ", " (List.replicate (if vecmathIsBinary fn then 2 else 1) $"double{(paramAttr ())}")
+    $"declare double @{vecmathScalar fn}({args}){(attrRef c grpLibm)}"
+
+/// The arithmetic contract's helpers as DEFINITIONS in the emitted module
+/// (`BLADE_LLVM_FACTS=arith:off` calls the shim's instead). The shim is a C
+/// object compiled on its own, so a call into it is opaque: a cell that
+/// divides, converts to an integer or raises to a power kept its loop scalar
+/// and paid a call for a compare and one instruction. The C++ lane's twins are
+/// inline functions of a header. Each body is the shim's C body, statement for
+/// statement; a fault still panics through blade_panic_at with the same text.
+/// `None` for a symbol that stays a call (blade_ipow and its twins loop over a
+/// run-time exponent and are not worth inlining).
+let private inlineArith (c: Ctx) (name: string) : string option =
+    let msg code text = stringGlobal c $"error[{code}]: {text}"
+    let guarded (sigText: string) (test: string list) (message: string) (body: string list) =
+        String.concat "\n"
+            ([ $"define internal {sigText}, ptr %%f, i64 %%l) alwaysinline nounwind {{"; "entry:" ]
+             @ (test |> List.map (fun l -> "  " + l))
+             @ [ "  br i1 %bad, label %panic, label %ok"
+                 "panic:"
+                 $"  call void @blade_panic_at(ptr {message}, ptr %%f, i64 %%l)"
+                 "  unreachable"
+                 "ok:" ]
+             @ (body |> List.map (fun l -> if l.EndsWith ':' then l else "  " + l))
+             @ [ "}" ])
+    // MIN / -1 wraps to MIN and MIN % -1 is 0, where sdiv / srem are undefined:
+    // a divisor of -1 is divided by 1 and the quotient negated.
+    let signedDiv (t: string) (isDiv: bool) =
+        guarded $"{t} @{name}({t} %%a, {t} %%b" [ $"%%bad = icmp eq {t} %%b, 0" ]
+            (msg "BL8013" (if isDiv then "integer division by zero" else "integer modulo by zero"))
+            ([ $"%%neg = icmp eq {t} %%b, -1"
+               "br i1 %neg, label %minus, label %plain"
+               "minus:" ]
+             @ (if isDiv then [ $"%%n = sub {t} 0, %%a"; $"ret {t} %%n" ] else [ $"ret {t} 0" ])
+             @ [ "plain:"
+                 (if isDiv then $"%%q = sdiv {t} %%a, %%b" else $"%%q = srem {t} %%a, %%b")
+                 $"ret {t} %%q" ])
+    let unsignedDiv (t: string) (isDiv: bool) =
+        guarded $"{t} @{name}({t} %%a, {t} %%b" [ $"%%bad = icmp eq {t} %%b, 0" ]
+            (msg "BL8013" (if isDiv then "integer division by zero" else "integer modulo by zero"))
+            [ (if isDiv then $"%%q = udiv {t} %%a, %%b" else $"%%q = urem {t} %%a, %%b"); $"ret {t} %%q" ]
+    // Ordered compares: a NaN fails both and panics.
+    let toInt (t: string) (op: string) (loPred: string) (lo: float) (hi: float) =
+        guarded $"{t} @{name}(double %%x"
+            [ $"%%lo = fcmp {loPred} double %%x, {f64Const lo}"
+              $"%%hi = fcmp olt double %%x, {f64Const hi}"
+              "%in = and i1 %lo, %hi"
+              "%bad = xor i1 %in, true" ]
+            (msg "BL8014" "float-to-integer conversion of NaN or an out-of-range value")
+            [ $"%%r = {op} double %%x to {t}"; $"ret {t} %%r" ]
+    if not (factEnabled factArith) then None
+    else
+        match name with
+        | "blade_idiv" -> Some (signedDiv "i64" true)
+        | "blade_imod" -> Some (signedDiv "i64" false)
+        | "blade_idiv32" -> Some (signedDiv "i32" true)
+        | "blade_imod32" -> Some (signedDiv "i32" false)
+        | "blade_idivn64" -> Some (unsignedDiv "i64" true)
+        | "blade_imodn64" -> Some (unsignedDiv "i64" false)
+        | "blade_idivn32" -> Some (unsignedDiv "i32" true)
+        | "blade_imodn32" -> Some (unsignedDiv "i32" false)
+        | "blade_f2i64" -> Some (toInt "i64" "fptosi" "oge" -9223372036854775808.0 9223372036854775808.0)
+        | "blade_f2i32" -> Some (toInt "i32" "fptosi" "oge" -2147483648.0 2147483648.0)
+        | "blade_f2n64" -> Some (toInt "i64" "fptoui" "ogt" -1.0 18446744073709551616.0)
+        // x * x at an exponent of exactly 2, else libm's pow, which is total and
+        // has no effects: both are computed, so a loop has no branch.
+        | "blade_fpow" when usesVecmath "pow" ->
+            need c (vecmathDeclaration c "pow")
+            Some (String.concat "\n"
+                    [ "define internal double @blade_fpow(double %x, double %e) alwaysinline nounwind {"
+                      "entry:"
+                      "  %square = fmul double %x, %x"
+                      "  %power = call double @" + vecmathScalar "pow" + "(double %x, double %e)" + vecmathAttr "pow"
+                      $"  %%two = fcmp oeq double %%e, {f64Const 2.0}"
+                      "  %r = select i1 %two, double %square, double %power"
+                      "  ret double %r"
+                      "}" ])
+        | "blade_f2n32" -> Some (toInt "i32" "fptoui" "ogt" -1.0 4294967296.0)
+        | _ -> None
+
 /// Declare one shim symbol, decorated with whatever fact classes are on.
-let private needShim (c: Ctx) (name: string) : unit =
+let rec private needShim (c: Ctx) (name: string) : unit =
+  match inlineArith c name with
+  | Some definition ->
+    needShim c "blade_panic_at"
+    need c definition
+  | None ->
     let f =
         match Map.tryFind name shimTable with
         | Some f -> f
@@ -2436,43 +2627,6 @@ let private popPoolScopeExcept (c: Ctx) (p: string) : unit =
             ln c ($"{freed} = select i1 {same}, ptr null, ptr {q}")
             ln c ($"call void @blade_free(ptr {freed})")
 
-/// A double as its EXACT bit pattern. `.ll` accepts `double 0x<16 hex>`, and
-/// that spelling is the only one immune to the decimal round-trip question
-/// the C++ lane had to solve separately (floatToCppLiteral's "R" format).
-let private f64Const (x: float) =
-    sprintf "0x%016X" (uint64 (BitConverter.DoubleToInt64Bits x))
-
-/// A float constant: `.ll` spells a `float` literal as the 16-hex-digit
-/// DOUBLE pattern of its (exactly representable) value, so this is the
-/// widened float's bit pattern -- a `float 0x...` the parser accepts only
-/// because the value round-trips through float32.
-let private f32Const (x: float32) = f64Const (float x)
-
-/// The zero of a numeric scalar, as an operand token.
-let private zeroOf = function
-    | ScF64 -> f64Const 0.0
-    | ScF32 -> f32Const 0.0f
-    | _ -> "0"
-
-/// Intern a string as a private constant and return its symbol. `ptr` is the
-/// symbol itself under opaque pointers -- no getelementptr needed.
-let private stringGlobal (c: Ctx) (s: string) : string =
-    match c.Out.StringPool.TryGetValue s with
-    | true, g -> g
-    | _ ->
-        let bytes = Encoding.UTF8.GetBytes s
-        let name = $"@.blade.str.{c.Out.StringPool.Count}"
-        let sb = StringBuilder()
-        for b in bytes do
-            // `\` and `"` would end the token; anything outside printable
-            // ASCII goes out as \XX so the file stays byte-exact.
-            if b >= 0x20uy && b < 0x7Fuy && b <> 0x22uy && b <> 0x5Cuy then sb.Append(char b) |> ignore
-            else sb.AppendFormat("\\{0:X2}", b) |> ignore
-        sb.Append("\\00") |> ignore
-        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
-        c.Out.StringPool[s] <- name
-        name
-
 // ---------------------------------------------------------------------------
 // Shadow frames (the twin of the C++ lane's BLADE_FRAME)
 // ---------------------------------------------------------------------------
@@ -2626,12 +2780,46 @@ let private libmNoFold : Set<string> =
     Set.ofList [ "exp"; "log"; "log10"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"
                  "asin"; "acos"; "atan"; "atan2"; "pow" ]
 
+/// Every libm function this lane calls: with `libm` facts on, each is a function
+/// of its arguments and nothing else.
+let private libmSymbols : Set<string> =
+    Set.unionMany
+        [ libmNoFold
+          libmUnary |> Map.toSeq |> Seq.map snd |> Set.ofSeq
+          vecmathFunctions |> List.map vecmathScalar |> Set.ofList ]
+
 /// The integer literal an IR operand IS (`3`, `-1`), if it is one.
 let private literalIntOf (e: IRExpr) : int64 option =
     match e with
-    | IRLit (IRLitInt n) -> Some n
+    | SizedIntLit n -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
+
+/// A literal integer exponent the emitter unrolls (blade_fpowi's squarings: at
+/// most 2 log2 n products; the bound only keeps the text short).
+let private (|LiteralPower|_|) (e: IRExpr) : int64 option =
+    match literalIntOf e with
+    | Some n when factEnabled factArith && abs n <= 1024L -> Some n
+    | _ -> None
+
+/// `x ^ n` for a literal n: the products of blade_fpowi, in its order (the C++
+/// lane reaches the same chain by constant propagation).
+let private emitLiteralPower (c: Ctx) (x: Val) (n: int64) : Val =
+    let bin op l r =
+        let dest = freshReg c
+        ln c (renderBin { Dest = dest; Opcode = op; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = l; Rhs = r })
+        dest
+    let mutable m = abs n
+    let mutable sq = x.Reg
+    let mutable acc = if m &&& 1L = 1L then Some x.Reg else None
+    m <- m >>> 1
+    while m <> 0L do
+        sq <- bin "fmul" sq sq
+        if m &&& 1L = 1L then
+            acc <- Some (match acc with Some a -> bin "fmul" a sq | None -> sq)
+        m <- m >>> 1
+    let pos = defaultArg acc (f64Const 1.0)
+    { Reg = (if n < 0L then bin "fdiv" (f64Const 1.0) pos else pos); Ty = ScF64 }
 
 /// Call a shim symbol (declared through shimTable) that returns a value.
 let private callShim (c: Ctx) (name: string) (ret: Sc) (args: (Sc * string) list) : Val =
@@ -2815,9 +3003,9 @@ let private withStableArrays<'T> (c: Ctx) (what: string) (body: unit -> 'T) : 'T
 /// mem2reg turns it back into the induction variable it is. `body` may emit
 /// its own control flow: the increment lands in whatever block is current
 /// when it returns, and terminates it.
-let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : unit =
+let private emitCountedLoopFrom (c: Ctx) (start: int64) (bound: string) (body: string -> unit) : unit =
     let iv = allocaOf c "i64"
-    ln c ($"store i64 0, ptr {iv}")
+    ln c ($"store i64 {start}, ptr {iv}")
     let lCond = freshLbl c "loop.cond"
     let lBody = freshLbl c "loop.body"
     let lEnd = freshLbl c "loop.end"
@@ -2851,6 +3039,8 @@ let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : 
     ln c ($"store i64 {i3}, ptr {iv}")
     ln c (sprintf "br label %%%s" lCond)
     lbl c lEnd
+
+let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : unit = emitCountedLoopFrom c 0L bound body
 
 /// The literal-trip-count form. Every rectangular loop in this file is one of
 /// these, which is what "static extents only" buys: the trip count is a
@@ -3413,6 +3603,68 @@ let private hasFlatRead (a: ArrVal) : bool =
     match a.Src with
     | APool _ | ASlot _ | AVirtFlat _ -> true
     | AVirt _ -> false
+
+/// Where the cells of a maximum or minimum fold come from: `n` stored cells from a pointer, or the value of the
+/// k-th cell, asked for once each in ascending order.
+let private emitPickFold (c: Ctx) (kind: int) (ty: Sc) (acc: Val) (n: string) (pool: string option) (cell: string -> Val) : Val =
+    let suffix = match ty with ScF64 -> "f64" | ScF32 -> "f32" | ScI64 -> "i64" | _ -> "i32"
+    let sym = $"@{pickSymbolPrefix}{suffix}"
+    let pa = paramAttr ()
+    let ro = if factEnabled factParamAttrs then " readonly nocapture" else ""
+    need c ($"declare {(llTy ty)} {sym}(i64{pa}, {(llTy ty)}{pa}, ptr{pa}{ro}, i64{pa}){(attrRef c grpTileCore)}")
+    let call (acc: Val) (ptr: string) (n: string) : Val =
+        let d = freshReg c
+        ln c (renderCall { Dest = Some d; RetTy = ty; Callee = sym; Args = [ ScI64, string kind; ty, acc.Reg; ScStr, ptr; ScI64, n ] })
+        { Reg = d; Ty = ty }
+    match pool with
+    | Some ptr -> call acc ptr n
+    | None ->
+        // the terms go through a block on the stack, evaluated in order, each once
+        let block = 512L
+        let buf = allocaOf c $"[{block} x {(llTy ty)}]"
+        let slot = allocaOf c (llTy ty)
+        ln c ($"store {(llTy ty)} {acc.Reg}, ptr {slot}")
+        let load () =
+            let r = freshReg c
+            ln c ($"{r} = load {(llTy ty)}, ptr {slot}")
+            { Reg = r; Ty = ty }
+        let run (start: string) (len: string) =
+            emitCountedLoopTo c len (fun k ->
+                let v = coerce c ty (cell (if start = "0" then k else i64Add c start k))
+                storeCell c ty (gepCell c ty buf k) v)
+            let next = call (load ()) buf len
+            ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}")
+        (match tryLitI64 n with
+         | Some total ->
+             let blocks = total / block
+             if blocks = 1L then run "0" (string block)
+             elif blocks > 1L then
+                 emitCountedLoop c blocks (fun b -> run (i64Bin c "mul" b (string block)) (string block))
+             if total % block > 0L then run (string (blocks * block)) (string (total % block))
+         | None ->
+             let blocks = i64Bin c "sdiv" n (string block)
+             emitCountedLoopTo c blocks (fun b -> run (i64Bin c "mul" b (string block)) (string block))
+             let start = i64Bin c "mul" blocks (string block)
+             run start (i64Bin c "sub" n start))
+        load ()
+
+/// The kind of a fold emitPickFold takes: the shared recogniser's (CodeGenExprSupport.foldKernelPick, the C++ lane's
+/// gate and length rule) at an element type of the lane's vectors.
+let private pickFoldKind (cl: IRCallable) (ty: Sc) (n: string) : int option =
+    match ty with
+    | ScF64 -> Blade.CodeGenExprSupport.pickFoldOf cl "double" n
+    | ScF32 -> Blade.CodeGenExprSupport.pickFoldOf cl "float" n
+    | ScI64 -> Blade.CodeGenExprSupport.pickFoldOf cl "int64_t" n
+    | ScI32 -> Blade.CodeGenExprSupport.pickFoldOf cl "int32_t" n
+    | _ -> None
+
+let private recordPickFold (c: Ctx) (kind: int) (where: string) : unit =
+    if Blade.Effects.Decisions.active () then
+        Blade.Effects.Decisions.record
+            { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+              Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
+              Outcome = Blade.Effects.Applied
+              Evidence = [ $"llvm lane fold form: {(Blade.CodeGenExprSupport.pickFoldLabel kind)}"; where ] }
 
 /// THE PER-COORDINATE OFFSET TABLES of the canonicalizing read (bench G34).
 /// The pool offset of a SORTED rank-r tuple regroups into one term per
@@ -4517,8 +4769,8 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // it. While a host statement that emitMain built a structure for is being
     // emitted in main (MemberTables, membership hoisting), a probe of that
     // set reads the structure through the shared C core (blade_member.h via
-    // the shim); anywhere else, the linear scan with early exit. Rank-1 sets
-    // of Int64 / Float64 / Bool cells, stored (a pool) -- dense or a rank-1
+    // the shim); anywhere else, the linear scan with early exit. Stored sets
+    // of numeric or Bool cells (a pool) -- dense or a rank-1
     // compound's compact buffer; anything else refuses (the program falls
     // back to the C++ lane) rather than invent a semantics.
     | IRContains (arrExpr, valueExpr) ->
@@ -4544,10 +4796,9 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
             let a = consumeArrOperand c arrExpr
             let n =
                 match a.Groups with
-                | [ GDense n ] -> string n
-                | [ GDynDense len ] -> len
                 | [ GCompact (len, _) ] -> len
-                | _ -> refuse "contains over a set that is not rank-1 (dense, or a rank-1 compound)"
+                | gs when isPlainAxes gs -> shapeCellsOp c gs
+                | _ -> refuse "contains requires a dense array or a rank-1 compound"
             (match a.Src with
              | APool _ -> ()
              | _ -> refuse "contains over a computed (unstored) set")
@@ -4588,7 +4839,7 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
             ln c ($"{len} = select i1 {short}, i64 {rem}, i64 64")
             emitCountedLoopTo c len (fun k ->
                 let idx = i64Bin c "add" p k
-                let cell = readCell c a [ { Reg = idx; Ty = ScI64 } ]
+                let cell = readFlat c a { Reg = idx; Ty = ScI64 }
                 let eq = freshReg c
                 (match a.Elem with
                  // IEEE `==`, the C++ lane's and the interpreter's float
@@ -4732,6 +4983,9 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
             ln c ($"store double {s}, ptr {acc}")
          | None -> ())
         popPoolScope c None true
+    // The interior cells of a recurrence's front do not depend on each other
+    // (the C++ lane's BLADE_IVDEP on the same loop).
+    if factEnabled factIndependent && Blade.CodeGenExprSupport.frontInteriorLoop vid then ln c Blade.LlvmLoops.independentMark
     try emitCountedLoopTo c trips trip
     finally c.Scope.BreakTargets.Pop() |> ignore
     (match cellChain with
@@ -4884,6 +5138,7 @@ and private emitProdSum (c: Ctx) (args: IRExpr list) : Val =
     // The per-element PRODUCT chain gets no such flag -- reordering the
     // factors of one element is a different reassociation nobody licensed.
     let accFlags =
+        // (none in a `where repro` body: fmfFor)
         withFoldFmf c (Blade.CodeGenState.fpReassocEnabled ()) (fun () -> fmfFor c ty)
     ln c ($"""store {(llTy ty)} {(zeroOf ty)}, ptr {acc}""")
     emitCountedLoopTo c (soleExtentOp head) (fun t ->
@@ -5084,9 +5339,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
             | _ when isUnsignedSc w ->
                 coerce c w (callShim c "blade_ipow" ScI64 ([ ScI64, (coerce c ScI64 a).Reg; ScI64, (coerce c ScI64 b0).Reg ] @ faultLocArgs c loc))
             | _ ->
-                let b = coerce c w b0
+                let b = coerce c ScI64 b0
                 let fn = if w = ScI32 then "blade_ipow32" else "blade_ipow"
-                callShim c fn w ([ w, a.Reg; w, b.Reg ] @ faultLocArgs c loc)
+                callShim c fn w ([ w, a.Reg; ScI64, b.Reg ] @ faultLocArgs c loc)
         elif a0.Ty = ScF32 && isIntSc b0.Ty then
             // Float32 ^ Int: blade_arith::fpowif -- the double repeated
             // squaring rounded ONCE to float. A literal 2 is one product: the
@@ -5096,6 +5351,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
+            | LiteralPower n -> coerce c ScF32 (emitLiteralPower c (coerce c ScF64 a0) n)
             | _ ->
                 let wide = callShim c (if isUnsignedSc b0.Ty then "blade_fpown" else "blade_fpowi") ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScI64, (coerce c ScI64 b0).Reg ]
                 coerce c ScF32 wide
@@ -5107,6 +5363,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
+            | _ when not loc.PlatformMath -> coerce c ScF32 (ownPow c (coerce c ScF64 a0) (coerce c ScF64 b0))
+            | IRLit (IRLitFloat32 e) when factEnabled factLibm ->
+                coerce c ScF32 (callLibm2 c "pow" (coerce c ScF64 a0) { Reg = f64Const (float e); Ty = ScF64 })
             | _ ->
                 let wide = callShim c "blade_fpow" ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScF64, (coerce c ScF64 b0).Reg ]
                 coerce c ScF32 wide
@@ -5123,6 +5382,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF64 }
+            | LiteralPower n -> emitLiteralPower c a0 n
             | _ -> callShim c fn ScF64 [ ScF64, a0.Reg; ScI64, b0.Reg ]
         else
             let a = coerce c ScF64 a0
@@ -5132,8 +5392,12 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a.Reg; Rhs = a.Reg })
                 { Reg = dest; Ty = ScF64 }
+            | _ when not loc.PlatformMath -> ownPow c a b
+            // a literal exponent is not 2 here: the shim's test is decided, and
+            // what is left is libm's pow
+            | IRLit (IRLitFloat _) when factEnabled factLibm -> callLibm2 c "pow" a b
             | _ -> callShim c "blade_fpow" ScF64 [ ScF64, a.Reg; ScF64, b.Reg ]
-    | IRMath2 "log_base" ->
+    | IRMath2 ("log_base" | "libm.log_base" as name) ->
         // No libm log_base; the quotient IS the definition, matching
         // CodeGenExprSupport.renderMath2. Two Float32 operands: each log is
         // the double log rounded once to float (blade_libm's float overload)
@@ -5141,8 +5405,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         let av = emitExpr c l
         let bv = emitExpr c r
         let w = if av.Ty = ScF32 && bv.Ty = ScF32 then ScF32 else ScF64
-        let a = coerce c w (callLibm1 c "log" (coerce c ScF64 av))
-        let b = coerce c w (callLibm1 c "log" (coerce c ScF64 bv))
+        let log = if name = "log_base" then ownPrefix + "log" else "log"
+        let a = coerce c w (callLibm1 c log (coerce c ScF64 av))
+        let b = coerce c w (callLibm1 c log (coerce c ScF64 bv))
         let dest = freshReg c
         ln c (renderBin { Dest = dest; Opcode = "fdiv"; Flags = fmfFor c w; Ty = w; Lhs = a.Reg; Rhs = b.Reg })
         { Reg = dest; Ty = w }
@@ -5179,6 +5444,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         let dest = freshReg c
         let fl = isFloatSc common
         let un = isUnsignedSc common
+        let signFree = loc.SignFree && (match literalIntOf r with Some n -> n > 0L | None -> false)
         match op with
         | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe ->
             let kind = if fl then "fcmp" else "icmp"
@@ -5206,7 +5472,8 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 | _, true, IRAdd -> "add" | _, true, IRSub -> "sub"
                 | _, true, IRMul -> "mul"
                 // C++ integer division and `%` truncate toward zero: sdiv/srem.
-                | _, true, IRDiv -> (if un then "udiv" else "sdiv") | _, true, IRMod -> (if un then "urem" else "srem")
+                // (a dividend proved non-negative, by a positive literal: the unsigned forms)
+                | _, true, IRDiv -> (if un || signFree then "udiv" else "sdiv") | _, true, IRMod -> (if un || signFree then "urem" else "srem")
                 | _ -> refuse ($"arithmetic on {(llTy common)} operands")
             match common, op, literalIntOf r with
             // A zero or -1 divisor (or one not known) goes through the shim:
@@ -5270,9 +5537,10 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
     | IRImag -> { Reg = f64Const 0.0; Ty = ScF64 }
     | IRArg -> refuse "arg() (complex phase)"
     | IRMath name ->
-        (match Map.tryFind name libmUnary with
+        (match Map.tryFind (Blade.IR.mathBaseName name) libmUnary with
          | Some fn ->
              let v = emitExpr c x
+             let fn = if Blade.IR.isOwnMath name then ownPrefix + fn else fn
              match name, v.Ty with
              | "abs", (ScN64 | ScN32) -> v
              // abs of an INTEGER is the integer magnitude at the operand's
@@ -5293,6 +5561,9 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
              // (formalism 2.4; blade_libm's float overloads). For sqrt / floor
              // / ceil / fabs that IS the float operation (correctly rounded,
              // and a double carries every float exactly), so one rule serves.
+             match libmIntrinsic c fn (if isFloatSc v.Ty then v else coerce c ScF64 v) with
+             | Some r -> r
+             | None ->
              let res = callLibm1 c fn (coerce c ScF64 v)
              if v.Ty = ScF32 then coerce c ScF32 res else res
          | None when name = "lgamma" || name = "digamma" ->
@@ -5344,7 +5615,7 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
 /// scope, the C++ lane's rule): elsewhere the plain `sitofp` -- the same
 /// double, one instruction where the split is nine in scalar code.
 and private emitI64ToF64 (c: Ctx) (v: Val) : Val =
-    let fl = if factEnabled factFmf && contractLicensed () then " contract" else ""
+    let fl = if factEnabled factFmf && contractLicensed () && not (inReproBody c) then " contract" else ""
     let step (rhs: string) =
         let d = freshReg c
         ln c ($"{d} = {rhs}")
@@ -5359,15 +5630,53 @@ and private emitI64ToF64 (c: Ctx) (v: Val) : Val =
     let hiScaled = step ($"fmul{fl} double {hiD}, {(f64Const 4294967296.0)}")
     { Reg = step ($"fadd{fl} double {hiScaled}, {loD}"); Ty = ScF64 }
 
+/// sqrt / floor / ceil / abs: exact or correctly rounded, so LLVM's intrinsic IS
+/// the libm function at either width -- without errno, so it vectorizes.
+and private libmIntrinsic (c: Ctx) (fn: string) (arg: Val) : Val option =
+    match fn with
+    | "sqrt" | "floor" | "ceil" | "fabs" when factEnabled factLibm && isFloatSc arg.Ty ->
+        let sym = $"@llvm.{fn}." + (if arg.Ty = ScF32 then "f32" else "f64")
+        need c ($"declare {llTy arg.Ty} {sym}({llTy arg.Ty})")
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = arg.Ty; Callee = sym; Args = [ (arg.Ty, arg.Reg) ] })
+        Some { Reg = dest; Ty = arg.Ty }
+    | _ -> None
+
+and private libmGroup () : int = if factEnabled factLibm then grpLibm else grpExternReturns
+
 and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
-    need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c grpExternReturns)}")
+    if usesVecmath fn || fn.StartsWith ownPrefix then
+        need c (vecmathDeclaration c fn)
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ (ScF64, arg.Reg) ] } + (if usesVecmath fn then vecmathAttr fn else ""))
+        { Reg = dest; Ty = ScF64 }
+    else
+    need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ (ScF64, arg.Reg) ] }
           + (if libmNoFold.Contains fn then " nobuiltin" else ""))
     { Reg = dest; Ty = ScF64 }
 
+/// `x ^ e` in the default regime (blade_own::fpow): x * x at an exponent of exactly 2, else Blade's own pow. Both are
+/// total and without effects, so both are computed and a loop has no branch.
+and private ownPow (c: Ctx) (a: Val) (b: Val) : Val =
+    let step (rhs: string) =
+        let r = freshReg c
+        ln c $"{r} = {rhs}"
+        r
+    let square = step $"fmul double {a.Reg}, {a.Reg}"
+    let power = callLibm2 c (ownPrefix + "pow") a b
+    let two = step $"fcmp oeq double {b.Reg}, {(f64Const 2.0)}"
+    { Reg = step $"select i1 {two}, double {square}, double {power.Reg}"; Ty = ScF64 }
+
 and private callLibm2 (c: Ctx) (fn: string) (a: Val) (b: Val) : Val =
-    need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c grpExternReturns)}")
+    if usesVecmath fn || fn.StartsWith ownPrefix then
+        need c (vecmathDeclaration c fn)
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + vecmathScalar fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] } + (if usesVecmath fn then vecmathAttr fn else ""))
+        { Reg = dest; Ty = ScF64 }
+    else
+    need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] }
           + (if libmNoFold.Contains fn then " nobuiltin" else ""))
@@ -8394,9 +8703,19 @@ and private emitArrayLit (c: Ctx) (elems: IRExpr list) (arrType: IRArrayType) : 
 /// The unchanged dense fill, shared by fresh materialization and an A03
 /// return whose existing owned backing has passed the realization checks.
 and private fillDensePool (c: Ctx) (ptr: string) (a: ArrVal) : ArrVal =
-    emitNest c a.Extents (fun idxs ->
+    let cell (idxs: Val list) =
         let v = coerce c a.Elem (readCell c a idxs)
-        storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c a.Groups idxs)) v)
+        storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c a.Groups idxs)) v
+    (match a.Src with
+     | AVirt f when c.Mod.WrapSplits.ContainsKey (Blade.Nullness.boxed f) ->
+        // one innermost loop a piece, in order; a piece without a kernel of its own runs the one written
+        let (pieces, kernel) = c.Mod.WrapSplits[Blade.Nullness.boxed f]
+        emitNest c (List.take (a.Extents.Length - 1) a.Extents) (fun outer ->
+            for p in pieces do
+                kernel.Value <- p.Body
+                emitCountedLoopFrom c p.Lo (string p.Hi) (fun i -> cell (outer @ [ { Reg = i; Ty = ScI64 } ]))
+            kernel.Value <- None)
+     | _ -> emitNest c a.Extents cell)
     { a with Src = APool ptr }
 
 /// Run a producer into a fresh pool. The ONLY place an array acquires
@@ -8517,7 +8836,7 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
 /// policy -- instead of the 64 x 64 brick nest with a per-cell dot. None
 /// keeps the nest: no candidate, BLADE_SYRK_TILE=0, below the crossover
 /// (`packedTriWorth`, the C++ lane's one statement of it), or a module with a
-/// `where repro` function (this lane does not yet honour per-function repro,
+/// `where repro` function (the flags of a repro body are this module's own,
 /// and the tile object is compiled for the BUILD's contraction mode).
 ///
 /// NO LICENCE NEEDED, as in the C++ lane: every cell is ONE chain, +0.0 then
@@ -11142,9 +11461,24 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                  | _ -> None)
             | _ -> None
         | _ -> None
-    { Elem = elem; Groups = outGroups
-      RowOpBytes = rowOpBytes
-      Src = AVirt (fun c2 idxs ->
+    // The wrap split of the innermost loop (rule `wrap-split`, as in the C++ lane): a plain dense map whose kernel
+    // reads the counter through a remainder or a comparison. fillDensePool runs the pieces; every other consumer
+    // of the producer sees the kernel as written.
+    let pieceKernel : IRExpr option ref = ref None
+    let wrapSplit =
+        if reynoldsPlan.IsSome || cellsWrite || not (isDenseShape outGroups) || cg.Bindings.Length <> outGroups.Length
+           || Blade.CodeGenLoopNest.kernelBodyContainsInnerLoop cg.KernelExpr then None
+        else Blade.CodeGenLoopNest.planNestWrapSplit cg false
+    let splitting (a: ArrVal) =
+        (match a.Src, wrapSplit with
+         | AVirt f, Some pieces -> c.Mod.WrapSplits[Blade.Nullness.boxed f] <- (pieces, pieceKernel)
+         | _ -> ())
+        a
+    splitting
+     { Elem = elem; Groups = outGroups
+       RowOpBytes = rowOpBytes
+       Src = AVirt (fun c2 idxs ->
+        let kernelBody = defaultArg pieceKernel.Value cg.KernelExpr
         // Every kernel parameter's argument, in parameter order, so a Reynolds
         // sum can re-bind them under a permutation without re-reading a cell.
         let bound = Dictionary<IRId, KArg>()
@@ -11223,7 +11557,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     | Some p -> bind p arg
                     | None -> refuse "an array level with no kernel parameter"
         match reynoldsPlan with
-        | None -> coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))
+        | None -> coerce c2 elem (withHoistKernel c2 rk.Callable kernelBody (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 kernelBody))))
         | Some plan ->
             // sum_perm coeff * kernel(args permuted), left-associated in the
             // plan's first-occurrence order -- and, when the plan is empty,
@@ -11728,6 +12062,18 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
             match tryLitI64 bound with
             | Some n -> string (n - start)
             | None -> i64Bin c "sub" bound (string start)
+    match (if a.Elem = accTy then pickFoldKind cl accTy bound else None) with
+    | Some kind ->
+        // a maximum or a minimum: vectors, the serial chain's bits
+        recordPickFold c kind "one axis"
+        let pool =
+            match a.Src with
+            | APool p when a.Groups |> List.forall (function GDense _ | GDynDense _ -> true | _ -> false) ->
+                Some (if start = 0L then p else gepCell c a.Elem p (string start))
+            | _ -> None
+        emitPickFold c kind accTy (loadSlot c acc accTy) trips pool (fun k ->
+            readCell c a [ (if start = 0L then { Reg = k; Ty = ScI64 } else addI64 c { Reg = k; Ty = ScI64 } { Reg = string start; Ty = ScI64 }) ])
+    | None ->
     emitCountedLoopTo c trips (fun k ->
         let i = addI64 c { Reg = k; Ty = ScI64 } { Reg = string start; Ty = ScI64 }
         let cur = loadSlot c acc accTy
@@ -12889,6 +13235,78 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
             | None -> ()
         []
 
+/// A TUPLE-PICKING FOLD (CodeGenExprSupport.foldKernelPickBy: argmax, argmin) as a search: the place of the picked cell
+/// in vectors (blade_pick_at_*, the serial chain's cell), then the map's tuple at that place alone. The C++ lane's twin
+/// is CodeGenBinding.pickBySearchOf, with the same conditions: a tuple written in place, a map that writes nothing, other components
+/// that cannot fail, a component of the lane's vectors. One axis, whose length may be known only when the program runs.
+// WALKER: whitelist -- the one shape a search can take, a map kernel that writes its tuple in place; default None = "not a search", safe because the caller then emits the fold as it always did
+and private tryPickBySearch (c: Ctx) (fold: IRCallable) (mapK: IRCallable) (arrs: ArrVal list) (seeds: IRExpr list) : Val list option =
+    match Blade.CodeGenExprSupport.pickByFoldOf fold, mapK.Body with
+    | Some (by, _), IRTuple parts
+        when parts.Length = seeds.Length && by.Component < parts.Length
+             && arrs |> List.forall (fun a -> match a.Groups with [ GDense _ ] | [ GDynDense _ ] -> true | _ -> false)
+             && not c.Scope.FoldOperandWrites
+             && not (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues mapK.Body)
+             && parts |> List.indexed |> List.forall (fun (k, part) -> k = by.Component || Blade.CodeGenExprSupport.cannotFail part) ->
+        let keyTy = match scalarTyOf (typeOf parts[by.Component]) with Some (ScF64 | ScF32 | ScI64 | ScI32 as t) -> Some t | _ -> None
+        (match keyTy with
+         | None -> None
+         | Some ty ->
+             let bound = soleExtentOp (List.head arrs)
+             emitCoIterationGuard c bound (List.tail arrs |> List.map soleExtentOp)
+             let seedVals = seeds |> List.map (emitExpr c)
+             let slots = seedVals |> List.map (fun v -> (v.Ty, (allocSlot c v.Ty).Value))
+             List.iter2 (fun (sty, slot) (v: Val) -> storeSlot c (Some slot) sty v) slots seedVals
+             /// the map's body, or one part of it, at cell k
+             let at (k: string) (emit: unit -> 'a) : 'a =
+                 let iv = { Reg = k; Ty = ScI64 }
+                 List.iter2 (fun (p: IRParam) a -> bindKernelParam c p (KScalar (readCell c a [ iv ]))) mapK.Params arrs
+                 withKernelScope c mapK.RetType mapK.Params (fun () -> withPrivateBody c mapK emit)
+             let keys =
+                 let stored =
+                     match parts[by.Component] with
+                     | IRVar (v, _) ->
+                         List.zip mapK.Params arrs |> List.tryPick (fun (p, a) ->
+                             match a.Src with
+                             | APool ptr when p.VarId = v && a.Elem = ty -> Some ptr
+                             | _ -> None)
+                     | _ -> None
+                 match stored with
+                 | Some ptr -> ptr
+                 | None ->
+                     let ptr = allocPool c ty bound
+                     emitCountedLoopTo c bound (fun k ->
+                         let v = at k (fun () -> coerce c ty (emitExpr c parts[by.Component]))
+                         storeCell c ty (gepCell c ty ptr k) v)
+                     ptr
+             let suffix = match ty with ScF64 -> "f64" | ScF32 -> "f32" | ScI64 -> "i64" | _ -> "i32"
+             let sym = $"@{pickSymbolPrefix}at_{suffix}"
+             let pa = paramAttr ()
+             let ro = if factEnabled factParamAttrs then " readonly nocapture" else ""
+             need c ($"declare i64 {sym}(i64{pa}, i64{pa}, {(llTy ty)}{pa}, ptr{pa}{ro}, i64{pa}){(attrRef c grpTileCore)}")
+             let place = freshReg c
+             let nanFirst = if by.NanFirst then "1" else "0"
+             ln c (renderCall { Dest = Some place; RetTy = ScI64; Callee = sym
+                                Args = [ ScI64, string by.Kind; ScI64, nanFirst; ty, (coerce c ty seedVals[by.Component]).Reg; ScStr, keys; ScI64, bound ] })
+             let found = freshReg c
+             ln c (renderCmp { Dest = found; Kind = "icmp"; Pred = "sge"; Ty = ScI64; Lhs = place; Rhs = "0" })
+             let lTake = freshLbl c "pick.take"
+             let lDone = freshLbl c "pick.done"
+             ln c (renderBr { Cond = found; IfTrue = lTake; IfFalse = lDone })
+             lbl c lTake
+             let cell = at place (fun () -> parts |> List.map (emitExpr c))
+             List.iter2 (fun (sty, slot) (v: Val) -> storeSlot c (Some slot) sty (coerce c sty v)) slots cell
+             ln c (sprintf "br label %%%s" lDone)
+             lbl c lDone
+             if Blade.Effects.Decisions.active () then
+                 Blade.Effects.Decisions.record
+                     { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+                       Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
+                       Outcome = Blade.Effects.Applied
+                       Evidence = [ $"llvm lane fold form: {(Blade.CodeGenExprSupport.pickByLabel by)}"; "the tuple is built once, at that cell" ] }
+             Some (slots |> List.map (fun (sty, slot) -> loadSlot c slot sty)))
+    | _ -> None
+
 /// THE TUPLE-STATE FOLD (gap G103, round 4 wave 4): `reduce(method_for(zip(
 /// xs, ys)) <@> lambda(b, y) -> (s, 1.0, y), merge, (seed0, seed1, seed2))`
 /// -- ONE leaf whose kernel answers a k-tuple per cell, ONE fold kernel over
@@ -12922,6 +13340,9 @@ and private tryTupleStateFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (
            || (info.KernelInputRanks |> List.exists (fun r -> r <> 0)) then
             refuse "a tuple-state fold over a map that is not one scalar-cell map or co-iteration (an outer product walks every pair, not one shared index)"
         let arrs = info.Arrays |> List.map (emitArr c)
+        match tryPickBySearch c fold mapK arrs seeds with
+        | Some vs -> Some vs
+        | None ->
         let n =
             match arrs |> List.map _.Groups |> List.distinct with
             | [ [ GDense n ] ] -> n
@@ -13230,7 +13651,42 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
                     | _ -> [])
             |> List.distinctBy fst
             |> List.map snd
-    emitNestTo c (axisExtentOps shape) (fun idxs ->
+    let axes = axisExtentOps shape
+    // cells that answer by their ordinal: every axis dense, of a literal length, over pools read cell by cell
+    let flat =
+        axes.Length > 1 && isDenseShape shape && not (hasDynAxis shape) && shares.IsEmpty
+        && plans |> List.forall (fun (a, _, _, _, _) -> hasFlatRead a)
+    match plans with
+    // A MAXIMUM OR A MINIMUM, alone: vectors with the serial chain's bits (emitPickFold), over the whole pool where the
+    // cells answer by ordinal, else along the innermost axis.
+    | [ (a, cl, ty, slot, _) ] when a.Elem = ty && (pickFoldKind cl ty (List.last axes)).IsSome ->
+        let inner = List.last axes
+        let total = if flat then string (shapeCells shape) else inner
+        let kind = (pickFoldKind cl ty inner).Value
+        recordPickFold c kind (if flat then "one sweep of the pool" else "the innermost axis")
+        let step (idxs: Val list) =
+            let next =
+                emitPickFold c kind ty (loadSlot c slot ty) total
+                    (match a.Src with APool p when flat -> Some p | APool p when idxs.IsEmpty && isDenseShape shape -> Some p | _ -> None)
+                    (fun k ->
+                        let k = { Reg = k; Ty = ScI64 }
+                        if flat then readFlat c a k else readCell c a (idxs @ [ k ]))
+            ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}")
+        if flat || axes.Length = 1 then step []
+        else emitNestTo c (List.take (axes.Length - 1) axes) step
+        [ loadSlot c slot ty ]
+    | _ when flat && Blade.OptimizeGates.foldTermsEnabled () ->
+        // one loop over the pool in place of the nest: the same cells in the same order
+        emitCountedLoop c (shapeCells shape) (fun k ->
+            let k = { Reg = k; Ty = ScI64 }
+            for (a, cl, ty, slot, licensed) in plans do
+                let cur = loadSlot c slot ty
+                let cell = readFlat c a k
+                let next = withFoldFmf c licensed (fun () -> coerce c ty (applyKernel c cl [ KScalar cur; KScalar cell ]))
+                ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}"))
+        plans |> List.map (fun (_, _, ty, slot, _) -> loadSlot c slot ty)
+    | _ ->
+    emitNestTo c axes (fun idxs ->
         let saved = c.Scope.CellShares
         let key = idxs |> List.map _.Reg
         try
@@ -15232,6 +15688,25 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                 match Blade.CodeGenSmallStorage.settleLlvm subject (mainLines :: funcs) with
                 | m :: fs -> m, fs
                 | [] -> mainLines, []
+            // The innermost loops, last: every line they hold is final now.
+            let mainLines, funcs, noteBodies, loopNotes =
+                let bodies = mainLines :: funcs
+                let bodies, noteBodies, log =
+                    if Blade.OptimizeGates.checkReplayEnabled () && factEnabled factArith then
+                        Blade.LlvmLoops.replayFaults (if factEnabled factLibm then libmSymbols else Set.empty) bodies
+                    else bodies, [], []
+                if Blade.Effects.Decisions.active () then
+                    for r in log do
+                        Blade.Effects.Decisions.record
+                            { Rule = "check-replay"; Version = 1; Span = Blade.Ast.noSpan; Subject = r.Symbol
+                              Outcome = (if r.Applied then Blade.Effects.Applied else Blade.Effects.Declined r.Reason)
+                              Evidence =
+                                [ (if r.Applied then "a loop whose cells can stop the program runs first without its exits; only a failure runs it again, cell by cell"
+                                   else "a loop whose cells can stop the program keeps its exits") ] }
+                let bodies, loopNotes = Blade.LlvmLoops.noteLoops bodies
+                match bodies with
+                | m :: fs -> m, fs, noteBodies, loopNotes
+                | [] -> mainLines, funcs, noteBodies, loopNotes
             let sb = StringBuilder()
             let put (s: string) = sb.Append(s).Append('\n') |> ignore
             put "; Blade -- generated by the BLADE_LLVM lane (src/EmitLlvm.fs)."
@@ -15249,6 +15724,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             for g in c.Out.Globals do put g
             if c.Out.Globals.Count > 0 then put ""
             for d in c.Out.Externs do put d
+            for d in noteBodies do put d
             put ""
             for f in funcs do
                 for line in f do put line
@@ -15265,6 +15741,9 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                         shimPanicSymbols |> Set.exists (fun sym -> d.Contains("@" + sym + "(")))
                 for g in c.Out.UsedAttrGroups do
                     put ($$"""attributes #{{g}} = { {{(attrGroupText c.Out.AnyFrees anyPanics g)}} }""")
+            if not (List.isEmpty loopNotes) then
+                put ""
+                for n in loopNotes do put n
             Ok (sb.ToString())
             finally Blade.IR.restoreAnalysisContext prevCtx
     // A refused program emitted nothing: its BL7005 warnings are discarded
@@ -15331,7 +15810,7 @@ let deployShim (outputDir: string) : unit =
     // `.ll` that calls the core, so deploying them is a write, not a compile.
     // The headers the shim itself includes (shimIncludedHeaders: the
     // membership core) are deployed the same way.
-    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName ] @ shimIncludedHeaders do
+    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; pickHeaderFileName; inlineSourceFileName; vecmathSourceFileName ] @ vecmathIncludedHeaders @ shimIncludedHeaders do
         let dest = System.IO.Path.Combine(outputDir, name)
         let text = Blade.CodeGenLoopNest.readCppRuntimeHeader name
         let current =

@@ -1,0 +1,26 @@
+# hashjoin, blocks of 5000 bytes or more (PAGEWATCH_MIN=5000), final build 1f34b57
+== hashjoin.base.x
+      2 [pagewatch]      0.01 MB block,      0.01 MB written, live at the end
+      1 [pagewatch]      0.01 MB block,      0.01 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, live at the end
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end
+== hashjoin.final.x
+      2 [pagewatch]      0.01 MB block,      0.01 MB written, live at the end
+      1 [pagewatch]      0.01 MB block,      0.01 MB written, then freed
+      1 [pagewatch]      0.01 MB block,      0.02 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, live at the end
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end
+== hashjoin.final-stored.x
+      2 [pagewatch]      0.01 MB block,      0.01 MB written, live at the end
+      1 [pagewatch]      0.01 MB block,      0.02 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, live at the end
+      1 [pagewatch]      0.04 MB block,      0.04 MB written, live at the end
+      1 [pagewatch]      0.07 MB block,      0.01 MB written, live at the end
+== hashjoin.gfortran.x
+      2 [pagewatch]      0.01 MB block,      0.01 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, then freed
+      1 [pagewatch]      0.04 MB block,      0.04 MB written, then freed
+== hashjoin.ifx.x
+      3 [pagewatch]      0.01 MB block,      0.01 MB written, then freed
+      2 [pagewatch]      0.02 MB block,      0.02 MB written, then freed
+      1 [pagewatch]      0.04 MB block,      0.04 MB written, then freed

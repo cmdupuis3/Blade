@@ -206,12 +206,12 @@ let internal predOf (e: Expr) =
 /// OUTSIDE the product so the base only ever meets the literal 0.0 -- an
 /// active (float) exponent has a float base, since an integer base beneath a
 /// float exponent is refused by the mixing rule (BL3020, formalism 2.4)
-/// before AD runs. A NaN base is != 0 and stays NaN. A literal base needs no
+/// before AD runs. A NaN base is != 0 and stays NaN. A nonzero literal base needs no
 /// guard.
 let internal powExpPartial (b: Expr) (e: Expr) : Expr =
     let partial = mul (pow b e) (call "log" [b])
     match b.Kind with
-    | ExprKind.ExprLit _ -> partial
+    | ExprKind.ExprLit (LitFloat x) when x <> 0.0 -> partial
     | _ -> syn (ExprGuard (syn (ExprBinOp (Elementwise, OpNeq, b, fLit 0.0)), partial))
 
 /// Intrinsics whose derivative is IDENTICALLY ZERO (a.e.), so `derivRule`
@@ -443,6 +443,13 @@ let internal haloGatherEnabled () : bool =
 /// OFF: the K passes. Read per call; an optimizer gate (opt-diff compares).
 let internal adGatherFuseEnabled () : bool =
     match Blade.Toolchain.envSwitch Blade.Knobs.adGatherFuse with
+    | Blade.Toolchain.SwitchOff -> false
+    | _ -> true
+
+/// Whole sums of a gradient stay folds (GradFolds, rule `ad-fold v1`). OFF:
+/// the loops and buffers the sweeps write. Read per call; an optimizer gate.
+let internal adFoldEnabled () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.adFold with
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 

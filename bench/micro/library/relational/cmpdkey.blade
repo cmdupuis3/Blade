@@ -1,0 +1,9 @@
+// KERNEL: lap
+// PRINT: chk
+type La = Idx<1003>
+type Lo = Idx<1999>
+let g = method_for(range<La, Lo>) <@> lambda(i, j) -> Float64((Int64(i) * 7919 + Int64(j) * 104729 + 13) % 10007) / 10007.0 |> compute
+let m = mask(g, lambda(v) -> v > 0.3)
+let c = compound(g, m)
+let lap = method_for(range<CompoundIdx<m>>) <@> lambda(i, j) -> c(i, j) * Float64(i) + Float64(j) |> compute
+let chk = reduce(lap, (+))

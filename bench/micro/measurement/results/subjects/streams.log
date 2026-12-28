@@ -1,0 +1,140 @@
+=== saxpy  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade)
+saxpy.cpp.out: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.llvm.out: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.mt.out: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.cpp2.out: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.mt2.out: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.gfortran: checksum = 3.6632295836643754E+006 input_checksum = 1.9987183312928942E+006
+saxpy.ifx: checksum = 3.6632295836643754E+006 input_checksum = 1.9987183312928942E+006
+saxpy.gcc: checksum = 3663229.58366438 input_checksum = 1998718.33129289
+saxpy.clang: checksum = 3663229.5836644 input_checksum = 1998718.33129289
+saxpy.cpp.out          peak    50 MB  arrays     46 MB             resident
+saxpy.llvm.out         peak    48 MB  arrays     46 MB             resident
+saxpy.mt.out           peak    50 MB  arrays     46 MB             resident
+saxpy.cpp2.out         peak    50 MB  arrays     46 MB             resident
+saxpy.mt2.out          peak    50 MB  arrays     46 MB             resident
+saxpy.gfortran         faults   3123  expected   2930 + start-up  stored
+saxpy.ifx              faults   3166  expected   2930 + start-up  stored
+saxpy.gcc              faults   3091  expected   2930 + start-up  stored
+saxpy.clang            faults   3088  expected   2930 + start-up  stored
+     8.832 ms median       8.120 min       9.839 max  spread  19.5%  x 1.000 of first   saxpy.cpp.out
+     9.729 ms median       8.152 min      10.908 max  spread  28.3%  x 1.101 of first   saxpy.llvm.out
+    13.012 ms median       8.967 min      14.289 max  spread  40.9%  x 1.473 of first   OMP_NUM_THREADS=1 saxpy.mt.out
+    16.985 ms median      15.485 min      18.924 max  spread  20.2%  x 1.923 of first   saxpy.cpp2.out
+    24.847 ms median      23.462 min      25.564 max  spread   8.5%  x 2.813 of first   OMP_NUM_THREADS=1 saxpy.mt2.out
+    15.974 ms median      13.763 min      17.594 max  spread  24.0%  x 1.809 of first   saxpy.gfortran
+    18.817 ms median      17.946 min      20.234 max  spread  12.2%  x 2.130 of first   saxpy.ifx
+    14.391 ms median      13.477 min      15.628 max  spread  14.9%  x 1.629 of first   saxpy.gcc
+    13.448 ms median      12.790 min      14.841 max  spread  15.3%  x 1.523 of first   saxpy.clang
+=== dot  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade)
+dot.cpp.out: checksum = 749475.148712748 input_checksum = 2998681.67744271
+dot.llvm.out: checksum = 749475.148712748 input_checksum = 2998681.67744271
+dot.mt.out: checksum = 749475.148712747 input_checksum = 2998681.67744271
+dot.cpp2.out: checksum = 749475.148712763 input_checksum = 2998681.67744271
+dot.mt2.out: checksum = 749475.148712763 input_checksum = 2998681.67744271
+dot.gfortran: checksum = 7.4947514871276345E+005 input_checksum = 2.9986816774427094E+006
+dot.ifx: checksum = 7.4947514871276345E+005 input_checksum = 2.9986816774427094E+006
+dot.gcc: checksum = 749475.148712763 input_checksum = 2998681.67744271
+dot.clang: checksum = 749475.148712753 input_checksum = 2998681.67744271
+dot.cpp.out            peak    50 MB  arrays     46 MB             resident
+dot.llvm.out           peak    48 MB  arrays     46 MB             resident
+dot.mt.out             peak    50 MB  arrays     46 MB             resident
+dot.cpp2.out           peak    50 MB  arrays     46 MB             resident
+dot.mt2.out            peak    50 MB  arrays     46 MB             resident
+dot.gfortran           faults   3113  expected   2930 + start-up  stored
+dot.ifx                faults   3157  expected   2930 + start-up  stored
+dot.gcc                faults   3079  expected   2930 + start-up  stored
+dot.clang              faults   3080  expected   2930 + start-up  stored
+     9.799 ms median       9.252 min      10.600 max  spread  13.8%  x 1.000 of first   dot.cpp.out
+    10.746 ms median       9.421 min      12.411 max  spread  27.8%  x 1.097 of first   dot.llvm.out
+    11.835 ms median       9.536 min      13.131 max  spread  30.4%  x 1.208 of first   OMP_NUM_THREADS=1 dot.mt.out
+    19.967 ms median      17.635 min      21.358 max  spread  18.6%  x 2.038 of first   dot.cpp2.out
+    30.657 ms median      28.186 min      32.306 max  spread  13.4%  x 3.129 of first   OMP_NUM_THREADS=1 dot.mt2.out
+    20.325 ms median      17.766 min      21.409 max  spread  17.9%  x 2.074 of first   dot.gfortran
+    21.790 ms median      21.446 min      22.734 max  spread   5.9%  x 2.224 of first   dot.ifx
+    17.505 ms median      16.095 min      18.947 max  spread  16.3%  x 1.786 of first   dot.gcc
+    15.941 ms median      14.773 min      17.247 max  spread  15.5%  x 1.627 of first   dot.clang
+=== twofir  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade)
+twofir.cpp.out: checksum = 627080.785470358 input_checksum = 999516.086692066
+twofir.llvm.out: checksum = 627080.78547036 input_checksum = 999516.086692066
+twofir.mt.out: checksum = 627080.785470358 input_checksum = 999516.086692066
+twofir.cpp2.out: checksum = 627080.78547036 input_checksum = 999516.086692066
+twofir.mt2.out: checksum = 627080.78547036 input_checksum = 999516.086692066
+twofir.gfortran: checksum = 6.2708078547035810E+005 input_checksum = 9.9951608669206640E+005
+twofir.ifx: checksum = 6.2708078547035798E+005 input_checksum = 9.9951608669206640E+005
+twofir.gcc: checksum = 627080.785470358 input_checksum = 999516.086692066
+twofir.clang: checksum = 627080.78547036 input_checksum = 999516.086692066
+twofir.cpp.out         peak    50 MB  arrays     46 MB             resident
+twofir.llvm.out        peak    48 MB  arrays     46 MB             resident
+twofir.mt.out          peak    50 MB  arrays     46 MB             resident
+twofir.cpp2.out        peak    50 MB  arrays     46 MB             resident
+twofir.mt2.out         peak    50 MB  arrays     46 MB             resident
+twofir.gfortran        faults   3122  expected   2930 + start-up  stored
+twofir.ifx             faults   3170  expected   2930 + start-up  stored
+twofir.gcc             faults   3089  expected   2930 + start-up  stored
+twofir.clang           faults   3088  expected   2930 + start-up  stored
+     8.968 ms median       8.289 min      10.978 max  spread  30.0%  x 1.000 of first   twofir.cpp.out
+    10.539 ms median       7.951 min      11.239 max  spread  31.2%  x 1.175 of first   twofir.llvm.out
+    12.242 ms median       8.489 min      13.860 max  spread  43.9%  x 1.365 of first   OMP_NUM_THREADS=1 twofir.mt.out
+    17.626 ms median      16.308 min      19.001 max  spread  15.3%  x 1.965 of first   twofir.cpp2.out
+    21.533 ms median      20.474 min      22.197 max  spread   8.0%  x 2.401 of first   OMP_NUM_THREADS=1 twofir.mt2.out
+    14.910 ms median      13.703 min      15.641 max  spread  13.0%  x 1.663 of first   twofir.gfortran
+    19.218 ms median      17.792 min      20.986 max  spread  16.6%  x 2.143 of first   twofir.ifx
+    14.291 ms median      13.541 min      15.417 max  spread  13.1%  x 1.594 of first   twofir.gcc
+    13.994 ms median      13.106 min      15.374 max  spread  16.2%  x 1.560 of first   twofir.clang
+=== fusedchain  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade)
+fusedchain.cpp.out: checksum = 4640.89121018632 input_checksum = 999516.086692066
+fusedchain.llvm.out: checksum = 4640.89121018632 input_checksum = 999516.086692066
+fusedchain.mt.out: checksum = 4640.89121018633 input_checksum = 999516.086692066
+fusedchain.cpp2.out: checksum = 4640.89121018634 input_checksum = 999516.086692066
+fusedchain.mt2.out: checksum = 4640.89121018634 input_checksum = 999516.086692066
+fusedchain.gfortran: checksum = 4.6408912101863434E+003 input_checksum = 9.9951608669206640E+005
+fusedchain.ifx: checksum = 4.6408912101863425E+003 input_checksum = 9.9951608669206640E+005
+fusedchain.gcc: checksum = 4640.89121018634 input_checksum = 999516.086692066
+fusedchain.clang: checksum = 4640.89121018633 input_checksum = 999516.086692066
+fusedchain.cpp.out     peak    19 MB  arrays     15 MB             resident
+fusedchain.llvm.out    peak    17 MB  arrays     15 MB             resident
+fusedchain.mt.out      peak    20 MB  arrays     15 MB             resident
+fusedchain.cpp2.out    peak    19 MB  arrays     15 MB             resident
+fusedchain.mt2.out     peak    20 MB  arrays     15 MB             resident
+fusedchain.gfortran    faults   1115  expected    977 + start-up  stored
+fusedchain.ifx         faults   1160  expected    977 + start-up  stored
+fusedchain.gcc         faults   1081  expected    977 + start-up  stored
+fusedchain.clang       faults   1080  expected    977 + start-up  stored
+     4.333 ms median       4.041 min       4.549 max  spread  11.7%  x 1.000 of first   fusedchain.cpp.out
+     4.587 ms median       3.909 min       4.917 max  spread  22.0%  x 1.059 of first   fusedchain.llvm.out
+     4.904 ms median       3.887 min       5.115 max  spread  25.1%  x 1.132 of first   OMP_NUM_THREADS=1 fusedchain.mt.out
+     7.150 ms median       5.459 min       7.847 max  spread  33.4%  x 1.650 of first   fusedchain.cpp2.out
+    10.552 ms median       9.132 min      11.512 max  spread  22.5%  x 2.435 of first   OMP_NUM_THREADS=1 fusedchain.mt2.out
+     7.760 ms median       6.411 min       8.607 max  spread  28.3%  x 1.791 of first   fusedchain.gfortran
+     8.201 ms median       7.334 min       9.123 max  spread  21.8%  x 1.893 of first   fusedchain.ifx
+     5.746 ms median       5.366 min       6.449 max  spread  18.8%  x 1.326 of first   fusedchain.gcc
+     5.164 ms median       4.684 min       5.535 max  spread  16.5%  x 1.192 of first   fusedchain.clang
+=== onepass  (compiler: /home/user/perf/lanes/main/bin-1f34b57/Blade)
+onepass.cpp.out: checksum = 112257923.888801 input_checksum = 4998570.40460638
+onepass.llvm.out: checksum = 112257923.888801 input_checksum = 4998570.40460638
+onepass.mt.out: checksum = 112257923.888801 input_checksum = 4998570.40460638
+onepass.cpp2.out: checksum = 112257923.888802 input_checksum = 4998570.40460638
+onepass.mt2.out: checksum = 112257923.888802 input_checksum = 4998570.40460638
+onepass.gfortran: checksum = 1.1225792388880174E+008 input_checksum = 4.9985704046063777E+006
+onepass.ifx: checksum = 1.1225792388880172E+008 input_checksum = 4.9985704046063777E+006
+onepass.gcc: checksum = 112257923.888802 input_checksum = 4998570.40460638
+onepass.clang: checksum = 112257923.888801 input_checksum = 4998570.40460638
+onepass.cpp.out        peak    42 MB  arrays     38 MB             resident
+onepass.llvm.out       peak    40 MB  arrays     38 MB             resident
+onepass.mt.out         peak    43 MB  arrays     38 MB             resident
+onepass.cpp2.out       peak    42 MB  arrays     38 MB             resident
+onepass.mt2.out        peak    43 MB  arrays     38 MB             resident
+onepass.gfortran       faults   2612  expected   2441 + start-up  stored
+onepass.ifx            faults   2660  expected   2441 + start-up  stored
+onepass.gcc            faults   2579  expected   2441 + start-up  stored
+onepass.clang          faults   2581  expected   2441 + start-up  stored
+    10.655 ms median       9.776 min      10.889 max  spread  10.4%  x 1.000 of first   onepass.cpp.out
+    12.831 ms median      11.495 min      14.755 max  spread  25.4%  x 1.204 of first   onepass.llvm.out
+    11.287 ms median       9.996 min      11.629 max  spread  14.5%  x 1.059 of first   OMP_NUM_THREADS=1 onepass.mt.out
+    21.073 ms median      19.918 min      22.147 max  spread  10.6%  x 1.978 of first   onepass.cpp2.out
+    30.399 ms median      28.231 min      31.342 max  spread  10.2%  x 2.853 of first   OMP_NUM_THREADS=1 onepass.mt2.out
+    23.797 ms median      20.357 min      24.775 max  spread  18.6%  x 2.234 of first   onepass.gfortran
+    23.626 ms median      23.120 min      27.068 max  spread  16.7%  x 2.217 of first   onepass.ifx
+    19.292 ms median      18.334 min      21.382 max  spread  15.8%  x 1.811 of first   onepass.gcc
+    16.707 ms median      16.235 min      18.489 max  spread  13.5%  x 1.568 of first   onepass.clang

@@ -1,0 +1,23 @@
+// 400 products of 97 x 101 and 101 x 103 (about a million multiply-adds each), written as a map that asks for
+// threads: is a team of the register tile worth it at this size? One team per product.
+type I = Idx<97>
+type T = Idx<101>
+type J = Idx<103>
+type MA = Array<Float64 like I, T>
+type MB = Array<Float64 like T, J>
+type MP = Array<Float64 like I, J>
+function prod(a: MA, b: MB) -> MP =
+    method_for(range<I, J>) <@> lambda(i, j) where omp(i: 1) -> reduce(method_for(range<T>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 0.0) |> compute
+function next(a: MA, p: MP) -> MA =
+    method_for(range<I, T>) <@> lambda(i, t) -> a(i, t) + p(i, 7) * 0.0000001 |> compute
+let a0: MA = method_for(range<I, T>) <@> lambda(i, t) -> Float64((Int64(i) * 7 + Int64(t) * 13) % 101) / 101.0 |> compute
+let b0: MB = method_for(range<T, J>) <@> lambda(t, j) -> Float64((Int64(t) * 11 + Int64(j) * 5) % 97) / 97.0 |> compute
+type Step = Idx<401>
+let s = {
+    let rec x: Array<Float64 like Step, I, T> =
+        match x with
+        | zero -> zero
+        | zero :: k -> zero :: a0
+        | prefix :: n -> prefix :: next(prefix(n - 1), prod(prefix(n - 1), b0))
+    reduce(x(400), (+), axes = 2)
+}

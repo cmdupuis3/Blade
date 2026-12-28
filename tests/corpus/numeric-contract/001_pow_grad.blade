@@ -1,0 +1,17 @@
+// TEST: Wide exponent and literal zero derivatives
+import ad as ad
+function p(x: Float64) -> Float64 = x ^ 4294967296
+function q(x: Float64) -> Float64 = x ^ 4294967297
+function z(e: Float64) -> Float64 = 0.0 ^ e
+let (pv, pg) = ad.grad(p)(1.0)
+let (pt, pj) = ad.jvp(p)(1.0, 1.0)
+let (qv, qg) = ad.grad(q)(1.0)
+let (qt, qj) = ad.jvp(q)(1.0, 1.0)
+let (zv, zg) = ad.grad(z)(2.5)
+let (zt, zj) = ad.jvp(z)(2.5, 1.0)
+let exact = pg == 4294967296.0 && pj == 4294967296.0 && qg == 4294967297.0 && qj == 4294967297.0
+// EXPECT: pv = 1.0
+// EXPECT: qv = 1.0
+// EXPECT: exact = true
+// EXPECT: zg = 0.0
+// EXPECT: zj = 0.0

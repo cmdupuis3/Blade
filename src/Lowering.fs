@@ -503,6 +503,11 @@ let isArrayWrapperValue (v: IRExpr) : bool =
          | _ -> false)
     | _ -> false
 
+/// The location a binary operation carries. A `^` that keeps the platform libm's pow is marked there
+/// (`SrcLoc.PlatformMath`), as `markMath` marks a call's name; the mark says nothing where the exponent is an integer.
+let private mathSite (env: TypedLowerEnv) (op: IRBinOp) (loc: SrcLoc) : SrcLoc =
+    if op = IRCaret && (env.InRepro || Blade.Toolchain.platformMath ()) then SrcLoc (loc.Span, loc.SignFree, true) else loc
+
 // Every let of the body, wherever it stands: the statement spine, and a block
 // in an EXPRESSION position too -- a call argument, an operand, a fold seed, a
 // condition (K10 finding F11: the walk stopped at those; IRLift floats most
@@ -1248,7 +1253,7 @@ and private lowerTypedUnary env (texpr: TypedExpr) op (operand: TypedExpr) : IRE
     | OpReal -> IRUnaryOp (IRReal, e)
     | OpImag -> IRUnaryOp (IRImag, e)
     | OpArg -> IRUnaryOp (IRArg, e)
-    | OpMath name -> IRUnaryOp (IRMath name, e)
+    | OpMath name -> IRUnaryOp (IRMath (markMath env.InRepro name), e)
     | OpCast name ->
         // The name is a numericCastTargets key (TypeCheck's cast arm) or a
         // type variable (inferTypeVarCast); a cast target is resolved to its
@@ -1824,9 +1829,11 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                 Blade.OptimizePlans.updatePlans (fun plans ->
                     { plans with FrontBands = Map.add varId work plans.FrontBands })
             | None -> ()
-            if Blade.TypeCheckDomainInduction.isFrontInterior varName then
+            match Blade.TypeCheckDomainInduction.frontInteriorCells varName with
+            | Some cells ->
                 Blade.OptimizePlans.updatePlans (fun plans ->
-                    { plans with FrontInteriors = Set.add varId plans.FrontInteriors })
+                    { plans with FrontInteriors = Map.add varId cells plans.FrontInteriors })
+            | None -> ()
             let loIR = lowerTypedExpr env lo
             let hiIR = lowerTypedExpr env hi
             let innerEnv = bindTypedVar varName varId env
@@ -1856,7 +1863,7 @@ and lowerTypedSection env (op: BinOp) (funcTy: IRType) : IRExpr =
         // SECTION syntax reaches them (they are call-shaped, not operators),
         // but map them anyway so the `_ -> IRAdd` fallback below can never
         // silently turn one into an addition.
-        | OpMath2 name -> (IRMath2 name, false)
+        | OpMath2 name -> (IRMath2 (markMath env.InRepro name), false)
         | OpEq -> (IREq, true) | OpNeq -> (IRNeq, true)
         | OpLt -> (IRLt, false) | OpLe -> (IRLe, false)
         | OpGt -> (IRGt, false) | OpGe -> (IRGe, false)
@@ -1880,7 +1887,7 @@ and lowerTypedSection env (op: BinOp) (funcTy: IRType) : IRExpr =
                 | SIdx _ | SIdxVirt _ -> IRTScalar ETFloat64
             (first, r)
         | _ -> (IRTScalar ETFloat64, IRTScalar ETFloat64)
-    let body = IRBinOp(IRElementwise, irOp, IRVar (aId, paramTy), IRVar (bId, paramTy), SrcLoc.Nowhere)
+    let body = IRBinOp(IRElementwise, irOp, IRVar (aId, paramTy), IRVar (bId, paramTy), mathSite env irOp SrcLoc.Nowhere)
     let parms : IRParam list =
         [{ Name = "a"; Type = paramTy; Index = 0; VarId = aId; Stated = [] }
          { Name = "b"; Type = paramTy; Index = 1; VarId = bId; Stated = [] }]
@@ -1931,7 +1938,7 @@ and lowerTypedPartialAppWith env (op: BinOp) (argExpr: IRExpr) (isLeft: bool) (f
         // without this arm a broadcast `atan2(A, c)` that ever reached lowering
         // directly would emit `A + c`. TypeCheck re-synthesizes the array forms
         // as an explicit kernel today, so this is a backstop, not a live path.
-        | OpMath2 name -> IRMath2 name
+        | OpMath2 name -> IRMath2 (markMath env.InRepro name)
         | _ -> IRAdd
     // Same resolved-type extraction as lowerTypedSection: pull the partial
     // application's param/return scalar types from the typed function type
@@ -1948,8 +1955,8 @@ and lowerTypedPartialAppWith env (op: BinOp) (argExpr: IRExpr) (isLeft: bool) (f
             (p, r)
         | _ -> (IRTScalar ETFloat64, IRTScalar ETFloat64)
     let body =
-        if isLeft then IRBinOp (IRElementwise, irOp, argExpr, IRVar (paramId, paramTy), SrcLoc.Nowhere)
-        else IRBinOp (IRElementwise, irOp, IRVar (paramId, paramTy), argExpr, SrcLoc.Nowhere)
+        if isLeft then IRBinOp (IRElementwise, irOp, argExpr, IRVar (paramId, paramTy), mathSite env irOp SrcLoc.Nowhere)
+        else IRBinOp (IRElementwise, irOp, IRVar (paramId, paramTy), argExpr, mathSite env irOp SrcLoc.Nowhere)
     let parms : IRParam list =
         [{ Name = "x"; Type = paramTy; Index = 0; VarId = paramId; Stated = [] }]
     let retType =
@@ -1993,7 +2000,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
                    | OpEq -> IREq | OpNeq -> IRNeq
                    | OpLt -> IRLt | OpLe -> IRLe | OpGt -> IRGt | OpGe -> IRGe
                    | OpAnd -> IRAnd | OpOr -> IROr
-                   | OpMath2 name -> IRMath2 name | _ -> IRAdd
+                   | OpMath2 name -> IRMath2 (markMath env.InRepro name) | _ -> IRAdd
         // A kernel param takes its operand's element type: the primitive
         // (through a unit annotation or index tag, which erase), or -- inside
         // a generic body -- the signature's element VARIABLE, kept open so HM
@@ -2117,7 +2124,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
     | OpMul -> IRBinOp (irMode, IRMul, l, r, loc)
     | OpDiv -> IRBinOp (irMode, IRDiv, l, r, loc)
     | OpMod -> IRBinOp (irMode, IRMod, l, r, loc)
-    | OpCaret -> IRBinOp (irMode, IRCaret, l, r, loc)
+    | OpCaret -> IRBinOp (irMode, IRCaret, l, r, mathSite env IRCaret loc)
     | OpEq -> IRBinOp (irMode, IREq, l, r, loc)
     | OpNeq -> IRBinOp (irMode, IRNeq, l, r, loc)
     | OpLt -> IRBinOp (irMode, IRLt, l, r, loc)
@@ -2126,7 +2133,7 @@ and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr)
     | OpGe -> IRBinOp (irMode, IRGe, l, r, loc)
     | OpAnd -> IRBinOp (irMode, IRAnd, l, r, loc)
     | OpOr -> IRBinOp (irMode, IROr, l, r, loc)
-    | OpMath2 name -> IRBinOp (irMode, IRMath2 name, l, r, loc)
+    | OpMath2 name -> IRBinOp (irMode, IRMath2 (markMath env.InRepro name), l, r, loc)
 
     | OpApply ->
         // For <@>, symmetry info should already be in TExprApply
@@ -2228,6 +2235,12 @@ let lowerTypedFuncDecl (env: TypedLowerEnv) (decl: TypedFunctionDecl) : IRFuncDe
                 // grafts AntisymGroups: this is the one construction site
                 // that still sees the clause.
                 IsRepro = declRepro
+                NativeBody =
+                    decl.WhereClause
+                    |> Option.bind (fun wc ->
+                        wc.Custom |> List.tryPick (function
+                            | (n, [ kernel ]) when n = Blade.Constraints.nativeBodyConjunct -> Some kernel
+                            | _ -> None))
                 // A function used as a fold kernel: is it associative (G444)?
                 FoldAssoc = foldAssocOf env decl.Params decl.Body (not decl.CommGroups.IsEmpty)
                 // The effect summary, from the same typed declaration -- the
@@ -6362,6 +6375,41 @@ let rec private armIsArray (e: IRExpr) : bool =
     | IRIf (_, t, f) -> armIsArray t || armIsArray f
     | IRMatch (_, cases) -> cases |> List.exists (fun c -> armIsArray c.Body)
     | e -> writeRulesTypeIsArray e || (IRLift.arrayStageInPlace e).IsSome
+// `f(x) |> compute` as what a function returns is `f(x)`: a call has made its array when it
+// is done, and every lane writes the bare call. The proofs of who owns a returned array read
+// a call, not a forced one, so the caller freed nothing: one array a call (gap G1310). Last
+// of the passes: no inliner sees the bare call.
+// A forced row of an array the body made (`w(49) |> compute`) is the same: the bare row
+// leaves as a copy and its array is freed, where the forced one left as a row of the whole.
+let private returnBareCalls (f: IRCallable) : IRCallable =
+    let lets = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+    iterIRExpr (function IRLet (id, v, _) -> lets[id] <- v | _ -> ()) f.Body
+    let madeHere (id: IRId) =
+        match lets.TryGetValue id with
+        | true, v -> not (writeRulesIsDeferredForm (snd (IRLift.peelLetChain v))) && writeRulesTypeIsArray v
+        | _ -> false
+    // WALKER: spine -- lets, arms and members down to what a body returns; default = "no forced call here", left as written
+    let rec tail (e: IRExpr) : IRExpr =
+        StackGuard.check "returned value" Blade.Ast.noSpan
+        match e with
+        | IRCompute inner ->
+            (match tail inner with
+             | IRAppAt _ as call when writeRulesTypeIsArray call -> call
+             | _ -> e)
+        | IRLet (id, v, body) -> IRLet (id, v, tail body)
+        | IRIf (c, a, b) -> IRIf (c, tail a, tail b)
+        | IRMatch (subject, cases) -> IRMatch (subject, cases |> List.map (fun c -> { c with Body = tail c.Body }))
+        | IRTuple es -> IRTuple (es |> List.map tail)
+        | IRStructLit (name, fields) -> IRStructLit (name, fields |> List.map (fun (field, v) -> (field, tail v)))
+        | e -> e
+    // WALKER: spine -- the lets ahead of the result; default = "no forced row here", left as written
+    let rec row (e: IRExpr) : IRExpr =
+        match e with
+        | IRLet (id, v, body) -> IRLet (id, v, row body)
+        | IRCompute (IRCompute _ as inner) -> (match row inner with IRIndex _ as bare -> bare | _ -> e)
+        | IRCompute (IRIndex (IRVar (id, _), _, _) as bare) when madeHere id && writeRulesTypeIsArray bare -> bare
+        | e -> e
+    { f with Body = row (tail f.Body) }
 // ---- the deferred binders -------------------------------------------------
 // The module bindings computeDeferredIds classifies (the classification
 // every lane's print pass reads), plus every let in a block or callable
@@ -12332,6 +12380,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // name, so every lane and every optimizer pass below sees the
         // copy-on-bind binding `let b = x` (formalism 10.2; round K, lane k10b)
         let irModule = Blade.OptimizeAnalysis.normalizeStoredComputeCopies programFuncs irModule
+        // ... and inside a function the copy goes where nobody writes either name while
+        // it lives (rule `copy-elision v1`, gap G1313). Gate: BLADE_COPY_ELIDE.
+        let irModule = Blade.OptimizeCopyElision.elideLocalCopies programFuncs irModule
         // Every id another module names: the transpose normal form's and the
         // read-only alias plan's never-written closure treats such a name as
         // unjudged (Blade.Optimize.aliasWriteClosure). This is also PM19's and
@@ -12380,6 +12431,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         let irModule = Optimize.normalizeTransposesModule env.Builder programFuncs foreignRefs (irModules.Length < 2) irModule
         // (a single-module program: compute elision's top-level mode reads the
         // print selection's names, which name the program's own bindings)
+        // A function that folds its argument, called on a map: the fold runs over the map's terms (`mean(x * y)`).
+        // Ahead of fusion and call elision, which then see the written-out fold. Gate: BLADE_CALL_ELIDE.
+        let irModule = Blade.OptimizeCallElision.inlineFoldCallees env.Builder programFuncs irModule
         let irModule = Optimize.optimizeModuleWithForeignCensus env.Builder programFuncs (irModules.Length < 2) foreignRefs irModule
         // Lift inline forms (mask/sort/intersect/union/group_by/group_keys
         // appearing in non-let-RHS positions) into auto-let bindings so
@@ -12424,6 +12478,15 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // pools), then the scratch-reuse plan over what remains. Gates:
         // BLADE_CSE, BLADE_POOL_REUSE (Optimize.cseEnabled/poolReuseEnabled).
         let irModule = Optimize.cseModule irModule
+        // The fields of a stacked recursion row (OptimizeRowDest, gap G1262): the
+        // stack a step ends in is taken apart, each field stored in its place.
+        // An IR rewrite, every lane. Gate: BLADE_ROW_DEST.
+        let irModule = OptimizeRowDest.storeStackedRowsModule env.Builder irModule
+        // Divisions whose dividend is never negative (OptimizeRanges.markSignFreeModule):
+        // behind CSE, which merges expressions, and ahead of the plans below, which
+        // copy them. A mark on the node; both compiled lanes read it, the
+        // interpreter needs none. Gate: BLADE_SIGN_FREE_DIVISION.
+        let irModule = OptimizeRanges.markSignFreeModule programFuncs foreignRefs irModule
         Optimize.planPoolReuse (Optimize.scheduleMayRetainIn programFuncs irModule) irModule
         // Hot-row fold scheduling (Blade.Optimize.planHotRowFolds): a side
         // table like the scratch-reuse plan, read by both emitters; the
@@ -12551,6 +12614,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // straight into the trajectory's row. Verdicts only; the C++ time
         // loop's emitter takes the plan. Gate: BLADE_ROW_DEST.
         OptimizeRowDest.planRowDest programFuncs foreignRefs irModule
+        // The integers a kernel may name in a wrap or a bound (OptimizeWrapSplit):
+        // read by both emitters' split of the innermost loop.
+        OptimizeWrapSplit.noteIntConstants programFuncs irModule
         // Sibling maps (Blade.Optimize.planSiblingMaps, round 4 wave 2, PM04):
         // two to eight stored maps of one spine over one input index space share
         // ONE traversal, fused at the last sibling; side table, both emitters;
@@ -12559,6 +12625,11 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // early pool-release schedule below reads its protected ids. Gate:
         // BLADE_SIBLING_MAPS.
         Optimize.planSiblingMaps programFuncs foreignRefs (irModules.Length < 2) irModule
+        // Blocked sweeps (Blade.OptimizeBlockedSweep): the stored maps a
+        // reduction join folds are computed inside its loop, a block at a
+        // time. After the sibling maps, whose members it leaves alone. Side
+        // table, the C++ emitter. Gate: BLADE_BLOCKED_SWEEP.
+        OptimizeBlockedSweep.planBlockedSweeps programFuncs foreignRefs (irModules.Length < 2) irModule
         irModule))
     // A05 consumes every module's final executable/type/side payload and ALL
     // established owners. No planner runs after these typed resource barriers.
@@ -12571,6 +12642,8 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     let irModules = computeDeferredArms builder irModules
     let irModules =
         irModules |> List.map (splitDeferredBodyReadsModule builder irModules)
+    let irModules =
+        irModules |> List.map (fun m -> { m with Functions = m.Functions |> List.map returnBareCalls })
 
     // DEAD-POLYMORPH ELIMINATION, last and whole-program: a lambda lifted out
     // of a never-instantiated generic keeps that generic's type vars in its

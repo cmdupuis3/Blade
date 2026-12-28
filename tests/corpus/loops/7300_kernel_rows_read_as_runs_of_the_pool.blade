@@ -1,0 +1,45 @@
+// TEST: kernels that take a short row (rule direct-rows, BLADE_DIRECT_ROWS)
+// The innermost loop of each nest addresses the row as a run of the operand's cells: a triangle (the row
+// index is the sum of two loop variables), two operands of unequal row lengths, one level, a block of a
+// rank-3 array peeled by the level above, and a row read by a fold.
+type P = Idx<5>
+type Q = Idx<3>
+type D = Idx<3>
+type E = Idx<2>
+
+let pts: Array<Float64 like P, D> = method_for(range<P>, range<D>) <@> lambda(i, d) -> Float64(i * i + 2 * d) |> compute
+let qts: Array<Float64 like Q, E> = method_for(range<Q>, range<E>) <@> lambda(i, d) -> Float64(10 * i + d) |> compute
+let cube: Array<Float64 like Q, P, E> = method_for(range<Q>, range<P>, range<E>) <@> lambda(a, b, c) -> Float64(100 * a + 10 * b + c) |> compute
+
+// a triangle: the packed distances of all pairs
+let dist = method_for(pts, pts) <@> lambda(a: Array<Float64 like D>, b: Array<Float64 like D>) where comm(a, b) -> {
+    let dx = a((0 : D)) - b((0 : D))
+    let dz = a((2 : D)) - b((2 : D))
+    dx * dx + dz * dz
+} |> compute
+let near = dist(1, 2)
+let far = dist(4, 0)
+let same = dist(3, 3)
+
+// two operands, rows of 3 and of 2
+let mixed = method_for(pts, qts) <@> lambda(a: Array<Float64 like D>, b: Array<Float64 like E>) ->
+    a((2 : D)) * 100.0 + b((1 : E)) |> compute
+
+// one level
+let firsts = method_for(pts) <@> lambda(a: Array<Float64 like D>) -> a((0 : D)) - a((1 : D)) * 2.0 |> compute
+
+// the rows of a block that the outer level peeled
+let blocks = method_for(cube) <@> lambda(m: Array<Float64 like P, E>) ->
+    reduce(method_for(m) <@> lambda(r: Array<Float64 like E>) -> r((1 : E)) - r((0 : E)) * 2.0, (+)) |> compute
+
+// the row folded, not subscripted
+let sums = method_for(pts) <@> lambda(a: Array<Float64 like D>) -> reduce(a, (+)) |> compute
+
+// EXPECT: near = 18.0
+// EXPECT: far = 512.0
+// EXPECT: same = 0.0
+// EXPECT: dist = [[0.0, 2.0, 32.0, 162.0, 512.0], [0.0, 18.0, 128.0, 450.0], [0.0, 50.0, 288.0], [0.0, 98.0], [0.0]]
+// EXPECT: mixed = [[401.0, 411.0, 421.0], [501.0, 511.0, 521.0], [801.0, 811.0, 821.0], [1301.0, 1311.0, 1321.0], [2001.0, 2011.0, 2021.0]]
+// EXPECT: firsts = [-4.0, -5.0, -8.0, -13.0, -20.0]
+// EXPECT: blocks = [-95.0, -595.0, -1095.0]
+// EXPECT: sums = [6.0, 9.0, 18.0, 33.0, 54.0]

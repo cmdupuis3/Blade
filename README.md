@@ -9,7 +9,8 @@ Blade is a general purpose array-functional programming language.
 Blade is primarily built to solve array problems with complex grid structures, particularly involving symmetric arrays. 
 The syntax extends the classic ML-style grammar with cutting-edge concepts like rank and arity polymorphism, iteration patterns as first class values, and symmetry deduction from kernel annotations.
 
-Spanning the simplest of arithmetic functions to powerful combinators of combinators, Blade guarantees *the **fastest** way is the **only** way*.
+Blade uses index types and symmetry to avoid redundant work. Its [proofs](docs/proofs.md)
+bound the work and storage of specific operations. Wall time depends on the input and machine.
 
 ## IDE Support
 
@@ -41,8 +42,11 @@ Check your environment with:
 blade doctor
 ```
 
-which compile-and-run probes every dependency and reports what is configured,
-from where, and what is broken (`--json` for tooling).
+The doctor compiles and runs a g++/OpenMP program and probes enabled BLAS,
+LAPACK and NetCDF with small executables. It checks MPI linking and launcher
+presence, and reports CUDA tool and GPU detection. An OK status for MPI or
+CUDA does not establish that a distributed job or GPU kernel ran. The exit
+code reflects the g++ core. Individual checks and their origins are available (`--json` for tooling).
 
 Optional dependencies, all probed by `doctor`:
 * **BLAS/LAPACK** — OpenBLAS by default (`OPENBLAS_DIR`), or any CBLAS/LAPACKE
@@ -52,8 +56,8 @@ Optional dependencies, all probed by `doctor`:
 * **MPI** — MS-MPI on Windows, OpenMPI/MPICH elsewhere
 * **CUDA** — nvcc (+ MSVC Build Tools on Windows)
 
-Configuration is env vars or a `blade.toolchain.json` beside the binary (env
-wins per key); see [docs/features/toolchain.md](docs/features/toolchain.md).
+Use environment variables for all settings. Some also support a file beside the binary.
+See [docs/features/toolchain.md](docs/features/toolchain.md).
 
 ## Current State
 

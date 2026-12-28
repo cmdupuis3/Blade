@@ -16,6 +16,7 @@ The C++ lane honours --print; the LLVM lane prints every top-level binding (also
 Smoke only: each run finishes in milliseconds.
 """
 import ast
+import math
 import os
 import pathlib
 import subprocess
@@ -32,7 +33,7 @@ import ref_gram  # noqa: E402
 import ref_pairkernel  # noqa: E402
 
 HERE = rc.HERE
-BLADE = HERE.parent.parent / "bin" / "Release" / "net10.0" / "Blade.exe"
+BLADE = HERE.parent.parent / "bin" / "Release" / "net10.0" / ("Blade.exe" if os.name == "nt" else "Blade")
 UCRT = r"C:\msys64\ucrt64\bin"
 REGIME = "licensed"  # the headline Blade regime; `--regime repro` = knobs off
 
@@ -100,16 +101,28 @@ def flat(x):
     return [float(x)]
 
 
-def compare(got, ref):
+def layout(x):
+    # Include every ragged row length. Rank-three arrays print as flat vectors.
+    if isinstance(x, np.ndarray):
+        x = x.tolist()
+    if isinstance(x, list):
+        return [layout(v) for v in x]
+    return None
+
+
+def compare(got, ref, *, structural_zeros=False):
+    if layout(got) != layout(ref):
+        return {"ok": False, "why": "shape mismatch"}
     g = np.asarray(flat(got), dtype=np.float64)
     r = np.asarray(flat(ref), dtype=np.float64)
-    if g.shape != r.shape:
-        return {"ok": False, "why": "cell count %d != %d" % (g.size, r.size)}
+    if not (np.isfinite(g).all() and np.isfinite(r).all()):
+        return {"ok": False, "why": "nonfinite value"}
     err = np.abs(g - r)
     scale = np.maximum(np.abs(r), np.finfo(np.float64).tiny)
     nz = np.abs(r) > 0
     return {
-        "ok": True,
+        "ok": bool(np.all(err <= 1e-14 + 1e-12 * np.abs(r))
+                   and (not structural_zeros or np.all(g[~nz] == 0))),
         "cells": int(g.size),
         "max_abs": float(err.max()) if g.size else 0.0,
         "max_rel": float((err[nz] / scale[nz]).max()) if nz.any() else 0.0,
@@ -129,7 +142,8 @@ def validate(kernel, lane):
     path = HERE / "dump" / ("%s_dump.blade" % kernel)
     vals, fallback = run_blade(path, [dense_name, packed_name, "checksum", "input_checksum"], lane)
     res = {"kernel": kernel, "lane": lane, "params": params, "llvm_fallback": fallback}
-    res["dense"] = compare(vals[dense_name], dense_ref)
+    res["dense"] = compare(vals[dense_name], dense_ref.ravel() if kind == "sym3" else dense_ref,
+                           structural_zeros=kind == "anti2")
     res["packed"] = compare(vals[packed_name], packed_reference(dense_ref, kind))
     if kind == "sym2" or kind == "anti2":
         res["packed_rows"] = [len(r) for r in vals[packed_name]][:3] + ["..."]
@@ -149,17 +163,20 @@ def main(argv):
         argv = argv[2:]
     print("regime: %s (licensed = no FP knob, the default; repro = BLADE_FP_REPRO=1)" % REGIME)
     kernels = argv or list(KERNELS)
+    passed = True
     worst = 0.0
     for lane in lanes:
         for k in kernels:
             r = validate(k, lane)
             d, pk = r["dense"], r["packed"]
+            passed &= d["ok"] and pk["ok"] and not r["llvm_fallback"] and all(
+                math.isfinite(r[key]) and r[key] < 1e-12 for key in ("checksum_rel", "input_checksum_rel"))
             worst = max(worst, d.get("max_rel", 1.0), pk.get("max_rel", 1.0), r["checksum_rel"], r["input_checksum_rel"])
             print("%-10s %-4s %s  dense: %s  packed: %s  checksum rel %.3g  input rel %.3g%s" % (
                 k, lane, r["params"], d, pk, r["checksum_rel"], r["input_checksum_rel"],
                 "  [LLVM FALLBACK]" if r["llvm_fallback"] else ""), flush=True)
     print("worst relative error over every compared quantity: %.3g" % worst)
-    return 0 if worst < 1e-12 else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

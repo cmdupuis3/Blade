@@ -596,8 +596,8 @@ let y = gram_apply(A, A, v)
          "__mcrow[__mj] += __ma * __mbrow[__mj];" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__math_matmul"; "blade_pgemm"
          "blade_packed_gemm.hpp" ])
-      // matmul at or above the packed kernel's crossover (M >= 18, K >= 16,
-      // M*N*K >= 32768; here 18 x 16 x 114 = 32832): one call into
+      // matmul above the packed kernel's crossover (packedGemmWorth;
+      // here 18 x 16 x 114): one call into
       // cpp/blade_packed_gemm.hpp, its include, and no i-t-j loop. Same
       // per-cell ascending-t arithmetic -- see the header.
       ("gate_off_matmul_large_emits_packed_kernel", false,
@@ -606,7 +606,7 @@ let y = gram_apply(A, A, v)
        "let A: Array<Float64 like Idx<18>, Idx<16>> = method_for(range<Idx<18>, Idx<16>>) <@> lambda(i, t) -> ua(i, t) |> compute\n" +
        "let B: Array<Float64 like Idx<16>, Idx<114>> = method_for(range<Idx<16>, Idx<114>>) <@> lambda(t, j) -> ub(t, j) |> compute\n" +
        "let C = m.matmul(A, B)\n",
-       [ "blade_pgemm::dgemm_nn((size_t)(18), (size_t)(16), (size_t)(114), (A).data, (B).data, C.data,"
+       [ "blade_pgemm::dgemm_nn<18, 16, 114>((A).data, (B).data, C.data,"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__mcrow" ])
       // dot: the fused fold -- ONE fold expression over restrict aliases of x
@@ -673,7 +673,7 @@ let y = gram_apply(A, A, v)
       // tile. Below the packed-gram crossover its own dense jam, above it the
       // tile matmul runs (dgemm_nt; sgemm_nt for Float32).
       ("gate_off_gram_distinct_never_takes_the_syrk_tile", false,
-       "type BV = Idx<20>\ntype BT = Idx<8>\n"
+       "type BV = Idx<20>\ntype BT = Idx<2>\n"
        + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) |> compute\n"
        + "let CD: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
        + "let H = gram(CB, CD)\n",
@@ -681,12 +681,12 @@ let y = gram_apply(A, A, v)
        [ "dsyrk_tri"; "dgemm_nt"; "blade_packed_gemm.hpp"; shimInclude; "blade_linalg::" ])
       ("gate_off_gram_distinct_above_crossover_takes_the_packed_tile", false,
        gramPairSrc "Float64",
-       [ "blade_pgemm::dgemm_nt((size_t)(20), (size_t)(31), (size_t)(24), GA.data, GB.data, H.data, true);"
+       [ "blade_pgemm::dgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ "__gacc"; "dsyrk_tri"; shimInclude; "blade_linalg::" ])
       ("gate_off_gram_distinct_float32_takes_the_packed_tile", false,
        gramPairSrc "Float32",
-       [ "blade_pgemm::sgemm_nt((size_t)(20), (size_t)(31), (size_t)(24), GA.data, GB.data, H.data, true);"
+       [ "blade_pgemm::sgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ "__gacc"; "dgemm_nt"; shimInclude ])
       ("gate_off_gram_same_float32_takes_the_packed_tile", false,
@@ -856,7 +856,7 @@ let runLinAlgEmissionTests () : BlockResult =
         + "let H = gram(GA, GB)\nlet P = m.matmul(GA, GC)\n"
     for knob in ([ null; "0" ]: (string | null) list) do
         use _tile = pinEnv "BLADE_GEMM_TILE" knob
-        let calls (cpp: string) = cpp.Contains "blade_pgemm::dgemm_nt(", cpp.Contains "blade_pgemm::dgemm_nn("
+        let calls (cpp: string) = cpp.Contains "blade_pgemm::dgemm_nt<", cpp.Contains "blade_pgemm::dgemm_nn<"
         let label = if isNull knob then gemmKnobName + "_control" else gemmKnobName
         match cppOf false label gemmKnobSrc with
         | Error e -> fail label e
@@ -1853,6 +1853,9 @@ let runSyrkTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
@@ -2068,6 +2071,241 @@ let runFoldLanesTests () : BlockResult =
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
 
 
+/// RAW-BIT tests of the vector bodies of eleven math functions (cpp/vecmath_tests.c over the SHIPPED
+/// blade_vecmath.h; rule `vector-math`): every entry against the scalar libm, in both contraction modes, as the machine
+/// is and with libm's FMA variants taken away (GLIBC_TUNABLES), where the check at start has to refuse the bodies; then
+/// what the generator includes, and for which program. The bit tests need g++; without it they are Skipped.
+let runVectorMathTests () : BlockResult =
+    let blockName = "Vector Math"
+    printHeader "Vector Math Functions (raw bits vs the scalar libm)"
+    let mutable passed = 0
+    let mutable failed = 0
+    let mutable skipped = 0
+    let mutable names = []
+    let pass (n: string) (detail: string) =
+        passed <- passed + 1
+        resultLine Pass n detail
+    let fail (n: string) (detail: string) =
+        failed <- failed + 1
+        names <- names @ [ n ]
+        resultLine Fail n detail
+    // ---- the generator: which programs include the header
+    (let mapOf (body: string) =
+        "type X = Idx<509>\nlet x: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> Float64(i) * 0.01 + 0.5 |> compute\n"
+        + $"let y = method_for(x) <@> lambda(u) -> {body} |> compute\n"
+     let inc = "#include \"blade_vecmath.h\""
+     let cases : (string * string option * string * string list * string list) list =
+         [ ("vecmath_exp_only", None, mapOf "exp(u)", [ "#define BLADE_VEC_EXP"; inc ], [ "#define BLADE_VEC_LOG"; "#define BLADE_VEC_POW" ])
+           ("vecmath_pow_and_sin", None, mapOf "u ^ 1.5 + sin(u)", [ "#define BLADE_VEC_POW"; "#define BLADE_VEC_SIN"; inc ], [ "#define BLADE_VEC_EXP" ])
+           ("vecmath_no_call", None, mapOf "sqrt(u) + tan(u)", [], [ inc; "#define BLADE_VEC" ])
+           ("vecmath_knob_off", Some "0", mapOf "exp(u)", [ "blade_libm::exp(" ], [ inc; "#define BLADE_VEC" ]) ]
+     // Blade's own functions: the default regime (the cases above are the platform libm's, BLADE_MATH=libm)
+     let own = "#include \"blade_math.h\""
+     let ownCases =
+         [ ("math_own_exp", None, mapOf "exp(u)", [ "#define BLADE_MATH_EXP"; own; "blade_own::exp(" ], [ inc; "#define BLADE_MATH_LOG"; "blade_libm::exp(" ])
+           ("math_own_pow_beside_tanh", None, mapOf "u ^ 1.5 + tanh(u)", [ "#define BLADE_MATH_POW"; own; "blade_own::fpow("; "#define BLADE_VEC_TANH"; inc ], [ "#define BLADE_VEC_POW" ])
+           ("math_own_no_vectors", Some "0", mapOf "exp(u)", [ "#define BLADE_MATH_SCALAR_ONLY"; "#define BLADE_MATH_EXP"; own ], [ inc ])
+           ("math_repro_function", None, mapOf "exp(u)" + "function keep(u: Float64) where repro -> Float64 = log(u) + u ^ 1.5\nlet z = method_for(x) <@> keep |> compute\n",
+            [ "blade_own::exp("; "blade_libm::log("; "blade_arith::fpow("; "#define BLADE_VEC_LOG" ], [ "blade_own::log("; "blade_own::fpow(" ]) ]
+     for (regime, (name, knob, src, must, mustNot)) in (cases |> List.map (fun c -> "libm", c)) @ (ownCases |> List.map (fun c -> "own", c)) do
+         let pin = pinEnv "BLADE_VECTOR_MATH" (match knob with Some v -> v | None -> null)
+         let pinRegime = pinEnv "BLADE_MATH" regime
+         let r = cppOf false name src
+         pinRegime.Dispose()
+         pin.Dispose()
+         match r with
+         | Error e -> fail name e
+         | Ok cpp ->
+             let missing = must |> List.filter (fun s -> not (cpp.Contains s))
+             let present = mustNot |> List.filter (fun s -> cpp.Contains s)
+             if not missing.IsEmpty then fail name ($"""generated C++ lacks: {(String.concat " | " missing)}""")
+             elif not present.IsEmpty then fail name ($"""generated C++ unexpectedly contains: {(String.concat " | " present)}""")
+             else pass name "includes as expected")
+    // ---- the bits
+    let cppDir = Path.Combine(AppContext.BaseDirectory, "cpp")
+    let testSrc = Path.Combine(cppDir, "vecmath_tests.c")
+    if not capabilities.Value.HasGpp then
+        printfn "Skipped: g++ not found (cannot compile the vector math bit tests)."
+        skipped <- 1
+    else
+        let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
+        let work = Path.Combine(Path.GetTempPath(), "blade-vecmath-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(work) |> ignore
+        let runProc (exe: string) (args: string) (tunables: string option) =
+            let psi = ProcessStartInfo(exe, args)
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            psi.WorkingDirectory <- cppDir
+            (match tunables with Some t -> psi.Environment["GLIBC_TUNABLES"] <- t | None -> ())
+            use p = Blade.Nullness.startProcess psi
+            let o = Blade.Runtime.readToEndOffPool p.StandardOutput
+            let e = Blade.Runtime.readToEndOffPool p.StandardError
+            if p.WaitForExit 180000 then (Some p.ExitCode, o.Result, e.Result)
+            else
+                (try p.Kill(true) with _ -> ())
+                (None, o.Result, e.Result)
+        for mode in [ "off"; "fast" ] do
+            let exe = Path.Combine(work, $"vecmath_{mode}{exeExt}")
+            match runProc "g++" $"-x c -std=gnu11 -O3 -march=native -ffp-contract={mode} -fno-math-errno -fno-trapping-math -o \"{exe}\" \"{testSrc}\" -lm" None with
+            | Some 0, _, _ ->
+                for (what, tunables) in [ ("the machine's libm", None); ("libm without FMA", Some "glibc.cpu.hwcaps=-FMA,-AVX2") ] do
+                    let name = $"raw-bit contract={mode}, {what}"
+                    match runProc exe "200000" tunables with
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: no vector bodies" -> pass name "no vector bodies on this target: every call is scalar"
+                    | Some 0, out, _ when out.Contains "VECTOR MATH TESTS: 0 differing cells" ->
+                        let accepted = out.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "accepted:") |> Option.defaultValue ""
+                        if tunables.IsSome && accepted.Contains " 1" then
+                            fail name $"the check accepted a libm whose bits are others ({accepted.Trim()})"
+                        else pass name $"every cell has the scalar bits; {accepted.Trim()}"
+                    | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+            | _, o, e -> fail $"raw-bit contract={mode}" $"compile failed: {(o + e).Trim()}"
+        // ---- Blade's own functions (blade_math.h): the lanes against each other, the error against libquadmath, the
+        // exact cases; and the F# twin's hash of the same results. One process a function.
+        let ownSrc = Path.Combine(cppDir, "blade_math_tests.c")
+        let ownDefines = Blade.IR.ownMathNames |> List.map (fun fn -> $" -DBLADE_MATH_{fn.ToUpperInvariant ()}") |> String.concat ""
+        let quad = if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then "" else " -lquadmath"
+        let twinHash (fn: string) (seed: uint64) (lo: float) (hi: float) (exponents: float) (n: int) : uint64 =
+            let mutable state = seed
+            let next () =
+                state <- state + 0x9e3779b97f4a7c15UL
+                let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+                let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+                z ^^^ (z >>> 31)
+            let argument (lo: float) (hi: float) =
+                let z = next ()
+                if lo > hi then BitConverter.UInt64BitsToDouble z
+                else
+                    let t = (hi - lo) * (float (z >>> 11) * (1.0 / 9007199254740992.0))
+                    lo + t
+            let mutable h = 0xcbf29ce484222325UL
+            for _ in 1 .. n do
+                let x = argument lo hi
+                let y =
+                    match Blade.BladeMath.tryFind fn with
+                    | Some f -> f x
+                    | None -> Blade.BladeMath.pow x (argument -exponents exponents)
+                h <- (h ^^^ (if Double.IsNaN y then 0x7ff8000000000000UL else BitConverter.DoubleToUInt64Bits y)) * 0x100000001b3UL
+            h
+        // the F# fused multiply-add in integers against the instruction, where this processor has it
+        (let mutable state = 80UL
+         let next () =
+            state <- state + 0x9e3779b97f4a7c15UL
+            let z = (state ^^^ (state >>> 30)) * 0xbf58476d1ce4e5b9UL
+            let z = (z ^^^ (z >>> 27)) * 0x94d049bb133111ebUL
+            z ^^^ (z >>> 31)
+         let any () = BitConverter.UInt64BitsToDouble (next ())
+         let near (e: int) = Math.ScaleB (1.0 + float (next () >>> 12) / 4503599627370496.0, e) * (if next () &&& 1UL = 0UL then 1.0 else -1.0)
+         let mutable other = 0
+         for i in 1 .. 1000000 do
+            let struct (a, b, c) =
+                match i % 3 with
+                | 0 -> struct (any (), any (), any ())
+                | 1 -> (let a, b = near 0, near 0 in struct (a, b, -a * b * (1.0 + near -50)))
+                | _ -> struct (near -500, near (-520 - int (next () % 40UL)), near (-1015 - int (next () % 60UL)))
+            let x, y = Blade.BladeMath.softFma a b c, Math.FusedMultiplyAdd (a, b, c)
+            if not (x.Equals y) || (x = 0.0 && Double.IsNegative x <> Double.IsNegative y) then other <- other + 1
+         if other = 0 then pass "fused multiply-add in integers (F#)" "1000000 triples, the bits of Math.FusedMultiplyAdd"
+         else fail "fused multiply-add in integers (F#)" $"{other} of 1000000 triples differ")
+        let arguments = 4000000
+        for (what, flags) in [ ("this machine", "-march=native -ffp-contract=fast"); ("no fused multiply-add", "-march=x86-64 -ffp-contract=off") ] do
+            // (the second build is for the bits alone: fewer arguments, and the C library's fma is slow)
+            if what = "this machine" || RuntimeInformation.ProcessArchitecture = Architecture.X64 then
+                let n = if what = "this machine" then arguments else arguments / 40
+                let exe = Path.Combine(work, "own_" + (if what = "this machine" then "native" else "plain") + exeExt)
+                match runProc "g++" $"-x c -std=gnu11 -O2 {flags}{ownDefines} -o \"{exe}\" \"{ownSrc}\"{quad} -lm" None with
+                | Some 0, _, _ ->
+                    let results =
+                        Blade.IR.ownMathNames @ [ "special" ] |> List.toArray
+                        |> Array.Parallel.map (fun fn -> fn, runProc exe $"{n} {fn}" None)
+                    for (fn, r) in results do
+                        let name = $"own {fn}, {what}"
+                        match r with
+                        | Some 0, out, _ when out.Contains "BLADE MATH TESTS: all as stated" ->
+                            let rows = out.Split('\n') |> Array.filter (fun l -> l.Contains " hash ")
+                            let after (key: string) (l: string) = ((l.Substring (l.IndexOf (" " + key + " ") + key.Length + 2)).Split(' ')[0]).Trim()
+                            let ofHex (t: string) = UInt64.Parse (t, Globalization.NumberStyles.HexNumber)
+                            let other =
+                                rows |> Array.filter (fun l ->
+                                    let d (k: string) = BitConverter.UInt64BitsToDouble (ofHex (after k l))
+                                    let e = Double.Parse ((after "exponents" l), Globalization.CultureInfo.InvariantCulture)
+                                    twinHash fn (UInt64.Parse ((after "seed" l))) (d "lo") (d "hi") e n <> ofHex (after "hash" l))
+                            if other.Length > 0 then fail name $"the F# twin (src/BladeMath.fs) has other bits: {other[0]}"
+                            else
+                                for l in rows do printfn "      %s" ((l.Split('|')[0]).Trim())
+                                pass name $"the bounds hold over {n} arguments a range, every lane has the same bits, and the F# twin's"
+                        | code, out, err -> fail name $"exit {code}: {out.Trim()} {err.Trim()}"
+                | _, o, e -> fail $"own functions, {what}" $"compile failed: {(o + e).Trim()}"
+        // ---- the names: g++ picks a variant by the vector mode of a loop, a remainder a narrower one than its
+        // loop. A name the header does not define would come from libmvec, whose values differ, without a word from the
+        // linker. So: every vector name the program calls is defined in its own unit, at every width.
+        let abiName = System.Text.RegularExpressions.Regex @"_ZGV[bcde][NM]\d+v+_(\w+)"
+        let abiLabel = System.Text.RegularExpressions.Regex @"^(_ZGV[bcde][NM]\d+v+_\w+):"
+        let anyLabel = System.Text.RegularExpressions.Regex @"^([A-Za-z_][\w.$]*):"
+        let program =
+            let whole = "exp(u) + log(u) + sin(u) + cos(u) + tanh(u) + sinh(u) + cosh(u) + log10(u) + atan(u) + atan2(u, 0.7) + u ^ 1.7"
+            let arms =
+                [ "exp(u)", "log(u)"; "sin(u)", "cos(u)"; "tanh(u)", "sinh(u)"; "cosh(u)", "log10(u)"; "atan(u)", "atan2(u, 0.7)"; "u ^ 1.7", "u" ]
+                |> List.map (fun (t, f) -> $"(if u > 0.6 then {t} else {f})") |> String.concat " + "
+            // remainders 3, 2 and 1 at four lanes, and a loop that is all remainder
+            [ for n in [ 1003; 1002; 1001; 7 ] do
+                yield $"type X{n} = Idx<{n}>"
+                yield $"let x{n}: Array<Float64 like X{n}> = method_for(range<X{n}>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute"
+                yield $"let w{n} = method_for(x{n}) <@> lambda(u) -> {whole} |> compute"
+                yield $"let a{n} = method_for(x{n}) <@> lambda(u) -> {arms} |> compute" ]
+            @ [ "let f = method_for(Float32(x1002)) <@> lambda(u) -> exp(u) + sin(u) |> compute"
+                "let s = reduce(method_for(x1001) <@> lambda(u) -> log(u) + exp(u), (+))" ]
+            |> String.concat "\n"
+        for regime in [ "own"; "libm" ] do
+            let pin = pinEnv "BLADE_VECTOR_MATH" null
+            let pinRegime = pinEnv "BLADE_MATH" regime
+            let emitted = cppOf false "vecmath_names" (program + "\n")
+            pinRegime.Dispose()
+            pin.Dispose()
+            match emitted with
+            | Error e -> fail "vector names" e
+            | Ok cpp ->
+                let src = Path.Combine(work, "names.cpp")
+                let asm = Path.Combine(work, "names.s")
+                File.WriteAllText(src, cpp)
+                for flags in [ "-march=native"; "-march=native -mprefer-vector-width=512"; "-march=native -mprefer-vector-width=128"
+                               "-march=x86-64-v3"; "-march=x86-64-v4 -mprefer-vector-width=512"; "-march=x86-64-v2" ] do
+                    let name = $"vector names, BLADE_MATH={regime}, {flags}"
+                    match runProc "g++" $"-std=c++17 -O3 {flags} -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp -I\"{cppDir}\" -S -o \"{asm}\" \"{src}\"" None with
+                    | Some 0, _, _ ->
+                        let lines = File.ReadAllLines asm
+                        let mutable defined = Set.empty
+                        let mutable named = Set.empty
+                        let mutable called = Set.empty
+                        let mutable current = ""
+                        for l in lines do
+                            let label = anyLabel.Match l
+                            if label.Success then
+                                current <- label.Groups[1].Value
+                                if (abiLabel.Match l).Success then defined <- Set.add current defined
+                            elif not (l.TrimStart().StartsWith '.') then
+                                for m in abiName.Matches l |> Seq.cast<System.Text.RegularExpressions.Match> do
+                                    named <- Set.add m.Value named
+                                    if not ((abiName.Match current).Success) then called <- Set.add (m.Groups[1].Value) called
+                        let missing = Set.difference named defined
+                        let expected =
+                            if defined.IsEmpty then Set.empty
+                            else
+                                Blade.CodeGenExprSupport.vectorMathFunctions
+                                |> List.map (fun fn -> if regime = "own" && List.contains fn Blade.IR.ownMathNames then "blade_own_" + fn else fn)
+                                |> Set.ofList
+                        let list (names: Set<string>) = String.concat ", " names
+                        if not missing.IsEmpty then fail name $"called, and left for libmvec to define: {list missing}"
+                        elif called <> expected then fail name $"the loops call the vector forms of [{list called}], expected [{list expected}]"
+                        elif defined.IsEmpty then pass name "no vector bodies on this target: every call is scalar"
+                        else pass name $"{named.Count} vector names called, each defined in the unit ({defined.Count} definitions); all {called.Count} functions reached from the program's loops"
+                    | _, o, e -> fail name $"-S failed: {(o + e).Trim()}"
+        (try Directory.Delete(work, true) with _ -> ())
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
+    { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
+
+
 /// The antisym-pair tile (review item M7) and the rank-3 simplex tile (M8):
 /// ROUTING pins on the emitted text (pure codegen: the tile call, its schedule
 /// knob, the crossovers, the spellings that must decline), then the RAW-BIT
@@ -2103,9 +2341,9 @@ let runRowContractionTileTests () : BlockResult =
         + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 5) - 2.0 |> compute\n"
         + $"let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>, c: Array<Float64 like S>) where {licence} -> {body} |> compute\n"
     let cases : (string * (string * string) list * string * string list * string list) list =
-        [ ("antisym_tile_sequential_6x8_by_default", [],
+        [ ("antisym_tile_blocked_by_default", [],
            antiSrc 29 11 "anticomm(a, b)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 0, 0, (size_t)0, (size_t)1);"
+           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 2, 0, (size_t)0, (size_t)1);"
              "#include \"blade_packed_gemm.hpp\"" ],
            [ "z____i0" ])
           ("antisym_tile_paired_4x4_under_the_knob", [ ("BLADE_ANTISYM_TILE", "4x4") ],
@@ -2116,29 +2354,23 @@ let runRowContractionTileTests () : BlockResult =
            antiSrc 29 11 "anticomm(a, b)" antiBody,
            [ "z____i0"; "__i1 < 29 - __i0 - 1" ], [ "dantisym_tri" ])
           // The licence makes the driver call `threaded` (the argument is the
-          // request, unchanged). anti_g's unset default follows the TILE's
-          // regime (round 3, W2-0b): at 29 x 11 the driver's static work cap
-          // (p * p * n) >> 20 is 0, so no team can ever form and G stays 1;
-          // at 193 x 401 (cap 14) the tile is team-eligible and takes the
-          // cache budget's G = 4; anti_g=1 forces the previous order there.
+          // request, unchanged). The blocked schedule is the default; anti_g and
+          // anti_kc select the whole-chain visit.
           ("antisym_tile_takes_the_omp_licence", [],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)1);"; "row groups of 1, per cell" ], [ "z____i0" ])
+           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_census_under_serial_emission", [ ("BLADE_OMP_THREADS", "1") ],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_takes_the_cache_budget", [],
+           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+          ("antisym_tile_under_the_licence_is_blocked_at_any_size", [],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)4);"; "row groups of 4, per cell" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_serial_emission_keeps_one", [ ("BLADE_OMP_THREADS", "1") ],
-           antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_team_eligible_row_groups_forced_to_one", [ ("BLADE_TILE_TUNE", "anti_g=1") ],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
            [ "(double)(0.0), true, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_scale_divides_the_finished_cell", [],
            antiSrc 29 11 "anticomm(a, b)" ("(" + antiBody + ") / 4.0"),
-           [ "pool_base(l.data), 1, (double)(4.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "pool_base(l.data), 1, (double)(4.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           // BLADE_TILE_TUNE anti_kc: the sample-block cap rides the call
           // (speed only; the bits are pinned by `blade test row-tile`).
           ("antisym_tile_sample_blocks_under_the_tune_knob", [ ("BLADE_TILE_TUNE", "anti_kc=100") ],
@@ -2222,6 +2454,9 @@ let runRowContractionTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
+            // threads that wait at a barrier sleep: spinning ones take the cores from the thread
+            // they wait for, and 5 s of work took 100 s on a busy machine
+            psi.Environment["OMP_WAIT_POLICY"] <- "passive"
             use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError

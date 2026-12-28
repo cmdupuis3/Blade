@@ -64,6 +64,17 @@
 #define BLADE_NORETURN __attribute__((noreturn))
 #endif
 
+/* A standalone executable may inherit this request long after compilation.
+ * Reject before main, even in a program with no allocations or printed values.
+ * The shim is compiled by clang, as for the stack and census hooks below. */
+__attribute__((constructor)) static void blade_check_run_record(void) {
+    const char *path = getenv("BLADE_RUN_RECORD");
+    if (path && *path) {
+        fputs("BLADE_RUN_RECORD: LLVM executables cannot write run records. Recompile with the C++ back end.\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+}
+
 /* ---- failure ---------------------------------------------------------- */
 
 /* The shadow call stack: the twin of blade_rt::stack / depth. The EMITTED IR
@@ -275,10 +286,11 @@ int blade_imod32(int a, int b, const char *file, long long line) {
     return a % b;
 }
 
-int blade_ipow32(int b, int e, const char *file, long long line) {
-    unsigned r = 1U, x = (unsigned)b, n;
+int blade_ipow32(int b, long long e, const char *file, long long line) {
+    unsigned r = 1U, x = (unsigned)b;
+    unsigned long long n;
     if (e < 0) blade_panic_at("error[BL8013]: integer power with a negative exponent", file, line);
-    n = (unsigned)e;
+    n = (unsigned long long)e;
     while (n != 0U) {
         if (n & 1U) r *= x;
         x *= x;
@@ -452,6 +464,18 @@ unsigned blade_f2n32(double x, const char *file, long long line) {
 #define BLADE_SMALL_DEPTH   8
 #define BLADE_SMALL_MAX     ((size_t)BLADE_SMALL_CLASSES * (size_t)BLADE_POOL_ALIGN)
 
+/* THE MIDDLE BAND (gap G1316), the twin of the C++ lane's: freed payloads of 1 KB up to
+ * the 16 KB where the band above begins, in slots of their own: at most 16 blocks and
+ * 256 KB, for the process. BLADE_POOL_MID=0 passes the define that turns it off. */
+#ifndef BLADE_POOL_MID_MIN
+#  define BLADE_POOL_MID_MIN 1024
+#endif
+#if BLADE_POOL_MID_MIN && BLADE_POOL_CACHE_ON
+#  define BLADE_MID_ON 1
+#else
+#  define BLADE_MID_ON 0
+#endif
+
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 /* Test builds only: fresh (eligible miss) / reused / retained / evicted. */
 static long long g_pool_stats[4];
@@ -507,6 +531,24 @@ __attribute__((constructor)) static void blade_census_install(void) { atexit(bla
 #  define BLADE_CENSUS_FREE(raw) ((void)0)
 #endif
 
+/* HUGE PAGES (gap G1311), the C++ lane's rule (nested_array_utilities.hpp, WHERE A
+ * FRESH BLOCK LIES): a fresh block of BLADE_POOL_HUGE_MIN bytes and more asks for
+ * them. 0 = never; off Linux, and in a memcheck build, nothing is asked. */
+#ifndef BLADE_POOL_HUGE_MIN
+#  define BLADE_POOL_HUGE_MIN 4194304
+#endif
+#if defined(__linux__) && BLADE_POOL_HUGE_MIN && BLADE_POOL_CACHE_ON
+extern int blade_sys_madvise(void *, size_t, int) __asm__("madvise");
+static void blade_ask_huge(void *p, size_t bytes) {
+    if (p && bytes >= (size_t)BLADE_POOL_HUGE_MIN) {
+        size_t lo = ((size_t)p + 4095) & ~(size_t)4095, hi = ((size_t)p + bytes) & ~(size_t)4095;
+        (void)blade_sys_madvise((void *)lo, hi - lo, 14 /* MADV_HUGEPAGE */);
+    }
+}
+#else
+#  define blade_ask_huge(p, bytes) ((void)0)
+#endif
+
 static void *blade_raw_alloc(size_t bytes) {
     void *p = NULL;
 #if defined(_WIN32)
@@ -516,6 +558,7 @@ static void *blade_raw_alloc(size_t bytes) {
 #else
     if (posix_memalign(&p, (size_t)BLADE_POOL_ALIGN, bytes) != 0) p = NULL;
 #endif
+    blade_ask_huge(p, bytes);
     return p;
 }
 
@@ -545,6 +588,22 @@ static void blade_cache_evict_oldest(void) {
 
 static void blade_cache_flush(void) {
     while (g_cache_n > 0) blade_cache_evict_oldest();
+}
+#endif
+
+#if BLADE_MID_ON
+static char  *g_mid_raw[BLADE_CACHE_SLOTS];
+static size_t g_mid_b[BLADE_CACHE_SLOTS];
+static int    g_mid_n;
+static int    g_mid_hooked;
+
+static void blade_mid_drop(int k) {                    /* close the gap at slot k */
+    memmove(&g_mid_raw[k], &g_mid_raw[k + 1], (size_t)(g_mid_n - 1 - k) * sizeof(char *));
+    memmove(&g_mid_b[k], &g_mid_b[k + 1], (size_t)(g_mid_n - 1 - k) * sizeof(size_t));
+    g_mid_n--;
+}
+static void blade_mid_flush(void) {
+    while (g_mid_n > 0) blade_raw_free(g_mid_raw[--g_mid_n]);
 }
 #endif
 
@@ -584,6 +643,17 @@ static void *blade_alloc_aligned(size_t bytes) {
         }
     }
 #endif
+#if BLADE_MID_ON
+    if (rounded >= (size_t)BLADE_POOL_MID_MIN && rounded < BLADE_CACHE_MIN) {
+        int k;
+        for (k = g_mid_n - 1; k >= 0; k--)
+            if (g_mid_b[k] == rounded) {
+                raw = g_mid_raw[k];
+                blade_mid_drop(k);
+                return raw + BLADE_POOL_HDR;
+            }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     if (rounded >= BLADE_CACHE_MIN && rounded <= BLADE_CACHE_MAXBLOCK) {
         int k;
@@ -611,6 +681,12 @@ static void *blade_alloc_aligned(size_t bytes) {
         raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
     }
 #endif
+#if BLADE_MID_ON
+    if (!raw && g_mid_n > 0) {
+        blade_mid_flush();
+        raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
+    }
+#endif
 #if BLADE_SMALL_ON
     if (!raw) {
         blade_small_flush();
@@ -631,6 +707,16 @@ static void *blade_alloc_aligned(size_t bytes) {
     return raw + BLADE_POOL_HDR;
 }
 
+/* BLADE_POOL_POISON, the C++ lane's test instrument: NaN bytes in each block handed out,
+ * so that a cell which is read and was never written shows in the values. */
+static void *blade_alloc_out(size_t bytes) {
+    void *p = blade_alloc_aligned(bytes);
+#if defined(BLADE_POOL_POISON) && BLADE_POOL_POISON
+    memset(p, 0xFF, *(size_t *)((char *)p - BLADE_POOL_HDR));
+#endif
+    return p;
+}
+
 /* `n * elemBytes`, with the multiplication checked: an extent product that
  * overflows size_t would otherwise allocate a small pool and let every
  * subsequent write run off the end. */
@@ -646,11 +732,11 @@ static size_t blade_pool_bytes(long long n, long long elemBytes) {
 }
 
 void *blade_alloc_f64(long long n) {
-    return blade_alloc_aligned(blade_pool_bytes(n, (long long)sizeof(double)));
+    return blade_alloc_out(blade_pool_bytes(n, (long long)sizeof(double)));
 }
 
 void *blade_alloc_i64(long long n) {
-    return blade_alloc_aligned(blade_pool_bytes(n, (long long)sizeof(long long)));
+    return blade_alloc_out(blade_pool_bytes(n, (long long)sizeof(long long)));
 }
 
 /* The general dense-array pool: `n` cells of `cellBytes` each, uninitialized,
@@ -658,7 +744,7 @@ void *blade_alloc_i64(long long n) {
  * (i1 has no settled memory layout to share across the C boundary) while every
  * other element type stores eight. */
 void *blade_alloc_cells(long long n, long long cellBytes) {
-    return blade_alloc_aligned(blade_pool_bytes(n, cellBytes));
+    return blade_alloc_out(blade_pool_bytes(n, cellBytes));
 }
 
 /* NULL is a NO-OP by contract, not by luck: the emitter's scope-exit frees
@@ -679,6 +765,18 @@ void blade_free(void *p) {
                 BLADE_SMALL_COUNT(1);
                 return;
             }
+        }
+    }
+#endif
+#if BLADE_MID_ON
+    {
+        size_t b = *(size_t *)raw;
+        if (b >= (size_t)BLADE_POOL_MID_MIN && b < BLADE_CACHE_MIN) {
+            if (!g_mid_hooked) { g_mid_hooked = 1; atexit(blade_mid_flush); }
+            if (g_mid_n == BLADE_CACHE_SLOTS) { blade_raw_free(g_mid_raw[0]); blade_mid_drop(0); }
+            g_mid_raw[g_mid_n] = raw;
+            g_mid_b[g_mid_n++] = b;
+            return;
         }
     }
 #endif
@@ -971,6 +1069,12 @@ int blade_gkmap_init_llvm(void *t, long long slots) {
 }
 
 long long blade_gkmap_group_llvm(void *t, long long key) {
+    return (long long)blade_gkmap_group_i64((blade_gkmap_i64 *)t, (int64_t)key);
+}
+
+/* The same, under the name the inlined probe calls when it finds no group
+ * (blade_llvm_inline.c takes the name above). */
+long long blade_gkmap_insert_llvm(void *t, long long key) {
     return (long long)blade_gkmap_group_i64((blade_gkmap_i64 *)t, (int64_t)key);
 }
 
