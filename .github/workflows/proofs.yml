@@ -44,6 +44,8 @@ on:
       - 'src/ProofObligations.fs'
       - 'src/ComputationReplay.fs'
       - 'src/StructuralReplay.fs'
+      - 'src/BackendProjection.fs'
+      - 'src/KernelReplay.fs'
       - 'src/BackendReplay.fs'
       - 'src/CodeGen.fs'
       - 'src/CodeGenBinding.fs'
@@ -96,6 +98,8 @@ on:
       - 'src/ProofObligations.fs'
       - 'src/ComputationReplay.fs'
       - 'src/StructuralReplay.fs'
+      - 'src/BackendProjection.fs'
+      - 'src/KernelReplay.fs'
       - 'src/BackendReplay.fs'
       - 'src/CodeGen.fs'
       - 'src/CodeGenBinding.fs'
@@ -287,8 +291,14 @@ jobs:
           grep -F 'C++ computation: kernel-checked (8 statements' "$RUNNER_TEMP/dense.log"
           "$blade" emit "$dense" --no-verify-lean -o "$RUNNER_TEMP/normal.cpp"
           cmp "$RUNNER_TEMP/dense.cpp" "$RUNNER_TEMP/normal.cpp"
+          kernels=tests/corpus/structural-identity/069_backend_symbolic_loops.blade
+          "$blade" emit --verify-backend "$kernels" -o "$RUNNER_TEMP/kernels.cpp" 2> "$RUNNER_TEMP/kernels.log"
+          grep -F 'kernel-checked (7 statements, 1759 logical cells) [symbolic kernels]' "$RUNNER_TEMP/kernels.log"
+          "$blade" emit --no-verify-lean "$kernels" -o "$RUNNER_TEMP/normal.cpp"
+          cmp "$RUNNER_TEMP/kernels.cpp" "$RUNNER_TEMP/normal.cpp"
           for rows in 0 1; do
             BLADE_DIRECT_ROWS=$rows "$blade" emit --verify-backend tests/corpus/structural-identity/068_backend_direct_rows.blade -o "$RUNNER_TEMP/rows-$rows.cpp"
+            BLADE_DIRECT_ROWS=$rows "$blade" emit --verify-backend tests/corpus/structural-identity/071_backend_block_tail.blade -o "$RUNNER_TEMP/tail-$rows.cpp"
           done
           grep -F '__tdst[__tT_1 * 8 + __tT_0]' "$RUNNER_TEMP/rows-1.cpp"
           grep -F 'T[__tT_1][__tT_0]' "$RUNNER_TEMP/rows-0.cpp"

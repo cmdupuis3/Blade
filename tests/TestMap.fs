@@ -74,7 +74,7 @@ let rows : Row list =
             "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"
             "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/"; "src/TypeCheckInferArith.fs"
             "src/CodeGen.fs"; "src/CodeGenBinding.fs"; "src/CodeGenExpr.fs"; "src/CodeGenLoopNest.fs"; "src/CodeGenState.fs"
-            "src/StructuralReplay.fs"; "src/BackendReplay.fs"; "src/TypedAst.fs"; "src/TypeEnv.fs"; "src/TypeCheckInfer.fs"; "tests/corpus/structural-identity/"
+            "src/StructuralReplay.fs"; "src/BackendProjection.fs"; "src/KernelReplay.fs"; "src/BackendReplay.fs"; "src/TypedAst.fs"; "src/TypeEnv.fs"; "src/TypeCheckInfer.fs"; "tests/corpus/structural-identity/"
             "src/TransposeReplay.fs"; "src/ProofObligations.fs"; "src/ComputationReplay.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
             "src/IR.fs"; "src/Cli.fs"; "src/CliCommands.fs"; "Blade.fsproj"
             "tests/corpus/index-types/546_"; "tests/corpus/index-types/547_"; "tests/corpus/index-types/553_"

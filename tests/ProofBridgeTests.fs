@@ -1811,8 +1811,10 @@ let private backendChecks (check: string -> bool -> string -> unit) =
             match verify cpp with
             | BackendReplay.Failed why | BackendReplay.Outside why ->
                 check $"backend {id}: complete C++ computation" false why
-            | BackendReplay.Verified (n, _) ->
-                check $"backend {id}: complete C++ computation" true $"{n} statements"
+            | BackendReplay.Verified (n, cells, symbolic) ->
+                let expected = List.contains id ["069"; "070"; "071"; "072"]
+                check $"backend {id}: complete C++ computation" (symbolic = expected && n > 0 && cells > 0L)
+                    $"{n} statements, {cells} logical cells, symbolic={symbolic}"
                 for label, (before: string), (after: string) in edits do
                     let changed = cpp.Replace(before, after)
                     let rejected =
@@ -1840,6 +1842,24 @@ let private backendChecks (check: string -> bool -> string -> unit) =
             "wrong source stride", "__tsrc[__tT_0 * 2 + __tT_1]", "__tsrc[__tT_0 * 8 + __tT_1]"
         else "wrong source coordinate", "A[__tT_0][__tT_1]", "A[__tT_1][__tT_0]"
     probe "068" "structural-identity" [wrongCoordinate]
+    probe "069" "structural-identity"
+        [ "a short inner loop", "__i1 < 65", "__i1 < 64"
+          "a truncated flat sweep", "__fp_cells = 585UL", "__fp_cells = 584UL"
+          "a different operator", "__fp_grid[__fk] * __fp_grid[__fk]", "__fp_grid[__fk] + __fp_grid[__fk]"
+          "reversed operands", "__fp_sq[__fk] - __fp_grid[__fk]", "__fp_grid[__fk] - __fp_sq[__fk]"
+          "a wrong capture", " * scale)", " * 1.0)" ]
+    probe "070" "structural-identity"
+        [ "a redirected sibling store", "__fp_c[__fk] =", "__fp_b[__fk] ="
+          "a dropped negation", "-(__fp_y[__fk])", "(__fp_y[__fk])" ]
+    let partial =
+        if OptimizeGates.directRowsEnabled () then
+            "an omitted block tail", "__tlo < 257", "__tlo < 256"
+        else "an omitted final row", "__trotated_0 < 257", "__trotated_0 < 256"
+    probe "071" "structural-identity"
+        [ partial
+          "swapped indices inside arithmetic", "orig[r][c]", "orig[c][r]" ]
+    probe "072" "structural-identity"
+        [ ("a shifted input", "__fp_a[__fk] *", "__fp_a[__fk + 1] *") ]
     let complete = "blade-backend-v1 complete\n"
     let accepts text = BackendReplay.acceptResult (0, text, "") |> Result.isOk
     check "backend: requires one completion marker"

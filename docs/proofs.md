@@ -366,8 +366,65 @@ transposes, and in-bounds constant-index loads and literal stores. Literals
 must be representable by the supported finite tokens. Case 068 exercises
 32-bit initialization, a singleton array and both transpose loops. The
 bounds limit kernel reduction work during validation. They do not constrain
-ordinary compilation. Dynamic shapes, function calls, general arithmetic
-kernels, packed layouts and LLVM have no backend certificate.
+ordinary compilation.
+
+#### Symbolic loops and arithmetic
+
+[KernelReplay.fs](../src/KernelReplay.fs) handles closed, immutable
+computations that build dense vectors and matrices. Blade chooses the
+model before it inspects the C++ text. Successful symbolic checks append
+`[symbolic kernels]` to the usual statement and logical cell counts.
+
+```sh
+blade emit --verify-backend tests/corpus/structural-identity/069_backend_symbolic_loops.blade -o kernels.cpp
+blade run --verify-backend tests/corpus/structural-identity/071_backend_block_tail.blade
+```
+
+[KernelReplay.lean](../proofs/lean/BladeProofs/KernelReplay.lean) interprets
+a source binding as a rectangular function of two coordinates. The target
+stores flat pools. Its increasing loop updates one address at a time. An
+outer loop advances the base by the row width and runs a complete inner
+loop. Induction on the two trip counts proves which value each in-bounds
+address receives and that addresses outside the written segment retain
+their previous values. Kernel reduction checks the program and the emitted
+text without iterating over the array.
+
+For a transpose, `transpose_write` characterizes the unique block and pair
+of source coordinates responsible for each destination offset. It covers
+the ordinary nest and the direct-row path, including a clipped last block.
+The same model handles coordinate reads in either order inside arithmetic.
+
+The checker validates each step before making its outputs available.
+A flat loop can compute several independent results. Each output must
+have its own allocation, all inputs must already be initialized and
+the domains must agree. Pending outputs stay unreadable across intervening
+bindings. The simulation relates every named value at each completed step.
+For scalar expressions it preserves the exact operator tree, operand
+positions, references, casts and literal occurrences for every shared
+interpretation of the primitive operations. This includes wrapping integer
+arithmetic and ordered floating-point operations. It gives no permission
+to reassociate, contract or otherwise approximate a result.
+
+The symbolic fragment supports the following inputs.
+
+- One standard CPU module with 1 to 24 bindings and positive, static,
+  rectangular shapes of rank one or two. Each array may have up to
+  2,147,483,647 cells. Explicit initializer lists are limited to 128 cells
+  each. The expression budget is 384 nodes per module and depth 48.
+- Int32, Int64, Float32 and Float64 scalar computations, constant-index
+  loads, range fills, elementwise maps and zips, fused arithmetic,
+  captured scalar values and direct transposes. A range coordinate can be
+  converted to a numeric value. Its signed 32-bit conversion on the way
+  to a floating-point value is exact under the shape bound.
+- Nested addition, subtraction, multiplication, negation, floating-point
+  division and numeric casts to floating point or from integers to Int64.
+  Integer division and remainder require a model of the checked runtime
+  calls and their error paths.
+
+Dynamic shapes, reductions, arbitrary calls, packed storage, LLVM and
+device backends remain outside these backend models. Mutable stores and
+aliases are confined to the small dense memory fragment. Neither model
+can certify just part of a computation.
 
 **Trust boundary.** The theorem relates the projected optimized IR to the
 modeled commands whose rendering matches the computation. It trusts Blade's

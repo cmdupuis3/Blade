@@ -138,7 +138,13 @@ with no eligible sites should succeed.
 
 The bridge also validates the emitted C++ for cases 547, 067 and 068. It changes
 a copy count, a write destination, a transpose coordinate and a stride, and inserts an
-extra write. Each changed body must reach Lean and be rejected. The proofs
+extra write. Cases 069 through 072 exercise symbolic loops, fused siblings,
+a 257-row transpose and integer arithmetic. The bridge shortens loop bounds,
+changes operators and operands, redirects a store, changes a capture and
+shifts reads. Each changed body must reach Lean and be rejected.
+`proofs/lean/scripts/ReplayChecks.lean` also tests a million-element domain,
+uninitialized and out-of-bounds reads, duplicate outputs and mismatched
+shapes. The proofs
 workflow compares verified and ordinary source and exercises failed backend
 verification on `emit`, `compile` and `run`. See
 [backend translation validation](proofs.md#backend-translation-validation).

@@ -489,8 +489,9 @@ let private verifyArtifact mode ir artifact =
         | BackendReplay.Outside reason ->
             eprintfn "[Lean] backend: unsupported (%s)" reason
             Ok artifact
-        | BackendReplay.Verified (statements, cells) ->
-            eprintfn "[Lean] C++ computation: kernel-checked (%d statements, %d logical cells)" statements cells
+        | BackendReplay.Verified (statements, cells, symbolic) ->
+            let detail = if symbolic then " [symbolic kernels]" else ""
+            eprintfn "[Lean] C++ computation: kernel-checked (%d statements, %d logical cells)%s" statements cells detail
             Ok artifact
 
 /// Compile a .blade file through whichever back end the environment selects.

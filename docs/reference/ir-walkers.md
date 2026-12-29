@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-787 hand-written IR walkers in src/: 212 in state 2, 555 in state 3, 20 open findings, 0 unclassified.
+788 hand-written IR walkers in src/: 212 in state 2, 556 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -523,6 +523,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Print.fs | `checkAmbientSelection/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because checkAmbientSelection then type-dispatches and raises PrintUnsupported on what it cannot print |
 | src/Interp/Print.fs | `printBindingsOnly/unwrapMaterialization` | 4 | 3 | spine -- peels `\|> compute`; default e = "the materialization node", safe because the ragged-peel test at printArrayBinding then just answers false and keeps the dense print route |
 | src/Interp/Print.fs | `printBindingsOnly/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because printBindings then type-dispatches and raises PrintUnsupported on what it cannot print |
+| src/KernelReplay.fs | `projectModule/expr` | 43 | 3 | whitelist -- serialize only side-effect-free, first-order arithmetic. |
 | src/LinAlgPatterns.fs | `componentPeel/lit` | 5 | 3 | whitelist -- admits an int literal through casts as a component index; default None = "not a literal component", safe because componentPeel then answers None and the row-contraction pattern declines |
 | src/LinAlgPatterns.fs | `classifyContraction/read` | 22 | 3 | evaluator -- the subscripts of an array read, through partial applications and `let` rows; default None = "not a bare read", and the contraction declines |
 | src/LinAlgPatterns.fs | `classifyContraction/zeroSeed` | 5 | 3 | evaluator -- is a fold's seed a zero literal, through casts; default false = "not zero", safe because the contraction then declines |

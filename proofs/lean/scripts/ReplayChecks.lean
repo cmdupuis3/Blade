@@ -1,5 +1,5 @@
 import BladeProofs.IdentityReplay
-import BladeProofs.BackendReplay
+import BladeProofs.KernelReplay
 import BladeProofs.ComputationReplay
 
 /- Counterexamples to treating an empty swap sequence as sufficient evidence
@@ -155,3 +155,34 @@ example : body (snapshot true) ≠ body (snapshot false) := by decide +kernel
 example : render (.store a 1 0 ⟨7,"1LL"⟩) ≠ ["A[0LL][1LL] = 1LL;"] := by decide +kernel
 
 end BackendChecks
+
+namespace KernelChecks
+open Blade.BackendReplay Blade.KernelReplay
+
+private def a : Ref := ⟨1, "A", .i64, .vector 1000000⟩
+private def b : Ref := ⟨2, "B", .i64, a.shape⟩
+private def c : Ref := ⟨3, "C", .i64, .matrix 1000 1000⟩
+private def x : Ref := ⟨4, "x", .i64, .scalar⟩
+private def fill : Step := ⟨[], [⟨a, .grid "" "j" (.cast .i64 (.coord false))⟩], true⟩
+private def pointwise (dst src : Ref) : Job :=
+  ⟨dst, .flat [src] (.bin .sub (.point src) (.bin .mul (.point src) (.point src)))⟩
+private def loadLast (i : Nat) : Step := ⟨[], [⟨x, .scalar (.fixed b 0 i)⟩], false⟩
+private def finish : Step := ⟨[b], [pointwise b a], true⟩
+
+-- These checks inspect only the schedule and expressions. Reduction of
+-- a million loop iterations would exceed the default kernel budget.
+example : valid [fill, finish, loadLast 999999] = true := by decide +kernel
+example : valid [fill, finish, loadLast 1000000] = false := by decide +kernel
+example : valid [fill, ⟨[b], [], false⟩] = false := by decide +kernel
+example : valid [fill, ⟨[b], [], false⟩, loadLast 0, ⟨[],[pointwise b a],true⟩] = false := by decide +kernel
+example : valid [fill, ⟨[b],[pointwise b b],true⟩] = false := by decide +kernel
+example : valid [fill, ⟨[b],[pointwise b a, pointwise b a],true⟩] = false := by decide +kernel
+example : valid [fill, ⟨[c],[pointwise c a],true⟩] = false := by decide +kernel
+example : valid [fill, ⟨[b],[⟨b,.flat [a] (.bin .div (.point a) (.point a))⟩], true⟩] = false := by decide +kernel
+example : visits true 257 2 1 256 1 := by decide +kernel
+example : ¬ visits true 257 2 0 256 1 := by decide +kernel
+example : ¬ visits true 257 2 1 257 0 := by decide +kernel
+example : nest 3 (fun i j => i*10+j) (fun _ => 42) 2 5 = 12 := by decide +kernel
+example : nest 3 (fun i j => i*10+j) (fun _ => 42) 2 6 = 42 := by decide +kernel
+
+end KernelChecks

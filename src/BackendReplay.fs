@@ -7,90 +7,14 @@ open System
 open System.IO
 open Blade.IR
 open Blade.Types
+open Blade.BackendProjection
 
 type Outcome =
     | Outside of string
-    | Verified of statements: int * cells: int
+    | Verified of statements: int * cells: int64 * symbolic: bool
     | Failed of string
 
-type internal Projection =
-    { Definitions: string list
-      Statements: string list
-      Cells: int }
-
-type private Layout =
-    { Kind: ElemType
-      Dims: int list }
-
-let private layout ty =
-    match stripUnits ty with
-    | ArrayElem a when not a.IsVirtual && (a.IndexTypes.Length = 1 || a.IndexTypes.Length = 2) ->
-        let dims = a.IndexTypes |> List.choose (fun ix ->
-            match ix.Extent with
-            | IRLit (IRLitInt n) when IRStorage.isPlainDenseAxis ix && n > 0L && n <= 128L -> Some (int n)
-            | _ -> None)
-        match stripUnits a.ElemType with
-        | IRTScalar (ETFloat64 | ETInt64 | ETFloat32 | ETInt32 as k) when dims.Length = a.IndexTypes.Length ->
-            Some { Kind = k; Dims = dims }
-        | _ -> None
-    | IRTScalar (ETFloat64 | ETInt64 | ETFloat32 | ETInt32 as k) -> Some { Kind = k; Dims = [] }
-    | _ -> None
-
-let private shape = function
-    | [r;c] -> $".matrix {r} {c}"
-    | [n] -> $".vector {n}"
-    | _ -> ".scalar"
-
-let private constant kind init expr =
-    let neg, value = match expr with IRUnaryOp (IRNeg, v) -> true, v | _ -> false, expr
-    let decimalPoint (s: string) = if s.Contains "." || s.Contains "E" then s else s + ".0"
-    let signed (s: string) = if neg && (not init || kind = ETInt32) then $"-({s})" else s
-    match kind, value with
-    | ETInt32, IRUnaryOp (IRCast (ETInt32, _), IRLit (IRLitInt n))
-        when n >= 0L && n <= int64 Int32.MaxValue ->
-        Some (signed $"static_cast<int32_t>({n}LL)")
-    | ETFloat32, IRLit (IRLitFloat32 f) when Single.IsFinite f ->
-        let token =
-            if init then
-                let n = if neg then -float f else float f
-                decimalPoint (n.ToString("R", Globalization.CultureInfo.InvariantCulture))
-            else decimalPoint (f.ToString("R", Globalization.CultureInfo.InvariantCulture)) + "f"
-        Some (signed token)
-    | ETInt64, IRLit (IRLitInt n) ->
-        if n = Int64.MinValue then None
-        else
-            let i = if neg && init then -n else n
-            let suffix = if init then "" else "LL"
-            Some (signed (i.ToString(Globalization.CultureInfo.InvariantCulture) + suffix))
-    | ETFloat64, IRLit (IRLitFloat f) when Double.IsFinite f ->
-        let n = if neg && init then -f else f
-        let s = n.ToString("R", Globalization.CultureInfo.InvariantCulture)
-        Some (signed (decimalPoint s))
-    | _ -> None
-
-let private cells dims items =
-    match dims with
-    | [n] when List.length items = n -> Some items
-    | [r;c] when List.length items = r ->
-        let rows = items |> List.choose (function IRArrayLit (row, _) when row.Length = c -> Some row | _ -> None)
-        if rows.Length = r then Some (List.concat rows) else None
-    | _ -> None
-
-let private index dims indices =
-    let literal = function
-        | IRLit (IRLitInt i) when i >= 0L && i < 128L -> Some (int i)
-        | _ -> None
-    let coords = List.choose literal indices
-    if coords.Length <> List.length indices then None
-    else
-        match dims, coords with
-        | [n], [j] when j < n -> Some (0,j)
-        | [r;c], [i;j] when i < r && j < c -> Some (i,j)
-        | _ -> None
-
-let private simpleName (s: string) =
-    s.Length > 0 && s.Length <= 48 && Char.IsAsciiLetter s[0] &&
-    s |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_')
+let private layout = layoutUpTo 128L
 
 let private projectModule (m: IRModule) =
     let mutable refs : Map<IRId, Layout> = Map.empty
@@ -113,14 +37,7 @@ let private projectModule (m: IRModule) =
             count <- count + size
             refs <- refs.Add (b.Id, l)
             names <- Set.union names (Set.ofList generated)
-            let kind =
-                match l.Kind with
-                | ETFloat64 -> ".f64"
-                | ETInt64 -> ".i64"
-                | ETFloat32 -> ".f32"
-                | ETInt32 -> ".i32"
-                | _ -> Blade.Failure.unreachable "backend verification" "unprojected element type"
-            definitions.Add $"def v{b.Id} : Ref := ⟨{b.Id},\"{name}\",{kind},{shape l.Dims}⟩"
+            definitions.Add (definition b name l)
             true
     let source id ty =
         refs.TryFind id |> Option.filter (fun l -> not l.Dims.IsEmpty && layout ty = Some l)
@@ -171,10 +88,10 @@ let private projectModule (m: IRModule) =
         | None -> false)
     if fixedOrder ordered <> fixedOrder m.Bindings then Error "nonliteral statements differ from binding ID order"
     elif complete then
-        Ok { Definitions = List.ofSeq definitions; Statements = List.ofSeq statements; Cells = count }
+        Ok { Definitions = List.ofSeq definitions; Statements = List.ofSeq statements; Cells = int64 count; Fragment = Dense }
     else Error $"unsupported dense operation, name or size at statement {statements.Count + 1}"
 
-let internal project (ir: IRProgram) =
+let private dense (ir: IRProgram) =
     match ir.Modules with
     | _ when CodeGenState.splitTimingModeEnabled () || CodeGenState.mpiEmitModeEnabled () ||
              CodeGenState.cudaEmitModeEnabled () -> Error "requires the standard CPU C++ wrapper"
@@ -183,6 +100,13 @@ let internal project (ir: IRProgram) =
                m.DerivedFuncOrigins.IsEmpty && m.StaticTables.IsEmpty &&
                not m.Bindings.IsEmpty && m.Bindings.Length <= 24 -> projectModule m
     | _ -> Error "requires one straight-line module with 1 to 24 statements and no external inputs"
+
+// Choose the model from IR alone. Once an input is admitted, no error
+// extracting or checking its body may fall through to a weaker model.
+let internal project ir =
+    match dense ir with
+    | Ok p -> Ok p
+    | Error _ -> KernelReplay.project ir
 
 // Only the executable part of main is in scope. Anchor both boundaries
 // uniquely and keep every non-comment line. Reject continuations before
@@ -210,16 +134,21 @@ let internal replayFile p cpp =
     computation cpp |> Result.map (fun lines ->
         let statements = String.concat ",\n" p.Statements
         let body = lines |> List.map (fun line -> "\"" + line + "\"") |> String.concat ",\n"
+        let model, step =
+            match p.Fragment with
+            | Dense -> "BackendReplay", "Stmt"
+            | Symbolic -> "KernelReplay", "Step"
         String.concat "\n" [
-            "import BladeProofs.BackendReplay"
+            $"import BladeProofs.{model}"
             "open Blade.BackendReplay"
+            if p.Fragment = Symbolic then "open Blade.KernelReplay"
             "set_option maxRecDepth 4096"
             "set_option maxHeartbeats 4000000"
             yield! p.Definitions
-            $"def program : List Stmt := [{statements}]"
+            $"def program : List {step} := [{statements}]"
             $"def emitted : List String := [{body}]"
-            "theorem validated : Correct program emitted :="
-            "  checked_body program emitted (by decide +kernel) (by decide +kernel)"
+            $"theorem validated : Blade.{model}.Correct program emitted :="
+            $"  Blade.{model}.checked_body program emitted (by decide +kernel) (by decide +kernel)"
             $"#eval IO.println \"{marker}\""
             "" ])
 
@@ -249,5 +178,5 @@ let verify ir cpp =
         | Ok p ->
             match replayFile p cpp |> Result.bind check with
             | Error reason -> Failed reason
-            | Ok () -> Verified (p.Statements.Length, p.Cells)
+            | Ok () -> Verified (p.Statements.Length, p.Cells, p.Fragment = Symbolic)
     with ex when not (Blade.Failure.mustSurface ex) -> Failed ex.Message

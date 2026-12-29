@@ -22,6 +22,10 @@ strict folds, modular addition and licensed floating-point permutations.
 [computation body](../../docs/proofs.md#backend-translation-validation) of
 supported C++ programs. It checks the emitted lines and proves a simulation
 of rectangular values by handles and flat pools after every statement.
+[KernelReplay.lean](BladeProofs/KernelReplay.lean) extends validation to
+[arithmetic kernels](../../docs/proofs.md#symbolic-loops-and-arithmetic).
+It proves flat and nested loops by induction, proves unique writes for
+blocked transposes and checks the dependencies of fused output groups.
 Both the local replay project and the
 full audit check dependencies against the permitted axioms. These additions
 live outside the Rocq migration ledger.

@@ -718,6 +718,8 @@
          tool probe; must precede Doctor.fs, which reports it, and the
          proof-bridge test, which runs Lean through it. -->
     <Compile Include="src/LeanLayer.fs" />
+    <Compile Include="src/BackendProjection.fs" />
+    <Compile Include="src/KernelReplay.fs" />
     <Compile Include="src/BackendReplay.fs" />
     <!-- `blade doctor`: the native-toolchain health report. Real compile+run
          probes (the only reliable catch for the Windows PATH-shadow trap)
