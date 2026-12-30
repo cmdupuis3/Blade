@@ -1,0 +1,10 @@
+// TEST: A Compound Made In The Body Of A Lambda Kernel (rejects)
+// Decision D2.5: the C++ back end builds one in a declared function, not in a block inside an expression, and says
+// so. (The interpreter runs this program.)
+// REJECT-AT: codegen
+// ERROR-CONTAINS: make it in a declared function and call that function there
+// WARN-CODEGEN: make it in a declared function and call that function there
+// (No `// ERROR: BL7004` pin: the harness emits and compiles directly, and BL7004 is minted by the driver;
+// on this path the `#error` text is the pin, as in loops/190.)
+let x: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let a = method_for(0..3) <@> lambda(i) -> { let c = compound(x, mask(x, lambda(q) -> q > Float64(i))); reduce(c, (+)) } |> compute

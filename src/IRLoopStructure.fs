@@ -868,7 +868,10 @@ provably sign-odd in tied argument %d; the typecheck seam should have refused th
                                 | Some t when t.StartsWith "__halowin|" ->
                                     { rep with Tag = None; IxKind = IxKPlain }
                                 | _ -> rep
-                            result <- result @ [{ rep' with Id = builder.FreshId() }]
+                            // (a compound record keeps its Id: it names the mask, SharedTables.CompoundMaskTokens,
+                            // and a map over the kept cells is over the same mask)
+                            let keepsId = rep'.IxKind = IxKCompound && result |> List.forall (fun r -> r.Id <> rep'.Id)
+                            result <- result @ [if keepsId then rep' else { rep' with Id = builder.FreshId() }]
             result
             // Drop indices tagged "consumed by the kernel" -- ONLY when the
             // kernel consumes an inner dimension (array-typed param of rank

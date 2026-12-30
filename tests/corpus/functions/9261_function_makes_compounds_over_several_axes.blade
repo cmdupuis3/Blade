@@ -1,0 +1,20 @@
+// TEST: A Function Makes Compounds Over Several Axes And A Sparse Array
+// Decision D2.5, with a mask over two axes, a trailing axis and a key set.
+type R = Idx<2>
+type C = Idx<3>
+let g: Array<Float64 like R, C> = [[4.0, 1.0, 3.0], [2.0, 5.0, 6.0]]
+function cells(a: Array<Float64 like R, C>) = compound(a, mask(a, lambda(q) -> q > 2.5))
+let c = cells(g)
+// EXPECT: c = [4.0, 3.0, 5.0, 6.0]
+let at = c(1, 2)
+// EXPECT: at = 6.0
+function rows(a: Array<Float64 like R, C>, keep: Array<Bool like R>) = compound(a, keep)
+let which: Array<Bool like R> = [false, true]
+let r = rows(g, which)
+// EXPECT: r = [[2.0, 5.0, 6.0]]
+let keys = [(0, 1), (1, 2)]
+function listed(v: Float64^1) = sparse(v, keys)
+let vals: Array<Float64 like Idx<2>> = [7.0, 8.0]
+let l = listed(vals)
+let ls = (l((0, 1)), l((1, 2)), reduce(l, (+)))
+// EXPECT: ls = (7.0, 8.0, 15.0)

@@ -1,0 +1,59 @@
+// TEST: What a join of maps gives keeps its units in a function whose parameters write none
+// Gap G1325: the members of such a tuple had no unit; these were 1003.0, 502.0, 503.0 and 2010.0.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let hs: Array<Float64<meter> like Idx<1>> = [500.0]
+let ss: Array<Float64<second> like Idx<1>> = [5.0]
+function members(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[0] + t[1] }
+function named(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    let x = t[0]
+    let y = t[1]
+    x + y }
+function pattern(a, c) = { let L = method_for(a)
+    let (p, q) = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    p + q }
+function stored(a, c) = { let L = method_for(a)
+    let (p, q) = (L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c) |> compute
+    p(1) + q(1) }
+function beside(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[0] + c }
+function given(a, c) = { let L = method_for(a)
+    reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+)) }
+function over(a: T^2, c) = { let L = method_for(range<Idx<2>, Idx<2>>)
+    let t = reduce((L <@> lambda(i, j) -> a(i, j)) <&!> (L <@> lambda(i, j) -> c), (+), axes = 2)
+    t[0] + t[1] }
+function lifted(a, c) = (pure(a) |> compute) + c
+function joined(a: T^1, c) = reduce(join(a, a, 0), (+)) + c
+let t3 = given(xs, h)
+let b: Float64<meter> = members(xs, h)
+let c: Float64<meter> = named(xs, h)
+let d: Float64<meter> = pattern(xs, h)
+let e: Float64<meter> = stored(xs, h)
+let f: Float64<meter> = beside(xs, h)
+let g: Float64<meter> = t3[0] + t3[1]
+let i: Float64<meter> = over(kk, h)
+let j: Float64<meter> = lifted(xs(1), h)
+let k: Float64<meter> = joined(xs, h)
+// in a kernel
+let l: Array<Float64<meter> like Idx<1>> = method_for(hs) <@> lambda(c) -> { let L = method_for(xs)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[1] + t[0] } |> compute
+// EXPECT: b = 4000.0
+// EXPECT: c = 4000.0
+// EXPECT: d = 4000.0
+// EXPECT: e = 2500.0
+// EXPECT: f = 3500.0
+// EXPECT: g = 4000.0
+// EXPECT: i = 12000.0
+// EXPECT: j = 2500.0
+// EXPECT: k = 6500.0
+// EXPECT: l = [4000.0]

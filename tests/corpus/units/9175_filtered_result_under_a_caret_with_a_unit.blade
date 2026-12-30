@@ -1,0 +1,30 @@
+// TEST: A caret result that writes a unit fixes the scale of a filtered array
+// Decisions G769 and G1053. A filtered array met by `-> Float64<km>^1` is checked again without
+// that type, and the unit it writes was forgotten with it: `f(xs)` was BL3041 though the function
+// says kilometers. The dense array of the same function was right.
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let two: Float64<km> = 2.0
+let xs: Array<Float64<km> like Idx<3>> = [1.0, 2.0, 3.0]
+function kept(xs: Float64<km>^1) -> Float64<km>^1 = {
+    let ys = method_for(xs) <@> lambda(x) -> x + h |> compute
+    compound(ys, mask(ys, lambda(y) -> y > two)) }
+let a = reduce(kept(xs), (+))
+let b = reduce(kept(xs), (+)) > 4.0
+function dense(xs: Float64<km>^1) -> Float64<km>^1 = method_for(xs) <@> lambda(x) -> x + h |> compute
+let c = dense(xs)
+// the unit on the binding, and none asked for where no scale is open
+function open_result(xs: Float64<km>^1) = {
+    let ys = method_for(xs) <@> lambda(x) -> x + h |> compute
+    compound(ys, mask(ys, lambda(y) -> y > two)) }
+let d: Float64<km> = reduce(open_result(xs), (+))
+let e: Float64<meter> = reduce(open_result(xs), (+))
+function same(xs: Float64<km>^1) -> Float64<km>^1 = compound(xs, mask(xs, lambda(y) -> y > h))
+let g = reduce(same(xs), (+))
+// EXPECT: a = 6.0
+// EXPECT: b = true
+// EXPECT: c = [1.5, 2.5, 3.5]
+// EXPECT: d = 6.0
+// EXPECT: e = 6000.0
+// EXPECT: g = 6.0

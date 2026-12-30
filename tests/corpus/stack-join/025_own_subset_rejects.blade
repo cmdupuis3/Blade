@@ -1,0 +1,6 @@
+// TEST: A Program's Own `subset` (rejects)
+// Decision L2: `subset` and `split` are reserved words, as `join` and `stack` are. Until 2026-12-28 a program's own name won.
+// ERROR: BL1001 @ 4:10
+// ERROR-CONTAINS: keyword 'subset'
+function subset(a: Float64, d: Int64, r: Float64) -> Float64 = a * r + Float64(d)
+let x = subset(2.0, 1, 3.0)

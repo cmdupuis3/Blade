@@ -1,0 +1,33 @@
+// TEST: round, trunc and sign of floats, integers and arrays
+// round sends a half to the even neighbour. All three answer a float, as floor does, so an index or a count is cast:
+// Int64(round(x)). sign of a zero is that zero.
+let x: Array<Float64 like Idx<7>> = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 2.6]
+let r = round(x)
+let t = trunc(x)
+let s = sign(x)
+let cells = Int64(round(x))
+let one: Float64 = -7.9
+let n = Int64(trunc(one))
+let zero_kept = sign(Float64(0.0))
+let minus_zero = 1.0 / sign(Float64(-0.0))
+let of_int = sign(Float64(-3))
+let int_is_float = round(7)
+let narrow = round(2.5)
+let as_kernel = method_for(x) <@> round |> compute
+let big: Float64 = 1e300
+let unchanged = round(big) == big && trunc(big) == big
+let nan = Float64(0.0) / Float64(0.0)
+let nan_stays = round(nan) != round(nan) && trunc(nan) != trunc(nan) && sign(nan) != sign(nan)
+// EXPECT: r = [-2.0, -2.0, -0.0, 0.0, 2.0, 2.0, 3.0]
+// EXPECT: t = [-2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 2.0]
+// EXPECT: s = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+// EXPECT: cells = [-2, -2, 0, 0, 2, 2, 3]
+// EXPECT: n = -7
+// EXPECT: zero_kept = 0.0
+// EXPECT: minus_zero = -inf
+// EXPECT: of_int = -1.0
+// EXPECT: int_is_float = 7.0
+// EXPECT: narrow = 2.0
+// EXPECT: as_kernel = [-2.0, -2.0, -0.0, 0.0, 2.0, 2.0, 3.0]
+// EXPECT: unchanged = true
+// EXPECT: nan_stays = true

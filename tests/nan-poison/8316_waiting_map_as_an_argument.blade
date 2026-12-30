@@ -1,0 +1,9 @@
+// TEST: a waiting map is a store where an array argument forces it (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function first(b: Array<Float64 like I>) -> Float64 = 1.0
+let g = method_for(a) <@> lambda(x) -> z / (x - x)
+let y = first(g)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'g'

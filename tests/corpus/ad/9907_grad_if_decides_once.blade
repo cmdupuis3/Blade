@@ -1,0 +1,35 @@
+// TEST: The Reverse Sweep Takes The Arm The Value Took
+import ad as ad
+type I = Idx<4>
+type S = Array<Float64 like I>
+// a b - c with a = b = 1 + 2^-27 and c the rounded product: 0 when the product is rounded,
+// 2^-54 when it is contracted into the subtraction. Which of the two a build computes is its own
+// affair, but the gradient must be that of the arm the value took: 10 beside a value 10 a, 1 beside a.
+function f(a: S, b: S, c: S) -> Float64 = {
+    let y = method_for(zip(a, b, c)) <@> lambda(p, q, r) -> {
+            let d = p * q - r
+            if d > 0.0 then 10.0 * p else p
+        } |> compute
+    reduce(y, (+))
+}
+let e: Float64 = 7.450580596923828125e-9
+let a: S = [1.0 + e, 1.0 + e, 1.0 + e, 1.0 + e]
+let c: S = [1.0 + 2.0 * e, 1.0 + 2.0 * e, 1.0 + 2.0 * e, 1.0 + 2.0 * e]
+let mut da: S = [0.0, 0.0, 0.0, 0.0]
+let mut db: S = [0.0, 0.0, 0.0, 0.0]
+let mut dc: S = [0.0, 0.0, 0.0, 0.0]
+let v = ad.grad(f)(a, a, c, da, db, dc)
+let agrees = abs(v - reduce(da * a, (+))) < 0.5
+// the same in a recurrence, and with the sums and products in the written order
+function g(x: Float64, c: Float64) where repro -> Float64 = {
+    let rec s: Array<Float64 like Idx<3>> =
+        match s with
+        | zero -> zero
+        | zero :: n -> zero :: x
+        | prefix :: n -> prefix :: if x * x - c > 0.0 then 10.0 * prefix(n - 1) else prefix(n - 1)
+    s(2)
+}
+let (w, dw, dc2) = ad.grad(g)(1.0 + e, 1.0 + 2.0 * e)
+let agrees2 = abs(w - dw * (1.0 + e)) < 0.5
+// EXPECT: agrees = true
+// EXPECT: agrees2 = true

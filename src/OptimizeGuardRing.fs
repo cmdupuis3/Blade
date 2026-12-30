@@ -23,7 +23,7 @@
 // stop - 1 - i < R steps wrote after it, each to another slot. A freeze that writes into the slot it reads
 // (k = stop - 1 + R) copies the row onto itself.
 //
-// DECLINED: no seed row (a guard that fails at once reads zeros), a read at any other row, the trajectory used whole,
+// DECLINED: a slice axis of run-time length, no seed row (a guard that fails at once reads zeros), a read at any other row, the trajectory used whole,
 // a step that may keep a view of a row outside the loop, a threaded step, fewer than 4 R rows.
 //
 // An IR rewrite, every lane. Gate: BLADE_REC_WINDOW, as the checker's window.
@@ -95,6 +95,7 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
                                      | Some b when b < at -> (match snd arr[b] with IRUninit _ | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> true | _ -> false)
                                      | _ -> false) "the trajectory is not a buffer of this block"
                         do! require (match bt.IndexTypes.Head.Extent, bt.IndexTypes.Head.IxKind with IRLit (IRLitInt e), IxKPlain -> e = rows | _ -> false) "the loop does not run over the whole leading axis"
+                        do! require (bt.IndexTypes.Tail |> List.forall (fun ix -> match ix.Extent with IRLit (IRLitInt _) -> true | _ -> false)) "a slice axis has a length only the run knows: the ring is sized when the program is compiled"
                         do! require (match uncast lo with IRLit (IRLitInt 1L) -> true | _ -> false) "the recursion has no seed row"
                         do! require ((RecStepTable.tryStep n).IsNone) "the step is threaded"
                         // before the loop: row 0 alone, and it is written

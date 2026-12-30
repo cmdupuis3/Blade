@@ -1,0 +1,76 @@
+// TEST: The forms a body that is handed a function follows meet no second scale (rejects)
+// Decision G849, formalism 2.4: a form is followed only where its cells and what they meet are in one scale.
+// ERROR: BL3006 @ 60:23
+// ERROR: BL3006 @ 61:23
+// ERROR: BL3006 @ 62:23
+// ERROR: BL3006 @ 63:19
+// ERROR: BL3006 @ 64:24
+// ERROR: BL3006 @ 65:24
+// ERROR: BL3006 @ 66:22
+// ERROR: BL3006 @ 67:22
+// ERROR: BL3006 @ 68:29
+// ERROR: BL3006 @ 69:28
+// ERROR: BL3006 @ 70:23
+// ERROR: BL3006 @ 71:20
+// ERROR: BL3006 @ 72:22
+// ERROR: BL3006 @ 73:23
+// ERROR: BL3006 @ 74:22
+// ERROR: BL3006 @ 75:24
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<3>> = [1.0, 2.0, 3.0]
+let hs: Array<Float64<meter> like Idx<3>> = [100.0, 200.0, 300.0]
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function same(x) = x
+function stacked(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(stack(m, hs), (+), axes = 2) }
+function part_of(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(subset(m, 0, 0..2), (+)) + h }
+function stretch(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(m(0..2), (+)) + h }
+function cut(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let (l, r) = split(m, 0, 1)
+    reduce(l, (+)) + h }
+function selected(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(compound(m, mask(a, lambda(v) -> true)), (+)) + h }
+function distinct(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(unique(m), (+)) + h }
+function all_of(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(union(m, hs), (+)) }
+function common(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(intersect(m, hs), (+)) }
+function first_nonzero(g, a) = reduce((method_for(a) <@> lambda(v) -> g(v)) <|> (method_for(hs) <@> lambda(v) -> v) |> compute, (+))
+function first_stored(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(m <|:> hs |> compute, (+)) }
+function guarded(g, a) = reduce(guard(true, method_for(a) <@> lambda(v) -> g(v)) |> compute, (+)) + h
+function full(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let w = decompact(method_for(m, m) <@> lambda(x, y) where comm(x, y) -> x + y |> compute, 0)
+    w(0, 1) + h }
+function lifted(g, a) = (pure(g(a)) |> compute) + h
+function ordered(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let w = sort(m, lambda(x) -> -x)
+    w(0) + h }
+function turned(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) |> compute
+    let w = transpose(m, [1, 0])
+    w(0, 1) + h }
+function products(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) |> compute
+    let q = gram(m, m)
+    q(0, 1) + h * h }
+let b = stacked(same, xs)
+let c = part_of(same, xs)
+let e = stretch(same, xs)
+let f = cut(same, xs)
+let g = selected(same, xs)
+let i = distinct(same, xs)
+let j = all_of(same, xs)
+let k = common(same, xs)
+let l = first_nonzero(same, xs)
+let m = first_stored(same, xs)
+let n = guarded(same, xs)
+let o = full(same, xs)
+let p = lifted(same, d)
+let q = ordered(same, xs)
+let r = turned(same, kk)
+let s = products(same, kk)

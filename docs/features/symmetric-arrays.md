@@ -25,21 +25,26 @@ full array. A sum over an antisymmetric array is zero, as it should be.
 A build that must be reproducible ([fast-folds.md](fast-folds.md)) keeps the exact order of additions of
 the full array and still makes only one pass over the stored cells.
 
-Not every fold has a meaning that is safe to guess, so these are refused (most as BL3026), with `decompact` as the
-way through:
+A fold over some of the axes means the same thing: it folds the cells of the full array.
 
-```blade rejects
+```blade
 let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let s = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
-let r = reduce(s, (+))
-// ERROR: BL3026
+let rows = reduce(s, (+))
+// EXPECT: rows = [6.0, 12.0, 18.0]
 ```
 
-- a fold over some of the axes, which includes a plain `reduce(s, (+))`;
-- `prodsum` over symmetric arrays;
-- full folds over Hermitian arrays and nested symmetries.
+A cell that is not stored is read as its mirror: negated in an antisymmetric array, conjugated in a Hermitian
+one. The axes that are left keep their symmetry: one axis of a `SymIdx<3, N>` array folded leaves a
+`SymIdx<2, N>` one. Each result cell reads its own row, so half of the reads go to mirrored cells; a single pass
+over the stored cells that adds each one to both of its rows is not built.
 
-For the sum of each row, write the row: `reduce(method_for(range<I>) <@> lambda(j) -> s(i, j), (+))`.
+These are refused (most as BL3026), with `decompact` as the way through:
+
+- `prodsum` over symmetric arrays;
+- full folds over Hermitian arrays, and every fold over nested symmetries;
+- a partial fold over an axis whose length only the run knows, or one that leaves two axes of a group beside
+  other axes.
 
 ## What the storage is worth
 

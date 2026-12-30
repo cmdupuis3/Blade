@@ -1,0 +1,10 @@
+// TEST: cholesky names the line of the call that failed, not of the first call of that size (aborts)
+// ABORT: error[BL8008]
+// ABORT: cholesky: the matrix is not positive definite
+// ABORT: .blade:9
+// Both calls used to run one routine, which named the first of them.
+import math as m
+let good: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 5.0]]
+let bad: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 4.0]]
+let first = m.cholesky(good)
+let second = m.cholesky(bad)

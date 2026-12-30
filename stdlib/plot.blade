@@ -485,16 +485,19 @@ function lines(x: X^1, ys: Array<Y like Idx<nr>, Idx<nc>>, names: Array<String l
                b: Int64<backend> = 0) -> Bool =
     __emit_fig(__line_traces(x, ys, names, __mode_name(md, "lines"), 0, extents(names)), __layout(t, xl, yl, ("" : camera)), b)
 
-/// `y` with every point outside group `k` blanked to NaN (serialized as
-/// `null`, which both renderers skip). Its own function because a kernel
-/// former may not sit directly in an `if` branch (BL7004).
-function __group_mask(y: Y^1, g: Array<Int64 like Idx<ng>>, k: Int64) -> Array<Float64 like Idx<ng>> =
-    method_for(zip(y, g)) <@> lambda(v, gi) -> (if gi == k then Float64(v) else 0.0 / 0.0) |> compute
+/// `y` as JSON, with `null` for every point outside group `k` (both renderers
+/// skip it). Its own function because a kernel former may not sit directly in
+/// an `if` branch (BL7004).
+function __group_json(y: Y^1, g: Array<Int64 like Idx<ng>>, k: Int64) -> String = {
+    let shown = method_for(g) <@> lambda(gi) -> gi == k |> compute
+    let values = method_for(y) <@> lambda(v) -> Float64(v) |> compute
+    d.json_array(values, shown)
+}
 
 /// Traces k..m-1 of `groups`.
 function __group_traces(x: X^1, y: Y^1, g: Array<Int64 like Idx<ng>>, names: Array<String like Idx<nn>>,
                         md: String, k: Int64, m: Int64) -> String =
-    if k >= m then "" else __named_trace(md, names(k), d.json_array(x), d.json_array(__group_mask(y, g, k)), k) + __group_traces(x, y, g, names, md, k + 1, m)
+    if k >= m then "" else __named_trace(md, names(k), d.json_array(x), __group_json(y, g, k), k) + __group_traces(x, y, g, names, md, k + 1, m)
 
 /// Scatter plot of y against x, coloured by group: point i belongs to group
 /// `g(i)` (0-based), and group k is drawn as its own trace named `names(k)`.

@@ -1,0 +1,44 @@
+// TEST: arrays over a CompoundIdx or a SparseIdx that a closure reads after the call are freed
+// Gap G641 (deep review 5, found after the merge). A map over a compound array is registered under a free of its own
+// name, which the holder of the function did not know: such an array stayed. The owned-move test counts the blocks at
+// 40 and at 4 trips.
+type Trips = Idx<40>
+type I = Idx<6>
+let base: Array<Float64 like I> = [4.0, 1.0, 3.0, 2.0, 6.0, 5.0]
+let m = mask(base, lambda(v) -> v > 2.5)
+let top = compound(base, m)
+let ks: Array<(Int64, Int64) like Idx<4>> = [(0, 1), (1, 2), (3, 4), (5, 0)]
+let vs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let sp = sparse(vs, ks)
+// a closure over the array, beside a second array
+function beside(k: Float64) = {
+    let c = method_for(top) <@> lambda(v) -> v + k |> compute
+    let d = c * 2.0
+    (d, lambda(z: Float64) -> reduce(c, (+)) + z)
+}
+// beside the array it reads
+function same(k: Float64) = {
+    let c = method_for(top) <@> lambda(v) -> v + k |> compute
+    (c, lambda(z: Float64) -> reduce(c, (+)) * z)
+}
+function sparse_same(k: Float64) = {
+    let c = method_for(sp) <@> lambda(v) -> v + k |> compute
+    (c, lambda(z: Float64) -> reduce(c, (+)) * z)
+}
+// alone
+function alone(k: Float64) = {
+    let c = method_for(top) <@> lambda(v) -> v * k |> compute
+    lambda(z: Float64) -> reduce(c, (+)) - z
+}
+function use(k: Float64) -> Float64 = {
+    let (d, f) = beside(k)
+    let (c, g) = same(k)
+    let (s, h) = sparse_same(k)
+    let e = alone(k)
+    let clobber = method_for(top) <@> lambda(v) -> v * 0.0 |> compute
+    reduce(d, (+)) + f(1.0) + reduce(c, (+)) + g(2.0) + reduce(s, (+)) + h(2.0) + e(1.0) + reduce(clobber, (+))
+}
+let each = [use(1.0), use(2.5)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [192.0, 273.0]
+// EXPECT: total = 47640.0

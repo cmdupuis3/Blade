@@ -380,7 +380,8 @@ and parseUnary (tokens: Token list) : ParseResult<Expr> =
     match peek tokens with
     | Some (UnaryOp op) ->
         advance tokens |> parseUnary >>= fun expr remaining ->
-        success (mkExpr (mergeSpan (headSpan tokens) expr.Span) (ExprUnaryOp (op, expr))) remaining
+        let span = mergeSpan (headSpan tokens) expr.Span
+        success (if op = OpNeg then negated span expr else mkExpr span (ExprUnaryOp (op, expr))) remaining
     | _ -> parsePower tokens
 
 and parsePower (tokens: Token list) : ParseResult<Expr> =
@@ -625,6 +626,16 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
                 error "join expects an integer dimension as its last argument: join(A, B, d)" line col)
          | _ ->
             error "join expects at least two arrays and a dimension: join(A, B, d)" line col)
+
+    // subset(A, d, lo..hi), split(A, d, i): calls of the two reserved words, which SubsetForms gives their
+    // meaning (and refuses where one is misspelled) before any other pass runs.
+    | Some (TokKeyword (KwSubset | KwSplit as word)) ->
+        let name = if word = KwSubset then "subset" else "split"
+        let head = mkE tokens (advance tokens) (ExprVar name)
+        advance tokens |> expect TokLParen >>= fun _ afterLParen ->
+        sepBy parseExprImpl TokComma afterLParen >>= fun args afterArgs ->
+        expect TokRParen afterArgs >>= fun _ remaining ->
+        success (mkE tokens remaining (ExprApp (head, args))) remaining
 
     | Some (TokKeyword KwSequence) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
@@ -940,9 +951,12 @@ the axis count is the named final argument `axes = n`" line col
     | Some TokLParen ->
         allowingStructLiterals (fun () -> advance tokens |> parseParenExpr) >>= fun e remaining ->
         // (a parenthesized cast keeps its user-cast mark on the widened span:
-        // `(x |> Float64)` is the cast the user wrote -- Ast.UserCasts)
+        // `(x |> Float64)` is the cast the user wrote -- Ast.UserCasts; so does
+        // a literal that its value alone does not tell, `(9223372036854775808)`)
         let widened = rangeSpan tokens remaining
         UserCasts.transfer e.Span widened
+        WideIntLiterals.transfer e.Span widened
+        DegenerateFloatLiterals.transfer e.Span widened
         success { e with Span = widened } remaining
 
     | Some TokLBracket ->
@@ -1358,7 +1372,7 @@ and parseGuardPrimary (tokens: Token list) : ParseResult<Expr> =
         success expr remaining
     | Some (TokOp "-") ->
         advance tokens |> parseGuardPrimary >>= fun expr remaining ->
-        success (mkExpr (mergeSpan (headSpan tokens) expr.Span) (ExprUnaryOp (OpNeg, expr))) remaining
+        success (negated (mergeSpan (headSpan tokens) expr.Span) expr) remaining
     | Some (TokOp "!") ->
         advance tokens |> parseGuardPrimary >>= fun expr remaining ->
         success (mkExpr (mergeSpan (headSpan tokens) expr.Span) (ExprUnaryOp (OpNot, expr))) remaining

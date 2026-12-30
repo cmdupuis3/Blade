@@ -1,0 +1,9 @@
+// TEST: an array of folds is a store (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let i = 1.0 / z
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [i, 0.0 - i]]
+let r = reduce(m, (+))
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'r'

@@ -98,8 +98,14 @@ let rec staticValueToIR (v: StaticEval.StaticValue) : IRExpr =
 /// DerivedFuncOrigins, for a monomorphized clone) and operands match an entry
 /// as a USE of that binder, in any position. Shared by every `with` copy of
 /// the env (one table per program).
+/// A NAMED ZIP likewise (decision G1084): a loop over `let z = zip(a, b)` walks
+/// a and b and never names z. ZipMembers has the span of each member as written
+/// in the zip -> z; the apply that walks such a member is a use of z.
 type SpliceTable =
     { Producers: System.Collections.Generic.Dictionary<Blade.Ast.Span, IRId>
+      ZipMembers: System.Collections.Generic.Dictionary<Blade.Ast.Span, IRId>
+      /// the names of zips, `let z = zip(a, b)`
+      NamedZips: System.Collections.Generic.HashSet<IRId>
       Copies: System.Collections.Generic.Dictionary<IRId, ResizeArray<IRId list * IRId>> }
 
 type TypedLowerEnv = {
@@ -159,7 +165,7 @@ type TypedLowerEnv = {
     /// Binders declared `let mut` (IRModule.LetMutBinders).
     LetMutBinders: ResizeArray<IRId>
     /// The bindings of the module's `let static`s (staticsBeforeTheirReaders); of
-    /// these, the tuples and arrays folded before the check (IRModule.StaticTables).
+    /// these, the tuples and arrays folded before the check (withoutUnreadTables).
     /// Reset per-module.
     StaticBindings: ResizeArray<IRId>
     StaticTables: ResizeArray<IRId>
@@ -213,6 +219,8 @@ let emptyTypedEnv () : TypedLowerEnv = {
     InRepro = false
     Splices =
         { Producers = System.Collections.Generic.Dictionary<Blade.Ast.Span, IRId>()
+          ZipMembers = System.Collections.Generic.Dictionary<Blade.Ast.Span, IRId>()
+          NamedZips = System.Collections.Generic.HashSet<IRId>()
           Copies = System.Collections.Generic.Dictionary<IRId, ResizeArray<IRId list * IRId>>() }
     FoldBodies = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>()
 }
@@ -224,14 +232,29 @@ let noteSpliceProducer (env: TypedLowerEnv) (vid: IRId) (value: TypedExpr) =
     let rec fin (v: TypedExpr) = match v.Kind with TExprBlock (_, Some f) -> fin f | _ -> v
     let f = fin value
     match f.Kind with
-    | TExprApply info when not info.IsComposeApply && f.Span.StartLine > 0 && not (env.Splices.Producers.ContainsKey f.Span) ->
-        env.Splices.Producers[f.Span] <- vid
+    | TExprApply info when not info.IsComposeApply ->
+        let named = f.Span.StartLine > 0 && not (env.Splices.Producers.ContainsKey f.Span)
+        if named then env.Splices.Producers[f.Span] <- vid
+        match info.Kernel.Kind, info.Loop.Kind with
+        | TExprLambda { Params = first :: _ }, TExprMethodFor loop
+                when first.Name.StartsWith Blade.Types.zipMemberPrefix && env.Builder.IsCompilerName first.Name ->
+            env.Splices.NamedZips.Add vid |> ignore
+            if named then
+                for m in loop.Arrays do
+                    if m.Span.StartLine > 0 then env.Splices.ZipMembers[m.Span] <- vid
+        | _ -> ()
     | _ -> ()
 /// A lowered apply whose typed node is a named producer (its own binding's
-/// lowering or a splice of it): kernel callable -> (operand binders, binder).
-let noteSpliceCopy (env: TypedLowerEnv) (texpr: TypedExpr) (kernel: IRExpr) (arrays: IRExpr list) =
-    match env.Splices.Producers.TryGetValue texpr.Span, kernel with
-    | (true, vid), IRVar (kid, _) ->
+/// lowering or a splice of it), or which walks a named zip's members: kernel
+/// callable -> (operand binders, binder).
+let noteSpliceCopy (env: TypedLowerEnv) (texpr: TypedExpr) (kernel: IRExpr) (operands: TypedExpr list) (arrays: IRExpr list) =
+    let copied = match env.Splices.Producers.TryGetValue texpr.Span with | true, vid -> [ vid ] | _ -> []
+    let walked =
+        if env.Splices.ZipMembers.Count = 0 then []
+        else operands |> List.choose (fun a -> match env.Splices.ZipMembers.TryGetValue a.Span with | true, z -> Some z | _ -> None)
+    match kernel with
+    | IRVar (kid, _) ->
+      for vid in copied @ walked |> List.distinct do
         let refs = arrays |> List.fold (fun acc a -> Set.union acc (collectVarRefsIR a)) Set.empty |> Set.toList
         (match env.Splices.Copies.TryGetValue kid with
          | true, l -> l.Add((refs, vid))
@@ -549,6 +572,14 @@ let isClosedFormDomainApply (info: ApplyInfo) : bool =
             ix.IxKind = IxKSparse
             && (match ix.Extent with IRSparseKeys (SkDomain _) -> true | _ -> false)))
 
+/// A NAMED ZIP is exempt as the domain maps are (`let z = zip(a, b)`, a waiting map of tuples,
+/// G1084): the loops over it hold its members, so its let has no reader and would store every tuple.
+/// (`zip`: such a name that no lambda captured either; the lift drops its let, IRLift.isZipValue.)
+let private storesNothingUnread (zip: IRId -> bool) (id: IRId) (value: IRExpr) : bool =
+    match value with
+    | IRApplyCombinator info -> isClosedFormDomainApply info || zip id
+    | _ -> false
+
 /// Over a body already split into its let list (CodeGen.genFuncBodyScoped):
 /// the domain-map lets no value and no return reads.
 let unreadDomainMapIdsOfLets (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : Set<IRId> =
@@ -557,23 +588,21 @@ let unreadDomainMapIdsOfLets (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : Se
         iterIRExpr (fun n -> match n with IRVar (id, _) -> refs.Add id |> ignore | _ -> ()) e
     lets
     |> List.choose (fun (id, v) ->
-        match v with
-        | IRApplyCombinator info when isClosedFormDomainApply info && not (refs.Contains id) -> Some id
-        | _ -> None)
+        if storesNothingUnread (fun _ -> false) id v && not (refs.Contains id) then Some id else None)
     |> Set.ofList
 
-let unreadDomainMapIds (expr: IRExpr) : Set<IRId> =
+let unreadDomainMapIds (zip: IRId -> bool) (expr: IRExpr) : Set<IRId> =
     let refs = System.Collections.Generic.HashSet<IRId>()
     let candidates = System.Collections.Generic.HashSet<IRId>()
     iterIRExpr (fun e ->
         match e with
         | IRVar (id, _) -> refs.Add id |> ignore
-        | IRLet (id, IRApplyCombinator info, _) when isClosedFormDomainApply info -> candidates.Add id |> ignore
+        | IRLet (id, value, _) when storesNothingUnread zip id value -> candidates.Add id |> ignore
         | _ -> ()) expr
     candidates |> Seq.filter (fun id -> not (refs.Contains id)) |> Set.ofSeq
 
-let forceBareCombinatorLets (expr: IRExpr) : IRExpr =
-    forceBareCombinatorLetsExcept (Set.union (joinDeferrableIds expr) (unreadDomainMapIds expr)) expr
+let forceBareCombinatorLets (zip: IRId -> bool) (expr: IRExpr) : IRExpr =
+    forceBareCombinatorLetsExcept (Set.union (joinDeferrableIds expr) (unreadDomainMapIds zip expr)) expr
 
 /// The RETURN half of the same rule (docs/plan-kernel-body-materialization.md
 /// manifestation M-D, stage S4): **the callee forces**. A callable whose return
@@ -681,11 +710,16 @@ let rec forceValuePositions (expr: IRExpr) : IRExpr =
 /// compose: S2 forces every bare combinator bound by a `let` anywhere in the
 /// body, the value positions are forced (F12), then S4 forces the bare
 /// combinator in each RETURN leaf.
-let forceCallableBody (body: IRExpr) : IRExpr =
-    forceReturnCombinator (forceValuePositions (forceBareCombinatorLets body))
+let forceCallableBody (zip: IRId -> bool) (body: IRExpr) : IRExpr =
+    forceReturnCombinator (forceValuePositions (forceBareCombinatorLets zip body))
+
+/// The name of a zip no lambda lowered so far captured (forceCallableBody's `zip`; a body's own lambdas come first).
+let private uncapturedZip (env: TypedLowerEnv) (id: IRId) : bool =
+    env.Splices.NamedZips.Contains id
+    && not (env.LiftedCallables |> Seq.exists (fun c -> c.Captures |> List.exists (fun cap -> cap.Id = id)))
 
 /// A LOWERING REFUSAL: the program typechecked, but a construct sits in a
-/// position lowering has no rule for (`compound(...)` or `rand.<fam>(...)`
+/// position lowering has no rule for (`rand.<fam>(...)` or `fill_random`
 /// inside a function body, an array-typed `zero` as a return value, ...).
 /// Coded BL6002 and spanned at the offending expression, so `blade check`
 /// (which lowers after typechecking) and `blade emit` report it where it is
@@ -837,7 +871,8 @@ let rec lowerTypedExpr (env: TypedLowerEnv) (texpr: TypedExpr) : IRExpr =
     | TExprBinOp (mode, op, left, right) ->
         let l = lowerTypedExpr env left
         let r = lowerTypedExpr env right
-        let l = if mode = Elementwise && lowerIsLitIntOperand left && lowerIsI32Partner right then lowerUnwrapI32Literal l else l
+        // (the base of a power takes no width from its exponent, formalism 2.4: a literal base keeps its cast)
+        let l = if mode = Elementwise && op <> OpCaret && lowerIsLitIntOperand left && lowerIsI32Partner right then lowerUnwrapI32Literal l else l
         let r = if mode = Elementwise && lowerIsLitIntOperand right && lowerIsI32Partner left then lowerUnwrapI32Literal r else r
         lowerTypedBinOp env mode op l r left right texpr.Type (SrcLoc.Of texpr.Span)
     
@@ -991,8 +1026,8 @@ let rec lowerTypedExpr (env: TypedLowerEnv) (texpr: TypedExpr) : IRExpr =
     | TExprJoin (exprs, dim) ->
         IRJoin ((exprs |> List.map (lowerTypedExpr env)), dim)
 
-    | TExprSubset (array, dim, start, length) ->
-        IRSubset (lowerTypedExpr env array, dim, start, length)
+    | TExprSubset (array, dim, lo, hi) ->
+        IRSubset (lowerTypedExpr env array, dim, lowerTypedExpr env lo, lowerTypedExpr env hi)
     
     | TExprPure e ->
         IRPure (lowerTypedExpr env e)
@@ -1032,18 +1067,12 @@ let rec lowerTypedExpr (env: TypedLowerEnv) (texpr: TypedExpr) : IRExpr =
         // / nested.
         refuseLowering texpr.Span "a sequenced rand.<fam>(...) draw is only valid as a top-level let-binding value (let A = rand.uniform(key, n)); inside a function, use the addressed family (rand.uniform_at(key, stream, offset, n) -- each sample a pure function of its address), or draw at top level and pass the array in"
 
-    | TExprCompound _ ->
-        // Only meaningful as a top-level let-binding value, where TDeclLet
-        // intercepts it (records the lowered dense + mask in CompoundInits,
-        // leaves a unit placeholder). Reaching here means it was used inline
-        // or nested, which the compound-construction codegen path does not handle.
-        refuseLowering texpr.Span "compound(dense, mask) is only valid as a top-level let-binding value (let B = compound(dense, mask)); inside a function, build the compound at top level and pass it in"
+    // Anywhere but as the whole value of a top-level `let`, which TDeclLet records beside the module.
+    | TExprCompound (dense, mask) ->
+        IRFiltered (lowerTypedExpr env dense, lowerTypedExpr env mask, texpr.Type)
+    | TExprSparse (values, keys) ->
+        IRFiltered (lowerTypedExpr env values, lowerTypedExpr env keys, texpr.Type)
 
-    | TExprSparse _ ->
-        // Same top-level-let-only discipline as compound(dense, mask): the
-        // TDeclLet loop intercepts and records the values expr in SparseInits.
-        refuseLowering texpr.Span "sparse(values, keys) is only valid as a top-level let-binding value (let S = sparse(values, keys))"
-    
     | TExprGuard (cond, body) ->
         IRGuard (lowerTypedExpr env cond, lowerTypedExpr env body)
     
@@ -1066,8 +1095,8 @@ let rec lowerTypedExpr (env: TypedLowerEnv) (texpr: TypedExpr) : IRExpr =
         IRDisplayEmit (head, quoted, lowerTypedExpr env data, metaTail,
                        idOpt |> Option.map (lowerTypedExpr env))
 
-    | TExprDisplayJson (rank, data) ->
-        IRDisplayJson (rank, lowerTypedExpr env data)
+    | TExprDisplayJson (rank, data, mask) ->
+        IRDisplayJson (rank, lowerTypedExpr env data, mask |> Option.map (lowerTypedExpr env))
 
     | TExprDisplayNum data ->
         IRDisplayNum (lowerTypedExpr env data)
@@ -1340,7 +1369,7 @@ and private lowerTypedApply env (texpr: TypedExpr) (info: TypedApplyInfo) : IREx
         IRAppAt (loweredKernel, arrays, info.OutputType, SrcLoc.Of texpr.Span)
     else
     let (arrayTypes, shared) = alignRangeOperandExtents arrays info.ArrayTypes info.SharedIndexTypes
-    noteSpliceCopy env texpr loweredKernel arrays
+    noteSpliceCopy env texpr loweredKernel info.Arrays arrays
     IRApplyCombinator {
         Loop = loweredLoop
         Kernel = loweredKernel
@@ -1599,7 +1628,7 @@ and lowerTypedLambdaAs env (boundTo: string option) (info: TypedLambdaInfo) : IR
     // leaf" (behind a let chain / if / match), which is the same rule this
     // site always intended. `forceCallableBody` is the pair, and the two
     // callable-construction sites now share it verbatim.
-    let bodyWrapped = forceCallableBody body'
+    let bodyWrapped = forceCallableBody (uncapturedZip env) body'
 
     // Build unified IRCallable. info.ReturnType comes from TypeCheck, so the
     // lambda has a concrete return type; we trust that annotation. Lambda-level
@@ -1655,6 +1684,9 @@ and lowerTypedLambdaAs env (boundTo: string option) (info: TypedLambdaInfo) : IR
 /// Lower a typed match case
 and lowerTypedMatchCase env (case: TypedMatchCase) : IRMatchCase =
     let pat = lowerTypedPattern case.Pattern
+    // the names the pattern binds are variables of the guard and the body (a name of a struct or a
+    // sum type that is no variable here is a constructor: the TExprVar arm)
+    let env = case.Pattern.Bindings |> List.fold (fun env (name, id, _) -> bindTypedVar name id env) env
     let guard = case.Guard |> Option.map (lowerTypedExpr env)
     let body = lowerTypedExpr env case.Body
     { Pattern = pat; Guard = guard; Body = body }
@@ -1771,6 +1803,7 @@ and lowerTypedBlock env (stmts: TypedStmt list) (finalExpr: TypedExpr option) : 
                  env.MutableArrayLets.Add binding.VarId
              | _ -> ())
             if binding.IsLetMut then env.LetMutBinders.Add binding.VarId
+            if not (Blade.IR.isSynthesizedName binding.Name) then env.Builder.LetNames[binding.VarId] <- binding.Name
             let env' = bindTypedVar binding.Name binding.VarId env
             if isSelfBoundLambda then
                 lowerTypedBlock env' rest finalExpr
@@ -2214,7 +2247,7 @@ let lowerTypedFuncDecl (env: TypedLowerEnv) (decl: TypedFunctionDecl) : IRFuncDe
     // `function f(xs) = { xs <@> lambda(x) -> x * 2.0 }` used to return the
     // UNEVALUATED_COMPUTATION_USED_AS_VALUE sentinel. Same pair as the lambda
     // site, so the two share `forceCallableBody`.
-    let body = forceCallableBody (lowerTypedExpr paramEnv decl.Body)
+    let body = forceCallableBody (uncapturedZip env) (lowerTypedExpr paramEnv decl.Body)
 
     // Source-level functions live at top level and have no enclosing scope to
     // capture from, so Captures = []. The function-only metadata (name, id,
@@ -2360,6 +2393,7 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
                      | StaticEval.SVInt _ -> IRTScalar ETInt64
                      | StaticEval.SVFloat _ -> IRTScalar ETFloat64
                      | StaticEval.SVBool _ -> IRTScalar ETBool
+                     | StaticEval.SVString _ -> IRTScalar ETString
                      | _ -> IRTUnit)
                 let bd = { Id = binding.VarId; Name = binding.Name; Type = ty; Value = irValue; IsConst = true; IsMutable = false }
                 let env' = bindTypedVar binding.Name binding.VarId env
@@ -2766,14 +2800,16 @@ let private staticsBeforeTheirReaders (statics: Set<IRId>) (callables: IRCallabl
     List.ofSeq ordered
 
 /// The program without the tables of tuples or text (a representation's spec, a list of labels)
-/// that nothing reads when it runs: they served the compiler, and not every back end can hold one.
+/// that nothing reads when it runs and that do not print (an internal name, or one that `--print`
+/// or a session's demand leaves out): they served the compiler, and not every back end can hold one. IRModule.StaticTables
+/// then names the unread tables that are left, those that only print (decision G865).
 let private withoutUnreadTables (modules: IRModule list) : IRModule list =
     if modules |> List.forall _.StaticTables.IsEmpty then modules else
     let holdsNumbers (b: IRBinding) =
         match IR.stripUnits b.Type with
         | ArrayElem at -> (match IR.stripUnits at.ElemType with IRTScalar ETString | IRTTuple _ | IRTNamed _ -> false | _ -> true)
         | _ -> true
-    let asked = Blade.PrintSelection.names ()
+    let isTuple (b: IRBinding) = match IR.stripUnits b.Type with IRTTuple _ -> true | _ -> false
     let read =
         lazy
             (modules |> List.map (fun m ->
@@ -2783,10 +2819,11 @@ let private withoutUnreadTables (modules: IRModule list) : IRModule list =
                       m.CompoundInits |> Map.toList |> List.map (fun (_, (d, k)) -> Set.union (IR.collectVarRefsIR d) (IR.collectVarRefsIR k)) |> Set.unionMany
                       m.SparseInits |> Map.toList |> List.map (snd >> IR.collectVarRefsIR) |> Set.unionMany ])
              |> Set.unionMany)
-    let unread (m: IRModule) (b: IRBinding) =
-        m.StaticTables.Contains b.Id && not (holdsNumbers b) && not (read.Value.Contains b.Id)
-        && not (asked |> Option.exists (fun names -> Blade.PrintSelection.mayName names b.Name))
-    modules |> List.map (fun m -> { m with Bindings = m.Bindings |> List.filter (unread m >> not) })
+    modules |> List.map (fun m ->
+        let unread (b: IRBinding) =
+            m.StaticTables.Contains b.Id && (not (holdsNumbers b) || isTuple b) && not (read.Value.Contains b.Id)
+        let kept = m.Bindings |> List.filter (fun b -> holdsNumbers b || not (unread b) || Blade.PrintSelection.mayPrint b.Name)
+        { m with Bindings = kept; StaticTables = kept |> List.filter unread |> List.map _.Id |> Set.ofList })
 
 /// Lower a typed module
 let lowerTypedModule (env: TypedLowerEnv) (modul: TypedModule) (rawDecls: Located<Decl> list option) : IRModule * ModuleExport =
@@ -3548,6 +3585,7 @@ let private programWriteContext (modules: IRModule list) =
           OuterLet = (fun id -> match lets.TryGetValue id with | true, v -> Some v | _ -> None)
           CopiedLet = copied
           UnknownIsWrite = true
+          KeepsNothing = (fun _ -> false)
           MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     (funcs, lets, mutableLets, chaseAlias, resolve, facts)
@@ -3682,6 +3720,66 @@ let copyHoistDeclSpans (program: IRProgram) (pairs: (IRId * Optimize.HoistDeclSo
                          | None -> Blade.Ast.noSpan)
                 IR.recordDeclSpan m.Name s
             | None -> ()
+
+/// The span of the ONE declaration that names each of `unplaced`, directly or through
+/// others of them; `noSpan` for one that declarations at two places name, because which of
+/// them is running is not known. One that nothing names is not in the answer.
+/// `spanOf` places every other function.
+let placesOf (modules: IRModule list) (unplaced: Map<IRId, IRCallable>) (spanOf: IRCallable -> Span) : Map<IRId, Span> =
+    if unplaced.IsEmpty then Map.empty else
+    let named (es: IRExpr list) =
+        let acc = System.Collections.Generic.HashSet<IRId>()
+        for e in es do
+            for x in e :: Optimize.embeddedExtentExprs e do
+                x |> iterIRExpr (fun n -> match n with IRVar (id, _) when unplaced.ContainsKey id -> acc.Add id |> ignore | _ -> ())
+        List.ofSeq acc
+    let bodyNames = unplaced |> Map.map (fun _ f -> named [ f.Body ])
+    let owners =
+        modules |> List.collect (fun m ->
+            (m.Bindings |> List.map (fun b -> (declSpanOf b.Name, named (Optimize.bindingPayload m b @ Optimize.irTypeExtentExprs b.Type))))
+            @ (m.Functions |> List.filter (fun f -> not (unplaced.ContainsKey f.Id)) |> List.map (fun f -> (spanOf f, named [ f.Body ]))))
+    let places = System.Collections.Generic.Dictionary<IRId, Span>()
+    for (span, ids) in owners do
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let work = System.Collections.Generic.Stack<IRId>(ids)
+        while work.Count > 0 do
+            let id = work.Pop()
+            if seen.Add id then
+                places[id] <-
+                    (match places.TryGetValue id with
+                     | true, s when (s.File, s.StartLine) <> (span.File, span.StartLine) -> noSpan
+                     | _ -> span)
+                for k in bodyNames[id] do work.Push k
+    places |> Seq.map (|KeyValue|) |> Map.ofSeq
+
+/// WHERE A GENERATED ROUTINE STANDS (gap G1206). A guard is located at the declaration being
+/// emitted, and a routine an elaborator made (`__math_1` for `m.inv`) is one the source does
+/// not hold, so a guard in its body had no line. It takes the line of the one declaration that
+/// uses it (IR.recordRoutineSpan) -- or of the CALL, where the routine was made for one: the
+/// math module makes a copy of a routine that can refuse for each line that calls it, and its
+/// body has that call's span (`made`, by the routine's source name; the same name may stand in
+/// two modules, so the span counts only inside the declaration). Run on the FINAL program,
+/// like `copyTwinDeclSpans`.
+let placeRoutines (made: Map<string, Span list>) (program: IRProgram) : unit =
+    let isDeclared (f: IRCallable) = (declSpanOf f.Name).StartLine > 0 || (declSpanOf f.SourceName).StartLine > 0
+    let routines =
+        program.Modules |> List.collect _.Functions
+        |> List.filter (fun f -> Blade.ElabShapes.domainOfGenerated f.SourceName <> "" && not (isDeclared f))
+        |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let spanOf (f: IRCallable) = guardSpanOf f.Name f.SourceName
+    // a lifted lambda has no line yet (CodeGenLoopNest.placeLambdas runs later): a call inside one is looked for
+    // through it, in the declaration that holds it
+    let lambdas =
+        program.Modules |> List.collect _.Functions
+        |> List.filter (fun f -> isAnonymousCallable f && not (routines.ContainsKey f.Id) && (spanOf f).StartLine = 0)
+        |> List.map (fun f -> (f.Id, f))
+    placesOf program.Modules (lambdas |> List.fold (fun m (id, f) -> Map.add id f m) routines) spanOf
+    |> Map.filter (fun id _ -> routines.ContainsKey id)
+    |> Map.iter (fun id decl ->
+        let call =
+            Map.tryFind routines[id].SourceName made |> Option.defaultValue []
+            |> List.tryFind (fun s -> s.File = decl.File && s.StartLine >= decl.StartLine && s.StartLine <= decl.EndLine)
+        recordRoutineSpan routines[id].Name (defaultArg call decl))
 
 /// Every EXECUTABLE expression of a module: function bodies, binding values
 /// and the side-table payloads each back end and the interpreter run at a
@@ -4405,9 +4503,8 @@ let resolveDeferredExtentsModule (modul: IRModule) : IRModule =
 /// general.
 let resolveUnseededSeedsModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
     let hasMark (e: IRExpr) =
-        let mutable hit = false
-        iterIRExpr (fun n -> match n with IRUnseededSeed _ -> hit <- true | _ -> ()) e
-        hit
+        // (a range's bound may be a fold: `0..reduce(a * 2, (+))`)
+        e |> IRLift.existsWithTypeChannel _.IsIRUnseededSeed
     if not (moduleExecutablePayloads modul |> List.exists hasMark) then modul
     else
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
@@ -4523,7 +4620,7 @@ let resolveUnseededSeedsModule (programFuncs: IRCallable list) (modul: IRModule)
         | IRUnseededSeed (b, _, _) when isOneLiteral b -> b
         | IRUnseededSeed (b, ty, r) -> if repro || r then identityOf b ty else b
         | _ -> e
-    let rewriteWith (foldDead: bool) (x: IRExpr) = x |> mapIRExpr (resolve foldDead) |> mapIRExpr leftover
+    let rewriteWith (foldDead: bool) (x: IRExpr) = x |> IRLift.mapWithTypeChannel (resolve foldDead) |> IRLift.mapWithTypeChannel leftover
     let resolved = mapModuleExecutablePayloads (rewriteWith true) (rewriteWith false) modul
     // FAIL CLOSED: no mark survives anywhere a back end or the interpreter
     // executes (the first W4B-D cut missed the side tables -- a random key or
@@ -4546,6 +4643,13 @@ let resolveUnseededSeedsModule (programFuncs: IRCallable list) (modul: IRModule)
 /// the legs separately. A joined evaluation must be PROVED free of observable
 /// writes: an unresolvable callee or function-typed kernel counts as a write
 /// (Optimize.exprMayWriteWith). Spanned at the enclosing declaration.
+///
+/// The bounds of a leg's ranges and the seeds of a join of folds are no part of the
+/// traversal: they are evaluated before it, leg by leg (decision G601,
+/// IRLift.orderJoinBounds), and may write. What is judged of such a leg is the rest of it.
+/// A join of maps keeps the whole judgment, and so does a fold over a fused tree
+/// (`reduce(p <&!> q, op, s)`): it spells the maps p and q in place, beside the lets that
+/// bind them, and a bound that writes would write twice.
 let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     let (_, lets, mutableLets, chaseAlias, resolve, facts) = programWriteContext modules
     ignore mutableLets
@@ -4590,9 +4694,40 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
         raise (Blade.Diagnostics.BladeDiagnosticException
                 (atWrite <| Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints (spanOf owner ownerId)
                     "a leg of this join writes a captured binding: a join (`<&!>`, `<&>`, or a reduction join) runs its legs side by side, one joint cell at a time, and evaluates a named computation its legs share once per cell (formalism 10.2), so the order and count of the leg's writes have no single meaning. Force the writing map first (`|> compute`: one evaluation, stored, in order) or fold the legs separately."))
+    // a leg of a join of folds without the bounds of its ranges, or of those of a map it
+    // reads under a name: what its cells run
+    // WALKER: spine -- a map, the maps it names; default [ e ] = "the leg whole", safe because it is then judged with its bounds
+    let rec cellsOf (seen: Set<IRId>) (e: IRExpr) : IRExpr list =
+        match e with
+        | IRApplyCombinator info ->
+            let named, others =
+                info.Arrays |> List.filter (fun a ->
+                    match a with
+                    | IRRange (ixs, _) -> not (ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain))
+                    | _ -> true)
+                |> List.partition (function IRVar (id, _) -> not (seen.Contains id) && (match lets.TryGetValue id with | true, (IRApplyCombinator _ | IRVar _) -> true | _ -> false) | _ -> false)
+            IRApplyCombinator { info with Loop = IRLit IRLitUnit; Arrays = others; ArrayTypes = []; SharedIndexTypes = []; OutputType = IRTUnit }
+            :: (named |> List.collect (cellsOf seen))
+        | IRVar (id, _) when not (seen.Contains id) ->
+            (match lets.TryGetValue id with
+             | true, ((IRApplyCombinator _ | IRVar _) as v) -> cellsOf (seen.Add id) v
+             | _ -> [ e ])
+        | _ -> [ e ]
     let check (owner: string) (ownerId: IRId option) (root: IRExpr) =
+        // (the tree of a join of folds is judged with the folds)
+        let folded = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+        // WALKER: spine -- the fusion tree of a join of folds; default = "a leg", safe because every join that is not noted here is judged whole
+        let rec underFold (e: IRExpr) =
+            match e with
+            | IRFusion (l, r) | IRParallel (l, r, _) ->
+                folded.Add e |> ignore
+                underFold l
+                underFold r
+            | _ -> ()
+        root |> iterIRExpr (function IRReduceCompute (comp, _, _) -> underFold (snd (IRLift.peelLetChain comp)) | _ -> ())
         iterIRExpr (fun n ->
             match n with
+            | IRFusion _ | IRParallel _ when folded.Contains n -> ()
             | IRFusion _ | IRParallel _ ->
                 match leavesOf n |> List.filter writes with
                 | [] -> ()
@@ -4606,7 +4741,8 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
                     // the per-leg fold kernels of a reduction join, or the ONE
                     // scalar kernel a fused tree applies per leaf, and every leaf
                     let kernels = match kernel with IRTuple ks -> ks | k -> [ k ]
-                    match (kernels @ leaves) |> List.filter writes with
+                    let cells = if kernel.IsIRTuple then leaves |> List.collect (cellsOf Set.empty) else leaves
+                    match (kernels @ cells) |> List.filter writes with
                     | [] -> ()
                     | writers -> refuse owner ownerId writers
             | _ -> ()) root
@@ -4638,6 +4774,7 @@ let private refuseWritingJoinLegs (modules: IRModule list) : unit =
     // walker applies EACH argument a call site passes for the callback.
     let parallelFacts =
         { facts with
+            KeepsNothing = (fun _ -> false)
             MovesInto = (fun _ -> None)
             Callbacks = (fun id ->
                 let key =
@@ -6363,7 +6500,7 @@ let rec private armComputesArray (e: IRExpr) : bool =
     | _ when (IRLift.arrayStageInPlace e).IsSome -> true
     | IRLet (_, v, b) -> armComputesArray b || armComputesArray v
     | IRCompute _ | IRGuard _ | IRSequence _
-    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _
+    | IRMask _ | IRFiltered _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _
     | IRArrayNegate _ | IRArrayConjugate _ | IRGram _ | IRGramApply _ | IRMatmul _ | IRSolve _ | IRLuSolve _ -> writeRulesTypeIsArray e
     // (a call returns an array it owns; one handed an array computed here has that one to place, G666)
     | IRAppAt (_, args, _, _) -> writeRulesTypeIsArray e && args |> List.exists armComputesArray
@@ -6968,7 +7105,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
         // a pre-existing cross-lane divergence, recorded in G60, not refused here)
         | IRTranspose _ | IRDecompact _ | IRGroupBy _ | IRUngroup _ | IRUngroupGrid _ | IRStack _ | IRJoin _ | IRSubset _
         | IRUngroupRows _ | IRSequence _ | IRReplicate _
-        | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _ | IRDisplayEmit _ | IRDisplayJson _
+        | IRMask _ | IRFiltered _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _ | IRDisplayEmit _ | IRDisplayJson _
         | IRDisplayNum _ | IRDisplayStr _ | IRGroupKeys _ | IRGroupBucket _ | IRSegments _ | IRSegmentsGrid _
         | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _
         | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _
@@ -7438,23 +7575,22 @@ let private wjRunFixpoint (wj: WriteJudgment) (sites: (Blade.Ast.Span * IRCallab
                              | IRVar _ -> true
                              | IRParam (nm, _, _) -> ownParams.Contains nm
                              | _ -> true
+                         match f with
+                         // An `object_for(k)` head runs k over the arrays' cells, as a map does: what
+                         // `a * b` over the arrays of a generic body is, and `exp <@> e`. It writes what
+                         // k writes, and nothing for an intrinsic. (Read as an unknown callee it counted
+                         // as a write to a and b, and a map waiting over their caller's array was refused,
+                         // BL4005, though nothing writes: G1246.)
+                         | IRObjectFor { Kernel = IRParam (nm, _, _) } when not (ownParams.Contains nm) -> ()
+                         | IRObjectFor info when (wj.Walk.Resolve info.Kernel).IsSome ->
+                             wjMarkKernelOperands wj span owner n (wj.Walk.Resolve info.Kernel).Value args
+                         | _ ->
                          if unknownCallee then
-                             // D9's capture judgment only: an `object_for(k)`
-                             // head (`exp <@> e`) runs k over the arrays' cells,
-                             // so it writes what k writes -- nothing for an
-                             // intrinsic (an IRParam that is no parameter of
-                             // this callable), what a resolved k's parameters
-                             // are written for one. Every argument still joins
-                             // the deferred-write fixpoint, as before.
+                             // D9's capture judgment only: every argument still joins
+                             // the deferred-write fixpoint.
                              let judgeArgs =
                                  match f with
-                                 | IRObjectFor info ->
-                                     (match wj.Walk.Resolve info.Kernel with
-                                      | Some k -> k.Params |> List.exists (fun p -> wj.JudgedWritten.Contains p.VarId)
-                                      | None ->
-                                          match info.Kernel with
-                                          | IRParam (nm, _, _) -> ownParams.Contains nm
-                                          | _ -> true)
+                                 | IRObjectFor _ -> true
                                  // a call through a function value writes what one
                                  // of the program's value-used callables writes:
                                  // judged only when one of them writes a parameter
@@ -7560,7 +7696,9 @@ type private BorrowHit =
       // the PRINTING value whose print-use reaches the borrower, when the use
       // is the end of the program and the borrower does not print itself
       // (loops/579: `g`, read by the kernel of `h`, which prints)
-      Printer: IRId option }
+      Printer: IRId option
+      // the values an unnamed operand names (borrowInlineCheck), itself or as spliced copies
+      OperandNames: Set<IRId> }
 
 /// The walk's state: the borrowers bound so far (every one, inside a callable
 /// body) and the dirty ones, with the write that dirtied each.
@@ -7692,7 +7830,7 @@ let rec private borrowValueSuccs (w: StorageWalk) (refs: IRExpr -> IRId list) (s
     // callee forces its return, S4), a fold, an eager array operation's fresh
     // cells (the storage walk's FRESH list) -- or no value at all
     | IRAppAt _ | IRLit _ | IRParam _ | IRBinOp _ | IRUnaryOp _ | IRComplex _ | IRFma _ | IRRandAt _ | IRExtent _
-    | IRRank _ | IRContains _ | IRProdSum _ | IRReduce _ | IRReduceCompute _ | IRMask _ | IRIntersect _ | IRUnion _
+    | IRRank _ | IRContains _ | IRProdSum _ | IRReduce _ | IRReduceCompute _ | IRMask _ | IRFiltered _ | IRIntersect _ | IRUnion _
     | IRUnique _ | IRSort _ | IRStack _ | IRJoin _ | IRSubset _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _
     | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRGroupBy _
     | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRUngroup _ | IRUngroupGrid _ | IRUngroupRows _
@@ -7801,7 +7939,7 @@ let private borrowUseBy (printer: IRId option) (ctx: BorrowCtx) (s: BorrowState)
             match s.Dirty.TryFind b with
             | Some (site, ids, kind) ->
                 if ctx.HitKeys.Add((b, site.Span)) then
-                    ctx.Hits.Add { Borrower = b; WriteSpan = site.Span; Site = site; Written = ids; WriteKind = kind; UseSpan = useSpan; Printer = printer }
+                    ctx.Hits.Add { Borrower = b; WriteSpan = site.Span; Site = site; Written = ids; WriteKind = kind; UseSpan = useSpan; Printer = printer; OperandNames = Set.empty }
             | None -> ()
 let private borrowUse (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) = borrowUseBy None ctx s ms useSpan
 let private borrowWrite (ctx: BorrowCtx) (s: BorrowState) (ids: Set<IRId>) (site: BorrowSite) (kind: string) : BorrowState =
@@ -7846,6 +7984,10 @@ let private borrowInlineOperandRoot : IRId = System.Int32.MinValue + 8
 // the "use" a printing value has at the end of the program (R5)
 let private borrowPrintSpan : Blade.Ast.Span = { Blade.Ast.noSpan with StartLine = -1 }
 let private borrowInlineCheck (ctx: BorrowCtx) (owner: IRCallable option) (site: BorrowSite) (operands: IRExpr list) (writes: Set<IRId>) =
+    let names (op: IRExpr) =
+        let acc = System.Collections.Generic.HashSet<IRId>(collectVarRefsIR op)
+        iterIRExpr (fun n -> for b in borrowSplicedFrom ctx n do acc.Add b |> ignore) op
+        Set.ofSeq acc
     if not writes.IsEmpty then
         for op in operands do
             if writeRulesIsDeferredForm op then
@@ -7854,7 +7996,7 @@ let private borrowInlineCheck (ctx: BorrowCtx) (owner: IRCallable option) (site:
                     writes.Contains borrowUnknownRoot || reads.Contains borrowUnknownRoot
                     || not (Set.intersect reads writes).IsEmpty
                 if hit && ctx.HitKeys.Add((borrowInlineOperandRoot, site.Span)) then
-                    ctx.Hits.Add { Borrower = borrowInlineOperandRoot; WriteSpan = site.Span; Site = site; Written = Set.intersect reads writes; WriteKind = "traversal"; UseSpan = site.Span; Printer = None }
+                    ctx.Hits.Add { Borrower = borrowInlineOperandRoot; WriteSpan = site.Span; Site = site; Written = Set.intersect reads writes; WriteKind = "traversal"; UseSpan = site.Span; Printer = None; OperandNames = names op }
 
 // Every binder an expression's evaluation may write (unordered): its
 // assignments (a whole `v = e` writes `v`), its calls' writes, and what every
@@ -8025,7 +8167,7 @@ let rec private borrowWalk (ctx: BorrowCtx) (owner: IRCallable option) (span: Bl
     | IRBinOp _ | IRUnaryOp _ | IRComplex _ | IRFma _ | IRRandAt _ | IRTupleProj _ | IRFieldAccess _
     | IRTupleDecons _ | IRPure _ | IRPolyIndex _ | IRPolyTail _ | IRProdSum _ | IRCompute _ | IRGuard _
     | IRChoice _ | IRBind _ | IRParallel _ | IRFusion _ | IRFallback _ | IRArrayProduct _ | IRFunctorMap _
-    | IRReplicate _ | IRZip _ | IRAlign _ | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRSort _
+    | IRReplicate _ | IRZip _ | IRAlign _ | IRMask _ | IRFiltered _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRSort _
     | IRStack _ | IRJoin _ | IRSubset _ | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _
     | IRSolve _ | IRLu _ | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _
     | IRDiag _ | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _ | IRUngroup _ | IRUngroupGrid _
@@ -8057,8 +8199,15 @@ and private borrowWalkFold (ctx: BorrowCtx) (owner: IRCallable option) (span: Bl
     // per cell afterwards reads written (R4: "a kernel, seed or leg")
     let seedWrites = seeds |> List.fold (fun acc x -> Set.union acc (borrowWritesIn ctx owner x)) Set.empty
     let site = borrowTraversalSite ctx owner span kernels [] seeds
-    borrowInlineCheck ctx owner site [ a ] (Set.union writes seedWrites)
-    borrowCells ctx site s2 uses writes (fun () -> borrowRefMentions ctx owner [ a ]) "kernel"
+    // (the start of a plain range is evaluated once, ahead of the seed, and no cell reads it:
+    // formalism 10.2, gap G209 and decision G601)
+    let cells =
+        a |> rewriteTopDown (fun n ->
+            match n with
+            | IRRange (ixs, Some _) when ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain) -> ValueSome (IRRange (ixs, None))
+            | _ -> ValueNone)
+    borrowInlineCheck ctx owner site [ cells ] (Set.union writes seedWrites)
+    borrowCells ctx site s2 uses writes (fun () -> borrowRefMentions ctx owner [ cells ]) "kernel"
 // An assignment target: its subscripts are evaluated, its base is the write.
 and private borrowWalkTarget (ctx: BorrowCtx) (owner: IRCallable option) (span: Blade.Ast.Span) (s: BorrowState) (t: IRExpr) : BorrowState =
     let walk = borrowWalk ctx owner span
@@ -8917,9 +9066,27 @@ let private ifRuleCheck (ctx: IfRuleCtx) (span: Blade.Ast.Span) (inFrame: bool) 
         | IRLet _ ->
             let (lets, fin) = ifRulePeelLets e
             let ownRegions = obj.ReferenceEquals (e, root)
+            // A CHECK the compiler put before a read is no statement of the program: it is part
+            // of the read it guards, the first let or tail after it. (`Z(1, 2)` of a map with
+            // rows of their own lengths: `let i = 1; let j = 2; check(0 <= i && .. && j <
+            // extents(Z(i))); Z(i, j)`. The length is a read of Z on the right of an `&&`, and
+            // the read after it forces Z on every run.)
+            // Not an IR walker: it steps along the list of lets, past the checks, to what they guard.
+            let rec guardedBy (rest: (IRId * IRExpr) list) =
+                match rest with
+                | (_, IRConstraintCheck (_, "BL8006", _, _)) :: rest -> guardedBy rest
+                | (_, v) :: _ -> v
+                | [] -> fin
+            let regions =
+                lets |> List.mapi (fun k (_, v) ->
+                    match v with
+                    | IRConstraintCheck (_, "BL8006", _, _) ->
+                        let read = guardedBy (List.skip (k + 1) lets)
+                        if ownRegions then read else IRTuple [ stmt; read ]
+                    | _ -> if ownRegions then v else stmt)
             let forcedFin =
-                lets |> List.fold (fun acc (_, v) ->
-                    walk frame (if ownRegions then v else stmt) acc v
+                List.zip lets regions |> List.fold (fun acc ((_, v), region) ->
+                    walk frame region acc v
                     Set.union acc (ifRuleDominatingForces ctx v)) forced
             walk frame (if ownRegions then fin else stmt) forcedFin fin
         // the condition / scrutinee / loop bounds run BEFORE the arms / cases /
@@ -10459,7 +10626,44 @@ let private ownReboundLocals (builder: IRBuilder) (modules: IRModule list) : IRM
                     { f with Body = body })
             { m with Functions = functions; MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies })
 
-let private refuseDeferredWritesAndUnorderedIfs (builder: IRBuilder) (splices: SpliceTable) (modules: IRModule list) : unit =
+/// THE MAPS A JOIN ALONE READS, WHERE THEIR WAITING WOULD SHOW (gap G1449). A map bound inside a
+/// callable body is evaluated at its binding, and at module level one that writes is too (formalism
+/// 10.2); a map only the operand slots of reduction joins read waits for the join instead
+/// (`joinDeferrableIds`), which fuses it. That is a way to evaluate it, and no rule of the language:
+/// where a write between the binding and the last cell of the join reaches what the map reads, the
+/// two evaluations differ, so the map keeps its own, as it does when anything else reads it.
+/// `hits` are the borrow's. Answers the modules with the maps they are about stored at their lets, or
+/// the hits that are about no such map, which are refused. A pure map of module level waits by the
+/// rule of the language and is not one of them.
+let private storeJoinOperandsWrittenWhileWaiting (modules: IRModule list) (hits: BorrowHit list) : Result<IRModule list, BorrowHit list> =
+    let isMap v = match v with IRApplyCombinator _ | IRComposeApply _ -> true | _ -> false
+    let waiting = System.Collections.Generic.HashSet<IRId>()
+    let lets (admits: IRExpr -> bool) (root: IRExpr) =
+        iterIRExpr (fun n -> match n with IRLet (id, v, _) when isMap v && admits v -> waiting.Add id |> ignore | _ -> ()) root
+    let allFuncs = modules |> List.collect _.Functions
+    for m in modules do
+        for f in m.Functions do lets (fun _ -> true) f.Body
+        let writes = lazy (Optimize.scheduleMayWriteIn allFuncs m)
+        for b in m.Bindings do
+            if isMap b.Value then (if writes.Value b.Value then waiting.Add b.Id |> ignore)
+            else lets (fun v -> writes.Value v) b.Value
+    let about = hits |> List.map (fun h -> (h, Set.add h.Borrower h.OperandNames |> Set.filter waiting.Contains))
+    match about |> List.filter (snd >> Set.isEmpty) |> List.map fst with
+    | _ :: _ as refused -> Error refused
+    | [] ->
+        let stored = about |> List.map snd |> Set.unionMany
+        let store (root: IRExpr) =
+            root |> mapIRExpr (fun n -> match n with IRLet (id, v, b) when stored.Contains id && isMap v -> IRLet (id, IRCompute v, b) | n -> n)
+        modules
+        |> List.map (fun m ->
+            { m with
+                Functions = m.Functions |> List.map (fun f -> { f with Body = store f.Body })
+                Bindings = m.Bindings |> List.map (fun b -> { b with Value = (if stored.Contains b.Id && isMap b.Value then IRCompute b.Value else store b.Value) }) })
+        |> Ok
+
+/// The write rules over the program. Answers the program: a map a join alone reads may have been
+/// stored at its let (storeJoinOperandsWrittenWhileWaiting), and is judged again as stored.
+let rec private refuseDeferredWritesAndUnorderedIfs (builder: IRBuilder) (splices: SpliceTable) (modules: IRModule list) : IRModule list =
     // (BLADE_PHASE_TIMING: the pass's parts, printed at its end)
     let swParts = System.Diagnostics.Stopwatch.StartNew()
     let parts = ResizeArray<string * int64>()
@@ -10515,13 +10719,16 @@ let private refuseDeferredWritesAndUnorderedIfs (builder: IRBuilder) (splices: S
         let jit = System.Runtime.JitInfo.GetCompilationTime(false) - jit0
         let jitN = System.Runtime.JitInfo.GetCompiledMethodCount(false) - jitN0
         eprintfn "[phase] borrow: %s (of which JIT %d ms, %d methods)" (borrowParts |> Seq.map (fun (n, ms) -> sprintf "%s %d ms" n ms) |> String.concat ", ") (int jit.TotalMilliseconds) jitN
-    match borrowHits with
-    | h :: _ as hits ->
+    if borrowHits.IsEmpty then modules
+    else
+    match storeJoinOperandsWrittenWhileWaiting modules borrowHits with
+    | Ok stored -> refuseDeferredWritesAndUnorderedIfs builder splices stored
+    | Error hits ->
+        let h = List.head hits
         // a NAMED borrower's hit at the same write reads better than the
         // inline-operand one (a spliced copy is both)
         let h = hits |> List.tryFind (fun x -> x.WriteSpan = h.WriteSpan && x.Borrower <> borrowInlineOperandRoot) |> Option.defaultValue h
         raise (Blade.Diagnostics.BladeDiagnosticException (borrowRefusal wj bindingById h))
-    | [] -> ()
 
 // ---------------------------------------------------------------------------
 // AN ARRAY COMPUTED BY A WHOLE `if` OR `match` ARM (gap G1058).
@@ -10546,6 +10753,8 @@ let private refuseDeferredWritesAndUnorderedIfs (builder: IRBuilder) (splices: S
 //     The parameters are the arm's free locals UNDER THEIR OWN IDS, so the
 //     lengths its types name and the kernels it applies, which capture by id,
 //     read them unchanged. An arm that rebinds one of them is refused.
+//     At top level the arm of an `if` that is not the value of a statement, but an
+//     operand in one (`reduce(if c then a * 2.0 else b, (+))`), is such a call too.
 //   * A SCALAR arm that folds an uncomputed array (`if c then reduce(xs + 1.0,
 //     (+)) else 2.0`, G1110), or another operand evaluated only sometimes (the
 //     right of `&&`, a guard's body), is such a call too: the C++ lane folds in a
@@ -10588,6 +10797,19 @@ let private computeDeferredArms (builder: IRBuilder) (modules: IRModule list) : 
     else
     let allFuncs = modules |> List.collect _.Functions
     let (funcs, lets, mutableLets, _, _, _) = programWriteContext modules
+    // The uncomputed maps an arm binds and never reads: they evaluate nothing (formalism 10.2). (A writing map was
+    // computed at its let, `forceEffectfulModuleLets`, and stays.)
+    let isWaitingMap v = match v with IRApplyCombinator _ | IRComposeApply _ -> true | v -> isArrayWrapperValue v
+    let rec dropUnreadMapLets (e: IRExpr) =
+        let named = System.Collections.Generic.HashSet<IRId>(collectVarRefsIR e)
+        for x in Optimize.embeddedExtentExprs e do named.UnionWith (collectVarRefsIR x)
+        for id in List.ofSeq named do
+            match Map.tryFind id funcs with
+            | Some c -> for cap in c.Captures do named.Add cap.Id |> ignore
+            | None -> ()
+        let unread n = match n with IRLet (id, v, _) -> isWaitingMap v && not (named.Contains id) | _ -> false
+        if not (existsIRExpr unread e) then e
+        else e |> mapIRExpr (fun n -> match n with IRLet (_, _, body) when unread n -> body | n -> n) |> dropUnreadMapLets
     let deferred = writeRulesDeferredBinders bindings allFuncs mutableLets
     let bindingById = bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let ctx : IfRuleCtx =
@@ -10717,6 +10939,10 @@ let private computeDeferredArms (builder: IRBuilder) (modules: IRModule list) : 
                 let (waiting, given) = free |> List.partition (fun (id, _) -> deferred.Contains id && not (forced.Contains id))
                 let computed (v: IRExpr) = if isArray v && writeRulesIsDeferredForm v then IRCompute v else v
                 let value = match e with IRLet _ | IRCompute _ -> e | e when isArray e -> IRCompute e | e -> e
+                // (the arm is a function's body now: a map one of its lets binds is evaluated there,
+                // `forceCallableBody`, or left out where nothing reads it. An arm of a body went through that already;
+                // one of top-level code holds the maps of its blocks, and those the lift named, uncomputed.)
+                let value = value |> dropUnreadMapLets |> forceCallableBody (fun _ -> false)
                 let body = List.foldBack (fun (id, _) b -> IRLet (id, computed lets[id], b)) waiting value
                 let ps = given |> List.mapi (fun k (id, ty) -> { Name = $"__bfa_l{k}"; Type = ty; Index = k; VarId = id; Stated = [] })
                 let hid = builder.FreshId()
@@ -10780,8 +11006,9 @@ let private computeDeferredArms (builder: IRBuilder) (modules: IRModule list) : 
                 | e -> e
             // `forced`: what the statements before this one forced, and what this
             // one forces on every run; `root`: the node is a whole statement of a body
+            // (below a statement an array `if` is an operand, and no lane computes its arm there: `called`)
             let rec walk (called: bool) (root: bool) (forced: Set<IRId>) (e: IRExpr) : IRExpr =
-                let inner = walk called false forced
+                let inner = walk true false forced
                 let scalarArm (x: IRExpr) = if root then walk called true forced x else foldCall forced (inner x)
                 match e with
                 | IRIf (c, t, f) when isArray e ->
@@ -12135,7 +12362,8 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // path carrying `@`, which the repo-handle scan declines -- and
     // reference-equal for programs with no `import icechunk`. Errors cannot
     // arise on this path: typecheck ran `expand` first and rejected them.
-    let rawProgram = rawProgram |> Option.map Blade.ProviderDesugar.desugarOrIdentity
+    // (and the names of constants, `pi`, which the checker replaced too)
+    let rawProgram = rawProgram |> Option.map (Blade.Unfold.nameConstants >> Blade.ProviderDesugar.desugarOrIdentity)
     Blade.StageZero.refuseZeroMovingStages program   // a stage over an uncomputed guard / choice that could move a zero (G335)
     let env = { emptyTypedEnv() with Builder = builder }
     // A name the program assigns anywhere holds no body (the shared test,
@@ -12156,6 +12384,14 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
                  | TExprLambda li -> env.FoldBodies[b.VarId] <- (li.Params |> List.map (_.VarId), li.Body)
                  | _ -> ())
             | _ -> ()
+    // (placeRoutines, below)
+    let madeAt =
+        [ for m in program.Modules do
+            for d in m.Decls do
+                match d with
+                | TDeclFunction fd when Blade.ElabShapes.domainOfGenerated fd.SourceName <> "" -> (fd.SourceName, fd.Body.Span)
+                | _ -> () ]
+        |> List.groupBy fst |> List.map (fun (n, xs) -> (n, List.map snd xs)) |> Map.ofList
     let mutable currentExports = Map.empty<string, ModuleExport>
     let mutable irModules = []
     
@@ -12217,6 +12453,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         currentExports <- Map.add moduleName exports currentExports
         irModules <- irModules @ [irModule]
     irModules <- withoutUnreadTables irModules
+
+    // The blocks of a compound over a packed group are one plain axis from here on (decision G1095).
+    let irModules = Blade.PackedBlocks.rewriteModules env.Builder irModules
 
     // Monomorphize arity-polymorphic functions first: Poly<T^N> packs
     // get expanded into N concrete params per call site, whichever module
@@ -12292,7 +12531,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     refuseWritingJoinLegs irModules
     refuseForeignKernelCaptures irModules
     let swRules = System.Diagnostics.Stopwatch.StartNew()
-    refuseDeferredWritesAndUnorderedIfs builder env.Splices irModules
+    let irModules = refuseDeferredWritesAndUnorderedIfs builder env.Splices irModules
     if Blade.Toolchain.envFlag Blade.Knobs.phaseTiming false then
         eprintfn "[phase] lower: through the write rules: %d ms (the rules alone: %d ms)" swLower.ElapsedMilliseconds swRules.ElapsedMilliseconds
 
@@ -12317,6 +12556,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // a plan that mints an emitter name checks the WHOLE program's spellings
     // (stream-group-aggregate's `__sga` guard, round 4 wave 10 lane a, A3).
     let programBindingNames = lazy (irModules |> List.collect (fun m -> m.Bindings |> List.map _.Name))
+    let programNames = lazy (irModules |> List.collect (fun m -> m.Bindings |> List.map (fun b -> (b.Id, b.Name))) |> Map.ofList)
     // Every module's type declarations (the EnumIdx key backstop, R3).
     let programTypeDefs = irModules |> List.collect _.Types
     // The same snapshot with constant-scrutinee matches folded, as every module's
@@ -12390,6 +12630,10 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         let foreignRefs =
             if irModules.Length < 2 then Set.empty
             else moduleRefs.Force() |> List.filter (fun (n, _) -> n <> irModule.Name) |> List.map snd |> Set.unionMany
+        // The NaN rule (decision G848): the tests go in here, once, ahead of every pass
+        // that moves or drops a store. Knob: BLADE_NAN_POISON, off by default.
+        let irModule =
+            if Knobs.nanPoisonOn () then NanPoison.markModule env.Builder foreignRefs programNames.Value programTypeDefs irModule else irModule
         // PM19 terminal selection must run before IRLift/CSE and every
         // schedule side table (the transpose normal form's alias plan
         // included). It reads explicit seeds only, after their resolution
@@ -12432,7 +12676,11 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // A function that folds its argument, called on a map: the fold runs over the map's terms (`mean(x * y)`).
         // Ahead of fusion and call elision, which then see the written-out fold. Gate: BLADE_CALL_ELIDE.
         let irModule = Blade.OptimizeCallElision.inlineFoldCallees env.Builder programFuncs irModule
+        let nanIdFloor = env.Builder.CurrentId ()
         let irModule = Optimize.optimizeModuleWithForeignCensus env.Builder programFuncs (irModules.Length < 2) foreignRefs irModule
+        // ... and behind the passes that fuse maps, the NaN tests a later one covers go. Gate: BLADE_NAN_PROVE.
+        let irModule =
+            if Knobs.nanPoisonOn () then NanPoison.dropRedundant env.Builder foreignRefs programNames.Value nanIdFloor programTypeDefs irModule else irModule
         // Lift inline forms (mask/sort/intersect/union/group_by/group_keys
         // appearing in non-let-RHS positions) into auto-let bindings so
         // codegen sees the canonical "let-bound" pattern uniformly.
@@ -12443,7 +12691,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // unreadable callee counts as a rebinding. Built on first use: only a
         // program with a rebound array name ever asks.
         let liftCallbacks = lazy ((OptimizeAnalysis.scheduleFactsWith true programFuncs irModule).Callbacks)
-        let irModule = IRLift.liftInlineFormsModuleWith (fun id -> liftCallbacks.Force () id) programFuncs irModule env.Builder
+        let irModule = IRLift.liftInlineFormsModuleWith (fun id -> liftCallbacks.Force () id) foreignRefs programFuncs irModule env.Builder
         // S2/S4, SECOND APPLICATION -- and it has to be here, not only at
         // `lowerTypedExpr` time. `lowerArrayBinOpsModule` SYNTHESIZES fresh
         // `IRApplyCombinator` nodes (an array-vs-array binop becomes
@@ -12466,7 +12714,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
             { irModule with
                 Functions =
                     irModule.Functions
-                    |> List.map (fun f -> { f with Body = forceCallableBody f.Body }) }
+                    |> List.map (fun f -> { f with Body = forceCallableBody (fun _ -> false) f.Body }) }
         // Scratch reuse across barriers (Blade.Optimize.planPoolReuse): runs
         // HERE, after the second S2/S4 application, because its candidates
         // are the forced (`IRCompute`-wrapped) body-local applies and the
@@ -12665,6 +12913,8 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // a kernel-invariant hoist's minted callables are located as the per-cell
     // evaluation was (gap G151)
     copyHoistDeclSpans program (Optimize.HoistDeclTable.all ())
+    // a routine an elaborator made is located at the declaration that uses it (gap G1206)
+    placeRoutines madeAt program
     { program with DeclSpans = (IR.declSpansCell ()).Value }
 
 // Typecheck warning surfacing (shared by every CLI lane)

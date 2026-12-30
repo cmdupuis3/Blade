@@ -1,0 +1,35 @@
+// TEST: Axes pair by position: two names, two lengths, and a name an unnamed operand hides (rejects)
+// Decision G1091: nothing is reordered to make names meet. A sum over an unnamed
+// operand has the named one's names, so a third operand still meets them.
+// ERROR-CONTAINS: first differ at index record 1 of 2 -- operand 1 has 'Lat' and operand 2 has 'Lon'
+// ERROR-CONTAINS: operand 2 has 'Lon' and operand 3 has 'Lev'
+// ERROR: BL3027 @ 25:13
+// ERROR: BL3027 @ 26:13
+// ERROR: BL3027 @ 27:19
+// ERROR: BL3027 @ 28:30
+// ERROR: BL3027 @ 29:54
+// ERROR: BL3016 @ 30:13
+// ERROR: BL3016 @ 31:13
+// ERROR: BL3027 @ 32:33
+// ERROR: BL3027 @ 33:44
+// ERROR: BL3027 @ 34:56
+type Lat = Idx<2>
+type Lon = Idx<3>
+type Lev = Idx<3>
+let t: Array<Float64 like Lat, Lon> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let u: Array<Float64 like Lon, Lat> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let v: Array<Float64 like Lat, Lev> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let w = method_for(0..2, 0..3) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let wide = method_for(0..2, 0..4) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let row: Array<Float64 like Lon> = [1.0, 2.0, 3.0]
+let lev: Array<Float64 like Lev> = [1.0, 2.0, 3.0]
+let a = t + u
+let b = t + v
+let c = (w + t) + v
+let d = method_for(zip(w, t, v)) <@> lambda(x, y, z) -> x + y + z |> compute
+let e = object_for(lambda(x, y) -> x * y) <@> zip(t, v) |> compute
+let f = t + wide
+let g = w + wide
+let h = (Float64(0..3) + row) + lev
+let i = method_for(zip(Float64(0..3), row, lev)) <@> lambda(x, y, z) -> x + y + z |> compute
+let j = object_for(lambda(x, y) -> x * y) <@> zip(row, lev) |> compute

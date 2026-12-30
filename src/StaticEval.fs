@@ -42,6 +42,16 @@ type StaticValue =
     /// it); the unit survives in `StaticEnv.Quantities`.
     | SVQuantity of StaticValue * Blade.Types.UnitSig
 
+/// Is this value, or a member of it, a NaN?
+let rec holdsNan (v: StaticValue) : bool =
+    match v with
+    | SVFloat x -> System.Double.IsNaN x
+    | SVFloat32 x -> System.Single.IsNaN x
+    | SVTuple vs | SVArray vs -> vs |> List.exists holdsNan
+    | SVStruct (_, fields) -> fields |> List.exists (snd >> holdsNan)
+    | SVQuantity (x, _) -> holdsNan x
+    | SVInt _ | SVBool _ | SVString _ | SVUnit | SVInt32 _ | SVNat32 _ | SVNat64 _ -> false
+
 /// The members of a folded tuple or array.
 [<return: Struct>]
 let (|SVCells|_|) (v: StaticValue) : StaticValue list voption =
@@ -76,9 +86,9 @@ let declaredWidth (aliases: Map<string, TypeExpr>) (t: TypeExpr option) : Blade.
         | TyFloat64 | TyNamed ("Float64", _) -> Some Blade.Types.ETFloat64
         | TyInt32 | TyNamed ("Int32", _) -> Some Blade.Types.ETInt32
         | TyInt64 | TyNamed ("Int64", _) -> Some Blade.Types.ETInt64
-        // (`Nat<I>` over an index type is an Int64 position: declaredOrNatWithUnit)
-        | TyNamed ("Nat", []) | TyNamed ("Nat64", _) -> Some Blade.Types.ETNat64
-        | TyNamed ("Nat32", _) -> Some Blade.Types.ETNat32
+        // (with an argument, a unit or an index type: declaredOrNatWithUnit)
+        | TyNamed (("Nat" | "Nat64"), []) -> Some Blade.Types.ETNat64
+        | TyNamed ("Nat32", []) -> Some Blade.Types.ETNat32
         | TyBounded (inner, _, _) -> width fuel inner
         | TyNamed (n, []) when fuel > 0 -> Map.tryFind n aliases |> Option.bind (width (fuel - 1))
         | _ -> None
@@ -323,7 +333,7 @@ let private mathOfBuild (name: string) (f: float -> float) : float -> float =
     | _ -> f
 
 let private litMathNames : Set<string> =
-    Set.union Blade.GradCommon.mathIntrinsics (set [ "abs"; "atan2"; "log_base"; "complex" ])
+    Set.union Blade.GradCommon.mathIntrinsics (Set.union Blade.GradCommon.binaryMathIntrinsics (set [ "abs"; "complex" ]))
 
 /// THE literal-only (LO) predicate on the SURFACE -- the one every surface
 /// reader shares (the static fold here, the checker's pushes
@@ -382,6 +392,9 @@ let private litWidthsAndValue (e: Expr) : (Blade.Types.ElemType * Blade.Types.El
         | ExprKind.ExprLit (LitFloat x) ->
             if Blade.Types.LiteralDefaults.floatDefaultAt x e.Span <> Blade.Types.ETFloat32 then f32 <- false
             Some (Choice2Of2 x)
+        // (the smallest Int64, whose literal holds its own negation: Ast.negated)
+        | AstNegIntLit System.Int64.MinValue ->
+            Some (Choice1Of2 (bigint System.Int64.MinValue)) |> judged
         | ExprKind.ExprUnaryOp (op, x) ->
             let v = value x
             if op = OpNeg then
@@ -399,13 +412,16 @@ let private litWidthsAndValue (e: Expr) : (Blade.Types.ElemType * Blade.Types.El
                      | OpDiv when not b.IsZero -> Some (Choice1Of2 (bigint.Divide (a, b)))
                      | OpMod when not b.IsZero -> Some (Choice1Of2 (bigint.Remainder (a, b)))
                      | OpCaret when b.Sign >= 0 && b <= bigint 4096 -> Some (Choice1Of2 (bigint.Pow (a, int b)))
+                     | OpMath2 "min" -> Some (Choice1Of2 (min a b)) | OpMath2 "max" -> Some (Choice1Of2 (max a b))
+                     | OpMath2 name -> floatOp (OpMath2 name) (float a) (float b)
                      | _ -> None)
                 | Some a, Some b ->
                     floatOp op (asF a) (asF b)
                 | _ -> None)
         | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "abs" }, [ x ]) ->
             value x |> Option.map (function Choice1Of2 i -> Choice1Of2 (abs i) | Choice2Of2 f -> Choice2Of2 (abs f)) |> judged
-        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("atan2" | "log_base" as name) }, [ a; b ]) ->
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar (("min" | "max") as name) }, [ a; b ]) -> value (inheritSpan e (ExprKind.ExprBinOp (Elementwise, OpMath2 name, a, b)))
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name }, [ a; b ]) when Blade.GradCommon.isBinaryMathIntrinsic name ->
             (match value a, value b with
              | Some x, Some y -> floatOp (OpMath2 name) (asF x) (asF y) |> judged
              | _ -> None)
@@ -422,6 +438,7 @@ let private litWidthsAndValue (e: Expr) : (Blade.Types.ElemType * Blade.Types.El
          | OpAdd -> Some (x + y) | OpSub -> Some (x - y) | OpMul -> Some (x * y)
          | OpDiv -> Some (x / y) | OpMod -> Some (x % y) | OpCaret -> Some (x ** y)
          | OpMath2 "atan2" -> Some (atan2 x y) | OpMath2 "log_base" -> Some (log x / log y)
+         | OpMath2 name -> Map.tryFind name Blade.RealFns.binary |> Option.map (fun f -> f x y)
          | _ -> None)
         |> Option.map Choice2Of2
     let root = value e
@@ -616,8 +633,10 @@ let knownBuiltinNames () : Set<string> =
         [ "exp"; "log"; "log10"; "sqrt"; "sin"; "cos"; "tan"
           "sinh"; "cosh"; "tanh"; "asin"; "acos"; "atan"
           "floor"; "ceil"; "atan2"; "log_base"; "fma"
-          "abs"; "min"; "max"; "length"; "prodsum" ]
+          "abs"; "length"; "prodsum" ]
     Set.unionMany [ Set.ofList core
+                    Blade.RealFns.unary.Keys |> Set.ofSeq
+                    Blade.RealFns.binary.Keys |> Set.ofSeq
                     externalBuiltins.Keys |> Set.ofSeq
                     syntacticBuiltins.Keys |> Set.ofSeq ]
 
@@ -811,9 +830,8 @@ let private foldProviderRead (env: StaticEnv) (inner: Expr) : Result<StaticValue
 /// annotation fixes (evalLitTree at Int32 / Float32), and a leaf that does not
 /// fit it was wrapped (`int32 n`) or overflowed (`float32 f`) silently. The
 /// first such leaf -- a negated literal judged whole -- is raised and reported
-/// by resolveStatics as the checker reports it (BL3020 at the literal). An
-/// EXPLICIT cast (`Int32(5000000000)`) is the user's conversion and is not
-/// judged.
+/// by resolveStatics as the checker reports it (BL3020 at the literal). So is a
+/// literal under a cast the user wrote, `Int32(5000000000)` (decision D15).
 exception LiteralMisfit of Span * Blade.Types.ElemType * string
 
 /// R28, A STATIC VALUE AT A DECLARED WIDTH (formalism 2.4: "A `let static`
@@ -890,7 +908,7 @@ let private literalMisfitLeaf (fw: Blade.Types.ElemType) (iw: Blade.Types.ElemTy
         | ExprKind.ExprLit (LitInt n) when not (fitsI n) -> Some (e.Span, iw, Blade.Types.LiteralDefaults.intText n)
         | ExprKind.ExprLit (LitFloat f) when not (fitsF f e.Span) -> Some (e.Span, fw, Blade.Types.LiteralDefaults.floatTextAt f e.Span)
         | AstNegIntLit n ->
-            if fitsI (-n) then None else Some (e.Span, iw, "-" + Blade.Types.LiteralDefaults.intText n)
+            if fitsI (-n) then None else Some (e.Span, iw, Blade.Types.LiteralDefaults.negIntText n)
         | ExprKind.ExprUnaryOp (OpNeg, ({ Kind = ExprKind.ExprLit (LitFloat f) } as fl)) ->
             if fitsF f fl.Span then None else Some (e.Span, fw, "-" + Blade.Types.LiteralDefaults.floatTextAt f fl.Span)
         | ExprKind.ExprUnaryOp (_, x) -> go x
@@ -1015,6 +1033,56 @@ let atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticVal
     | Some q when normalizeStatic q = normalizeStatic v -> q
     | _ -> atWidth (Map.tryFind name env.Widths) v
 
+/// `__signed(e)`, written by signedStatics alone: an unsigned value as the signed one of the same
+/// number, any other value as it is.
+[<Literal>]
+let signedCallMarker = "__signed"
+
+let private signedValue (v: StaticValue) : StaticValue =
+    let x, u = quantityParts v
+    if (unsignedOf x).IsSome then withUnit u (normalizeStatic x) else v
+
+/// The `where` clause of a `static struct` reads what it names as signed Int64, whatever
+/// unsigned type it has (formalism 2.4, decision G827): one clause is one predicate, as a
+/// domain, in a fold and on a value built at run time. The fields are the caller's to
+/// read so. This writes `Int64(n)` for every unsigned static `n` of the clause; `past` hears
+/// of one whose value Int64 does not hold. With `calls`, for the evaluator alone, the result of
+/// a static function is read so too (signedCallMarker).
+let signedStatics (env: StaticEnv) (calls: bool) (past: string -> StaticValue -> unit) (fields: Set<string>) (clause: Expr) : Expr =
+    let unsignedStatic (name: string) =
+        match Map.tryFind name env.Values with
+        | Some v when not (env.Locals.Contains name) ->
+            let v = fst (quantityParts (atRecordedWidth env name v))
+            if (unsignedOf v).IsSome then Some v else None
+        | _ -> None
+    let read (e: Expr) (name: string) =
+        match unsignedStatic name with
+        | Some v ->
+            (match normalizeStatic v with
+             | SVInt _ -> ()
+             | _ -> past name v)
+            { e with Kind = ExprKind.ExprApp ({ e with Kind = ExprKind.ExprVar (Blade.Types.castNameOf Blade.Types.ETInt64) }, [ e ]) }
+        | None -> e
+    let rec go (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprVar n when not (fields.Contains n) -> read e n
+        | ExprKind.ExprField ({ Kind = ExprKind.ExprVar o }, f) when not (fields.Contains o) -> read e $"{o}.{f}"
+        | ExprKind.ExprField (o, f) -> { e with Kind = ExprKind.ExprField (go o, f) }
+        | ExprKind.ExprApp (f, args) ->
+            let call = { e with Kind = ExprKind.ExprApp (f, List.map go args) }
+            (match f.Kind with
+             | ExprKind.ExprVar name when calls && env.Functions.ContainsKey name ->
+                 { e with Kind = ExprKind.ExprApp ({ e with Kind = ExprKind.ExprVar signedCallMarker }, [ call ]) }
+             | _ -> call)
+        | ExprKind.ExprBinOp (m, op, l, r) -> { e with Kind = ExprKind.ExprBinOp (m, op, go l, go r) }
+        | ExprKind.ExprUnaryOp (op, x) -> { e with Kind = ExprKind.ExprUnaryOp (op, go x) }
+        | ExprKind.ExprIf (c, t, f) -> { e with Kind = ExprKind.ExprIf (go c, go t, go f) }
+        | ExprKind.ExprTuple es -> { e with Kind = ExprKind.ExprTuple (List.map go es) }
+        | ExprKind.ExprArrayLit es -> { e with Kind = ExprKind.ExprArrayLit (List.map go es) }
+        | ExprKind.ExprTyped (x, t) -> { e with Kind = ExprKind.ExprTyped (go x, t) }
+        | _ -> e
+    go clause
+
 /// Bind a name inside the fold.
 let private bindLocal (name: string) (v: StaticValue) (env: StaticEnv) : StaticEnv =
     { env with Values = Map.add name v env.Values; Locals = Set.add name env.Locals
@@ -1036,19 +1104,26 @@ let private withTypeOf (scope: StaticEnv) (name: string) (v: StaticValue) (e: Ex
     | _ -> env
 
 /// The width a written type declares, where `declared` (its `declaredWidth`) could not
-/// say: `Nat<u>` is the unsigned integer when `u` is a unit of the module, an Int64
-/// position when it is an index type.
+/// say: `Nat<u>` and `Nat32<u>` are the unsigned integers when `u` is a unit of the module,
+/// and positions when it is an index type, signed and 64 and 32 bits wide.
 let private declaredOrNatWithUnit (env: StaticEnv) (declared: Blade.Types.ElemType option) (t: TypeExpr option) : Blade.Types.ElemType option =
+    let ofName (name: string) (isUnit: bool) =
+        match name, isUnit with
+        | "Nat32", true -> Some Blade.Types.ETNat32
+        | "Nat32", false -> Some Blade.Types.ETInt32
+        | _, true -> Some Blade.Types.ETNat64
+        | _, false -> None
     let rec nat fuel (t: TypeExpr) =
         match t with
         | TyBounded (inner, _, _) -> nat fuel inner
-        | TyNamed ("Nat", [ TyUnitExpr _ ]) -> true
-        | TyNamed ("Nat", [ TyNamed (u, []) ]) | TyNamed ("Nat", [ TyVar (u, Some _) ]) -> env.Units.ContainsKey u
+        | TyNamed (("Nat" | "Nat32" | "Nat64") as n, [ TyUnitExpr _ ]) -> ofName n true
+        | TyNamed (("Nat" | "Nat32" | "Nat64") as n, [ TyNamed (u, []) ]) | TyNamed (("Nat" | "Nat32" | "Nat64") as n, [ TyVar (u, Some _) ]) ->
+            ofName n (env.Units.ContainsKey u)
         | TyNamed (n, []) when fuel > 0 ->
-            (match Map.tryFind n env.Aliases with Some t' -> nat (fuel - 1) t' | None -> false)
-        | _ -> false
+            (match Map.tryFind n env.Aliases with Some t' -> nat (fuel - 1) t' | None -> None)
+        | _ -> None
     match declared, t with
-    | None, Some t when nat 32 t -> Some Blade.Types.ETNat64
+    | None, Some t -> nat 32 t
     | _ -> declared
 
 // ---- Units (G770) ----
@@ -1334,7 +1409,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
 
     // A WIDTH CAST folds (round 6 rule 7): a literal-only operand takes the
     // cast's width within its class (`Float64(0.1)` is the double nearest
-    // 0.1, never the Float32 0.1 widened); anything else converts once from
+    // 0.1, never the Float32 0.1 widened) and must fit it; anything else converts once from
     // its own width -- the runtime's static_cast, BL8014's range refusal
     // included.
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" as cast) }, [ arg ])
@@ -1343,6 +1418,8 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
         let operand =
             if isLitOnly arg then
                 let fw, iw = litWidthsUnder target arg
+                // (a literal under a cast the user wrote must fit it, as under an annotation: decision D15)
+                if UserCasts.isUserCast expr.Span then refuseMisfit fw iw arg
                 evalLitTree env fuel (depth + 1) fw iw arg
             else evalCore env fuel (depth + 1) arg
         operand |> Result.bind (fun v ->
@@ -1354,6 +1431,8 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                      when (staticMisfitMessage target v "").IsSome -> fuel.Wrapped <- true
              | _ -> ())
             convertStatic target v |> Result.map (withUnit u))
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar marker }, [ call ]) when marker = signedCallMarker ->
+        evalCore env fuel (depth + 1) call |> Result.map signedValue
     // `a(i, j)`: an array is a function of its indices.
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name } as head, args) when namesArray env name ->
         evalCore env fuel (depth + 1) head |> Result.bind (evalSubscript env fuel depth args)
@@ -1590,7 +1669,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
         let declaredFieldWidth (fn: string) =
             match Map.tryFind name env.Structs with
             | Some info ->
-                info.FieldDecls |> List.tryFind (fun d -> d.Name = fn) |> Option.bind (fun d -> declaredWidth env.Aliases (Some d.Type))
+                info.FieldDecls |> List.tryFind (fun d -> d.Name = fn) |> Option.bind (fun d -> declaredOrNatWithUnit env (declaredWidth env.Aliases (Some d.Type)) (Some d.Type))
             | None -> None
         let checkField (fn: string) (v: StaticValue) (sp: Span) =
             match declaredFieldWidth fn |> Option.bind (fun w -> staticMisfitMessage w (fst (quantityParts v)) $"field '{fn}' of {name}") with
@@ -1659,10 +1738,20 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             match Map.tryFind name env.Structs with
             | Some info when not info.Conjuncts.IsEmpty ->
                 // (a static struct's fields are coordinates, signed: formalism 2.4)
-                let coordinate v = if info.IsStatic then (let x, u = quantityParts v in if (unsignedOf x).IsSome then withUnit u (normalizeStatic x) else v) else v
+                let coordinate v = if info.IsStatic then signedValue v else v
+                let names = Set.ofList (List.map fst fieldVals)
+                let conjuncts = if info.IsStatic then info.Conjuncts |> List.map (signedStatics env true (fun _ _ -> ()) names) else info.Conjuncts
+                let pastInt64 =
+                    if not info.IsStatic then None else
+                    let named = info.Declared |> List.map collectFreeNames |> Set.unionMany
+                    fieldVals |> List.tryFind (fun (fn, v) -> named.Contains fn && (unsignedOf (fst (quantityParts (coordinate v)))).IsSome)
+                match pastInt64 with
+                | Some (fn, v) ->
+                    Error $"Constraint violation in {name} (static): field '{fn}' is {(integerOf (fst (quantityParts v))).Value}, and the where clause reads it as a signed Int64, which does not hold it"
+                | None ->
                 let bodyEnv =
                     fieldVals |> List.fold (fun e (fn, v) -> bindLocal fn (coordinate v) e) { env with UnitTarget = None }
-                let total = info.Conjuncts.Length
+                let total = conjuncts.Length
                 let rec checkAll i cs =
                     match cs with
                     | [] -> Ok result
@@ -1676,7 +1765,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                                 else Error $"Constraint violation in {name} (static, conjunct {i})"
                             | Ok _ -> Error $"constraint of {name} is not a boolean at compile time"
                             | Error why -> Error $"constraint of {name} cannot fold: {why}"
-                checkAll 1 info.Conjuncts
+                checkAll 1 conjuncts
             | _ -> Ok result)
 
     | ExprKind.ExprRead inner ->
@@ -2065,7 +2154,7 @@ and private applyBuiltin (name: string) (argVals0: StaticValue list) : Result<St
     | _ when not (argVals0 |> List.exists _.IsSVQuantity) -> applyBareBuiltin name argVals0
     | "abs", [ SVQuantity (x, u) ] -> applyBareBuiltin name [ x ] |> Result.map (withUnit (Some u))
     | "sqrt", [ SVQuantity (x, u) ] -> applyBareBuiltin name [ x ] |> Result.map (withUnit (Blade.Types.unitSqrt u))
-    | ("min" | "max"), [ a; b ] ->
+    | ("min" | "max" | "hypot"), [ a; b ] ->
         let x, y, u = joined a b
         applyBareBuiltin name [ x; y ] |> Result.map (withUnit u)
     | "fma", [ a; b; c ] ->
@@ -2080,15 +2169,17 @@ and private applyBuiltin (name: string) (argVals0: StaticValue list) : Result<St
             | Some p, (z, Some w) -> (convertMagnitude w p z |> Option.defaultValue z), Some p
             | p, (z, w) -> z, Option.orElse w p
         applyBareBuiltin name [ x; y; z ] |> Result.map (withUnit u)
-    // (the ratio of the two is all atan2 reads)
-    | "atan2", _ -> applyBareBuiltin name (bare argVals0)
+    // (the ratio of the two is all atan2 reads, and the sign of a quantity has no unit)
+    | ("atan2" | "sign"), _ -> applyBareBuiltin name (bare argVals0)
     | _ when litMathNames.Contains name -> applyBareBuiltin name (argVals0 |> List.map pureStatic)
     | _ -> applyBareBuiltin name (bare argVals0)
 
 and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Result<StaticValue, string> =
     let narrowMath (f: float -> float) (x: float32) = SVFloat32 (float32 (f (float x)))
     match name, argVals0 with
-    | _, [ SVFloat32 x ] when litMathNames.Contains name && name <> "abs" && name <> "min" && name <> "max" && name <> "atan2" && name <> "log_base" && name <> "fma" ->
+    | _, [ SVFloat32 x ] when Map.containsKey name Blade.RealFns.unary -> Ok (narrowMath Blade.RealFns.unary[name] x)
+    | "hypot", [ SVFloat32 a; SVFloat32 b ] -> Ok (SVFloat32 (float32 (Blade.RealFns.hypot (float a) (float b))))
+    | _, [ SVFloat32 x ] when litMathNames.Contains name && name <> "abs" && not (Blade.GradCommon.isBinaryMathIntrinsic name) ->
         let fn =
             match name with
             | "exp" -> exp | "log" -> log | "log10" -> log10 | "sqrt" -> sqrt
@@ -2106,8 +2197,8 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
     | "fma", [ SVFloat32 a; SVFloat32 b; SVFloat32 c ] -> Ok (SVFloat32 (System.MathF.FusedMultiplyAdd (a, b, c)))
     | "abs", [ SVFloat32 f ] -> Ok (SVFloat32 (abs f))
     | "abs", [ SVInt32 n ] -> Ok (SVInt32 (if n < 0 then 0 - n else n))
-    | "min", [ SVFloat32 a; SVFloat32 b ] -> Ok (SVFloat32 (min a b))
-    | "max", [ SVFloat32 a; SVFloat32 b ] -> Ok (SVFloat32 (max a b))
+    | "min", [ SVFloat32 a; SVFloat32 b ] -> Ok (SVFloat32 (float32 (Blade.RealFns.minimum (float a) (float b))))
+    | "max", [ SVFloat32 a; SVFloat32 b ] -> Ok (SVFloat32 (float32 (Blade.RealFns.maximum (float a) (float b))))
     | "abs", [ SVNat32 _ | SVNat64 _ ] -> Ok argVals0.Head
     | ("min" | "max"), [ a; b ] when (unsignedOf a).IsSome && (unsignedOf b).IsSome ->
         let w = if unsignedOf a = unsignedOf b then (unsignedOf a).Value else Blade.Types.ETNat64
@@ -2129,6 +2220,7 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
                 "asin", asin; "acos", acos; "atan", atan
                 "floor", floor; "ceil", ceil
             ]
+            |> Map.foldBack Map.add Blade.RealFns.unary
         // Binary math intrinsics (Grad.binaryMathIntrinsics). Same whitelist
         // discipline as the unary table, one arity up; log_base folds through
         // the same log/log quotient CodeGen emits, so a static fold and a
@@ -2137,6 +2229,7 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
             Map.ofList [
                 "atan2", (fun y x -> atan2 y x)
                 "log_base", (let log = mathOfBuild "log" log in fun x b -> log x / log b)
+                "hypot", Blade.RealFns.hypot
             ]
         match name, argVals with
         | _, [v] when (Map.containsKey name mathFns) && (asFloat v).IsSome ->
@@ -2151,8 +2244,8 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
         | "abs", [SVFloat f] -> Ok (SVFloat (abs f))
         | "min", [SVInt a; SVInt b] -> Ok (SVInt (min a b))
         | "max", [SVInt a; SVInt b] -> Ok (SVInt (max a b))
-        | "min", [SVFloat a; SVFloat b] -> Ok (SVFloat (min a b))
-        | "max", [SVFloat a; SVFloat b] -> Ok (SVFloat (max a b))
+        | "min", [SVFloat a; SVFloat b] -> Ok (SVFloat (Blade.RealFns.minimum a b))
+        | "max", [SVFloat a; SVFloat b] -> Ok (SVFloat (Blade.RealFns.maximum a b))
         | "length", [SVCells xs] -> Ok (SVInt (int64 xs.Length))
         | "prodsum", (SVCells _ :: _) when argVals |> List.forall (function SVCells _ -> true | _ -> false) ->
             // Static mirror of the runtime prodsum intrinsic: sum_t prod_l
@@ -2236,7 +2329,14 @@ and convertStatic (target: Blade.Types.ElemType) (v: StaticValue) : Result<Stati
 
 
 /// Evaluate binary operations with type promotion
+/// Under the NaN rule (BLADE_NAN_POISON, formalism 2.4) a comparison of a NaN
+/// decides nothing: the fold fails with the run time's sentence.
 and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticValue, string> =
+    match op with
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe when (holdsNan lv || holdsNan rv) && Blade.Knobs.nanPoisonOn () ->
+        Error "Static evaluation: a NaN would decide a comparison (the NaN rule, BL8018 at run time)"
+    | _ -> evalBinOpOver op lv rv
+and private evalBinOpOver (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticValue, string> =
     // ROUND 6 WIDTHS. Two Float32s: float32 arithmetic, ROUNDED AFTER EVERY
     // OPERATION (.NET's float32 operators are single-rounded on x64 RyuJIT,
     // SSE scalar single -- what the box runs). Two Int32s: 32-bit WRAPPING
@@ -2299,8 +2399,7 @@ and evalBinOp (op: BinOp) (lv: StaticValue) (rv: StaticValue) : Result<StaticVal
          | OpLe -> Ok (SVBool (a <= b))
          | OpGt -> Ok (SVBool (a > b))
          | OpGe -> Ok (SVBool (a >= b))
-         | OpMath2 "atan2" -> applyBuiltin "atan2" [ lv; rv ]
-         | OpMath2 "log_base" -> applyBuiltin "log_base" [ lv; rv ]
+         | OpMath2 name -> applyBuiltin name [ lv; rv ]
          | _ -> Error (sprintf "Static evaluation: cannot apply %s to %s and %s" (Blade.StableKey.text op) (Blade.StableKey.text lv) (Blade.StableKey.text rv)))
     | _, SVInt32 a, SVInt32 b ->
         (match op with
@@ -2573,7 +2672,7 @@ do registerSyntacticStaticBuiltin "segments" (fun env _ args ->
 let inheritDomainBounds (extentOf: string -> Expr option) (fields: FieldDecl list) =
     fields |> List.map (fun f ->
         match f.Type, f.Bound with
-        | TyNamed ("Nat", [TyNamed (name, [])]), None ->
+        | TyNamed (("Nat" | "Nat32" | "Nat64"), [TyNamed (name, [])]), None ->
             match extentOf name with
             | Some hi ->
                 let lo = mkExpr noSpan (ExprLit (LitInt 0L))
@@ -2631,6 +2730,9 @@ let private foldDeclared (env: StaticEnv) (pd: PendingStatic) : Result<StaticEnv
         misfit <- Some (sp, msg)
         Error msg
     match folded with
+    // the NaN rule (formalism 2.4): a static is a stored value
+    | Ok value when holdsNan value && Blade.Knobs.nanPoisonOn () ->
+        Error { Names = pd.Names; Reason = $"""a NaN would be stored in '{String.concat "', '" pd.Names}' (the NaN rule, BL8018 at run time)"""; Span = pd.Span; Misfit = misfit }
     | Ok value ->
         let value = meetAnnotation env pd.Annot value
         // Top level: every folded static is a module global,

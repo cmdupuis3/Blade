@@ -26,6 +26,9 @@ let corner = R((8, 6))
 - `Array<T like Band>` stores only the solutions. Read a cell with its key, `R((i, j))`; a wildcard
   key `R((2, _))` gives a row. A key that is not a solution aborts (BL8006).
 - `idx_card(Band)` is the number of solutions, at compile time.
+- The clause reads unsigned fields, and the unsigned statics it names, as signed Int64: `a - b <= 1` over
+  two `Nat` fields admits `a = 1, b = 2`. This holds for the domain, for a `let static` value and for a value
+  built at run time. A static or a field bound that Int64 does not hold is refused in a clause (BL3043).
 - A field is `Int32<min=.., max=..>`, `Int64<..>`, `Nat`, or `Nat<X>` for a named index type `X`,
   which takes X's range and hands the kernel an index of type `X`, so `a(i)` needs no cast.
 - A domain is the whole iteration space: `range<Band, J>` is refused.

@@ -1,0 +1,84 @@
+// TEST: A tuple's member at another scale converts where the unit of the result is written
+// Gap G1323, by the rule of G769: 2 km and 500 meters were 502.0.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let two: Float64<km> = 2.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [1.0, 2.0]
+function t(p: (T, Int64)) = p[0] + h
+function arrays(p: (T^1, Int64)) = reduce(p[0], (+)) + h
+function nested(p: ((T, Int64), U)) = p[0][0] + h
+function apart(p: (T, Int64)) = { let (a, b) = p
+    a + h }
+function matched(p: (T, Int64)) = match p with | (a, b) -> a + h
+struct Q { v: Float64<km>, n: Int64 }
+struct R { p: (Float64<km>, Int64) }
+function of_struct(q: Q) = q.v + h
+function of_field(q: R) = q.p[0] + h
+function beside(p: (Q, T)) = p[0].v + h
+function mixed(p: (T, Float64<km>)) = { let q = p
+    q[1] + h }
+function far(p: (T, Int64)) = p[0] > h
+function make(x, n: Int64) = (x, n)
+function same(x) = x
+function counted(p: (T, Int64)) = if p[1] > 1 then p[0] * 2.0 else p[0]
+function f(x) = x + h
+let a: Float64<km> = t((two, 1))
+let b: Float64<meter> = t((two, 1))
+let c: Float64<meter> = t((h, 1))
+let e: Float64<km> = arrays((xs, 1))
+let g: Float64<km> = nested(((two, 1), 2))
+let i: Float64<km> = apart((two, 1))
+let j: Float64<km> = matched((two, 1))
+// a member that writes its unit asks nothing, nor does a struct's field
+let k = mixed((two, two))
+let l = of_struct(Q { v = two, n = 1 })
+let m = of_field(R { p = (two, 1) })
+let n = beside((Q { v = two, n = 1 }, s))
+let o = far((two, 1))
+// returned and taken apart by the caller
+let (q, r) = make(two, 1)
+let u = q + h
+let v = { let (w, x) = same((two, 1))
+    w + h }
+// in a kernel, and an open value beside a count
+let y: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> t((x, 1)) |> compute
+let z: Float64<km> = counted((f(two), 2))
+// a member copied into a variable and stored again, by itself, taken apart, and with the letter
+function stored(p: (T, Int64)) = { let mut q = p[0]
+    q = q + h
+    q }
+function stored_apart(p: (T, Int64)) = { let (a, n) = p
+    let mut q: T = a
+    q = q + h
+    q }
+let aa: Float64<meter> = stored((two, 1))
+let bb: Float64<km> = stored((two, 1))
+let cc: Float64<km> = stored_apart((two, 1))
+// a lambda applied where it is written
+let dd: Float64<meter> = (lambda(p) -> p[0] + h)((two, 1))
+let ee: Float64<km> = (lambda(p, q) -> p[0] + q)((two, 1), h)
+// EXPECT: a = 2.5
+// EXPECT: b = 2500.0
+// EXPECT: c = 1000.0
+// EXPECT: e = 3.5
+// EXPECT: g = 2.5
+// EXPECT: i = 2.5
+// EXPECT: j = 2.5
+// EXPECT: k = 2.5
+// EXPECT: l = 2.5
+// EXPECT: m = 2.5
+// EXPECT: n = 2.5
+// EXPECT: o = true
+// EXPECT: u = 2.5
+// EXPECT: v = 2.5
+// EXPECT: y = [1.5, 2.5]
+// EXPECT: z = 5.0
+// EXPECT: aa = 2500.0
+// EXPECT: bb = 2.5
+// EXPECT: cc = 2.5
+// EXPECT: dd = 2500.0
+// EXPECT: ee = 2.5

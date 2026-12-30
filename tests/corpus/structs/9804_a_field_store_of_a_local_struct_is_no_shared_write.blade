@@ -1,0 +1,37 @@
+// TEST: a parallel kernel and a leg of a join may call a function that stores a field of its own struct
+// Gap G1465 (deep review 5). A struct is a value (formalism 2.7): `h.b = w` changes h and nothing else, so no other cell or
+// leg can see it. Such a call was refused as a write to storage from outside (BL4005).
+type C = Idx<4>
+struct Pair { u: Float64, v: Float64 }
+struct Box { a: Array<Float64 like Idx<3>>, b: Float64 }
+let xs: Array<Float64 like C> = [1.0, 2.0, 3.0, 4.0]
+let x0: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function scalars(w: Float64) -> Pair = {
+    let mut h = Pair { u = w, v = w }
+    h.v = w * 2.0
+    h
+}
+// the struct names the caller's array; the store gives its field another one
+function boxed(x: Array<Float64 like Idx<3>>, w: Float64) -> Box = {
+    let mut h = Box { a = x, b = w }
+    h.a = x + w
+    h.b = w * 2.0
+    h
+}
+// a copy of a parameter; a cell of an array the struct holds, made here; a struct in a tuple
+function moved(p: Pair, w: Float64) -> Pair = { let mut q = p
+    q.u = q.u + w
+    q }
+function filled(w: Float64) -> Float64 = {
+    let mut h = Box { a = [0.0, 0.0, 0.0], b = w }
+    h.a(1) = w * 3.0
+    h.a(1) + h.b
+}
+function threaded(z: Float64) where omp(z: 1) -> Float64 =
+    scalars(z).v + reduce(boxed(x0, z).a, (+)) + moved(scalars(z), 1.0).u + filled(z)
+let cells = method_for(xs) <@> threaded |> compute
+let l = method_for(xs)
+let both = reduce((l <@> lambda(z) -> reduce(boxed(x0, z).a, (+)) + boxed(x0, z).b) <&!> (l <@> lambda(z) -> scalars(z).v), (+))
+// EXPECT: cells = [17.0, 27.0, 37.0, 47.0]
+// EXPECT: both = (74.0, 20.0)
+// EXPECT: x0 = [1.0, 2.0, 3.0]

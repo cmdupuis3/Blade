@@ -1,0 +1,9 @@
+// TEST: a waiting map read in place in one place and forced in another (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let g = method_for(a) <@> lambda(x) -> z / (x - 1.0)
+let n = reduce(g, lambda(p, q) -> p, 7.0)
+let y = g(1)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'g'

@@ -108,6 +108,17 @@ let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int
         | SVInt n -> Ok (int n)
         | _ -> Error $"{what}: expected a static int")
 
+/// `ensure` for a routine that can REFUSE its operand (singular, not positive definite, not converged): one copy for
+/// each source line that calls it, because the refusal names that line and a copy has only one line to name (gap
+/// G1206). `m.solve` and `m.lu` are the model: they have no routine at all, their whole code stands at each call. The
+/// copy is made with the call's span, which is where its checks and Lowering.placeRoutines find the line.
+let private ensureAtCall (st: GenState) (op: string) (parts: objnull) (make: string -> FunctionDecl) : string =
+    let decl = synthSpan ()
+    let at = if st.Site.StartLine > 0 then st.Site else decl
+    ensureT st $"{fingerprint op parts} called at line {at.StartLine} of {defaultArg at.File System.String.Empty}" op (fun nm ->
+        setSynthSpan at
+        try make nm finally setSynthSpan decl)
+
 // Op elaboration
 
 let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, unfold, mode_product, hosvd"
@@ -214,9 +225,13 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         dimsOf env scope op aE |> Result.bind (fun dims ->
             match dims with
             | [ n; n2 ] when n = n2 ->
-                let decl = match op with "det" -> detDecl | "inv" -> invDecl | _ -> choleskyDecl
-                ensure st (fingerprint op (box (n, widthKey p))) op (fun nm -> Ok (decl p nm n))
-                |> Result.map (fun nm -> syn (ExprApp (v nm, [ aE ])))
+                let parts : objnull = box (n, widthKey p)
+                let nm =
+                    match op with
+                    | "det" -> ensureT st (fingerprint op parts) op (fun nm -> detDecl p nm n)
+                    | "inv" -> ensureAtCall st op parts (fun nm -> invDecl p nm n)
+                    | _ -> ensureAtCall st op parts (fun nm -> choleskyDecl p nm n)
+                Ok (syn (ExprApp (v nm, [ aE ])))
             | [ n; n2 ] -> Error $"{op}: the argument must be square (got {n}x{n2})"
             | _ -> Error $"{op}: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
     | "det", _ -> Error "det: expected det(A) -- A an n x n matrix, returning its determinant"
@@ -235,8 +250,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         dimsOf env scope "svd" aE |> Result.bind (fun dims ->
             match dims with
             | [m; n] when m >= n ->
-                ensure st (fingerprint "svd" (box (m, n, sweeps, widthKey p))) "svd" (fun nm -> Ok (svdDecl p nm m n sweeps))
-                |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+                let nm = ensureAtCall st "svd" (box (m, n, sweeps, widthKey p)) (fun nm -> svdDecl p nm m n sweeps)
+                Ok (syn (ExprApp (v nm, [aE])))
             | [m; n] ->
                 Error $"svd: m < n unsupported ({m}x{n}); svd the transpose (transpose(A, [0, 1])) and swap U/V"
             | _ -> Error "svd: the argument must be rank-2 (Array<Float64 like Idx<m>, Idx<n>>)"))
@@ -262,8 +277,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                 if markerRoute then
                     refuseLiteralOperands env scope "eigh" (List.truncate 1 written) |> Result.map (fun () -> syn (ExprApp (v "__math_eigh", [aE])))
                 else
-                    ensure st (fingerprint "eigh" (eighKey p n sweeps)) "eigh" (fun nm -> Ok (eighDecl p nm n sweeps))
-                    |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+                    let nm = ensureAtCall st "eigh" (eighKey p n sweeps) (fun nm -> eighDecl p nm n sweeps)
+                    Ok (syn (ExprApp (v nm, [aE])))
             | [n; n2] -> Error $"eigh: the argument must be square (got {n}x{n2}); symmetry is assumed, not checked"
             | _ -> Error "eigh: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>, symmetric)"))
     | "eigh", _ -> Error "eigh: expected eigh(S) or eigh(S, SWEEPS)"
@@ -279,8 +294,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                             if mi >= 1 then Ok mi else Error "eig: MAXITER must be >= 1")
                     | _ -> Error "eig: at most one MAXITER argument"
                 maxIterRes |> Result.bind (fun maxIter ->
-                    ensure st (fingerprint "eig" (box (n, maxIter, widthKey p))) "eig" (fun nm -> Ok (eigDecl p nm n maxIter))
-                    |> Result.map (fun nm -> syn (ExprApp (v nm, [aE]))))
+                    let nm = ensureAtCall st "eig" (box (n, maxIter, widthKey p)) (fun nm -> eigDecl p nm n maxIter)
+                    Ok (syn (ExprApp (v nm, [aE]))))
             | [n; n2] -> Error $"eig: the argument must be square (got {n}x{n2})"
             | _ -> Error "eig: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
     | "eig", _ -> Error "eig: expected eig(A) or eig(A, MAXITER) -- returns (LRE, LIM) by descending modulus"
@@ -334,14 +349,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                     if List.exists2 (fun rk ik -> rk < 1 || rk > ik) ranks dims then
                         Error $"""hosvd: each truncation rank must be in 1..I_k (dims [{(dims |> List.map string |> String.concat ", ")}], ranks [{(ranks |> List.map string |> String.concat ", ")}])"""
                     else
-                        // Per-mode helpers. The eigh fingerprint matches the m.eigh arm exactly, so hosvd and user eigh
-                        // calls of the same shape share one generated function.
+                        // Per-mode helpers. The eigh key matches the m.eigh arm exactly, so hosvd and user eigh
+                        // calls of the same shape on one line share one generated function.
                         let gramNames =
                             [ for mode in 0 .. r - 1 ->
                                 ensureT st (fingerprint "gram" (box (dims, mode, widthKey p))) "hosvd" (fun nm -> gramDecl p nm dims mode) ]
                         let eighNames =
                             [ for mode in 0 .. r - 1 ->
-                                ensureT st (fingerprint "eigh" (eighKey p dims[mode] defaultSweeps)) "eigh" (fun nm -> eighDecl p nm dims[mode] defaultSweeps) ]
+                                ensureAtCall st "eigh" (eighKey p dims[mode] defaultSweeps) (fun nm -> eighDecl p nm dims[mode] defaultSweeps) ]
                         // Successive core shapes: mode n contracts against dims-with-earlier-modes-already-truncated.
                         let mutable curDims = dims
                         let mptNames =
@@ -351,9 +366,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                                             (fun nm -> modeProdTDecl p nm dcur mode ranks[mode])
                                 curDims <- dcur |> List.mapi (fun k d -> if k = mode then ranks[mode] else d)
                                 nm ]
-                        ensure st (fingerprint "hosvd" (box (dims, ranks, widthKey p))) "hosvd"
-                            (fun nm -> Ok (hosvdDecl p nm dims ranks gramNames eighNames mptNames))
-                        |> Result.map (fun nm -> syn (ExprApp (v nm, [xE])))))
+                        let nm = ensureAtCall st "hosvd" (box (dims, ranks, widthKey p)) (fun nm -> hosvdDecl p nm dims ranks gramNames eighNames mptNames)
+                        Ok (syn (ExprApp (v nm, [xE])))))
     | "hosvd", _ -> Error "hosvd: expected hosvd(X) or hosvd(X, R1, ..., RN) with static ranks"
     | _ -> Error $"math: unknown op '{op}' (available: {opList})"
 

@@ -766,7 +766,7 @@ let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCode
                     let names =
                         forms |> List.map (function
                             | Some (Choice1Of2 op) -> op
-                            | Some (Choice2Of2 kind) -> (if kind < 4 then "maximum" else "minimum")
+                            | Some (Choice2Of2 kind) -> (if picksLargest kind then "maximum" else "minimum")
                             | None -> "?")
                     $"""chains({chains}) for each of {legs.Length} legs ({String.concat ", " names})"""
                 (foldLanesUsedCell ()).Value <- true
@@ -901,7 +901,7 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             let (boundDecls, bounds) = readOnce [ fst a0; fst b0 ]
             let (aExt, bExt) = (bounds[0], bounds[1])
             let (extentsDecl, ownedExtents) = retExtents 2 [a0; b0]
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 2> {{name}} = { allocate<promote<{{elemTypeStr}}, 2>::type>({{name}}_extents), {{name}}_extents };"""
+            let allocDecl = denseDeclShort ind elemTypeStr 2 name (name + "_extents")
             let loopCode = [
                 $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{aExt}}; __i0++) {"""
                 $$"""{{ind}}    for (size_t __i1 = 0; __i1 < {{bExt}}; __i1++) {"""
@@ -940,7 +940,7 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             let dims = List.init rank (extentAt 0)
             let (boundDecls, bounds) = readOnce (dims |> List.map fst)
             let (extentsDecl, ownedExtents) = retExtents rank dims
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, {{rank}}> {{name}} = { allocate<promote<{{elemTypeStr}}, {{rank}}>::type>({{name}}_extents), {{name}}_extents };"""
+            let allocDecl = denseDeclShort ind elemTypeStr rank name (name + "_extents")
             let pad d = ind + String.replicate d "    "
             let loopCode =
                 (List.zip ivs bounds |> List.mapi (fun d (iv, b) -> $$"""{{pad d}}for (size_t {{iv}} = 0; {{iv}} < {{b}}; {{iv}}++) {"""))
@@ -1504,7 +1504,7 @@ let tryGenMergedCompute (ctx: CodeGenContext) (name: string) (infos: ApplyInfo l
                           outputElemType outputRank symmArg extentsName with
                 | Ok rhs -> rhs
                 | Error msg -> recordCodegenRefusal msg; $"{{ nullptr, {extentsName} }};\n#error \"{msg}\""
-            let allocDecl = $"{ind}Array<{outputElemType}, {outputRank}> {lname} = {allocRhs};"
+            let allocDecl = $"{ind}{allocatedType (classifyOutputStorage cg.OutputType) outputElemType outputRank symmArg} {lname} = {allocRhs};"
             (match cg.OutputType with
              | ArrayElem at when isFreeableDenseArrayType at ->
                  leafRegs.Add(fun () ->

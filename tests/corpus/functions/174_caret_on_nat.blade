@@ -1,0 +1,11 @@
+// TEST: `Nat^1` is a rank-1 array of Nat64
+// Decision G825 (27 Dec): `Nat` is no type of its own, it is Nat64 everywhere. The caret was
+// refused (BL1004), and before that made a type variable named `Nat`.
+function f(x: Nat^1) = x
+function total(x: Nat64^1) -> Nat = reduce(x, (+))
+let y = f([1, 2])
+let z = total(y)
+let w = f(Nat64([3, 4]))
+// EXPECT: y = [1, 2]
+// EXPECT: z = 3
+// EXPECT: w = [3, 4]

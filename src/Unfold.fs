@@ -326,7 +326,8 @@ let rec private substScoped (fresh: (string -> string) option) (m: Map<string, E
             (s' :: rest', fin')
     mapExprPre (fun x ->
         match x.Kind with
-        | ExprKind.ExprVar n -> Map.tryFind n m
+        // (a value without a place of its own stands where the name stood)
+        | ExprKind.ExprVar n -> Map.tryFind n m |> Option.map (fun v -> if v.Span.StartLine = 0 then { v with Span = x.Span } else v)
         | ExprKind.ExprLambda (ps, wc, body) ->
             let bound = ps |> List.map (_.Name) |> Set.ofList
             let (m', ren) = enter m bound (body :: (ps |> List.choose (_.Default)))
@@ -374,6 +375,38 @@ let rec private substScoped (fresh: (string -> string) option) (m: Map<string, E
 // step-ordinal names into the slice expression during the recursive-array
 // desugar.)
 let substFree (m: Map<string, Expr>) (e: Expr) : Expr = substScoped None m e
+
+/// `pi` is a name for the literal 3.141592653589793, in every expression where the program does not bind the name itself:
+/// so it takes the width of what stands beside it, and is a Float32 where nothing fixes one, as the written digits are
+/// (formalism 2.4). Replaced in the program as parsed, ahead of every stage, by the checker's entry and by lowering's, so
+/// that no stage has a rule for it. A module that declares or imports a `pi` keeps its own throughout.
+let nameConstants (program: Program) : Program =
+    let constants : Map<string, Expr> = Map.ofList [ ("pi", mkExpr noSpan (ExprKind.ExprLit (LitFloat System.Math.PI))) ]
+    let named (e: Expr) = if (collectAllVars e).Contains "pi" then substFree constants e else e
+    let ownsPi (m: ModuleDecl) =
+        m.Decls |> List.exists (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> (patternBinders b.Pattern).Contains "pi"
+            | DeclFunction fd -> fd.Name = "pi"
+            | DeclImport (_, ImportSelective names) -> List.contains "pi" names
+            | DeclImport (path, ImportQualified alias) -> defaultArg alias (List.last path) = "pi"
+            | _ -> false)
+    let ofFunction (fd: FunctionDecl) =
+        if fd.Params |> List.exists (fun p -> p.Name = "pi") then fd
+        else { fd with Body = named fd.Body; Params = fd.Params |> List.map (fun p -> { p with Default = Option.map named p.Default }) }
+    { program with
+        Modules =
+            program.Modules |> List.map (fun m ->
+                if ownsPi m then m else
+                { m with
+                    Decls =
+                        m.Decls |> List.map (fun d ->
+                            match d.Value with
+                            | DeclLet b -> { d with Value = DeclLet { b with Value = named b.Value } }
+                            | DeclStatic b -> { d with Value = DeclStatic { b with Value = named b.Value } }
+                            | DeclFunction fd -> { d with Value = DeclFunction (ofFunction fd) }
+                            | DeclImpl impl -> { d with Value = DeclImpl { impl with Methods = List.map ofFunction impl.Methods } }
+                            | _ -> d) }) }
 
 /// Alpha-rename every binder introduced inside an inlined static-function
 /// body ("fresh names per unfold instance") so opaque argument expressions

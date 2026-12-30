@@ -133,6 +133,8 @@ let private unaryOp (p: Printer) (op: IRUnaryOp) =
     | IRMath name -> p.Out ("math:" + quote name)
     // the cast's location is a panic's report position, not its meaning
     | IRCast (et, _) -> p.Out ("cast:" + Blade.StableKey.text et)
+    | IRNanTest (site, _) -> p.Out ("nan-test:" + quote (nanSiteMessage site))
+    | IRIsNan -> p.Out "isnan"
 
 let rec private ty (p: Printer) (t: IRType) : unit =
     match t with
@@ -268,7 +270,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRBeginPoolScope _ | IRReleasePools _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _
     | IRComposeApply _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
     | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _
-    | IRGuard _ | IRSequence _ | IRReplicate _ | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _
+    | IRGuard _ | IRSequence _ | IRReplicate _ | IRMask _ | IRFiltered _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _
     | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ | IRGroupBy _ | IRGroupKeys _
     | IRGroupBucket _ | IRSegments _ | IRSegmentsGrid _ | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _

@@ -1,0 +1,50 @@
+// TEST: A lambda applied where it is written, in a kernel, over two scales nobody writes (rejects)
+// Gap G1326: no value of an open scale comes out of it.
+// ERROR: BL3041 @ 39:9
+// ERROR: BL3041 @ 40:9
+// ERROR: BL3041 @ 41:9
+// ERROR: BL3041 @ 42:9
+// ERROR: BL3041 @ 43:9
+// ERROR: BL3041 @ 44:9
+// ERROR: BL3041 @ 45:9
+// ERROR: BL3041 @ 46:9
+// ERROR: BL3041 @ 47:9
+// ERROR: BL3041 @ 49:9
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function once(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> w + c)(v) |> compute
+    m(1) }
+function two(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w, z) -> w + z)(v, c) |> compute
+    m(1) }
+function nested(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (lambda(z) -> z + c)(w))(v) |> compute
+    m(1) }
+function members(a, c) = { let m = method_for(a) <@> lambda(v) -> { let t = (lambda(w) -> (w, c))(v)
+    t[0] + t[1] } |> compute
+    m(1) }
+function taken(a, c) = { let m = method_for(a) <@> lambda(v) -> { let (p, q) = (lambda(w) -> (w, c))(v)
+    max(p, q) } |> compute
+    m(1) }
+function beside(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (w, w))(v)[0] + c |> compute
+    m(1) }
+function composed(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> (w, c)) >> (lambda(p) -> p[0]))(v) + c |> compute
+    m(1) }
+function scaled(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w * c) >> (lambda(z) -> z / c))(v) + c |> compute
+    m(1) }
+function cells(a, c) = { let m = method_for(a) <@> lambda(v) -> (v, c)
+    let q = method_for(m) <@> lambda(p) -> p[0] + p[1] |> compute
+    q(1) }
+let b = once(xs, h)
+let c = two(xs, h)
+let d = nested(xs, h)
+let e = members(xs, h)
+let f = taken(xs, h)
+let g = beside(xs, h)
+let i = composed(xs, h)
+let j = scaled(xs, h)
+let k = cells(xs, h)
+// at the top of a module
+let l = (method_for(xs) <@> lambda(x) -> (lambda(v) -> v + h)(x) |> compute)(1)

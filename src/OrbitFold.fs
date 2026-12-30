@@ -263,6 +263,7 @@ let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (
     | IRParam (name, _, _) when levelNames.Contains name -> Some "the kernel uses a level coordinate beyond the read"
     | IRParam _ -> Some "the kernel reads a parameter the fold cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]
@@ -731,6 +732,7 @@ let rec private strictWalk (resolveCl: IRExpr -> IRCallable option) (levels: Set
     | IRParam (name, _, _) when boundNames.Contains name -> None
     | IRParam _ -> Some "reads a parameter the scatter cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]

@@ -1224,17 +1224,22 @@ let buildLoopNestCodeGen
             let sharedRecords = info.SharedIndexTypes
             // Reference first real array for extent lookups
             let refArrayName = if not (List.isEmpty arrayNames) then arrayNames[0] else "arr0"
+            // The loop levels of a record: its axes, but ONE for a record of kept
+            // cells (compound, sparse), whatever the number of coordinates in a key --
+            // the nest walks the cells (buildRawLoopLevels' rule; gap G1466: a level for
+            // each coordinate read `.data` of a cell).
+            let levelsOf (sr: IRIndexType) = match sr with IxCompound -> 1 | _ -> sr.Rank
             // Base dim in refArray's extents for each record = cumulative prior
-            // rank; also equals the record's base global loop level.
+            // levels; also equals the record's base global loop level.
             let baseDims =
                 sharedRecords
-                |> List.scan (fun acc sr -> acc + sr.Rank) 0
+                |> List.scan (fun acc sr -> acc + levelsOf sr) 0
                 |> List.take sharedRecords.Length
             List.zip sharedRecords baseDims
             |> List.collect (fun (sr, baseDim) ->
                 let isAntisymmetric = sr.Symmetry = SymAntisymmetric
                 let isTriangular = sr.Symmetry = SymSymmetric || isAntisymmetric
-                [0 .. sr.Rank - 1] |> List.map (fun k ->
+                [0 .. levelsOf sr - 1] |> List.map (fun k ->
                     let level = baseDim + k
                     let indexName = $"__i{level}"
                     // Triangular bounds chain within the RECORD's own levels only.

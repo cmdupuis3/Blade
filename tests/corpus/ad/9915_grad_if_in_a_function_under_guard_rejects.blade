@@ -1,0 +1,7 @@
+// TEST: A Function With An If, Called In The Body Of A Guard (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: an `if` is differentiated as the value of a `let`
+import ad as ad
+function h(x: Float64) -> Float64 = if x * x + 0.1 > 1.0 then x else x * x
+function f(x: Float64, n: Int64) -> Float64 = guard(n > 0, h(x))
+let (v, d) = ad.grad(f)(Float64(2.0), 1)

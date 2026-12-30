@@ -1,0 +1,8 @@
+// TEST: A Cell Stored Into An Array Field Is Checked By The Element's Bound (aborts)
+// Gap G1340.
+// ABORT: error[BL8001]: Bound violation in 'field xs' (max)
+struct S { xs: Array<Int64<min=0, max=9> like Idx<2>>, n: Int64 }
+let mut s = S { xs = [1, 2], n = 3 }
+s.xs(1) = 9
+s.xs(0) = 10
+let x = s.xs(0)

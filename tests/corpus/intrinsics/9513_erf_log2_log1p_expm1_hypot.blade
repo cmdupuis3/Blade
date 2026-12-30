@@ -1,0 +1,31 @@
+// TEST: erf, log2, log1p, expm1 and hypot, against 50-digit values
+// The small arguments are where log(1.0 + x) and exp(x) - 1.0 lose their digits, and hypot has no overflow on the way.
+Unit meters
+let x: Array<Float64 like Idx<3>> = [0.5, -1.0, 2.0]
+let e = erf(x)
+let l2 = log2(Float64(10.0))
+let whole = log2(Float64(1024.0))
+let small: Float64 = 1e-10
+let lp = log1p(small) * 1e10
+let em = expm1(small) * 1e10
+let em1 = expm1(Float64(1.0))
+let h = hypot(Float64(3.0), Float64(4.0))
+let far = hypot(Float64(3e200), Float64(4e200)) / 5e200
+let of_ints = hypot(3, 4)
+let a: Float64<meters> = 5.0
+let b: Float64<meters> = 12.0
+let d: Float64<meters> = hypot(a, b)
+let lengths = hypot(x, 0.0)
+let narrow = erf(0.5)
+// EXPECT: e = [0.520499877813047, -0.842700792949715, 0.995322265018953]
+// EXPECT: l2 = 3.32192809488736
+// EXPECT: whole = 10.0
+// EXPECT: lp = 0.99999999995
+// EXPECT: em = 1.00000000005
+// EXPECT: em1 = 1.71828182845905
+// EXPECT: h = 5.0
+// EXPECT: far = 1.0
+// EXPECT: of_ints = 5.0
+// EXPECT: d = 13.0
+// EXPECT: lengths = [0.5, 1.0, 2.0]
+// EXPECT: narrow = 0.5205

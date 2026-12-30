@@ -1,0 +1,65 @@
+// TEST: a function nothing calls does not break the ones beside it
+// `jacobians`, called or not, gives `newton_step` a concrete table, so `newton_step` itself is no generic function any
+// more, while the `local_fit` it calls still is. Every call of both goes to a specialization, so nothing reaches the
+// originals: the pass that drops unreached generic functions took `local_fit` away and left `newton_step` naming it
+// ("dangling VarId reference", BL6001). A function that names a dropped one goes with it. The numbers mean nothing.
+import rand as r
+function monomials(d: Int64) = method_for(0..d, 0..4) <@> lambda(f, k) -> f |> compute
+function regression(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let terms = most + 0
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let F = method_for(0..terms, 0..n) <@> lambda(f, a) -> x(a, 0) |> compute
+    let G = method_for(0..d, 0..n) <@> lambda(i, a) -> y(a, i) |> compute
+    let FF = gram(F, F)
+    let ridge = 1e-10 * reduce(method_for(0..terms) <@> lambda(f) -> FF(f, f), (+)) / Float64(terms) + 1e-200
+    let A = method_for(0..terms, 0..terms) <@> lambda(f, g) -> if f == g then FF(f, g) + ridge else FF(f, g) |> compute
+    let GF = gram(G, F)
+    let coef = gram(GF, A)
+    (F, G, coef)
+}
+function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let d = extents(x)[1]
+    let (F, G, coef) = regression(x, y, c, h, table, most)
+    let value = method_for(0..d) <@> lambda(i) -> x(0, i) |> compute
+    let J = method_for(0..d, 0..d) <@> lambda(i, j) -> coef(i, j) |> compute
+    (value, J, prodsum(F(0), F(0)))
+}
+function newton_step(x: T^2, y: T^2, c: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
+    let d = extents(x)[1]
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    let Mt = method_for(0..d, 0..d) <@> lambda(i, j) -> J(j, i) |> compute
+    let MM = gram(Mt, Mt)
+    let A = method_for(0..d, 0..d) <@> lambda(i, j) -> MM(i, j) |> compute
+    let right = method_for(0..1, 0..d) <@> lambda(o, i) -> value(i) |> compute
+    let step = gram(right, A)
+    method_for(range<Idx<9>>) <@> lambda(i) -> c(i) + step(0, 0) |> compute
+}
+function fixed_point(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = newton_step(x, y, c0, h, table, terms)
+function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<74>> = {
+    let d = extents(x)[1]
+    let c = fixed_point(x, y, c0, h, table, terms)
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    method_for(range<Idx<74>>) <@> lambda(q) -> {
+        let k = Int64(q)
+        if k == 73 then weight
+        else 0.0
+    } |> compute
+}
+function jacobians(x: T^2, y: T^2, widths: S^1, first: Float64, need: Float64, key: Int64) = {
+    let d = extents(x)[1]
+    let table = monomials(d)
+    let quartic = extents(table)[0]
+    let cubic = quartic * 4 / (d + 4)
+    let tries = method_for(0..4) <@> lambda(k) -> {
+        let c0 = method_for(range<Idx<9>>) <@> lambda(i) -> if Int64(i) < d then x(k, 0) else 1.0 |> compute
+        fit_row(x, y, c0, first, table, cubic)
+    } |> compute
+}
+let x: Array<Float64 like Idx<200>, Idx<2>> = r.normal_at(16, 1, 0, [200, 2])
+let c0: Array<Float64 like Idx<9>> = [0.1, 0.1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+let table = monomials(2)
+let a = newton_step(x, x, c0, 0.45, table, 10)
+// EXPECT: a = [54757703714.0211, 54757703714.0211, 54757703714.9211, 54757703714.9211, 54757703714.9211, 54757703714.9211, 54757703714.9211, 54757703714.9211, 54757703714.9211]

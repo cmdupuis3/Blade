@@ -94,11 +94,12 @@ let internal funcStillPolymorphic (f: IRFuncDef) : bool =
 /// ones, so a concrete helper called only from a live abstract function keeps
 /// that function alive.
 ///
-/// SAFETY. Only a still-polymorphic function is ever dropped, and such a
-/// function cannot be emitted as valid C++ regardless -- today it produces
-/// either this BL6001 or an unresolved-type sentinel in the generated source.
-/// So the choice is between refusing a program that has no error in it and
-/// dropping code no call site can reach; a fully concrete unused function is
+/// SAFETY. Only an unreachable function is ever dropped: one that is still
+/// polymorphic, which cannot be emitted as valid C++ regardless -- it produces
+/// either this BL6001 or an unresolved-type sentinel in the generated source --
+/// and one that names a dropped one, which would name nothing (BL6001 "dangling
+/// VarId"). So the choice is between refusing a program that has no error in it
+/// and dropping code no call site can reach; any other unused function is
 /// untouched, and emission order for everything kept is unchanged.
 ///
 /// WHOLE-PROGRAM, because a binding in module A can be the only reference to a
@@ -132,15 +133,11 @@ let eliminateDeadPolymorphs (program: IRProgram) : IRProgram =
     else
     let funcById = allFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     // Every id an expression names. `IRVar` is the one reference form that
-    // matters here and it covers first-class kernel slots as well as calls --
-    // the same walk the orphan rescue uses.
+    // matters here and it covers first-class kernel slots as well as calls; a
+    // length written in a type (`0..size(x)`) names what it calls too.
     let referencedIn (e: IRExpr) : Set<IRId> =
         let acc = System.Collections.Generic.HashSet<IRId>()
-        mapIRExpr (fun n ->
-            (match n with
-             | IRVar (id, _) -> acc.Add id |> ignore
-             | _ -> ())
-            n) e |> ignore
+        e |> Blade.IRLift.iterWithTypeChannel (function IRVar (id, _) -> acc.Add id |> ignore | _ -> ())
         Set.ofSeq acc
     // A function-typed binding that still carries an inference var: see the
     // unapplied-generic note above. Kept anyway when some other binding names
@@ -175,16 +172,24 @@ let eliminateDeadPolymorphs (program: IRProgram) : IRProgram =
                 | Some f -> next <- Set.union next (referencedIn f.Body)
                 | None -> ()
         frontier <- next |> Set.filter (fun i -> not (Set.contains i reachable)) |> Set.toList
+    // Nothing runs an unreachable function, and one that names a dropped one names
+    // nothing any more: it goes too, and so on (`newton_step`, concrete by its own
+    // signature, called the generic `local_fit` in a body whose every call site had
+    // moved to its specialization).
+    let dead =
+        let refs = allFuncs |> List.map (fun f -> (f.Id, referencedIn f.Body))
+        let rec grow (dead: Set<IRId>) =
+            let more = refs |> List.filter (fun (id, names) -> not (dead.Contains id) && not (reachable.Contains id) && not (Set.isEmpty (Set.intersect names dead)))
+            if more.IsEmpty then dead else grow (more |> List.fold (fun d (id, _) -> Set.add id d) dead)
+        allFuncs |> List.filter (fun f -> not (reachable.Contains f.Id) && funcStillPolymorphic f)
+        |> List.map _.Id |> Set.ofList |> grow
     { program with
         Modules =
             program.Modules
             |> List.map (fun m ->
                 { m with
                     Bindings = liveBindingsOf m
-                    Functions =
-                        m.Functions
-                        |> List.filter (fun f ->
-                            Set.contains f.Id reachable || not (funcStillPolymorphic f)) }) }
+                    Functions = m.Functions |> List.filter (fun f -> not (dead.Contains f.Id)) }) }
 
 /// THE NUMBERS-ONLY JUDGMENT OF ONE NODE after monomorphization (formalism
 /// 2.4; check 1d below and R11's spanned twin, Lowering.refuseArgumentConversions,
@@ -459,7 +464,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
                  | _ -> None
              let rounded =
                  match operand with
-                 | IRUnaryOp (IRMath ("floor" | "ceil"), _) -> true
+                 | IRUnaryOp (IRMath name, _) -> Blade.GradCommon.isRoundingIntrinsic name
                  | _ -> false
              let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
              let isFloat = function ETFloat32 | ETFloat64 -> true | _ -> false
@@ -559,7 +564,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
             | IRMethodFor info -> info.ArrayTypes |> List.map mkArrayLike
             | IRApplyCombinator info -> info.OutputType :: (info.ArrayTypes |> List.map mkArrayLike)
             | IRComposeApply info -> [info.OutputType]
-            | IRZero ty | IRUninit ty -> [ty]
+            | IRZero ty | IRUninit ty | IRFiltered (_, _, ty) -> [ty]
             | _ -> []
         let rec typeRefs ty =
             let indices xs = xs |> List.map (fun ix -> Set.union (Set.ofList ix.Dependencies) (exprRefs ix.Extent)) |> Set.unionMany
@@ -790,7 +795,8 @@ let validateIR (program: IRProgram) : Result<IRProgram, string list> =
             (m.Functions |> List.map _.Id))
         |> Set.ofList
     let allErrors =
-        program.Modules |> List.collect (validateModule allIds)
+        // (the validator ends its own table; this ends it where the validator raises, too)
+        program.Modules |> List.collect (fun m -> scopedAnalysisContext (fun () -> validateModule allIds m))
     if allErrors.IsEmpty then
         Ok program
     else

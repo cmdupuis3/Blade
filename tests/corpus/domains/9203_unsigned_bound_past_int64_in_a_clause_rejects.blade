@@ -1,0 +1,5 @@
+// TEST: An Unsigned Field Whose Bound Is Past Int64, Named By The Clause (rejects)
+// Decision G827: the field is read as signed Int64 in the clause, which cannot hold its values.
+static struct Wide { a: Nat<min=0, max=18446744073709551615>, b: Nat<min=0, max=3> } where a - b <= 1
+// ERROR: BL3043
+// ERROR-CONTAINS: field 'a' holds values up to 18446744073709551615

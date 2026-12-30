@@ -1,0 +1,70 @@
+// TEST: A variable without a unit takes no value in another scale, nor a bare number once it is open (rejects)
+// Decision G769 (27 Dec).
+// ERROR: BL3041 @ 21:5
+// ERROR: BL3041 @ 25:9
+// ERROR: BL3041 @ 29:5
+// ERROR: BL3041 @ 31:17
+// ERROR: BL3041 @ 40:5
+// ERROR: BL3041 @ 47:5
+// ERROR: BL3041 @ 51:5
+// ERROR: BL3041 @ 54:20
+// ERROR: BL3041 @ 60:9
+// ERROR: BL3041 @ 62:9
+// ERROR: BL3041 @ 64:9
+// ERROR: BL3041 @ 65:9
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let ms: Array<Float64<meter> like Idx<2>> = [100.0, 200.0]
+let mm: Array<Float64<meter> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function turned(x) = { let mut s = x
+    s = h + s
+    s }
+function bare(x) = { let mut s = x
+    s = s + h
+    s = 3.0
+    s }
+function compared(x) = { let mut s = x
+    s = s + h
+    s > 3.0 }
+function branch(x, c: Bool) = { let mut s = x
+    if c then { s = s + h
+        0 } else 0
+    s > 3.0 }
+// the variable, or the array, was given a written value first: that spells nothing
+function first_written(x) = { let mut s = h
+    s = s + x
+    s }
+function then_compared(x) = { let mut s = h
+    s += x
+    s > 3.0 }
+function cell(x) = { let mut a = ms |> compute
+    a(0) = a(0) + x
+    a(0) }
+// a row shares the storage of its matrix: a store to either reaches both
+function under_a_view(x) = { let mut g = mm |> compute
+    let row = g(0)
+    g(0, 1) = g(0, 1) + x
+    row(1) > 3.0 }
+function through_a_view(x) = { let mut g = mm |> compute
+    let mut row = g(0)
+    row(1) = row(1) + x
+    g(0, 1) > 3.0 }
+// nor does a written left operand
+function left(x) = h + (x + h) > 3.0
+let b: Float64<km> = turned(d)
+let c: Float64<km> = bare(d)
+let e = compared(d)
+let f = branch(d, true)
+function x2(x) = x + h
+let g = first_written(d)
+let i = then_compared(d)
+let j = cell(d)
+let k = left(d)
+let l = d + (x2(d))
+let m = method_for(ms) <@> lambda(x) -> { let mut s = d
+    s = s + x
+    s } |> compute
+let n = under_a_view(d)
+let o = through_a_view(d)

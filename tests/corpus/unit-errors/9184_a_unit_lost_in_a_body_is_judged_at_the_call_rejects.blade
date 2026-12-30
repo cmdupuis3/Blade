@@ -1,0 +1,17 @@
+// TEST: A body whose record lost a parameter's unit is judged at the units of the call (rejects)
+// Decision G769 (27 Dec). `s: T` hid the unit of `x`, so meters were added to seconds: 505.0, in a
+// direct call and in a kernel.
+// ERROR: BL3006 @ 14:16
+// ERROR: BL3006 @ 15:20
+// ERROR: BL3006 @ 16:20
+Unit meter
+Unit second
+let t: Float64<second> = 5.0
+let ts: Array<Float64<second> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+function letter(x: T) = { let mut s: T = x
+    s = s + h
+    s }
+let a = letter(t)
+let b = method_for(ts) <@> letter |> compute
+let c = method_for(ts) <@> lambda(x) -> letter(x) |> compute

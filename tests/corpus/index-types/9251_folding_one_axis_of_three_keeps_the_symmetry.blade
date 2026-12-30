@@ -1,0 +1,19 @@
+// TEST: Folding One Axis Of Three Leaves A Symmetric Pair
+// Decision L11: the axes left over keep their symmetry, with a sign where the fold carries it.
+type N = Idx<4>
+let T: Array<Int64 like SymIdx<3, N>> = method_for(range<SymIdx<3, N>>) <@> lambda(i, j, k) -> Int64(i) * 100 + Int64(j) * 10 + Int64(k) |> compute
+let P: Array<Int64 like SymIdx<2, N>> = reduce(T, (+))
+let far = (P((0 : N), (3 : N)), P((3 : N), (0 : N)))
+// EXPECT: far = (72, 72)
+let rows = reduce(T, (+), axes = 2)
+let of_rows = reduce(P, (+))
+let agree = reduce(abs(rows - of_rows), (+))
+// EXPECT: agree = 0
+let B: Array<Int64 like AntisymIdx<3, N>> = method_for(range<AntisymIdx<3, N>>) <@> lambda(i, j, k) -> Int64(i) * 100 + Int64(j) * 10 + Int64(k) |> compute
+let M: Array<Int64 like AntisymIdx<2, N>> = reduce(B, (+))
+let signs = (M((0 : N), (1 : N)), M((1 : N), (0 : N)))
+// EXPECT: signs = (25, -25)
+// `max` does not carry the sign: its result is dense, as the decompacted fold's is.
+let X = reduce(B, lambda(a, b) -> if a > b then a else b)
+let x = (X((0 : N), (1 : N)), X((1 : N), (0 : N)))
+// EXPECT: x = (13, 0)

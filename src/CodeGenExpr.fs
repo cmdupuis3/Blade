@@ -179,12 +179,13 @@ let private kernelMoveFrees () : Map<IRId, string list> = (emission ()).Scope.Ke
 let private materializedFreeLines (m: MaterializedAlloc) : string list option =
     match m with
     | MatPool (n, elem, rank, symm, None, ownedExtents) ->
-        Some ([ $"deallocate<typename promote<{elem}, {rank}>::type, {symm}>({n}.data, {n}.extents);" ]
+        Some ([ densePoolFree $"typename promote<{elem}, {rank}>::type, {symm}" n + ";" + (if symm = "nullptr" && ownedExtents.IsNone then plainFreeMark n else "") ]
               @ (match ownedExtents with Some ex -> [ $"delete[] {ex};" ] | None -> []))
     | MatRawData (n, owned) ->
         Some ([ $"delete[] {n}.data;" ] @ (match owned with Some ex -> [ $"delete[] {ex};" ] | None -> []))
     | MatRaggedPool (n, pool) ->
         Some [ $"nested_array_utilities::deallocate_ragged_storage({n}.data, {pool});" ]
+    | MatDomain n -> Some [ $"nested_array_utilities::deallocate_sparse({n});" ]
     | _ -> None
 
 /// The static cell count of a dense plain array literal (rank 1 or 2).
@@ -234,7 +235,7 @@ let private kernelOwnedLetIn (statement: bool) (id: IRId) (value: IRExpr) (body:
             | (IRSort _ | IRMask _ | IRApp _), ArrayElem at ->
                 (match value with IRApp (f, _, _) -> freshReturnOf f = FreshPool | _ -> true)
                 && Blade.Optimize.holdsNoStorage at.ElemType
-                && (((match value with IRApp _ -> true | _ -> false) && isFreeableSparseArrayType at)
+                && (((match value with IRApp _ | IRMask _ -> true | _ -> false) && isFreeableKeyedArrayType at)
                     || (at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)))
             | _ -> false)
     if not ownsResult then None else
@@ -344,9 +345,8 @@ let private allMaterializedFrees (allocs: MaterializedAlloc list) : string list 
             Some ($"deallocate_strict<typename promote<{elem}, {rank}>::type, {symm}, {strict}>({n}.data, {n}.extents);" :: table owned)
         | MatPoolSpec (n, spec, elem, rank, symm, extentsName, owned) ->
             (match deallocArgsFor spec elem rank symm extentsName with
-             | Ok (routine, args) -> Some ($"{routine}<{args}>({n}.data, {n}.extents);" :: table owned)
+             | Ok (routine, args) -> Some (poolFree routine args n + ";" :: table owned)
              | Error _ -> None)
-        | MatDomain n -> Some [ $"nested_array_utilities::deallocate_sparse({n});" ]
         | MatRawBuf n -> Some [ $"delete[] {n};" ]
         | _ -> materializedFreeLines m
     let lines = allocs |> List.map one
@@ -361,7 +361,7 @@ let private allMaterializedFrees (allocs: MaterializedAlloc list) : string list 
 let internal holdToEnd (name: string) (key: HeldKey) (table: string option) (frees: string list) : string =
     match (emission ()).Scope.FramePools with
     | Some pools when not frees.IsEmpty && not (cudaDeviceDialectCell ()).Value ->
-        let body = frees |> List.map _.Trim() |> String.concat " "
+        let body = frees |> List.map (fun f -> (withoutFreeMarks f).Trim()) |> String.concat " "
         // (a table freed by the array's own name goes with the holder's tables)
         let ownTable = $"delete[] {name}.extents;"
         let (table, poolBody) =
@@ -388,7 +388,7 @@ let private heldKeyOf (ty: IRType) (name: string) : HeldKey option =
     match stripUnits ty with
     | ArrayElem at as ty when isPlainDensePool ty ->
         Some (HeldPool $"count_leaves<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({name}.extents)")
-    | ArrayElem at when isFreeableSparseArrayType at || isTwoLevelRagged at || isCompoundArrayType at -> Some HeldShape
+    | ArrayElem at when isFreeableKeyedArrayType at || isTwoLevelRagged at || isCompoundArrayType at -> Some HeldShape
     | ArrayElem at when isFreeableDenseArrayType at && not at.IsVirtual -> Some (HeldPool "0")
     | _ -> None
 
@@ -402,6 +402,24 @@ let internal storageIsPlanned (id: IRId) : bool =
         || emission.Tables.AllocScopeStack.Value |> List.exists (fun f -> f.Keeps.Contains t)
     emission.Facts.OwnedMoveAssigns.Value |> Map.exists (fun r t -> (r = id || t = id) && runs t)
     || Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun reuser donor -> reuser = id || donor = id)
+
+/// The value of an assignment that no move and no copy serves, when it is a choice
+/// (`d = if c then d * k else d`): an arm that is a call may make an array of which this name
+/// is the first, and each such call hands it to the open `frame_pools` where it stands
+/// (keepChosenCalls, gap G1107). Not where a move frees what the name held. Both renderers of
+/// an assignment ask it: renderAssignExpr, and a function's body (CodeGen).
+let internal keepAssignedChoice (target: IRExpr) (value: IRExpr) : IRExpr =
+    // WALKER: spine -- a member down to the name that holds it; default None = "no name this function knows", safe because the calls then keep their arrays as before
+    let rec holder (e: IRExpr) =
+        match e with
+        | IRVar (id, _) -> Some id
+        | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> holder b
+        | _ -> None
+    match snd (Blade.IRLift.peelLetChain value), holder target with
+    | (IRIf _ | IRMatch _), Some id
+        when (emission ()).Scope.FramePools.IsSome && not (Blade.Optimize.holdsNoStorage (inferExprType value)) && not (storageIsPlanned id) ->
+        keepChosenCalls value
+    | _ -> value
 
 /// The names whose blocks end where the block of the let `id` ends (Scope.BlockTails).
 let private blockTails (id: IRId) : Set<IRId> =
@@ -612,11 +630,15 @@ let private blockFreesLet (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
 
 /// May the let of a block hand its array to the end of the function? Not one whose storage
 /// a plan frees, and not in a block whose own value is an array: that one may be handed to
-/// the statement around the block, which owns it.
+/// the statement around the block, which owns it. A block whose value is a function may
+/// where the holder is counted: the functions that leave own it (Facts.ClosureFrames).
 let private blockMayHold (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
+    let leavesWithoutIt (ty: IRType) =
+        namesNoStorage false ty
+        || ((emission ()).Scope.FramePools |> Option.exists _.Shared && (match stripUnits ty with FuncElem _ -> true | _ -> false))
     (emission ()).Scope.FramePools.IsSome
     && not ((kernelMoves ()).ContainsKey id) && not (storageIsPlanned id) && not (blockFreesFirst id value body)
-    && (isUnitValue body || (try namesNoStorage false (inferExprType body) with ex when not (Blade.Failure.mustSurface ex) -> false))
+    && (isUnitValue body || (try leavesWithoutIt (inferExprType body) with ex when not (Blade.Failure.mustSurface ex) -> false))
 
 /// The frees of the storage the let `id` allocated, at the end of its block, and a
 /// statement for right after the allocation ("" for most): a name the block assigns
@@ -657,12 +679,16 @@ let private blockFormFrees (id: IRId) (value: IRExpr) (body: IRExpr) (allocs: Ma
 /// frees; "" for any other. `table`: its shape table too.
 let private wholeArrayFree (ty: IRType) (table: bool) (name: string) : string =
     match stripUnits ty with
-    | ArrayElem at when isFreeableSparseArrayType at -> $" nested_array_utilities::deallocate_sparse({name});"
+    | ArrayElem at when isFreeableKeyedArrayType at -> $" nested_array_utilities::deallocate_sparse({name});"
     | ArrayElem at when isTwoLevelRagged at -> $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs name});"
     | ArrayElem at when isFreeableDenseArrayType at && classifyOutputStorage ty = AllocDense && not (hasRealSymmetry (buildSymmVec ty)) ->
-        $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({name}.data, {name}.extents);"
+        $" {denseFree (elemTypeToCpp at.ElemType) (arrayRank at) name};"
         + (if table then $" delete[] {name}.extents;" else "")
     | _ -> ""
+
+/// A dense array's plain free, marked as one (plainFreeMark): `free` where an array's block ends.
+let private marked (name: string) (free: string) : string =
+    if (free.StartsWith " deallocate<" || free.StartsWith " deallocate_flat<") && free.EndsWith $"({name}.data, {name}.extents);" then free + plainFreeMark name else free
 
 /// The free of a packed pool a call of `f` returned (whole, or as the member `path`), by
 /// the arguments its own allocation used; "" when those are not known.
@@ -676,12 +702,23 @@ let private packedArrayFree (f: IRExpr) (path: FreshReturnMember option) (name: 
 /// parameter. Whether a use of `name` keeps the array is the caller's question.
 /// `table`: free the shape table a run-time length brings (returnsOwnTable) too; a
 /// name an owned move re-points may hold another array's table by then.
+let private ownedMemberFree (mark: bool) (table: bool) (call: IRExpr) (f: IRExpr) (path: FreshReturnMember, ty: IRType) (member': string) : string =
+    match ty with
+    | ArrayElem at when isFreeableKeyedArrayType at -> $" nested_array_utilities::deallocate_sparse({member'});"
+    | ArrayElem at when isTwoLevelRagged at -> $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs member'});"
+    | ArrayElem _ when packedOwnedType ty -> packedArrayFree f (Some path) member'
+    // (`mark`: the free stands as a statement of its own, where the array's block ends, CodeGenState.plainFreeMark;
+    // one a holder keeps for later is no such statement)
+    | ArrayElem at -> $" {denseFree (elemTypeToCpp at.ElemType) (arrayRank at) member'};" + (if mark then plainFreeMark member' else "")
+                      + (if table && returnsMemberTable call path ty then $" delete[] {member'}.extents;" else "")
+    | _ -> ""
+
 let private ownedCallFreeWith (table: bool) (call: IRExpr) (name: string) : string =
     let ty = inferExprType call
     match call, stripUnits ty with
     | IRApp _, ArrayElem at when isTwoLevelRagged at -> if ownsReturnedRagged call then wholeArrayFree ty false name else ""
     | IRApp (f, _, _), ArrayElem _ when freshReturnOf f = FreshPool && packedOwnedType ty -> packedArrayFree f None name
-    | IRApp (f, _, _), ArrayElem _ when freshReturnOf f = FreshPool -> wholeArrayFree ty (table && returnsOwnTable f) name
+    | IRApp (f, _, _), ArrayElem _ when freshReturnOf f = FreshPool -> marked name (wholeArrayFree ty (table && returnsOwnTable f) name)
     // (LentOrNew: mayBeNewFrees)
     | IRApp _, ArrayElem _ -> ""
     // a choice between such calls (gap G1107): the taken arm's array, whichever it is
@@ -703,15 +740,7 @@ let private ownedCallFreeWith (table: bool) (call: IRExpr) (name: string) : stri
         (match freshReturnOf f with
          | FreshMembers members when members |> List.forall (fun (_, ty) -> match ty with ArrayElem _ -> true | _ -> false) ->
              members
-             |> List.map (fun (path, ty) ->
-                 let member' = returnedMemberText name path
-                 match ty with
-                 | ArrayElem at when isFreeableSparseArrayType at -> $" nested_array_utilities::deallocate_sparse({member'});"
-                 | ArrayElem at when isTwoLevelRagged at -> $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs member'});"
-                 | ArrayElem _ when packedOwnedType ty -> packedArrayFree f (Some path) member'
-                 | ArrayElem at -> $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({member'}.data, {member'}.extents);"
-                                        + (if table && returnsMemberTable call path ty then $" delete[] {member'}.extents;" else "")
-                 | _ -> "")
+             |> List.map (fun (path, ty) -> ownedMemberFree true table call f (path, ty) (returnedMemberText name path))
              |> String.concat ""
          | _ -> "")
     | _ -> ""
@@ -743,6 +772,47 @@ let internal callArrayFrees (render: IRExpr -> string) (call: IRExpr) (name: str
             let tests = newMemberTests render name members
             (tests |> List.map (fun (_, flag, test) -> $" const bool {flag} = {test};") |> String.concat "", newMemberFrees name name members)
         | None -> ("", ownedCallFree call name)
+
+/// The array `name`, just made, handed to the open `frame_pools` with its heap table of
+/// lengths where it has one (`table`); "" for a layout no free here covers.
+let internal holdWholeArray (ty: IRType) (table: bool) (name: string) : string =
+    match heldKeyOf ty name, wholeArrayFree ty table name with
+    | Some key, free when free <> "" -> holdToEnd name key None [ free ]
+    | _ -> ""
+
+/// The arrays the call `call`, bound to the C++ name `name`, makes for its caller, each
+/// handed to the open `frame_pools` (holdToEnd): the statements for right after the binding.
+/// "" for a call that makes none, and where nothing holds.
+let internal holdCallArrays (render: IRExpr -> string) (call: IRExpr) (name: string) : string =
+    let hold (m: string) (ty: IRType) (free: string) =
+        match heldKeyOf ty m with
+        | Some key when free.Trim() <> "" -> holdToEnd m key None [ free ]
+        | _ -> ""
+    // (one that may be an argument's is held on the runs it is new)
+    let held (tests: (string * string * string) list) =
+        tests |> List.map (fun (flag, test, hold) -> if hold = "" then "" else $" const bool {flag} = {test}; if ({flag}) {{ {hold} }}") |> String.concat ""
+    match mayBeNewCall call with
+    | Some lent ->
+        let ty = inferExprType call
+        held [ (isNewFlag name, newArrayTest render call lent name, hold name ty (wholeArrayFree ty (newArrayOwnsTable call) name)) ]
+    | None ->
+    match mayBeNewMembers call with
+    | Some members ->
+        newMemberTests render name members
+        // (a later test names an earlier flag's member, never the flag)
+        |> List.map (fun (m, flag, test) ->
+            let member' = returnedMemberText name m.Path
+            (flag, test, hold member' m.Type (wholeArrayFree m.Type false member')))
+        |> held
+    | None ->
+    match call with
+    | IRApp (f, _, _) when (rowDestPlanOf f).IsNone ->
+        (match freshReturnOf f with
+         | FreshMembers members ->
+             members |> List.map (fun (path, ty) -> let m = returnedMemberText name path in hold m ty (ownedMemberFree false true call f (path, ty) m)) |> String.concat " "
+         | FreshPool -> hold name (inferExprType call) (ownedCallFree call name)
+         | _ -> "")
+    | _ -> ""
 
 /// A value without storage read straight off a call that returns a tuple or a struct
 /// of arrays the caller owns (`kept(w)[0](1)`, `mk(w).weight`, gap G972): the call,
@@ -851,14 +921,14 @@ let private madeArrayLet (render: IRExpr -> string) (id: IRId) (value: IRExpr) (
     | (IRIf _ | IRMatch _), ArrayElem _ when choosesReturnedRagged value ->
         let frees = if blockFreesLet id value body then $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs name});" else ""
         Some ($"auto {name} = {render value};", frees)
-    | (IRIf _ | IRMatch _), ArrayElem at when returnsFreshChoice value && (isPlainDensePool ty || isFreeableSparseArrayType at) ->
+    | (IRIf _ | IRMatch _), ArrayElem at when returnsFreshChoice value && (isPlainDensePool ty || isFreeableKeyedArrayType at) ->
         let (text, ownsTable) = freshChoiceText render value
         let frees =
             if not (blockFreesLet id value body) then ""
-            elif isFreeableSparseArrayType at then $" nested_array_utilities::deallocate_sparse({name});"
+            elif isFreeableKeyedArrayType at then $" nested_array_utilities::deallocate_sparse({name});"
             else
                 let tableFree = if ownsTable && not (ownedMoveTarget id value) then $" delete[] {name}.extents;" else ""
-                $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({name}.data, {name}.extents);{tableFree}"
+                $" {denseFree (elemTypeToCpp at.ElemType) (arrayRank at) name};{tableFree}" |> marked name
         Some ($"auto {name} = {text};", frees)
     | _ -> None
 
@@ -1007,9 +1077,9 @@ let private withInlinePool (id: IRId) (value: IRExpr) (body: IRExpr) (render: un
     let keyed =
         match value, stripUnits (inferExprType value) with
         | IRApp (f, _, _), ArrayElem at ->
-            freshReturnOf f = FreshPool && isFreeableSparseArrayType at
+            freshReturnOf f = FreshPool && isFreeableKeyedArrayType at
         | IRVar _, ArrayElem at ->
-            Set.contains id (programMutableArrayLetsCell ()).Value && isFreeableSparseArrayType at
+            Set.contains id (programMutableArrayLetsCell ()).Value && isFreeableKeyedArrayType at
         | _ -> false
     if keyed then
         let scope = (emission ()).Scope
@@ -1230,8 +1300,47 @@ let private negateOnSwap (elem: IRType) : string =
         Blade.Failure.unsupported $"an antisymmetric table (AntisymIdx, or `where anticomm`) whose cells hold {what}: reading the pair the other way round negates the cell, and {what} has no negative -- use symmetric storage (SymIdx, `where comm`) or a dense table"
     | None -> "nested_array_utilities::ReadTransform::NegateOnSwap"
 
+/// Is this value a statement or plain data: nothing in it can name an array?
+let private isPlainValue (e: IRExpr) : bool =
+    isUnitValue e
+    || (not (Blade.IRLift.isArrayStage e) && not (Blade.IRLift.isDeferredValueForm e)
+        && (try namesNoStorage false (inferExprType e) with ex when not (Blade.Failure.mustSurface ex) -> false))
+
+/// Render with a `frame_pools` of the expression's own open, in a block around the text when
+/// something in it is held there: the arrays are freed when the expression is done, in a
+/// loop at each cell. `chain`: the lets of the block, which open none again.
+let private withOwnHolder (chain: Set<IRId>) (isStatement: bool) (render: unit -> string) : string =
+    let scope = (emission ()).Scope
+    let outer = scope.FramePools
+    let pools : FramePools option = Some { AnyShape = true; HandsUp = false; Shared = false; Holder = OtherHolder; Chain = chain; BodyOpen = true; Held = Set.empty; Reports = [] }
+    scope.FramePools <- pools
+    let text = try render () finally scope.FramePools <- outer
+    settleFramePools pools
+    if not (containsIdentToken text "__fr_pools") then text
+    else
+        let value = if isStatement then text else $"return {text}"
+        $$"""([&]() { nested_array_utilities::frame_pools __fr_held; auto* const __fr_pools = &__fr_held; {{value}}; }())"""
+
+/// Does a call that hands up what it returns (Facts.HandsUp) stand in `e`, a value that names
+/// no array, with nothing between the two that is such a value itself? `e` is then the
+/// smallest expression the arrays of the call cannot outlive.
+let private endsHandUps (e: IRExpr) : bool =
+    if (emission ()).Facts.HandsUp.Value.IsEmpty || e.IsIRLet || not (isPlainValue e) then false
+    else
+        // (the parts of `e` that may hold an array; a plain part answers for itself)
+        let rec inside (x: IRExpr) =
+            StackGuard.check "C++ generation" Blade.Ast.noSpan
+            let (ExprShape (parts, _)) = x
+            parts |> List.exists (fun p -> isHandUpCall p || (not (isPlainValue p) && inside p))
+        inside e && blockKeepsNothing e
+
 /// Convert IRExpr to C++ expression string
 let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
+    if endsHandUps expr && not (inCudaDeviceDialect ()) then withOwnHolder Set.empty (isUnitValue expr) (fun () -> exprToCppNode subst names expr)
+    else exprToCppNode subst names expr
+
+/// exprToCppCore, once the arrays its calls hand up have somewhere to go.
+and private exprToCppNode (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
     // TAILCALLS-OFF: grows with the depth of the IR expression; guarded by StackGuard (no span in IR).
     StackGuard.check "C++ generation" Blade.Ast.noSpan
     match expr with
@@ -1292,13 +1401,29 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         let inner = exprToCppCore subst names e
         if isComplexType (inferExprType e) then $"""{(complexFnName "conj")}({inner})"""
         else inner
+    // Does an ARRAY hold a NaN (NanPoison.scanned, behind a gram, a solve, ...): a
+    // search of its pool.
+    | IRUnaryOp (IRIsNan, e) when (match stripUnits (inferExprType e) with ArrayElem _ -> true | _ -> false) ->
+        let ty = stripUnits (inferExprType e)
+        let name = match e with IRVar (id, _) -> $"__nscan{id}" | IRTupleProj (IRVar (id, _), i, _) -> $"__nscan{id}_{i}" | _ -> "__nscan"
+        (match ty with
+         | ArrayElem at ->
+             let (_, _, _, count) = poolLike name (elemTypeToCpp at.ElemType) (at.IndexTypes |> List.sumBy _.Rank) $"{name}_extents" ty
+             $"([&]() {{ const auto& {name} = {exprToCppCore subst names e}; const size_t* {name}_extents = {name}.extents; "
+             + $"return blade_quiet::holds_nan(nested_array_utilities::pool_base({name}.data), {count}) != 0; }}())"
+         | _ -> Blade.Failure.unreachable "C++ generator (isnan)" "an array type that is none")
     | IRUnaryOp (op, e) ->
         // A cast the nest renderer spells itself (reference equality, see
         // SubstMap): `Float64(i)` of a loop counter proved to fit an Int32
         // (CodeGenLoopNest.counterCastSubst).
         (match trySubst subst expr with
          | Some spelled -> spelled
-         | None -> renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e))
+         | None ->
+            match op with
+            | IRMath name when Knobs.nanPoisonMode () = Knobs.NanTrace && not (inCudaDeviceDialect ()) && Blade.NanPoison.mathMakesNan expr ->
+                let applied = renderUnaryOpTyped op (inferExprType e) "__na"
+                $"([&]() {{ const auto __na = {exprToCppCore subst names e}; return blade_rt::nan_traced({applied}, __na, \"{mathBaseName name}\"); }}())"
+            | _ -> renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e))
     | (IRIf _ | IRMatch _) when (settledChoiceTables (fun _ -> "") expr).IsSome ->
         (settledChoiceTables (exprToCppCore subst names) expr).Value
     | IRIf (cond, thenBr, elseBr) ->
@@ -1357,7 +1482,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IndexOfNamed (aid, _, [ IRLit (IRLitInt k) ], _) when (Blade.Optimize.KeyedProjectionTable.tryCell aid k).IsSome ->
         (Blade.Optimize.KeyedProjectionTable.tryCell aid k).Value
     | IRIndex ((InlineArrayCall _ as arr), indices, _)
-            when (match inferExprType arr with ArrayElem at -> isFreeableSparseArrayType at | _ -> false)
+            when (match inferExprType arr with ArrayElem at -> isFreeableKeyedArrayType at | _ -> false)
                  && Blade.Optimize.holdsNoStorage (inferExprType expr) ->
         // Scalar keyed reads bind the returned wrapper once and release both
         // allocations only after the read. Views/carriers keep the old path.
@@ -1442,7 +1567,23 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
                 (ps[0])
                 (escapeStringLit metaTail)
                 (ps[1]))
-    | IRDisplayJson (rank, dataExpr) ->
+    | IRDisplayJson (rank, dataExpr, Some maskExpr) ->
+        // The masked form, spelled out here and not in the display preamble, so
+        // that a program without one keeps its text. A cell where the mask is
+        // false is `null`.
+        // (`shown` and `kept`: a cell of the data and of the mask, subscripts included)
+        let cell shown kept = $"if ({kept}) blade_display::jsonval(__jo, {shown}); else __jo << \"null\";"
+        let row len shown kept = $"__jo << '['; for (size_t __j = 0; __j < {len}; ++__j) {{ if (__j) __jo << ','; {cell shown kept} }} __jo << ']';"
+        let differ = List.init rank (fun d -> $"__ja.extents[{d}] != __jm.extents[{d}]") |> String.concat " || "
+        let body =
+            if rank = 1 then row "__ja.extents[0]" "__ja[__j]" "__jm[__j]"
+            else $"""__jo << '['; for (size_t __i = 0; __i < __ja.extents[0]; ++__i) {{ if (__i) __jo << ','; {row "__ja.extents[1]" "__ja[__i][__j]" "__jm[__i][__j]"} }} __jo << ']';"""
+        let rendered = [ dataExpr; maskExpr ] |> List.map (exprToCppCore subst names)
+        renderWriteOrdered (writeOrderedBinds [ dataExpr; maskExpr ]) rendered (fun ps ->
+            $"([&]() {{ const auto& __ja = {ps[0]}; const auto& __jm = {ps[1]}; "
+            + $"if ({differ}) blade_rt::panic(\"BL8011\", \"co-iteration extent mismatch\", {declPanicArgs ()}); "
+            + $"std::ostringstream __jo; {body} return __jo.str(); }}())")
+    | IRDisplayJson (rank, dataExpr, None) ->
         // JSON text of a rank-1/rank-2 numeric array. The helper renders each
         // float at its shortest round-trip digits (blade_display::jsonfloat),
         // and the interpreter's CppFormat.formatFloatShortest mirror gives
@@ -1555,7 +1696,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRConstraintCheck (cond, blCode, message, span) ->
         // Expression-position fallback: a portable IIFE so the guard still
         // fires if it lands somewhere other than a statement slot.
-        $"([&](){{ if (!({(exprToCppCore subst names cond)})) {{ blade_rt::panic(\"{blCode}\", \"{message}\", {(panicSpanArgs span)}); }} return 0; }})()"
+        $"([&](){{ if (!({(exprToCppCore subst names cond)})) {{ {checkPanic blCode message span}; }} return 0; }})()"
     | IRReplayRow _ ->
         // Statement position only (CodeGenBinding.genReplayRowStmt, inside the
         // replay sweep's let chain).
@@ -1568,6 +1709,9 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         renderAssignExpr subst names target value
     | IRForRange _ ->
         exprError "for-range loop in expression position"
+    // (its index is built by statements of their own, CodeGenBinding.genCompoundInitBinding)
+    | IRFiltered _ ->
+        exprError "a `compound` or `sparse` array made in a block that stands inside an expression (the body of a lambda kernel, an arm of an `if` or a `match`) -- make it in a declared function and call that function there"
     | IROpaqueExtent ->
         // IROpaqueExtent is a marker that lives inside an IRIndexType.Extent
         // slot; it should never reach exprToCpp directly. If it does, the
@@ -1633,7 +1777,8 @@ and private renderVarExpr (_subst: SubstMap) (names: Map<IRId, string>) (expr: I
             @ (captureForwardArgs names callable.Captures)
             |> String.concat ", "
         let (clause, spec) = closureValueCapture names allArgs callable.Captures
-        let text = $$"""{{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); }"""
+        let call = closureValueCall callable $"{safeName}({allArgs})"
+        let text = $$"""{{clause}}({{paramSig}}){{spec}} { return {{call}}; }"""
         let paramTypes = callable.Params |> List.map (fun p -> typeText p.Type) |> String.concat ", "
         noteClosureLiteral { Callee = safeName; Text = text; Erased = $"std::function<{typeText callable.RetType}({paramTypes})>" }
         text
@@ -1655,8 +1800,16 @@ and private renderBinOpExpr (subst: SubstMap) (names: Map<IRId, string>) (op: IR
         match renderContractBinOp op l r lStr rStr inferExprType loc, op with
         | Some s, _ -> s
         | None, IRCaret -> $"pow({lStr}, {rStr})"
-        | None, IRMath2 name -> renderMath2 name lStr rStr
+        | None, IRMath2 name -> renderMath2 (irTypeToCpp (stripUnits (inferExprType (IRBinOp (IRElementwise, op, l, r, loc))))) name lStr rStr
         | None, _ -> emitBinOpWithComplexCoercion op l r lStr rStr inferExprType binOpToCpp
+    // BLADE_NAN_POISON=trace: the operands bound once, and the result looked at.
+    let render =
+        if Knobs.nanPoisonMode () <> Knobs.NanTrace || inCudaDeviceDialect () || not (Blade.NanPoison.makesNan op l r) then render
+        else
+            fun lStr rStr ->
+                let (spelled, infix) = match op with IRMath2 name -> (mathBaseName name, "false") | _ -> ((operatorFunctionName op).Trim ('(', ')'), "true")
+                let applied = render "__na" "__nb"
+                $"([&]() {{ const auto __na = {lStr}; const auto __nb = {rStr}; return blade_rt::nan_traced({applied}, __na, __nb, \"{spelled}\", {infix}, {panicSpanArgs loc.Span}); }}())"
     // BIND ONCE (bench/notes/microkernel-sketches-review.md (removed 2026-10-24; in git history at cf2028cc) M2): the SAME
     // canonicalizing compact read on both sides (`t(i, j, k) * t(i, j, k)`)
     // is evaluated once into a local and the operator applied to it --
@@ -1730,8 +1883,18 @@ and private renderTupleProjExpr (subst: SubstMap) (names: Map<IRId, string>) (e:
         let path = findPath parentTy i
         path |> List.fold (fun acc idx -> $"std::get<{idx}>({acc})") (exprToCppCore subst names e)
 
+/// A call under `keepMarker` (keepChosenCalls): bound where it stands, its arrays held.
+and private renderKeptCall (subst: SubstMap) (names: Map<IRId, string>) (call: IRExpr) : string =
+    let text = exprToCppCore subst names call
+    match holdCallArrays (exprToCppCore subst names) call "__fr_kept" with
+    | "" -> text
+    | holds -> $$"""([&]() { auto __fr_kept = {{text}}; {{holds.Trim()}} return __fr_kept; }())"""
+
 /// exprToCppCore's call.
 and private renderAppExpr (subst: SubstMap) (names: Map<IRId, string>) (func: IRExpr) (args: IRExpr list) : string =
+    match IRApp (func, args, IRTUnit) with
+    | KeptCall call -> renderKeptCall subst names call
+    | _ ->
     // Function signatures take Array<T,N> / Ragged<T> wrappers
     // natively, one argument per Blade param. Array args pass through
     // as-is (the wrapper carries its own shape via .extents/.lens/
@@ -1792,11 +1955,19 @@ and private renderAppExpr (subst: SubstMap) (names: Map<IRId, string>) (func: IR
     let captureArgs =
         match rowDestPlanOf func with
         | Some p when p.Taken.Value -> captureArgs @ [ exprToCppCore subst names p.Row ]
-        | Some p -> captureArgs @ [ $"Array<{rowDestElem p}, {p.Cells.Length}>{{ nullptr, nullptr }}" ]
+        | Some p -> captureArgs @ [ $"{denseType (rowDestElem p) p.Cells.Length}{{ {denseNoRows p.Cells.Length}, nullptr }}" ]
         | None -> captureArgs
+    let holdsTemporaries = (emission ()).Scope.FramePools.IsSome && not (inCudaDeviceDialect ()) && not (Blade.Optimize.holdsNoStorage (inferExprType (IRApp (func, args, (match inferExprType func with FuncElem (_, r) -> r | _ -> IRTUnit)))))
+    // the holder of the arrays the callee hands up (handUpParams), where one is open
+    let captureArgs =
+        if not (isHandUpCall (IRApp (func, args, IRTUnit))) then captureArgs
+        elif (emission ()).Scope.FramePools.IsSome && not (inCudaDeviceDialect ()) then captureArgs @ [ "__fr_pools->here()" ]
+        else captureArgs @ [ "nullptr" ]
     let argStrs =
         args |> List.collect (fun a ->
-            let argStr = exprToCppCore subst names a
+            // (an array a call makes for this one, which may hand it back or keep it in what it
+            // returns, so that nothing here can say when it is done with: the open holder frees it)
+            let argStr = if a.IsIRAppAt && holdsTemporaries && ownsCallArray a then renderKeptCall subst names a else exprToCppCore subst names a
             match a, inferExprType a with
             | (IRVar _ | IRParam _), ArrayElem _ -> [argStr]
             | _ -> [argStr])
@@ -2114,8 +2285,9 @@ and private renderContainsExpr (subst: SubstMap) (names: Map<IRId, string>) (arr
                     let extent = literalOrRuntimeExtent ty "__cs" i
                     $"for (size_t {ix} = 0; {ix} < {extent}; ++{ix}) ")
                 |> String.concat ""
-            let cell = axes |> List.map (fun (_, ix) -> $"[{ix}]") |> String.concat ""
-            $"{loops}{{ if (__cs{cell} == __cx) return true; }} return false;"
+            // (`__cs` alone, then its subscripts: `__cs{..}` reads as a name with a hole, CodeGenEmitterNames)
+            let cell = axes |> List.fold (fun read (_, ix) -> $"{read}[{ix}]") "__cs"
+            $"{loops}{{ if ({cell} == __cx) return true; }} return false;"
         | _ -> $"for (size_t __ci = 0; __ci < {bound}; __ci++) {{ if ({elemAt} == __cx) return true; }} return false;"
     // MEMBERSHIP HOISTING (Optimize.planMembershipHoist): while the
     // plan's host binding or one of its probing kernels is the
@@ -2174,6 +2346,7 @@ and private renderGuardExpr (subst: SubstMap) (names: Map<IRId, string>) (cond: 
     let bodyStr = exprToCppArm subst names body
     let zeroStr =
         match inferExprType body with
+        | t when (IR.guardZeroOf t).IsSome -> exprToCppCore subst names (IR.guardZeroOf t).Value
         | IRTScalar ETBool -> "false"
         | t when scalarElemOf t = Some ETInt32 -> "0"
         | t when scalarElemOf t = Some ETInt64 -> "0LL"
@@ -2294,6 +2467,7 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
     | Some (tid, rid) ->
         (emission ()).Facts.OwnedMoveRenderer (tid, rid) targetStr (Map.tryFind rid names |> Option.defaultValue ((localVarName rid))) (ownedMoveStaticShape target)
     | None ->
+        let value = keepAssignedChoice target value
         let store = $"{targetStr} = {(exprToCppCore subst names value)}"
         // a call's array no let names (an assignment inside a range bound): the name just
         // given is the one the function can take it by (Scope.FramePools, gap G710)
@@ -2360,7 +2534,8 @@ and private tabulatedBlockAccess (arrTy: IRArrayType) (arrStr: string) (wrapper:
     let spellsLengths = named || trailing |> List.forall (fun ix -> (tryEvalIntIR ix.Extent).IsSome)
     let view (subscripts: string list) =
         let subs = subscripts |> List.map (fun i -> $", (size_t)({i})") |> String.concat ""
-        $"nested_array_utilities::block_view({arrStr}, {coordsStr}{subs})"
+        let view = $"nested_array_utilities::block_view({arrStr}, {coordsStr}{subs})"
+        if flatRows () then $"nested_array_utilities::table_free({view})" else view
     match tabulatedBlockOffset trailing wrapper supplied with
     | _ when not spellsLengths && supplied.Length = trailing.Length ->
         $"{view (List.take (supplied.Length - 1) supplied)}[(size_t)({List.last supplied})]"
@@ -2840,7 +3015,8 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                         // (sparseGatherRoutines); a let binding registers the
                         // matching scope-exit free (partialSparseGatherTeardown).
                         let (fn, _) = sparseGatherRoutines residualRank trailingDims.Length
-                        Some ($"nested_array_utilities::{fn}<{elemStr}, {k}, {j}>({arrStr}, {pinnedArr}, {posArr})")
+                        let gathered = $"nested_array_utilities::{fn}<{elemStr}, {k}, {j}>({arrStr}, {pinnedArr}, {posArr})"
+                        Some (if flatRows () && residualRank = 1 && not trailingDims.IsEmpty then $"nested_array_utilities::without_table({gathered})" else gathered)
                 | CompoundFull ->
                     // j = k: full index. (size_t) casts are needed because an
                     // int64-typed coordinate VARIABLE (e.g. a lifted-lambda
@@ -2932,7 +3108,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                     indices
                     |> List.map (fun i -> $"[{(exprToCppCore subst names i)}]")
                     |> String.concat ""
-                Some ($"{(cppArrayTypeStr residTy)}{{ {arrStr}.data{subscripts}, {arrStr}.extents + {indices.Length} }}")
+                Some (blockView residTy $"{arrStr}.data{subscripts}" $"{arrStr}.extents + {indices.Length}")
             | _ -> None
     let read =
         match compoundRead () with
@@ -3542,6 +3718,7 @@ and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: b
     // its row) leaves it to the retainer -- no free (a leak, never a dangle)
     // (every consumer's result is a value without storage, gap G627)
     let (keep, free) = if retains then ("", "") else callArrayFrees (exprToCppCore subst names) call cname
+    if not retains then (emission ()).Tables.ScratchArrays.Add cname |> ignore
     $$"""([&]() { auto {{cname}} = {{text}};{{keep}} auto __rcres = {{inner}};{{free}} return __rcres; }())"""
 
 /// A CALL WHOSE ARGUMENTS MAKE ARRAYS, in expression position (gap G627): each
@@ -3568,6 +3745,7 @@ and private bindOwnedCallArguments (subst: SubstMap) (names: Map<IRId, string>) 
             | Some (made, over) ->
                 let text = exprToCppCore subst names made
                 let cname = "__rcall" + fnv text + "_" + string i
+                (emission ()).Tables.ScratchArrays.Add cname |> ignore
                 // (one the call may only have handed back is told apart right after it, gap G964)
                 let (keep, free) = callArrayFrees (exprToCppCore subst names) made cname
                 let bind = $"auto {cname} = {text};{keep}"
@@ -3659,7 +3837,7 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
         // antisymmetric pools, ragged and dependent-index stores too
         let copyable =
             match vty with
-            | ArrayElem at when isCompoundArrayType at || isFreeableSparseArrayType at -> true
+            | ArrayElem at when isCompoundArrayType at || isFreeableKeyedArrayType at -> true
             | ArrayElem at when isRaggedArrayType at || isDepIdxArrayType at || declaresAsRaggedRow at -> true
             | ArrayElem at ->
                 not (isSparseArrayType at)
@@ -3712,25 +3890,20 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                 | _ -> None
     | _ -> None
 
-/// A block that runs in no function which holds arrays to its end (a kernel written into
-/// one of main's loops), and that itself leaves nothing behind but plain data, holds them
-/// to its own end (gap G710).
+/// A block that leaves nothing behind but plain data holds its arrays to its own end, not to
+/// that of the function around it: the block may be a kernel written into a loop (gap G710).
 and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : string =
     let scope = (emission ()).Scope
     let block = IRLet (id, value, body)
     let plain (e: IRExpr) = isUnitValue e || (try namesNoStorage false (inferExprType e) with ex when not (Blade.Failure.mustSurface ex) -> false)
+    let covered = scope.FramePools |> Option.exists (fun p -> p.Chain.Contains id)
     // (asked at the first let that names an array: the ones before it need none)
-    if scope.FramePools.IsSome || inCudaDeviceDialect () || plain value || not (plain body) || not (blockKeepsNothing block) then
+    if covered || inCudaDeviceDialect () || plain value || not (plain body) || not (blockKeepsNothing block) then
         renderLetBlock subst names id value body
     else
-        let pools : FramePools option = Some { AnyShape = true; BodyOpen = true; Held = Set.empty; Reports = [] }
-        scope.FramePools <- pools
-        let text = try renderLetBlock subst names id value body finally scope.FramePools <- None
-        settleFramePools pools
-        if not (containsIdentToken text "__fr_pools") then text
-        else
-            let value = if isUnitValue body then text else $"return {text}"
-            $$"""([&]() { nested_array_utilities::frame_pools __fr_held; auto* const __fr_pools = &__fr_held; {{value}}; }())"""
+        let chain = System.Collections.Generic.HashSet<IRId>()
+        block |> iterIRExpr (function IRLet (l, _, _) -> chain.Add l |> ignore | _ -> ())
+        withOwnHolder (Set.ofSeq chain) (isUnitValue body) (fun () -> renderLetBlock subst names id value body)
 
 and private renderLetBlock (subst: SubstMap) (names: Map<IRId, string>) id value body : string =
     withInlinePool id value body (fun () -> withBlockTails id value body (fun () ->
@@ -3855,12 +4028,12 @@ and private renderLetBlock (subst: SubstMap) (names: Map<IRId, string>) id value
                     // block's last statement): emit its statement form rather
                     // than a `return` of a statement expression.
                     let (keep, frees) = valueLetFrees (exprToCppCore subst names) id value b
-                    $$"""([&]() { auto {{(localVarName id)}} = {{valStr}};{{keep}} {{(renderUnitStmts subst names' b)}}{{frees}} }())"""
+                    $$"""([&]() { {{letDeclType id value}} {{(localVarName id)}} = {{valStr}};{{keep}} {{(renderUnitStmts subst names' b)}}{{frees}} }())"""
                 | _ ->
                     let bodyStr = exprToCppCore subst names' body
                     match value, stripUnits (inferExprType value) with
                     | IRApp _, ArrayElem at
-                        when isFreeableSparseArrayType at
+                        when isFreeableKeyedArrayType at
                              && (kernelOwnedLet id value body = Some []
                                  || (ownedMoveTarget id value && Blade.Optimize.holdsNoStorage (inferExprType body))) ->
                         let v = localVarName id
@@ -3872,14 +4045,16 @@ and private renderLetBlock (subst: SubstMap) (names: Map<IRId, string>) id value
                     | IRApp (f, _, _), ArrayElem at when kernelOwnedLet id value body = Some [] ->
                         // the block owns the call's array: freed at its end
                         let v = localVarName id
+                        let mark = if returnsOwnTable f then "" else plainFreeMark v
                         let tableFree = if returnsOwnTable f then $" delete[] {v}.extents;" else ""
-                        $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; deallocate<typename promote<{{(elemTypeToCpp at.ElemType)}}, {{(arrayRank at)}}>::type, nullptr>({{v}}.data, {{v}}.extents);{{tableFree}} return __r{{id}}; }())"""
+                        $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; {{denseFree (elemTypeToCpp at.ElemType) (arrayRank at) v}};{{mark}}{{tableFree}} return __r{{id}}; }())"""
                     | _ ->
                     // ... or any other use of it the block outlives (gap G267)
                     let v = localVarName id
+                    let ty = letDeclType id value
                     match valueLetFrees (exprToCppCore subst names) id value body with
-                    | ("", "") -> $$"""([&]() { auto {{v}} = {{valStr}}; return {{bodyStr}}; }())"""
-                    | (keep, frees) -> $$"""([&]() { auto {{v}} = {{valStr}};{{keep}} auto __r{{id}} = {{bodyStr}};{{frees}} return __r{{id}}; }())"""))
+                    | ("", "") -> $$"""([&]() { {{ty}} {{v}} = {{valStr}}; return {{bodyStr}}; }())"""
+                    | (keep, frees) -> $$"""([&]() { {{ty}} {{v}} = {{valStr}};{{keep}} auto __r{{id}} = {{bodyStr}};{{frees}} return __r{{id}}; }())"""))
 
 
 /// Render a unit-typed side-effecting expression -- a STATEMENT that
@@ -3903,7 +4078,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
     | IRAssign _ ->
         $"{(exprToCppCore subst names expr)};"
     | IRConstraintCheck (cond, blCode, message, span) ->
-        $"if (!({(exprToCppCore subst names cond)})) {{ blade_rt::panic(\"{blCode}\", \"{message}\", {(panicSpanArgs span)}); }}"
+        $"if (!({(exprToCppCore subst names cond)})) {{ {checkPanic blCode message span}; }}"
     | IRBreakIf cond ->
         // Inside an expression-context loop render the break still binds to
         // the innermost emitted `for` (renderUnitStmts' own IRForRange arm),
@@ -3971,7 +4146,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                     | None ->
                         let v = localVarName letId
                         let (keep, frees) = valueLetFrees (exprToCppCore subst names) letId value body
-                        ($"auto {v} = {(exprToCppCore subst names value)};{keep}", frees.TrimStart(), false)
+                        ($"{letDeclType letId value} {v} = {(exprToCppCore subst names value)};{keep}", frees.TrimStart(), false)
         [valueStmt; withBuiltPool letId value ownTable (fun () -> renderUnitStmts subst names' body); frees]
         |> List.filter (fun s -> s <> "")
         |> String.concat " "))
@@ -4176,8 +4351,8 @@ and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
         materializeSortForm subst names varName elemTypeStr.Value arrExpr keyExpr
     | IRTranspose (arrExpr, d1, d2) ->
         materializeTransposeForm subst names varName elemTypeStr.Value arrExpr d1 d2
-    | IRSubset (arrExpr, dim, start, length) ->
-        materializeSubsetForm subst names varName elemTypeStr.Value arrExpr dim start length
+    | IRSubset (arrExpr, dim, lo, hi) ->
+        materializeSubsetForm subst names varName elemTypeStr.Value arrExpr dim lo hi
     | IRStack arrs ->
         materializeStackForm subst names varName elemTypeStr.Value arrs
     | IRJoin (arrs, dim) ->
@@ -4456,7 +4631,7 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
     let arrCell = if compoundSrc then $"{arrName}.data" else arrName
     // The mask over a compound IS a compound-typed Bool array (its type keeps
     // the source's CompoundIdx): `Compound<bool, R>` over a fresh bit buffer
-    // that SHARES the source's index (data-only free, MatRawData), so every
+    // that SHARES the source's index (MatDomain gives the share back), so every
     // compound consumer -- the print pass, folds, extents -- reads it as one.
     let varCell = if compoundSrc then $"{varName}.data" else varName
     let compoundRank, trailArg, trailInit =
@@ -4467,7 +4642,7 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
         | _ -> 1, "", ""
     let declareMask () =
         if compoundSrc then
-            $$"""nested_array_utilities::Compound<bool, {{compoundRank}}{{trailArg}}> {{varName}} { new bool[{{srcBound}}], {{arrName}}.idx, {{arrName}}.trailing_stride{{trailInit}} };"""
+            $$"""nested_array_utilities::Compound<bool, {{compoundRank}}{{trailArg}}> {{varName}} { new bool[{{srcBound}}], nested_array_utilities::share_compound_index({{arrName}}.idx), {{arrName}}.trailing_stride{{trailInit}} };"""
         else
             $$"""Array<bool, 1> {{varName}} = { new bool[{{srcBound}}], {{varName}}_extents };"""
     // Companion extents table under the shared rule (emitExtentsTable): heap
@@ -4498,7 +4673,7 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
             let srcElemStr = elemTypeToCpp a.ElemType
             uncounted (Some (
                 wrapperCode @ extDecl @ [
-                    $"Array<bool, {maskRank}> {varName} = {{ allocate<typename promote<bool, {maskRank}>::type, nullptr>({varName}_extents), {varName}_extents }};"
+                    denseDecl "" "bool" maskRank varName ($"{varName}_extents")
                     $"{{ bool* __mp = nested_array_utilities::pool_base({varName}.data);"
                     $"  {srcElemStr}* __ms = nested_array_utilities::pool_base({arrName}.data);"
                     $"  for (size_t __mi = 0; __mi < {total}; __mi++) __mp[__mi] = {wname}(__ms[__mi]); }}"
@@ -4704,8 +4879,9 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
             // Raw `new bool[n]` backing plus whatever `<varName>_extents` turned
             // out to own. A downstream compound() copies the bits at
             // construction (genCompoundIndexFromMask), so
-            // nothing outlives this scope by pointing INTO the mask.
-            [MatRawData (varName, ownedExtents)],
+            // nothing outlives this scope by pointing INTO the mask. One over a compound
+            // holds a share of that array's index besides its bits.
+            [(if compoundSrc then MatDomain varName else MatRawData (varName, ownedExtents))],
             countVar.IsSome,
             gathered
         )
@@ -4998,36 +5174,50 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
      | _ -> None)
 
 
-and materializeSubsetForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (dim: int) (start: int64) (length: int64) : (string list * MaterializedAlloc list) option =
+and materializeSubsetForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (dim: int) (lo: IRExpr) (hi: IRExpr) : (string list * MaterializedAlloc list) option =
     // subset(A, d, lo..hi) (formalism 2.6): the positions lo..hi of axis d, COPIED into a dense pool of their own.
-    // The inverse of join's nest: the offset is on the read. The axis's new length is a literal; an axis of A
-    // whose length only the run knows is checked against hi first.
+    // The inverse of join's nest: the offset is on the read. Bounds that are literals make a literal length, and an
+    // axis of A whose length only the run knows is checked against hi first. Bounds only the run knows are
+    // evaluated once, lo first, and make a run-time length: none for an empty range, which reads nothing.
     let arrName = exprToCppCore subst names arrExpr
     (match inferExprType arrExpr with
      | ArrayElem at ->
         let rank = at.IndexTypes.Length
         let extentsName = $"{varName}_extents"
-        let guard =
-            match literalExtentOfArray at dim with
-            | Some n when start + length <= int64 n -> []
-            | _ ->
-                [ $"if ((int64_t)({arrName}.extents[{dim}]) < INT64_C({start + length})) blade_rt::panic(\"BL8006\", \"{subsetPastEnd dim start length}\", {declPanicArgs ()});" ]
+        let known = subsetRange lo hi
+        let panic = $"blade_rt::panic(\"BL8006\", \"{subsetPastEnd dim known}\", {declPanicArgs ()});"
+        // `offset`: added to the read's position on axis `dim`; `length`: the new axis's, a literal or a name
+        let guard, offset, length, literalLength =
+            match known with
+            | Some (a, b) ->
+                (match literalExtentOfArray at dim with
+                 | Some n when b <= int64 n -> []
+                 | _ -> [ $"if ((int64_t)({arrName}.extents[{dim}]) < INT64_C({b})) {panic}" ]),
+                (if a > 0L then $" + {a}" else ""), string (max 0L (b - a)), true
+            | None ->
+                let from, upto = $"__sslo_{varName}", $"__sshi_{varName}"
+                let extent = literalOrRuntimeExtentOfArray at arrName dim
+                [ $"const int64_t {from} = (int64_t)({exprToCppCore subst names lo});"
+                  $"const int64_t {upto} = (int64_t)({exprToCppCore subst names hi});"
+                  $"if ({from} < {upto} && ({from} < 0 || {upto} > (int64_t)({extent}))) {panic}"
+                  $"const size_t __sslen_{varName} = {from} < {upto} ? (size_t)({upto} - {from}) : 0;" ],
+                $" + (size_t){from}", $"__sslen_{varName}", false
         let (extentDecl, ownedExtents) =
             emitExtentsTable "" extentsName rank
-                [ for d in 0 .. rank - 1 -> if d = dim then ($"{length}", true) else extentDimOfArray at arrName d ]
+                [ for d in 0 .. rank - 1 -> if d = dim then (length, literalLength) else extentDimOfArray at arrName d ]
         let allocDecl =
             arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = rank; Name = varName
                          Symm = "nullptr"; Strict = None; Extents = extentsName }
         // (join's loop names: one result is never both)
         let loopVar d = $"__jn{varName}_{d}"
         let (boundDecls, bounds) =
-            readBoundsOnce false [ for d in 0 .. rank - 1 -> if d = dim then $"{length}" else literalOrRuntimeExtentOfArray at arrName d ]
+            readBoundsOnce false [ for d in 0 .. rank - 1 -> if d = dim then length else literalOrRuntimeExtentOfArray at arrName d ]
         let opens =
             [ for d in 0 .. rank - 1 ->
                 let ind = String.replicate d "    "
                 $"{ind}for (size_t {loopVar d} = 0; {loopVar d} < {bounds[d]}; {loopVar d}++) {{" ]
         let dstIdx = [ for d in 0 .. rank - 1 -> $"[{loopVar d}]" ] |> String.concat ""
-        let srcIdx = [ for d in 0 .. rank - 1 -> if d = dim && start > 0L then $"[{loopVar d} + {start}]" else $"[{loopVar d}]" ] |> String.concat ""
+        let srcIdx = [ for d in 0 .. rank - 1 -> if d = dim then $"[{loopVar d}{offset}]" else $"[{loopVar d}]" ] |> String.concat ""
         let body = [ $"""{String.replicate rank "    "}{varName}{dstIdx} = {arrName}{srcIdx};""" ]
         let closes = [ for d in rank - 1 .. -1 .. 0 -> $"""{String.replicate d "    "}}}""" ]
         Some (guard @ extentDecl @ [allocDecl] @ boundDecls @ opens @ body @ closes,
@@ -5304,7 +5494,8 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
                 emitGroup 1            // the freed axis (always a singleton)
                 emitGroup bLen
                 List.ofSeq acc
-            let symmArg = hoistSymmDecl ($"{varName}_symm") mask
+            // (a mask without a group is a dense array: written as one when it has no row table)
+            let symmArg = if flatRows () && not (hasRealSymmetry mask) then "nullptr" else hoistSymmDecl ($"{varName}_symm") mask
             // Total output rank = leading free dims + the fission group's
             // r expanded axes. All axes share extent n (== arrName.extents[0]).
             let totalRank = leadingN + r
@@ -5429,7 +5620,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let (extentDecl, ownedExtents) =
                 emitExtentsTable "" extentsName 2 [nDim; nDim]
             let allocDecl =
-                $"Array<{elemTypeStr}, 2> {varName} = {{ allocate<typename promote<{elemTypeStr}, 2>::type, nullptr>({extentsName}), {extentsName} }};"
+                denseDecl "" elemTypeStr 2 varName extentsName
             let a = $"__dc{varName}_a"
             let b = $"__dc{varName}_b"
             let useGather =
@@ -5484,7 +5675,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             let (extentDecl, ownedExtents) =
                 emitExtentsTable "" extentsName 2 [nDim; nDim]
             let allocDecl =
-                $"Array<{elemTypeStr}, 2> {varName} = {{ allocate<typename promote<{elemTypeStr}, 2>::type, nullptr>({extentsName}), {extentsName} }};"
+                denseDecl "" elemTypeStr 2 varName extentsName
             let a = $"__dc{varName}_a"
             let b = $"__dc{varName}_b"
             let loops =
@@ -5549,13 +5740,15 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
                         strict <- strict @ [0]
                         g <- g + 1
                 (symm, strict)
-            let symmArg = hoistSymmDecl ($"{varName}_symm") symmMaskVec
-            let strictArg = hoistSymmDecl ($"{varName}_strict") strictMaskVec
+            // (without a group: a dense array, written as one when it has no row table)
+            let (symmArg, strictArg) =
+                if flatRows () && not (hasRealSymmetry symmMaskVec) then ("nullptr", None)
+                else (hoistSymmDecl ($"{varName}_symm") symmMaskVec, Some (hoistSymmDecl ($"{varName}_strict") strictMaskVec))
             let (extentDecl, ownedExtents) =
                 emitExtentsTable "" extentsName r [ for _ in 1 .. r -> nDim ]
             let allocDecl =
                 arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = r; Name = varName
-                             Symm = symmArg; Strict = Some strictArg; Extents = extentsName }
+                             Symm = symmArg; Strict = strictArg; Extents = extentsName }
             // Emit the loop nest in slot order. Track:
             //   - loopLines: the for-loop openers (with indentation)
             //   - storeSubs: the storage subscript pieces (strict-relative for
@@ -5619,7 +5812,7 @@ and materializeDecompactForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
                       bodyInd varName storeSubs varName elemTypeStr elemTypeStr arrName srcSub varName ]
             let closes = [ for dd in depth - 1 .. -1 .. 0 -> $"""{(String.replicate dd "    ")}}}""" ]
             Some (extentDecl @ [allocDecl] @ loopLines @ body @ closes,
-                  [MatPool (varName, elemTypeStr, r, symmArg, Some strictArg, ownedExtents)])
+                  [MatPool (varName, elemTypeStr, r, symmArg, strictArg, ownedExtents)])
          | _ -> None)
      | _ -> None)
 
@@ -5646,7 +5839,7 @@ and materializeNegateConjugateForm (subst: SubstMap) (names: Map<IRId, string>) 
         // Allocate the destination with the SOURCE's storage class so the
         // result type is identical (antisym stays antisym, etc.).
         let (spec, symmArg, allocRhs, countExpr) = poolLike varName elemTypeStr rank extentsName srcType
-        let allocDecl = $"Array<{elemTypeStr}, {rank}> {varName} = {allocRhs};"
+        let allocDecl = $"{allocatedType spec elemTypeStr rank symmArg} {varName} = {allocRhs};"
         let countName = $"{varName}_n"
         let routine = if isConj then "conjugate_pool" else "negate_pool"
         let call =
@@ -5673,14 +5866,13 @@ and materializeArrayCopyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
     let srcType = inferExprType arrExpr
     (match srcType with
      | ArrayElem arrTy when isCompoundArrayType arrTy ->
-        // The immutable key table is shared; assignable names own separate
-        // compact cell buffers. MatRawData frees only this new buffer.
+        // Its own cells, and a share of the index.
         let source = avoidUserSpelled ($"{varName}__copy_source")
         let stmts =
             [ $"auto {source} = {arrName};"
-              $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.size()], {{source}}.idx, {{source}}.trailing_stride{{tabulatedTrailOf source arrTy}} };"""
+              $$"""{{cppArrayTypeStr arrTy}} {{varName}} = { new {{elemTypeStr}}[{{source}}.size()], nested_array_utilities::share_compound_index({{source}}.idx), {{source}}.trailing_stride{{tabulatedTrailOf source arrTy}} };"""
               $"std::copy_n({source}.data, {source}.size(), {varName}.data);" ]
-        Some (stmts, [MatRawData (varName, None)])
+        Some (stmts, [MatDomain varName])
      | ArrayElem arrTy when isSparseArrayType arrTy ->
         // The sparse twin: its own cells, and a share of the key table.
         let source = avoidUserSpelled ($"{varName}__copy_source")
@@ -5739,7 +5931,7 @@ and materializeArrayCopyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             match emitAllocRhs spec elemTypeStr rank symmArg extentsName with
             | Ok rhs -> rhs
             | Error msg -> recordCodegenRefusal msg; $"{{ nullptr, {extentsName} }};\n#error \"{msg}\""
-        let allocDecl = $"Array<{elemTypeStr}, {rank}> {varName} = {allocRhs};"
+        let allocDecl = $"{allocatedType spec elemTypeStr rank symmArg} {varName} = {allocRhs};"
         let countExpr =
             match spec with
             | AllocAntisymmetric ->
@@ -5927,7 +6119,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     // so it needs no licence (the tile arm's own argument);
                     // the emission knob still decides. Bench gap G28.
                     let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
-                    [ $"/* {dispatchTag} dispatch: gram(A, A) = A * A^T -> packed upper triangle */ {entry}({mExtent}, {nExtent}, {lName}.data, {lCells}, {varName}.data, {threadedArg});" ]
+                    [ $"/* {dispatchTag} dispatch: gram(A, A) = A * A^T -> packed upper triangle */ {entry}({mExtent}, {nExtent}, {tableOf lName}, {lCells}, {varName}.data, {threadedArg});" ]
                 | None ->
                     // THREADING (see BLADE_OMP_PARALLEL_FOR_DYNAMIC in
                     // cpp/blade_portability.hpp for the spelling, and the
@@ -6020,7 +6212,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                             let edge = triTileEdge ()
                             recordFoldForm varName $"syrk tile, KC={kc}, row groups of {g}{triEdgeNote edge}"
                                 "gram(A, A) node (one ascending chain per cell; no reorder licence used)"
-                            Some [ $"{censusMarker}/* gram(A, A): packed-triangle syrk tile (blade_packed_gemm.hpp {entry}, KC={kc}), row groups of {g}, per cell the serial chain */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), {lName}.data, {varName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, 0, 0.0, (size_t){g}, {edge});" ]
+                            Some [ $"{censusMarker}/* gram(A, A): packed-triangle syrk tile (blade_packed_gemm.hpp {entry}, KC={kc}), row groups of {g}, per cell the serial chain */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), {tableOf lName}, {varName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, 0, 0.0, (size_t){g}, {edge});" ]
                         | Some p, Some k ->
                             recordCodegenDecision "microkernel" varName
                                 (Blade.Effects.Declined "below the syrk-tile crossover (packedTriWorth): the triangular gram jam")
@@ -6056,8 +6248,8 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                               yield! [ for k in 0 .. triR - 1 ->
                                          $"        {varName}[__gi][__gjr + {k}] = __gacc{k};" ]
                               yield "    }" ]
-                    [ yield intrinsicRowThreading varName true
-                      yield $$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
+                    intrinsicRowLoop varName true [ mExtent; mExtent; nExtent ]
+                     [yield $$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
                       yield $"""    {(lRowDecl "__growi" "__gi")}"""
                       yield $"    const size_t __gspan = {mExtent} - __gi;"
                       yield "    size_t __gjr = 0;"
@@ -6102,14 +6294,14 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                       "}" ]
             let extentDecl = extentDecl @ contractGuard
             let allocDecl =
-                $"Array<{outElemStr}, 2> {varName} = {{ allocate<typename promote<{outElemStr}, 2>::type, nullptr>({extentsName}), {extentsName} }};"
+                denseDecl "" outElemStr 2 varName extentsName
             let loop =
                 match shimEntry with
                 | Some entry ->
                     // The output's capacity is not inferred: it is allocated
                     // dense right above, so its pool is exactly m * p cells.
-                    [ sprintf "/* %s dispatch: gram(A, B) = A * B^T -> dense */ %s(%s, %s, %s, %s.data, %s, %s.data, %s, %s.data, (%s * %s));"
-                          dispatchTag entry mExtent nExtent pExtent lName lCells rName rCells varName mExtent pExtent ]
+                    [ sprintf "/* %s dispatch: gram(A, B) = A * B^T -> dense */ %s(%s, %s, %s, %s, %s, %s, %s, %s, (%s * %s));"
+                          dispatchTag entry mExtent nExtent pExtent (tableOf lName) lCells (tableOf rName) rCells (tableOf varName) mExtent pExtent ]
                 | None ->
                     // FIRST CHOICE, for real dense operands above the
                     // `packedGramWorth` crossover: matmul's packed register
@@ -6150,7 +6342,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                     ompThreadsSuppressedBlockMarker () + " "
                             recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                                 [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; shapeText m k p ]
-                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}{sepArg}>({lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
+                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}{sepArg}>({tableOf lName}, {tableOf rName}, {tableOf varName}, {threadedArg});" ]
                         | Some m, Some k, Some p ->
                             declineTile "below the packed-gram crossover (packedGramWorth): the dense gram jam" (shapeText m k p)
                         | _ -> declineTile "non-literal extents: the dense gram jam" "non-literal extents"
@@ -6284,8 +6476,8 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     // the whole list, and the bare `sprintf` lines then
                     // compile to discarded expressions (FS3221) -- i.e.
                     // silently missing lines in the emitted C++.
-                    [ yield intrinsicRowThreading varName false
-                      yield $$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
+                    intrinsicRowLoop varName false [ mExtent; pExtent; nExtent ]
+                     [yield $$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
                       yield $"""    {(lRowDecl "__growi" "__gi")}"""
                       yield "    size_t __gj = 0;"
                       if doJam then
@@ -6370,8 +6562,8 @@ and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             @ guardIf (literalExtentOfArray ra 0) (literalExtentOfArray xa 0) pExtent (literalOrRuntimeExtentOfArray xa xName 0) "x must have B's leading extent"
         let (tExtentDecl, tOwned) = emitExtentsTable "" tExtentsName 1 [nDim]
         let (yExtentDecl, yOwned) = emitExtentsTable "" extentsName 1 [mDim]
-        let tAlloc = $"Array<{outElemStr}, 1> {tName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({tExtentsName}), {tExtentsName} }};"
-        let yAlloc = $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
+        let tAlloc = denseDecl "" outElemStr 1 tName tExtentsName
+        let yAlloc = denseDecl "" outElemStr 1 varName extentsName
         let halves = Blade.LinAlgPatterns.classifyGramApply lExpr rExpr xExpr
         let resolvedT = halves |> Option.bind (fun (t, _) -> Blade.LinAlgPatterns.resolveNodeRoute t)
         let resolvedY = halves |> Option.bind (fun (_, y) -> Blade.LinAlgPatterns.resolveNodeRoute y)
@@ -6390,7 +6582,7 @@ and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         let tLoop =
             match resolvedT with
             | Some (_, entry) ->
-                [ $"/* {(dispatchMarkerTag resolvedT)} dispatch: gram_apply(A, B, x), t = B^H x */ {entry}({pExtent}, {nExtent}, {rName}.data, {rCells}, {xName}.data, {tName}.data);" ]
+                [ $"/* {(dispatchMarkerTag resolvedT)} dispatch: gram_apply(A, B, x), t = B^H x */ {entry}({pExtent}, {nExtent}, {tableOf rName}, {rCells}, {xName}.data, {tName}.data);" ]
             | None ->
                 // the accumulating loop stores its operands' element type: an
                 // Int64 store may alias the extents, so they are read once
@@ -6408,10 +6600,10 @@ and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         let yLoop =
             match resolvedY with
             | Some (_, entry) ->
-                [ $"/* {(dispatchMarkerTag resolvedY)} dispatch: gram_apply(A, B, x), y = A t */ {entry}({mExtent}, {nExtent}, {lName}.data, {lCells}, {tName}.data, {varName}.data);" ]
+                [ $"/* {(dispatchMarkerTag resolvedY)} dispatch: gram_apply(A, B, x), y = A t */ {entry}({mExtent}, {nExtent}, {tableOf lName}, {lCells}, {tName}.data, {varName}.data);" ]
             | None ->
-                [ intrinsicRowThreading varName false
-                  $$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
+                intrinsicRowLoop varName false [ mExtent; nExtent ]
+                 [$$"""for (size_t __gi = 0; __gi < {{mExtent}}; __gi++) {"""
                   $"    const {(irTypeToCpp la.ElemType)}* BLADE_RESTRICT __growi = &{lName}[__gi][0];"
                   $"    {outElemStr} __gacc = {outElemStr}();"
                   $$"""    for (size_t __gk = 0; __gk < {{nExtent}}; __gk++) {"""
@@ -6524,15 +6716,15 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
         let (extentDecl, ownedExtents) =
             emitExtentsTable "" extentsName 2 [mDim; nDim]
         let allocDecl =
-            $"Array<{outElemStr}, 2> {varName} = {{ allocate<typename promote<{outElemStr}, 2>::type, nullptr>({extentsName}), {extentsName} }};"
+            denseDecl "" outElemStr 2 varName extentsName
         let loop =
             match shimEntry with
             | Some entry ->
                 // Block comment, not `//` -- see the note in materializeGramForm.
                 // As in gram-distinct: the output is allocated dense right
                 // above, so its pool is exactly m * n cells.
-                [ sprintf "/* %s dispatch: matmul(A, B) = A * B -> dense */ %s(%s, %s, %s, %s.data, %s, %s.data, %s, %s.data, (%s * %s));"
-                      (dispatchMarkerTag resolved) entry mExtent kExtent nExtent lName lCells rName rCells varName mExtent nExtent ]
+                [ sprintf "/* %s dispatch: matmul(A, B) = A * B -> dense */ %s(%s, %s, %s, %s, %s, %s, %s, %s, (%s * %s));"
+                      (dispatchMarkerTag resolved) entry mExtent kExtent nExtent (tableOf lName) lCells (tableOf rName) rCells (tableOf varName) mExtent nExtent ]
             | None ->
                 // i-t-j, accumulating in place. Two independent wins over
                 // i-j-t, both free (see the BYTE-IDENTITY note at the top of
@@ -6564,8 +6756,8 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 // construct, and the knob is about teams. See
                 // `ompThreadEmissionEnabled`.
                 let itjLoop () =
-                    [ intrinsicRowThreading varName false
-                      $$"""for (size_t __mi = 0; __mi < {{mExtent}}; __mi++) {"""
+                    intrinsicRowLoop varName false [ mExtent; kExtent; nExtent ]
+                     [$$"""for (size_t __mi = 0; __mi < {{mExtent}}; __mi++) {"""
                       $"    {outElemStr}* BLADE_RESTRICT __mcrow = &{varName}[__mi][0];"
                       $$"""    for (size_t __mj = 0; __mj < {{nExtent}}; __mj++) { __mcrow[__mj] = {{outElemStr}}(); }"""
                       $$"""    for (size_t __mt = 0; __mt < {{kExtent}}; __mt++) {"""
@@ -6594,8 +6786,9 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 let tileOk = packedTileElem outElemStr && irTypeToCpp ra.ElemType = outElemStr
                 let entry = $"{(packedTileLetter outElemStr)}gemm_nn"
                 let sepArg = if tileMustRound () then ", true" else ""
+                let (leftRows, rightRows) = (tableOf $"({lName})", tableOf $"({rName})")
                 let pgemmCall =
-                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}{sepArg}>(({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
+                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}{sepArg}>({leftRows}, {rightRows}, {tableOf varName}, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
                 match lit mExtent, lit kExtent, lit nExtent with
                 | Some m, Some k, Some n when not tileOk ->
@@ -6704,7 +6897,7 @@ and materializeEighForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     ($"nested_array_utilities::pool_base({srcName}.data)",
                      "packed upper-triangular operand, zero conversion")
                 | _ ->
-                    ($"{srcName}.data", "dense operand, symmetry asserted")
+                    (tableOf srcName, "dense operand, symmetry asserted")
             // Both tables go through the shared companion-extents rule. `n` is
             // the runtime `.extents[0]` read argued for above, so both land on
             // the heap arm -- which is also what lets a destructured `Q` or
@@ -6731,14 +6924,14 @@ and materializeEighForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
             // it handed back whatever the driver left in Q and LAM.
             let infoName = $"{varName}__info"
             let dispatch =
-                $"/* lapack dispatch: eigh(S) -> (Q, LAM), {routeLabel} */ int {infoName} = {entry}({nExtent}, {operandArg}, {lamName}.data, {qName}.data); if ({infoName} != 0) {{ blade_rt::panic(\"BL8008\", \"eigh(S): the LAPACK eigensolver failed (non-zero info) -- the operand holds NaN/Inf or did not converge\", {(declPanicArgs ())}); }}"
+                $"/* lapack dispatch: eigh(S) -> (Q, LAM), {routeLabel} */ int {infoName} = {entry}({nExtent}, {operandArg}, {lamName}.data, {tableOf qName}); if ({infoName} != 0) {{ blade_rt::panic(\"BL8008\", \"eigh(S): the LAPACK eigensolver failed (non-zero info) -- the operand holds NaN/Inf or did not converge\", {(declPanicArgs ())}); }}"
             // The binding value the existing destructuring consumes. Spelled
             // with the EXPLICIT tuple type rather than `auto` so it matches the
             // `std::tuple<Array<double, 2>, Array<double, 1>>` form a
             // tuple-returning function's result already binds as -- one shape for
             // both producers.
             let tupleLine =
-                $"std::tuple<Array<{qElemStr}, 2>, Array<{lamElemStr}, 1>> {varName} = std::make_tuple({qName}, {lamName});"
+                $"std::tuple<{denseType qElemStr 2}, Array<{lamElemStr}, 1>> {varName} = std::make_tuple({qName}, {lamName});"
             // BOTH POOLS ARE REGISTERED, safe via the OWNER-ID path, not
             // return-NAME matching: eigh's pools aren't named after the
             // binding (`<binding>__q`/`__lam`), so `genFuncBodyScoped`'s return
@@ -6841,17 +7034,17 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
             | Some _ when not companionDecl.IsEmpty ->
                 let cmName = snd companion.Value
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand, column-major factor kept */ int {infoName} = blade_lapack::blade_lu_keep_{precLetter}({nName}, {aName}.data, {luName}.data, {pivName}.data, {cmName});"
+                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand, column-major factor kept */ int {infoName} = blade_lapack::blade_lu_keep_{precLetter}({nName}, {tableOf aName}, {tableOf luName}, {pivName}.data, {cmName});"
                   $$"""if ({{infoName}} != 0) { {{panicLine}} }""" ]
             | Some entry ->
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand */ int {infoName} = {entry}({nName}, {aName}.data, {luName}.data, {pivName}.data);"
+                  $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand */ int {infoName} = {entry}({nName}, {tableOf aName}, {tableOf luName}, {pivName}.data);"
                   $$"""if ({{infoName}} != 0) { {{panicLine}} }""" ]
             | None when nativeBodiesEnabled () ->
                 (denseUsedCell ()).Value <- true
                 [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
                   $"const size_t {nName} = {fst nDim};"
-                  $"blade_dense::copy_rows<{elemStr}>({nName}, {nName}, {aName}.data, nested_array_utilities::pool_base({luName}.data));"
+                  $"blade_dense::copy_rows<{elemStr}>({nName}, {nName}, {tableOf aName}, nested_array_utilities::pool_base({luName}.data));"
                   $$"""if (!blade_dense::lu<{{elemStr}}>({{nName}}, nested_array_utilities::pool_base({{luName}}.data), {{pivName}}.data)) { {{panicLine}} }""" ]
             | None ->
                 [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
@@ -6876,7 +7069,7 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
                   "    }"
                   "}" ]
         let tupleLine =
-            $"std::tuple<Array<{elemStr}, 2>, Array<int64_t, 1>> {varName} = std::make_tuple({luName}, {pivName});"
+            $"std::tuple<{denseType elemStr 2}, Array<int64_t, 1>> {varName} = std::make_tuple({luName}, {pivName});"
         Some (decls @ companionDecl @ ["{"] @ body @ ["}"; tupleLine],
               [ MatPool (luName, elemStr, 2, "nullptr", None, luOwned)
                 MatPool (pivName, "int64_t", 1, "nullptr", None, pivOwned) ])
@@ -6926,24 +7119,24 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
         let nDim = extentDimOfArray la lName 0
         let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
-            $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
+            denseDecl "" outElemStr 1 varName extentsName
         let modeWord = if transposed then "transposed" else "plain"
         let transArg = if transposed then 1 else 0
         let body =
             match shimEntry with
             | Some _ when companion.IsSome ->
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord}, reads the column-major companion */ int {infoName} = blade_lapack::blade_lu_solve_cm_{precLetter}({nName}, {companion.Value}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
+                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord}, reads the column-major companion */ int {infoName} = blade_lapack::blade_lu_solve_cm_{precLetter}({nName}, {companion.Value}, {tableOf lName}, {pName}.data, {bName}.data, {varName}.data, {transArg});"
                   $$"""if ({{infoName}} != 0) { blade_rt::panic("BL8007", "lu_solve: the stored factorization is invalid", {{declPanicArgs ()}}); }""" ]
             | Some entry ->
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord} */ int {infoName} = {entry}({nName}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
+                  $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord} */ int {infoName} = {entry}({nName}, {tableOf lName}, {pName}.data, {bName}.data, {varName}.data, {transArg});"
                   $$"""if ({{infoName}} != 0) { blade_rt::panic("BL8007", "lu_solve: the stored factorization is invalid", {{declPanicArgs ()}}); }""" ]
             | None when nativeBodiesEnabled () ->
                 (denseUsedCell ()).Value <- true
                 let entry = if transposed then "lu_solve_t" else "lu_solve"
                 [ $"/* {entry} from the stored factors, {modeWord} */"
-                  $"blade_dense::{entry}<{outElemStr}>({fst nDim}, {lName}.data, {pName}.data, {bName}.data, {varName}.data);" ]
+                  $"blade_dense::{entry}<{outElemStr}>({fst nDim}, {tableOf lName}, {pName}.data, {bName}.data, {varName}.data);" ]
             | None when not transposed ->
                 [ "/* lu solve: pivots, then L (unit lower), then U */"
                   $"const size_t {nName} = {nExtent};"
@@ -7055,7 +7248,7 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
         let nDim = extentDimOfArray aa aName 0
         let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
-            $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
+            denseDecl "" outElemStr 1 varName extentsName
         // BLOCK comments only, never `//`: these lines are SPACE-JOINED into a
         // single-line IIFE at expression positions, where a line comment would
         // swallow the rest of the statement (the lesson math/057 taught the
@@ -7074,7 +7267,7 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
                 // message in one place shared with the native arm rather than
                 // duplicating it inside a header that has no runtime include.
                 [ $"const size_t {nName} = {nExtent};"
-                  $"/* lapack dispatch: solve(A, b) -> x, dense square operand, single right-hand side */ int {infoName} = {entry}({nName}, {aName}.data, {bName}.data, {varName}.data);"
+                  $"/* lapack dispatch: solve(A, b) -> x, dense square operand, single right-hand side */ int {infoName} = {entry}({nName}, {tableOf aName}, {bName}.data, {varName}.data);"
                   $$"""if ({{infoName}} != 0) { {{(panicLine "")}} }""" ]
             | None when nativeBodiesEnabled () ->
                 (denseUsedCell ()).Value <- true
@@ -7082,7 +7275,7 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
                     match System.Int64.TryParse ((fst nDim).TrimEnd([| 'U'; 'L' |])) with
                     | true, n when snd nDim && n <= 8L -> $"blade_dense::fixed::solve<{n}, {outElemStr}>("
                     | _ -> $"blade_dense::solve<{outElemStr}>({fst nDim}, "
-                [ $$"""if (!{{call}}{{aName}}.data, {{bName}}.data, {{varName}}.data)) { {{(panicLine "")}} }""" ]
+                [ $$"""if (!{{call}}{{tableOf aName}}, {{bName}}.data, {{varName}}.data)) { {{(panicLine "")}} }""" ]
             | None ->
                 [ $"const size_t {nName} = {nExtent};"
                   // The working copy. LU overwrites it, so A itself is never

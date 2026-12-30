@@ -1076,8 +1076,42 @@ and inferDisplayEmitId ({ InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (
 // element type are transparent (stripUnits) -- a Float<meter> array
 // serializes like a Float array. Compact/ragged storage is rejected with
 // a decompact steer: JSON has no triangular layout, and silently
-// densifying here would hide an allocation.
-and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) : TypeResult<TypedExpr> =
+// densifying here would hide an allocation. `maskE` is the second form's Bool
+// array: plain dense and of the data's shape. Lengths both known here must
+// agree; the others are compared when the program runs (BL8011).
+and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) (maskE: Expr option) : TypeResult<TypedExpr> =
+    let withMask (at: IRArrayType) (tArr: TypedExpr) : TypeResult<TypedExpr> =
+        let json mask = mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr, mask)) (IRTScalar ETString)
+        match maskE with
+        | None -> Ok (json None)
+        | Some m ->
+            inferExpr env m |> Result.bind (fun tMask ->
+                // a parameter of open type (`m: M^1`) takes its shape here, as the data's does
+                (match env.Shared.Subst.Resolve tMask.Type with
+                 | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some at.IndexTypes.Length ->
+                     (match requireArrayArgMinRank env tMask "display.json_array" at.IndexTypes.Length with
+                      | Ok shaped -> unify env.Shared.Subst shaped.ElemType (IRTScalar ETBool) |> ignore
+                      | Error _ -> ())
+                 | _ -> ())
+                match env.Shared.Subst.Resolve tMask.Type with
+                | ArrayElem mt when (match IR.stripUnits (env.Shared.Subst.Resolve mt.ElemType) with IRTScalar ETBool -> true | _ -> false)
+                                    && mt.IndexTypes.Length = at.IndexTypes.Length
+                                    && mt.IndexTypes |> List.forall isPlainDenseIx ->
+                    let clash =
+                        List.zip at.IndexTypes mt.IndexTypes
+                        |> List.tryPick (fun (a, b) ->
+                            match a.Extent, b.Extent with
+                            | IRLit (IRLitInt n), IRLit (IRLitInt k) when n <> k -> Some (n, k)
+                            | _ -> None)
+                    (match clash with
+                     | Some (n, k) -> Error (BuiltinArgErr $"display.json_array: the mask must have the array's shape (an axis of {n} against one of {k})")
+                     | None ->
+                         // two named axes are two axes, whatever their lengths (BL3027), as in `x + w`
+                         List.zip at.IndexTypes mt.IndexTypes
+                         |> List.map (fun (a, b) -> contractedNamesAgree "display.json_array" [ ("the array", a); ("its mask", b) ])
+                         |> List.tryPick (function Error e -> Some e | Ok () -> None)
+                         |> function Some e -> Error e | None -> Ok (json (Some tMask)))
+                | other -> Error (BuiltinArgErr $"display.json_array: the mask must be a dense Bool array of the array's shape, got {ppIRType other}"))
     inferExpr env arrE |> Result.bind (fun tArr ->
         // An abstract-rank parameter (`x: T^1`) is still an
         // inference var carrying only its EXACT-rank arity constraint;
@@ -1132,7 +1166,7 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
                  // site supplies it, and both serializers reject
                  // non-numeric elements there.
                  | IRTInfer _ ->
-                     Ok (mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr)) (IRTScalar ETString))
+                     withMask at tArr
                  | other ->
                      Error (BuiltinArgErr $"display.json_array: element type must be numeric (Float64/Float32/Int64/Int32), got {ppIRType other}"))
         | ArrayElem at ->

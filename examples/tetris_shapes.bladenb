@@ -50,7 +50,8 @@ let mirror_pair = [pieces(0, 3, 0), pieces(0, 3, 1), pieces(0, 3, 2), pieces(1, 
 // The eight shapes on a 4 x 2 grid in an oblique projection (z drawn as a
 // diagonal offset), every unit-length bond a line segment. Entry k is end
 // k % 3 of point pair (k / 3) % 6 of shape k / 18; end 2, and every pair that
-// is not a bond, is NaN -- the gap that separates one segment from the next.
+// is not a bond, is a gap: it belongs to no shape (-1), so it is not drawn and
+// separates one segment from the next.
 let pair_a: Array<Int64 like Idx<6>> = [0, 0, 0, 1, 1, 2]
 let pair_b: Array<Int64 like Idx<6>> = [1, 2, 3, 2, 3, 3]
 function gallery(k: Int64, c: Int64) -> Float64 = {
@@ -58,14 +59,20 @@ function gallery(k: Int64, c: Int64) -> Float64 = {
     let p = pieces((s : Piece))
     let a = p((pair_a((k / 3) % 6) : Pt))
     let b = p((pair_b((k / 3) % 6) : Pt))
-    let bond = (a(0) - b(0)) * (a(0) - b(0)) + (a(1) - b(1)) * (a(1) - b(1)) + (a(2) - b(2)) * (a(2) - b(2))
     let v = if k % 3 == 0 then a else b
-    let xy = if c == 0 then v(0) + 0.45 * v(2) + 4.0 * Float64(s % 4) else v(1) + 0.3 * v(2) - 4.0 * Float64(s / 4)
-    if k % 3 == 2 || abs(bond - 1.0) > 0.01 then 0.0 / 0.0 else xy
+    if c == 0 then v(0) + 0.45 * v(2) + 4.0 * Float64(s % 4) else v(1) + 0.3 * v(2) - 4.0 * Float64(s / 4)
+}
+function shape_of(k: Int64) -> Int64 = {
+    let s = k / 18
+    let p = pieces((s : Piece))
+    let a = p((pair_a((k / 3) % 6) : Pt))
+    let b = p((pair_b((k / 3) % 6) : Pt))
+    let bond = (a(0) - b(0)) * (a(0) - b(0)) + (a(1) - b(1)) * (a(1) - b(1)) + (a(2) - b(2)) * (a(2) - b(2))
+    if k % 3 == 2 || abs(bond - 1.0) > 0.01 then -1 else s
 }
 let gx = method_for(range<Idx<144>>) <@> lambda(k) -> gallery(k, 0) |> compute
 let gy = method_for(range<Idx<144>>) <@> lambda(k) -> gallery(k, 1) |> compute
-let gshape = method_for(range<Idx<144>>) <@> lambda(k) -> k / 18 |> compute
+let gshape = method_for(range<Idx<144>>) <@> lambda(k) -> shape_of(k) |> compute
 let fig_shapes = plot.groups(gx, gy, gshape, shape_names, 2: mode, "the eight tetrominoes (oblique projection)": title)
 mirror_pair
 

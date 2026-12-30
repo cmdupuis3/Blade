@@ -1,4 +1,5 @@
 // TEST: the members of a tuple a function returns carry the units its body gives them
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // ============================================================================
 // Gaps G1016 and G1065: a tuple returned by a function with open parameters was
 // typed without units, at a direct call and as the value of a kernel, so an
@@ -43,10 +44,10 @@ let bound = method_for(d) <@> lambda(x) -> { let w = two(x)
   w } |> compute
 let b4: Float64<meter> = bound(1)[1]
 // a kernel that takes one apart
-let c1 = method_for(d) <@> lambda(x) -> two(x)[1] + h |> compute
-let c2 = method_for(d) <@> lambda(x) -> { let (u, w) = two(x)
+let c1: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> two(x)[1] + h |> compute
+let c2: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> { let (u, w) = two(x)
   w + h } |> compute
-let c3 = method_for(d) <@> lambda(x) -> { let w = ap(two, x)
+let c3: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> { let w = ap(two, x)
   w[1] + h } |> compute
 // in a function, and an array of tuples it returns
 function f(x: Float64<km>) -> Float64<km> = { let w = two(x)

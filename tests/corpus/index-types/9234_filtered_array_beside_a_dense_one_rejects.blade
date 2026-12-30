@@ -1,0 +1,10 @@
+// TEST: A Filtered Array Co-Iterated With A Dense One (rejects)
+// Decision G1008, step 1: the index of `C` is the subset of P its mask keeps, and the checker says so.
+// ERROR: BL3016
+// ERROR-CONTAINS: the subset of P that its mask keeps
+type P = EnumIdx<["a", "b", "c"]>
+let w: Array<Int64 like P> = [10, -20, 40]
+let keep = mask(w, lambda(x) -> x > 0)
+let C = compound(w, keep)
+// Paired by position: `[20, 20]`, where `C("c") + w("c")` is 80.
+let r = C + w

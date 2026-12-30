@@ -129,13 +129,28 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             Ok (ascribeElem (synAt (ExprApp (synAt (ExprVar "complex"),
                                              [synAt (ExprLit (LitFloat 0.0)); synAt (ExprLit (LitFloat 0.0))]))))
         | _ -> Error (RecArrayFormErr $"recursive array '{def.Name}': only Float/Int/Complex element types are supported (record/tuple slices land with the IR-level alloc)")
-    // Trailing (slice) axes must be static too -- they drive the
-    // desugared copy nest and the zero-fill literal.
-    let trailingOpt = at.IndexTypes.Tail |> List.map extentOf
-    if trailingOpt |> List.exists Option.isNone then
-        Error (RecArrayFormErr $"recursive array '{def.Name}': all slice-axis extents must be static")
-    else
-    let trailing = trailingOpt |> List.map Option.get
+    // THE LENGTHS OF THE SLICE AXES drive the desugared copy nest and the zero fill: a literal, or for an axis whose
+    // length only the run knows, `Idx<n>`, the expression that states it (decision G1079). The number of steps above
+    // stays static, and so do the ring and window plans, which size their rows when the program is compiled and
+    // decline such an axis (recArrayWindowDecision).
+    let annotSlots = match annot with TyArray (_, slotTys) -> Some slotTys | _ -> None
+    let rec statedLength (slot: TypeExpr) : Expr option =
+        match slot with
+        | TyIdx e -> Some e
+        | TyNamed (n, []) -> (match lookupTypeDef n env with Some (TDIIndexType (_, _, body)) when body <> slot -> statedLength body | _ -> None)
+        | _ -> None
+    let sliceAxes =
+        at.IndexTypes.Tail |> List.mapi (fun k ix ->
+            let slot = annotSlots |> Option.bind (List.tryItem (k + 1))
+            match extentOf ix with
+            | Some v -> Ok (Some v, synAt (ExprLit (LitInt v)), slot)
+            | None ->
+                match slot |> Option.bind statedLength with
+                | Some e when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Ok (None, e, slot)
+                | _ ->
+                    Error (RecArrayFormErr $"recursive array '{def.Name}': the length of slice axis {k + 1} is known only when the program runs, and the annotation does not state it as `Idx<n>` with a value `n`"))
+        |> sequenceResults
+    sliceAxes |> Result.bind (fun (trailing: (int64 option * Expr * TypeExpr option) list) ->
     zeroElem () |> Result.bind (fun zed ->
     // ZERO-FILL ELISION (formalism 7.5; bench/notes/microkernel-sketches-review.md (removed 2026-10-24; in git history at cf2028cc),
     // M3). The buffer's zero fill exists for exactly two kinds
@@ -214,10 +229,21 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // slots -- method_for(range<slots...>) <@> lambda(...) -> 0.
     // Zero fill over a list of axes -- the whole buffer (leading :: trailing)
     // or, for the zero-history slices below, the trailing axes alone.
-    let annotSlots = match annot with TyArray (_, slotTys) -> Some slotTys | _ -> None
-    let zerosOver (tag: string) (slotsOpt: TypeExpr list option) (exts: int64 list) =
+    let zerosOver (tag: string) (slotsOpt: TypeExpr list option) (axes: (int64 option * Expr * TypeExpr option) list) =
+        let exts = axes |> List.choose (fun (n, _, _) -> n)
         let total = List.fold (fun a b -> a * b) 1L exts
         match slotsOpt with
+        // (a run-time axis is walked over its stated length: `range<Idx<n>>` needs a static one)
+        | _ when exts.Length < axes.Length ->
+            let ps : LambdaParam list =
+                axes |> List.mapi (fun i _ -> { Name = $"__{tag}{i}_{def.Name}"; Type = None; Default = None; NameSpan = noSpan })
+            let axis (n: int64 option, e: Expr, slot: TypeExpr option) =
+                match n, slot with
+                | Some _, Some t -> synAt (ExprRange [ t ])
+                | _ -> synAt (ExprKind.ExprDotDot (synAt (ExprLit (LitInt 0L)), e))
+            synAt (ExprCompute (synAt (ExprBinOp (Elementwise, OpApply,
+                synAt (ExprMethodFor (List.map axis axes)),
+                synAt (ExprLambda (ps, None, zed))))))
         | Some slotTys when total > 4096L ->
             let ps : LambdaParam list =
                 slotTys |> List.mapi (fun i _ -> { Name = $"__{tag}{i}_{def.Name}"; Type = None; Default = None; NameSpan = noSpan })
@@ -246,7 +272,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
         // annotation, since the ring's head slot is rebuilt from its slots.
         Error (InternalErr $"recursive array '{def.Name}': internal error -- cannot window an annotation without literal Array slots")
     else
-    let zerosValue = zerosOver "z" bufSlots (ringSize :: trailing)
+    let zerosValue = zerosOver "z" bufSlots ((Some ringSize, iLit ringSize, bufSlots |> Option.bind List.tryHead) :: trailing)
     let bufLet = StmtLet { Mutability = BindMut; Pattern = mkPat span (PatVar bufName); Type = Some bufAnnot; Value = zerosValue }
     // Write one slice into the buffer at step position `stepIdxE`.
     // Rank-1: direct scalar assign. Rank >= 2: materialize the slice
@@ -254,6 +280,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // trailing axes -- the same shape the imperative double-buffer
     // corpus used, so the whole machinery downstream is proven.
     let rowAnnot = match annot with TyArray (elemT, _ :: rest) when not rest.IsEmpty -> Some (TyArray (elemT, rest)) | _ -> None
+    let rowLengthName (axis: int) = $"__rowlen{axis}_{def.Name}"
     let sliceCopyStmts (stepIdxE: Expr) (srcName: string) (srcExpr: Expr) : Stmt list =
         match trailing with
         | [] -> [ StmtExpr (synAt (ExprAssign (synAt (ExprApp (bufVar, [stepIdxE])), srcExpr))) ]
@@ -266,11 +293,23 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                     synAt (ExprApp (bufVar, stepIdxE :: idxEs)),
                     synAt (ExprApp (srcVar, idxEs)))))
             let nest =
-                List.foldBack2 (fun ivar ext inner ->
-                    [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, iLit ext)), inner) ])
+                List.foldBack2 (fun ivar (_, length, _) inner ->
+                    [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, length)), inner) ])
                     ivars trailing [assign]
+            // A length only the run knows is compared with the row's own when the row stands, before the nest reads that
+            // many cells of it: `let __rowlen0_u = extents(__slice_u) == extents(0..n)`, which `checkRowLengths` makes a
+            // check of (BL8011). A stated length the program fixes is compared by the row's declaration.
+            let lengthChecks =
+                trailing |> List.indexed |> List.choose (fun (k, (known, length, _)) ->
+                    if known.IsSome then None
+                    else
+                        let own = synAt (ExprKind.ExprExtents srcVar)
+                        let own = if trailing.Length = 1 then own else synAt (ExprKind.ExprTupleIndex (own, iLit (int64 k)))
+                        let stated = synAt (ExprKind.ExprExtents (synAt (ExprKind.ExprDotDot (iLit 0L, length))))
+                        Some (StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar (rowLengthName k)); Type = None
+                                        Value = synAt (ExprBinOp (Elementwise, OpEq, own, stated)) }))
             // declared at the row type the annotation states: the nest reads that many cells of it
-            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = rowAnnot; Value = srcExpr } :: nest
+            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = rowAnnot; Value = srcExpr } :: lengthChecks @ nest
     // Seed (extent-1) arm: slice write at step 0 with the step ordinal
     // substituted to the literal 0.
     let seedStmts, loopStart =
@@ -621,8 +660,8 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                 StmtExpr (synAt (ExprAssign (
                     synAt (ExprApp (snapVar, idxEs)),
                     synAt (ExprApp (bufVar, iLit slot :: idxEs)))))
-            List.foldBack2 (fun ivar ext inner ->
-                [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, iLit ext)), inner) ])
+            List.foldBack2 (fun ivar (_, length, _) inner ->
+                [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, length)), inner) ])
                 ivars trailing [assign]
     // THE SWEEP. Full: one loop. Windowed: the same loop SPLIT after each
     // snapshot row, the copy between the segments -- an unconditional copy
@@ -771,7 +810,25 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             | _ ->
                 Error (InternalErr $"recursive array '{def.Name}': internal error -- while-guard scaffolding missing from the checked block")
         | _ -> Error (InternalErr $"recursive array '{def.Name}': internal error -- checked recursive-array value is not a block")
-    checkExpr env annotTy block |> Result.bind (fun tv ->
+    // The comparisons of `sliceCopyStmts` become checks: the surface has no form for one, so it is made on the typed tree.
+    let checkRowLengths (tv: TypedExpr) : TypedExpr =
+        // the statement lists sliceCopyStmts writes into: the block and its loops. Any other statement is kept.
+        let rec within (stmts: TypedStmt list) =
+            StackGuard.check "recursive array" span
+            stmts |> List.map (fun st ->
+                match st with
+                | TStmtLet tb ->
+                    (match List.tryFindIndex (fun k -> tb.Name = rowLengthName k) [ 0 .. trailing.Length - 1 ] with
+                     | Some k ->
+                         let text = $"extent mismatch: a row of recursive array '{def.Name}' has another length than its annotation states for slice axis {k + 1}"
+                         TStmtExpr (mkTypedSpan (TExprConstraintCheck (tb.Value, "BL8011", text)) IRTUnit span)
+                     | None -> st)
+                | TStmtForIn (v, id, lo, hi, body) -> TStmtForIn (v, id, lo, hi, within body)
+                | st -> st)
+        match tv.Kind with
+        | TExprBlock (stmts, fin) when trailing |> List.exists (fun (known, _, _) -> known.IsNone) -> { tv with Kind = TExprBlock (within stmts, fin) }
+        | _ -> tv
+    checkExpr env annotTy block |> Result.map checkRowLengths |> Result.bind (fun tv ->
         match guard' with
         | None -> Ok (RecFullTyped { tv with Type = annotTy })
-        | Some _ -> injectGuardControl tv |> Result.map (fun tv2 -> RecFullTyped { tv2 with Type = annotTy })))
+        | Some _ -> injectGuardControl tv |> Result.map (fun tv2 -> RecFullTyped { tv2 with Type = annotTy }))))

@@ -1,0 +1,47 @@
+// TEST: A bare number that comes in a tuple with an open value is refused beside it, wherever the tuple is from (rejects)
+// Gap G1328: each was 5500.0 or 6500.0 meters, the fourth 5.5. The refusal stands where the two meet, so each call has a
+// callee of its own.
+// ERROR: BL3041 @ 19:26
+// ERROR: BL3041 @ 20:26
+// ERROR: BL3041 @ 21:26
+// ERROR: BL3041 @ 22:26
+// ERROR: BL3041 @ 23:39
+// ERROR: BL3041 @ 24:59
+// ERROR: BL3041 @ 35:45
+// ERROR: BL3041 @ 38:5
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let half: Float64<km> = 2.5
+let three: Float64 = 3.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ls: Array<Float64 like Idx<2>> = [3.0, 4.0]
+function mb(p: (T, U)) = p[0] + p[1]
+function me(p: (T, U)) = p[0] + p[1]
+function mf(p: (T, U)) = p[0] + p[1]
+function mg(p: (T, U)) = p[0] + p[1]
+function nested(p: ((T, U), Int64)) = p[0][0] + p[0][1]
+function by_pattern(p: (T, U)) = match p with | (a, c) -> a + c
+function made(x) = (x + h, three)
+function returned(x) = mb(made(x))
+function deeper(x) = nested(((x + h, 3.0), 1))
+function taken(x) = by_pattern((x + h, 3.0))
+function chosen(x) = me(if x > h then (x + h, 3.0) else (x + h, 4.0))
+function through(p) = mf(p)
+function handed_on(x) = through((x + h, three))
+function a_cell(a) = { let m = method_for(zip(a, ls)) <@> lambda(v, w) -> mg((v + h, w)) |> compute
+    m(1) }
+function cells(a) = { let ts = method_for(zip(a, ls)) <@> lambda(v, w) -> (v + h, w) |> compute
+    let m = method_for(ts) <@> lambda(p) -> p[0] + p[1] |> compute
+    m(1) }
+function here(x) = { let t = made(x)
+    t[0] + t[1] }
+let b: Float64<meter> = returned(d)
+let c: Float64<meter> = deeper(d)
+let e: Float64<meter> = taken(d)
+let f: Float64<meter> = chosen(d)
+let g: Float64<meter> = handed_on(d)
+let i: Float64<meter> = a_cell(xs)
+let j: Float64<meter> = cells(xs)
+let k: Float64<meter> = here(d)

@@ -1,0 +1,14 @@
+// TEST: sort keys chosen, handed in and local, all numbers
+let nought: Float64 = 0.0
+let a: Array<Float64 like Idx<3>> = [1.0, 0.0, 3.0]
+function by(k: Float64 -> Float64) -> Array<Float64 like Idx<3>> = sort(a, k)
+function g(s: Float64) -> Array<Float64 like Idx<3>> = {
+    let k = lambda(x: Float64) -> x * s
+    sort(a, k)
+}
+let c = sort(a, if nought == 0.0 then (lambda(x: Float64) -> 0.0 - x) else (lambda(x: Float64) -> x))
+let d = by(lambda(x) -> 0.0 - x)
+let e = g(2.0)
+// EXPECT: c = [3.0, 1.0, 0.0]
+// EXPECT: d = [3.0, 1.0, 0.0]
+// EXPECT: e = [0.0, 1.0, 3.0]

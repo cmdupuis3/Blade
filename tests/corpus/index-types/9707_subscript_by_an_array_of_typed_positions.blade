@@ -1,0 +1,17 @@
+// TEST: A Subscript By An Array Of Typed Positions
+// `a(p)` over `p: Array<Nat<I> like J>` is the lifted read (decision L2). On master 5480111 the C++ lane refused it
+// (BL7004, "loop object used as value") and the interpreter stopped with BL8006 though every position is inside.
+type I = Idx<4>
+type J = Idx<3>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let m: Array<Float64 like I, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+let p: Array<Nat<I> like J> = [3, 0, 2]
+let g = a(p)
+let h = m(p, 1)
+let k = method_for(p) <@> lambda(i) -> a(i) |> compute
+function pick(q: Int64) -> Float64 = reduce(a(p), (+)) + Float64(q)
+let r = pick(1)
+// EXPECT: g = [4.0, 1.0, 3.0]
+// EXPECT: h = [11.0, 2.0, 8.0]
+// EXPECT: k = [4.0, 1.0, 3.0]
+// EXPECT: r = 9.0

@@ -1,0 +1,23 @@
+// TEST: The unit rules read a map over a range of several axes: what its kernel gives converts
+// Gap G1324: the body of such a kernel was read by no unit walk, so these were 502.0, 502.0, 505.0 and 2010.0.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function beside(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) |> compute
+    m(0, 1) + h }
+let b: Float64<meter> = beside(kk)
+function inside(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) + h |> compute
+    m(0, 1) }
+let c: Float64<meter> = inside(kk)
+function both_ways(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) + a(j, i) |> compute
+    m(0, 1) }
+let d: Float64<meter> = both_ways(kk) + h
+function total(a: T^2) -> Float64<meter> = reduce(method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) + h, (+), axes = 2)
+let e = total(kk)
+// EXPECT: b = 2500.0
+// EXPECT: c = 2500.0
+// EXPECT: d = 5500.0
+// EXPECT: e = 12000.0

@@ -1,0 +1,37 @@
+// TEST: Functions: a tuple type written on a kernel parameter decides the operand's cells
+// Decision G635: `lambda(p: (Int64, Float64))` over `ts: T^1` makes `T` that tuple, as
+// `lambda(x: Float64)` makes it a Float64.
+type I = Idx<3>
+let ps: Array<(Int64, Float64) like I> = [(1, 0.5), (2, 1.5), (3, 2.5)]
+function firsts(ts: T^1) = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0]
+let a = firsts(ps) |> compute
+function last_and_seconds(ts: T^1) = {
+    let c = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[1] |> compute
+    (c, ts(2))
+}
+let (b, c) = last_and_seconds(ps)
+function unwritten(ts) = method_for(ts) <@> lambda(p: (Int64, Float64)) -> Float64(p[0]) * p[1] |> compute
+let d = unwritten(ps)
+function beside(ts: T^1, x: T) = { let q = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0] |> compute
+    (q, x) }
+let (e, f) = beside(ps, (7, 8.0))
+let m: Array<(Int64, Float64) like I, Idx<2>> = [[(1, 0.5), (2, 1.5)], [(3, 2.5), (4, 3.5)], [(5, 4.5), (6, 5.5)]]
+function grid(ts: T^2) = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0] |> compute
+let g = grid(m)
+function pairs(xs: T^1, ts: T^1) = method_for(xs, ts) <@> lambda(q: (Int64, Float64), p: (Int64, Float64)) -> q[0] * p[0] |> compute
+let h = pairs(ps, ps)
+// `Tuple<2>` says a pair and not of what: each call decides
+function heads(ts: T^1) = method_for(ts) <@> lambda(p: Tuple<2>) -> p[0] |> compute
+let i = heads(ps)
+let qs: Array<(Float64, Bool) like I> = [(1.5, true), (2.5, false), (3.5, true)]
+let j = heads(qs)
+// EXPECT: a = [1, 2, 3]
+// EXPECT: b = [0.5, 1.5, 2.5]
+// EXPECT: c = (3, 2.5)
+// EXPECT: d = [0.5, 3.0, 7.5]
+// EXPECT: e = [1, 2, 3]
+// EXPECT: f = (7, 8.0)
+// EXPECT: g = [[1, 2], [3, 4], [5, 6]]
+// EXPECT: h = [[1, 2, 3], [2, 4, 6], [3, 6, 9]]
+// EXPECT: i = [1, 2, 3]
+// EXPECT: j = [1.5, 2.5, 3.5]

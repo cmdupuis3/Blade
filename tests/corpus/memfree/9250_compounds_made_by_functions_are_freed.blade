@@ -1,0 +1,47 @@
+// TEST: Compounds Made By Functions Are Freed
+// Decision D2.5. The index of a compound is shared: a map over it, a copy of it and a mask over it hold a
+// share, and the last holder frees it, so a result may outlive the array it was made from.
+let x = Float64(0..50) |> compute
+function above(a: Float64^1, t: Float64) -> Float64 = {
+    let m = mask(a, lambda(q) -> q > t)
+    let c = compound(a, m)
+    let d = c * 2.0
+    reduce(d, (+)) + reduce(c, (+))
+}
+function keep(a: Float64^1, t: Float64) = compound(a, mask(a, lambda(q) -> q > t))
+function mapped(a: Float64^1, t: Float64) = {
+    let c = compound(a, mask(a, lambda(q) -> q > t))
+    c + 1.0
+}
+function folded(a: Float64^1, t: Float64) -> Float64 = reduce(keep(a, t), (+)) + reduce(mapped(a, t), (+))
+function copied(a: Float64^1, t: Float64) -> Float64 = {
+    let k = keep(a, t)
+    let k2 = mapped(a, t)
+    let mut z = k
+    z(49) = 0.0
+    k(49) + k2(48) + reduce(z, (+))
+}
+function keyed(a: Float64^1) -> Float64 = {
+    let ks = [(0, 1), (1, 2)]
+    let v = [a(0), a(1)]
+    let s = sparse(v, ks)
+    reduce(s, (+)) + s((1, 2))
+}
+// a mask over a compound that the body made, or got from a call, holds a share of its index
+function masked(a: Float64^1, t: Float64) -> Float64 = {
+    let c = keep(a, t)
+    let m2 = mask(c, lambda(q) -> q > 45.0)
+    let d = compound(a, mask(a, lambda(q) -> q > t))
+    let m3 = mask(d, lambda(q) -> q > 47.0)
+    let e = compound(d, m3)
+    Float64(reduce(Int64(m2), (+))) + reduce(e, (+)) + reduce(compound(c, mask(c, lambda(q) -> q > 48.0)), (+))
+}
+let r1 = method_for(0..60) <@> lambda(i) -> above(x, Float64(i % 40)) |> compute
+let r2 = method_for(0..60) <@> lambda(i) -> folded(x, Float64(i % 40)) |> compute
+let r3 = method_for(0..60) <@> lambda(i) -> copied(x, Float64(i % 40)) |> compute
+let r4 = method_for(0..60) <@> lambda(i) -> keyed(x) |> compute
+let r5 = method_for(0..60) <@> lambda(i) -> masked(x, Float64(i % 40)) |> compute
+// EXPECT: s5 = 9000.0
+let s5 = reduce(r5, (+))
+let s = reduce(r1, (+)) + reduce(r2, (+)) + reduce(r3, (+)) + reduce(r4, (+))
+// EXPECT: s = 374090.0

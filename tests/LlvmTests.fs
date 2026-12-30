@@ -669,7 +669,10 @@ let memberHoistRoutes : MemberHoistRoute list =
       // array is outside the LLVM lane
       row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array")
       // G824: one bare top-level probe, no host; the lane has the unsigned types (G825) and no sort
-      row "numeric-widths" "Nat Arrays Kernels And Folds" [] 0 (Some "the IR node IRSort in array position -- no arm in the llvm lane") ]
+      row "numeric-widths" "Nat Arrays Kernels And Folds" [] 0 (Some "the IR node IRSort in array position -- no arm in the llvm lane")
+      // bare top-level probes over every axis of an array, and over tuples: no host
+      row "numeric-contract" "Dense membership visits all axes" [] 0 None
+      row "numeric-contract" "Tuple membership compares components" [] 0 (Some "an array literal has type Array<(Int64, Int64) like Idx<2>> -- the llvm lane handles arrays over static Idx<n> axes and rank-2 Sym/Antisym groups only") ]
 
 /// The table covers EXACTLY the corpus's contains programs: every non-reject
 /// file of every single-file corpus directory whose source calls `contains(`
@@ -2711,13 +2714,13 @@ let one = contains(evens, Int64(44))
         (emitted (fun _ -> true) "native")
     g600 "g600_two_axes_size_checked" "let m = method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i * j) |> compute\nlet a = m(0, 0)\n"
         (emitted (fun ll -> ll.Contains "llvm.smul.with.overflow.i64") "the checked product of the lengths")
-    // the C++ lane refuses this join (functions/1057, gap G209), so this one must
-    g600 "g600_join_over_a_run_time_range_refused"
+    // a join over a run-time range (functions/1057, decision G601), its bounds under names by now
+    g600 "g600_join_over_a_run_time_range"
         "function h(k: Int64) -> Int64 = {\n    let p = method_for(0..k) <@> lambda(i) -> i * 2\n    let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(p, (+), 1))\n    s + t\n}\nlet a = h(n)\n"
-        (function
-         | Error e when e.Contains "gap G209" -> Ok "refused by name, as in the C++ lane"
-         | Error e -> Error ("refused for another reason: " + e)
-         | Ok _ -> Error "emitted: a reading the C++ lane refuses to give")
+        (emitted (fun ll -> ll.Contains bl8003) "the BL8003 test of its unseeded leg")
+    g600 "g600_join_compares_its_run_time_lengths"
+        "function h(k: Int64) = object_for(<&!>) <@> (reduce(method_for(0..k) <@> lambda(i) -> i, (+), 0), reduce(method_for(0..k + 1) <@> lambda(i) -> i, (+), 1))\nlet a = h(n)\n"
+        (emitted (fun ll -> ll.Contains "BL8011") "the BL8011 test of the legs' lengths")
     g600 "g600_prodsum_compares_its_run_time_lengths"
         "let u = Float64(0..n) |> compute\nlet w = Float64(0..n + 2) |> compute\nlet a = prodsum(u, w)\n"
         (emitted (fun ll -> ll.Contains "BL8011") "the BL8011 test of the operands' lengths")

@@ -1,0 +1,26 @@
+// TEST: A type letter writes no unit (rejects)
+// Decision G769 (27 Dec), point 3. In a call's instance `T` stands for `Float64<km>`, and the unit
+// was read off it as if the program had written it: `near(d)` was silently false.
+// ERROR: BL3041 @ 14:23
+// ERROR: BL3041 @ 15:26
+// ERROR: BL3041 @ 16:26
+// ERROR: BL3041 @ 23:9
+// ERROR: BL3041 @ 24:9
+// ERROR: BL3041 @ 25:9
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function near(x: T) = (x + h) > 3.0
+function near0(x: T^0) = (x + h) > 4.0
+function past(xs: T^1) = reduce(xs, (+)) + h > 5.0
+function more(x: T) = x + h
+function same(x: T) -> T = x + h
+function row(xs: T^1) -> T^1 = method_for(xs) <@> lambda(x) -> x + h |> compute
+let a = near(d)
+let b = near0(d)
+let c = past(xs)
+let e = more(d)
+let g = same(d)
+let i = row(xs)

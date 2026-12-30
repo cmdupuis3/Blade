@@ -1,0 +1,6 @@
+// TEST: An Imported Struct Made In An Expression Is Checked By Its Module (aborts)
+// MODULE: Lib
+// Gap G1340: the value is literal, and the clause reads the module's `lo`, not the importer's.
+module Lib
+let lo: Float64 = 0.5
+struct Range { a: Float64, b: Float64 } where a <= b && b <= lo

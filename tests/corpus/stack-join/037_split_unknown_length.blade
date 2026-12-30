@@ -1,0 +1,10 @@
+// TEST: Split Over An Axis Whose Length Is Not Known At Compile Time
+// Decision L2: the second part runs to the end of the axis, whatever its length.
+function rest(w: T^1) -> T^1 = {
+    let (a, b) = split(w, 0, 2)
+    b
+}
+let r = rest(Float64([1.0, 2.0, 3.0]))
+let q = rest([1, 2, 3, 4, 5])
+// EXPECT: r = [3.0]
+// EXPECT: q = [3, 4, 5]

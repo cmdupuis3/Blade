@@ -1,0 +1,12 @@
+// TEST: a mask changed between two arrays is found when they are added (aborts)
+// Gap G1467 (deep review 5). One mask name, two masks that keep two cells each: the cells were paired by position (47.0).
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let b: Array<Float64 like I> = [10.0, 20.0, 30.0, 40.0]
+let mut flags = a > 2.0
+let c = compound(a, flags)
+flags(0) = true
+flags(3) = false
+let d = compound(b, flags)
+let out = reduce(c + d, (+))
+// ABORT: BL8011

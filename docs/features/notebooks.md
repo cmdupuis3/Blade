@@ -40,6 +40,12 @@ same chart. Call it from the step of a recursive array and the chart grows as th
 `epoch`, `title`, `xlabel` and `ylabel` are optional, in any order. The points are sent as they are, not
 thinned. In a notebook each call appears at once; under `blade run` it is an ordinary output line.
 
+`display.json_array(a)` writes an array as JSON text for a figure of your own. `display.json_array(a, m)` writes `null`
+where the Bool array `m`, of the same shape, is false: that is how a line gets a gap. In `plot.groups`, a point of a
+group without a name (say `-1`) is a gap too. The mask's axes must be the array's: another named axis of the same length
+is refused (BL3027), and so is an array literal written inside the call when the program is compiled (BL7001: give it a
+name).
+
 `display.emit_id(mime, id, data)` is the general form: any output, with a name that a later call replaces.
 
 ## Laying out the cells

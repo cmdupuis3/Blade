@@ -1,0 +1,9 @@
+// TEST: json_array with a mask of another length (aborts)
+// Two lengths the compiler cannot compare are compared when the program runs.
+import display as d
+let x: Array<Float64 like Idx<4>> = [0.5, 1.0, 2.25, -3.0]
+let y: Array<Float64 like Idx<3>> = [0.5, 1.0, 2.25]
+function show(a: Array<Float64 like Idx<n>>, b: Array<Float64 like Idx<m>>, k: Int64) -> String =
+    d.json_array(a(0..k), method_for(b) <@> lambda(v) -> v > 0.75 |> compute)
+let s = show(x, y, 4)
+// ABORT: BL8011

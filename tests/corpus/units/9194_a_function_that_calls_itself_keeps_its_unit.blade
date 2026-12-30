@@ -1,0 +1,34 @@
+// TEST: A function that calls itself, with every parameter written and no result type, keeps the unit of its result
+// Gap G1327: the call itself is one arm of the choice, and took its unit away: b was 0.5 meter.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<km> = 0.5
+let hm: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let hi: Int64<km> = 3
+function down(n: Int64) = if n == 0 then h else down(n - 1)
+function down_first(n: Int64) = if n > 0 then down_first(n - 1) else h
+function down_match(n: Int64) = match n with | 0 -> h | _ -> down_match(n - 1)
+function given(x: Float64<km>, n: Int64) = if n == 0 then x else given(x, n - 1)
+function grown(x: Float64<km>, n: Int64) = if n == 0 then x else grown(x + h, n - 1)
+function beside(x, n: Int64) = if n == 0 then h else beside(x, n - 1)
+function whole(n: Int64) = if n == 0 then hi else whole(n - 1)
+let b: Float64<meter> = down(2)
+let c: Float64<meter> = down_first(2)
+let d: Float64<meter> = down_match(2)
+let e: Float64<meter> = given(h, 1)
+let f: Float64<meter> = grown(h, 1)
+let g: Float64<meter> = beside(s, 2)
+let i: Float64<meter> = down(2) + hm
+let j: Int64<meter> = whole(2)
+let k = down(2) / h
+// EXPECT: b = 500.0
+// EXPECT: c = 500.0
+// EXPECT: d = 500.0
+// EXPECT: e = 500.0
+// EXPECT: f = 1000.0
+// EXPECT: g = 500.0
+// EXPECT: i = 1000.0
+// EXPECT: j = 3000
+// EXPECT: k = 1.0

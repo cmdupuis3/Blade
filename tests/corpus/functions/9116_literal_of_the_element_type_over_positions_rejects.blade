@@ -1,0 +1,7 @@
+// TEST: `T(0)` where a call makes T's element a position (rejects)
+// Decision G1087 gives `T(0)` to integer instances; a position of an index type is no plain number,
+// and the call says so (it was refused inside the function, when code was generated).
+// ERROR: BL3019
+type I = Idx<4>
+function total(row: T^1) -> T^0 = reduce(row, (+), T(0))
+let a = total(range<I> |> compute)

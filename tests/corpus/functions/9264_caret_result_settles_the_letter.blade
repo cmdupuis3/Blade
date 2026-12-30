@@ -1,0 +1,31 @@
+// TEST: A Caret Result Met By A Filtered Array Settles The Letter
+// Decisions G1053 and D2.5. `T` is the element that the body computes, as under a dense result; the same
+// functions with `Float64^1` written were accepted.
+let xs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let h: Float64 = 0.5
+function shifted(a: T^1) -> T^1 = { let ys = a <@> lambda(x) -> x + h |> compute
+    compound(ys, mask(ys, lambda(y) -> y > 2.0)) }
+let r = shifted(xs)
+// EXPECT: r = [4.5, 3.5, 2.5]
+// a function that hands on what another one filtered: its parameter stays dense
+function above(a: T^1) -> T^1 = compound(a, mask(a, lambda(v) -> v > 1.5))
+function handed(b: T^1) -> T^1 = above(b)
+let of_ints: Array<Int64 like Idx<3>> = [1, 2, 3]
+function above_t(a: T^1, t: T) -> T^1 = compound(a, mask(a, lambda(v) -> v > t))
+function handed_t(b: T^1, t: T) -> T^1 = above_t(b, t)
+let two: Float64 = 2.0
+// (each call has its own `T`)
+let ints = handed_t(of_ints, Int64(1))
+// EXPECT: ints = [2, 3]
+let floats = handed_t(xs, two)
+// EXPECT: floats = [4.0, 3.0]
+let again = handed_t(floats, Float64(3))
+// EXPECT: again = [4.0]
+let s = handed(xs)
+// EXPECT: s = [4.0, 3.0, 2.0]
+let both = reduce(handed(xs), (+)) + reduce(shifted(xs), (+))
+// EXPECT: both = 19.5
+// a filtered argument, whose result is filtered at one letter
+function doubled(b: T^1) -> T^1 = b + b
+let d = doubled(s)
+// EXPECT: d = [8.0, 6.0, 4.0]

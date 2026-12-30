@@ -1,0 +1,25 @@
+// TEST: Static Calls Inside An Index Type
+// Decision G864: whatever the static evaluator folds may be written inside `Idx<..>`. None of these parsed.
+static function triangle(n: Int64) -> Int64 = n * (n + 1) / 2
+static function at_least(n: Int64, m: Int64) -> Int64 = if n > m then n else m
+let static N: Int64 = 3
+let static offsets = [10, 2, 30]
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+type T = Idx<triangle(N)>
+type U = Idx<at_least(2, triangle(2)) + 1>
+let a = method_for(range<T>) <@> lambda(i) -> Int64(i) |> compute
+let b = method_for(range<U>) <@> lambda(i) -> Int64(i) |> compute
+let c: Array<Float64 like Idx<rank(xs)>> = [1.0, 2.0]
+let d: Array<Float64 like Idx<extents(xs)[1]>> = xs(0)
+let e: Array<Int64 like Idx<offsets(1)>> = [5, 6]
+let s: Array<Float64 like SymIdx<2, rank(xs)>> = [[1.0, 2.0], [3.0]]
+let f = method_for(range<Idx<(if N > 2 then 2 else 9)>>) <@> lambda(i) -> Int64(i) |> compute
+let g = method_for(range<Idx<7 % 4>>) <@> lambda(i) -> Int64(i) |> compute
+// EXPECT: a = [0, 1, 2, 3, 4, 5]
+// EXPECT: b = [0, 1, 2, 3]
+// EXPECT: c = [1.0, 2.0]
+// EXPECT: d = [1.0, 2.0, 3.0]
+// EXPECT: e = [5, 6]
+// EXPECT: s = [[1.0, 2.0], [3.0]]
+// EXPECT: f = [0, 1]
+// EXPECT: g = [0, 1, 2]

@@ -582,6 +582,14 @@ let isCompilerTag (tag: string) : bool =
 
 let haloWinTagPrefix = "__halowin|"
 
+/// The parameters of the kernel `zip(A, B)` is a map with, as a value
+/// (TypeCheckInfer.inferZip): `__zipcell<member>_<coordinate>`.
+let zipMemberPrefix = "__zipcell"
+
+/// The position of a stretch written as a subscript, `m(ix, 0..2)`, in the map
+/// that reads it (TypeCheckInfer.liftedSubscript): `__stretch<argument>`.
+let stretchPositionPrefix = "__stretch"
+
 /// The binding an index cast `(e : I)` emits for its CHECKED CONVERSION
 /// (TypeCheckSupport.checkedIndexConversion): `{ let __idxcastN = e;
 /// check(0 <= __idxcastN < n, BL8006); __idxcastN : Nat<I> }`. Zonk and the
@@ -897,9 +905,12 @@ let tryDecodeAxisTag (tag: string) : string option =
 /// name (which is already its own display form), every kind sentinel, and every
 /// tag at all before `ProviderStatics.install` has run.
 let displayTagName (tag: string) : string =
-    match tryDecodeAxisTag tag with
-    | Some n -> n
-    | None -> tag
+    match tryDecodeAxisTag tag, TypeOrigins.tryFind tag with
+    | Some n, _ -> n
+    // (a type the compiler made, whose text is no name: the values a static mask keeps, G1008)
+    | None, Some ("", written) -> written
+    // (a range's own mark for an axis nobody named)
+    | None, _ -> if tag = "__anon" then "<unnamed>" else tag
 
 /// Extension point: WHY a provider axis identity differs from the one it split
 /// from ("coordinate content differs", "extent 5 -> 10", ...), keyed on the
@@ -1875,7 +1886,7 @@ module LiteralDefaults =
         | "sinh" -> Some (sinh x) | "cosh" -> Some (cosh x) | "tanh" -> Some (tanh x)
         | "asin" -> Some (asin x) | "acos" -> Some (acos x) | "atan" -> Some (atan x)
         | "floor" -> Some (floor x) | "ceil" -> Some (ceil x) | "log10" -> Some (log10 x)
-        | _ -> None
+        | _ -> Map.tryFind name Blade.RealFns.unary |> Option.map (fun f -> f x)
 
     /// The integer literal's default under the round-6 rule.
     let intDefault (n: int64) : ElemType =
@@ -1935,25 +1946,29 @@ module LiteralDefaults =
         | ETInt32 ->
             $"the integer literal `{text}` does not fit Int32, the width its context gives it (Int32 holds -2147483648 .. 2147483647): "
             + "a literal takes its context's width only when its value fits, and Blade never wraps it into a narrower integer (formalism 2.4) -- "
-            + $"give the context a wider type (an Int64 annotation or parameter), or convert explicitly (`Int32({text})`) if the wrap is intended"
+            + $"give it a wider type (an Int64 annotation or parameter); for a wrap on purpose, name the value and convert the name (`let wide: Int64 = {text}`, then `Int32(wide)`)"
         | ETInt64 ->
             $"the integer literal `{text}` does not fit Int64, the width its context gives it (Int64 holds -9223372036854775808 .. 9223372036854775807): "
             + "a literal takes its context's width only when its value fits, and Blade never wraps it (formalism 2.4) -- "
-            + $"give the context the type Nat64, or convert explicitly (`Int64({text})`) if the wrap is intended"
+            + (if text.StartsWith "-" then "no integer type holds it; a Float64 (`" + text + ".0`) comes nearest"
+               else $"give it the type Nat64; for a wrap on purpose, name the value and convert the name (`let wide: Nat64 = {text}`, then `Int64(wide)`)")
         | ETNat32 | ETNat64 ->
             let name = castNameOf et
             $"the integer literal `{text}` does not fit {name}, the type its context gives it ({name} is unsigned: it holds 0 .. {unsignedMax et}): "
             + "a literal takes its context's type only when its value fits, and Blade never wraps it (formalism 2.4) -- "
-            + $"give the context a signed type (an Int64 annotation or parameter), or convert explicitly (`{name}({text})`) if the wrap is intended"
+            + $"give it a type that holds it (an Int64 annotation or parameter); for a wrap on purpose, name the value and convert the name (`let wide: Int64 = {text}`, then `{name}(wide)`)"
         | ETFloat32 | ETComplex64 ->
             let w = if et = ETFloat32 then "Float32" else "Complex64 (Float32 components)"
             $"the float literal `{text}` does not round to a finite, normal Float32, and its context gives it {w} (a literal fits when it rounds to a finite, normal Float32: a magnitude from about 1.1754944e-38 to about 3.4028235e38): "
             + "a literal takes its context's width only when its value fits, and Blade never rounds it to an infinity, a subnormal or zero (formalism 2.4) -- "
-            + "declare it Float64 (a Float64 annotation or parameter), or write a literal that fits"
+            + "declare it Float64 (a Float64 annotation or parameter), or write a literal that fits; to round it on purpose, name the value and convert the name (`let wide: Float64 = ..`, then `Float32(wide)`)"
         | _ -> $"the literal `{text}` does not fit {et}, the width its context gives it"
 
     /// The spelling of an integer / float literal in a misfit message.
     let intText (n: int64) : string = string n
+    /// The same for `-n`, the literal n under a minus sign (the smallest Int64 is
+    /// its own negation: Ast.negated).
+    let negIntText (n: int64) : string = if n < 0L then "-" + string (uint64 n) else "-" + string n
     /// The text of the literal at `span`: unsigned for one past Int64's range.
     let intTextAt (n: int64) (span: Blade.Ast.Span) : string =
         if Blade.Ast.WideIntLiterals.isWide span then string (uint64 n) else string n
@@ -1968,9 +1983,8 @@ module LiteralDefaults =
     /// nonzero `1e-400` to 0.0) denotes a value outside Float32's finite range,
     /// so it does not fit Float32 and DEFAULTS to Float64 (formalism 2.4, read
     /// by spelling). Since the floor round's F5 such a literal fits no width
-    /// at all and is refused before inference (TypeCheck.degenerateFloatLiteralErrors);
-    /// the one that still reaches these sites is the operand of a user's cast
-    /// (`Float64(1e400)`, decision D15), which converts the double.
+    /// at all and is refused before inference (TypeCheck.degenerateFloatLiteralErrors),
+    /// the operand of a cast too (decision D15).
     let floatLiteralFits (et: ElemType) (f: float) (span: Blade.Ast.Span) : bool =
         floatFits et f && not (et <> ETFloat64 && Blade.Ast.DegenerateFloatLiterals.isDegenerate span)
     let floatDefaultAt (f: float) (span: Blade.Ast.Span) : ElemType =

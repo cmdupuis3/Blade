@@ -40,6 +40,10 @@ let hoistEnabled () = gateOn Blade.Knobs.hoist
 /// BLADE_SIGN_FREE_DIVISION=0|off keeps every integer division signed (`OptimizeRanges.markSignFreeModule`).
 let signFreeDivisionEnabled () = gateOn Blade.Knobs.signFreeDivision
 
+/// BLADE_NAN_PROVE=0|off keeps every NaN test the marking pass wrote (`NanPoison.dropRedundant`;
+/// nothing to do unless BLADE_NAN_POISON is on).
+let nanProveEnabled () = gateOn Blade.Knobs.nanProve
+
 /// BLADE_COLLAPSE_ROWS=0|off collapses every licensed level of a rectangular nest, the innermost one too
 /// (`CodeGenLoopNest.genNestPragma`).
 let collapseRowsEnabled () = gateOn Blade.Knobs.collapseRows
@@ -313,6 +317,16 @@ let foldLanesSwitchedOff () =
 /// The same bits either way.
 let shortFoldsEnabled () = gateOn Blade.Knobs.shortFolds
 
+/// BLADE_FLAT_ROWS=1|on (decision G1285, opt-in): dense arrays of the C++ lane have no
+/// table of row pointers (CodeGenState.flatRows). Read per call.
+let flatRowsEnabled () = Blade.Toolchain.envFlag Blade.Knobs.flatRows false
+
+/// BLADE_SHORT_FUSE=1|on (decision G1156, opt-in): the products of a licensed short fold
+/// are not rounded before their additions, so g++ may fuse and pack them. It may change
+/// last digits, so it is no optimizer gate, and a `where repro` function, `BLADE_FP_REPRO=1`
+/// and an unlicensed fold keep the rounding. Read per call.
+let shortFuseEnabled () = Blade.Toolchain.envFlag Blade.Knobs.shortFuse false
+
 /// BLADE_DIRECT_ROWS=0|off: a nest's innermost loop loads each row's pointer
 /// from the row table; unset = on, the row is addressed as a run of the pool
 /// (CodeGenLoopNest.directRowPeel, rule `direct-rows v1`). The same values.
@@ -344,7 +358,7 @@ let columnFoldsEnabled () = gateOn Blade.Knobs.columnFolds
 /// off for its reference lane, so a new pass's gate belongs in this list the
 /// day the pass lands -- a gate missing here is a pass the differential
 /// cannot see.
-let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CHECK_REPLAY"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_BLOCKED_SWEEP"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_WRAP_SPLIT"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_PICK_FOLDS"; "BLADE_FOLD_TERMS"; "BLADE_COLUMN_FOLDS"; "BLADE_DIRECT_ROWS"; "BLADE_VECTOR_MATH"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS"; "BLADE_RANGE_PROOF"; "BLADE_AD_FOLD"; "BLADE_COLLAPSE_ROWS"; "BLADE_COPY_ELIDE"; "BLADE_SIGN_FREE_DIVISION" ]
+let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CHECK_REPLAY"; "BLADE_NAN_PROVE"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_BLOCKED_SWEEP"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_WRAP_SPLIT"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_PICK_FOLDS"; "BLADE_FOLD_TERMS"; "BLADE_COLUMN_FOLDS"; "BLADE_DIRECT_ROWS"; "BLADE_VECTOR_MATH"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS"; "BLADE_RANGE_PROOF"; "BLADE_AD_FOLD"; "BLADE_COLLAPSE_ROWS"; "BLADE_COPY_ELIDE"; "BLADE_SIGN_FREE_DIVISION" ]
 
 /// A gate's KNOB MIRROR: a value that keeps a pass's PREVIOUS version, or
 /// selects an opt-in variant (not the pass off), for the passes whose forms

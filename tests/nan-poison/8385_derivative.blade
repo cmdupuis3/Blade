@@ -1,0 +1,9 @@
+// TEST: a derivative that is a NaN stops where the pair is stored (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+import ad
+function f(x: Float64) -> Float64 = sqrt(x * x)
+let g = ad.grad(f)
+let d = g(z)
+// ABORT: BL8018

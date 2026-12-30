@@ -1,0 +1,9 @@
+// TEST: A Dense Array Or A Filtered One By `<|>` (rejects)
+// Decision G1008, step 1. The C++ compiler refused it (BL9002).
+// ERROR: BL3001
+// ERROR-CONTAINS: the two sides of `<|>` are over two index types
+type P = EnumIdx<["a", "b", "c"]>
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, mask(w, lambda(x) -> x > 0))
+let p = reduce(w, (+)) > 100
+let r = guard(p, w) <|> C |> compute

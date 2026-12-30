@@ -259,13 +259,32 @@ let ceNotAssigned (isAssigned: bool) (xn: string) : Result<unit, string> =
 let private ceNotReadByExtent (inExtent: bool) (xn: string) : Result<unit, string> =
     if inExtent then Error $"`{xn}` is read by an extent expression a type carries (`extents({xn})`)" else Ok ()
 
+/// The callables as an audit sees them that carries the NaN tests along.
+let private nanTestsSeenThrough (resolve: IRExpr -> IRCallable option) (e: IRExpr) : IRCallable option =
+    resolve e |> Option.map (fun c -> { c with Body = withoutNanTests c.Body })
+let private nanProducerEvidence = "the producer's NaN tests (BLADE_NAN_POISON) run in the fold's loop"
+
 /// The producer kernel is proved total -- or, for a fold consumer and a
 /// BL8006 subscript only, admitted by the gather terminal certificate, whose
 /// evidence it leaves in `gatherEv`.
+///
+/// A producer whose only failures are its NaN tests (BLADE_NAN_POISON) is admitted
+/// where its consumer is the next statement (`adjacent`): its tests move with its
+/// cells, and nothing stands between that could be seen. A fold then has the
+/// gather certificate's conditions (its kernel and seed cannot fail), a map must
+/// be able to fail in no other way (`nanMapTotal`).
 let private ceProducerTotal (resolve: IRExpr -> IRCallable option) (deferredW: IRId -> bool) (gatherEv: string list option ref)
+                            (adjacent: bool) (nanMapTotal: unit -> Result<unit, string>)
                             (kind: Choice<'a, 'b, 'c>) (p: ApplyInfo) (pkc: IRCallable) : Result<unit, string> =
     match Blade.IRTotality.auditApply resolve (fun _ -> None) deferredW p with
     | Ok () -> Ok ()
+    | Error _ when existsIRExpr (function NanTested _ -> true | _ -> false) pkc.Body
+                   && Blade.IRTotality.auditApply (nanTestsSeenThrough resolve) (fun _ -> None) deferredW p = Ok () ->
+        match kind with
+        | _ when not adjacent -> Error "a NaN test of the producer would move past another statement (BLADE_NAN_POISON)"
+        | Choice1Of3 _ -> gatherEv.Value <- Some [ nanProducerEvidence ]; Ok ()
+        | Choice2Of3 _ -> nanMapTotal () |> Result.mapError (fun why -> $"the producer holds a NaN test (BLADE_NAN_POISON) and the consumer may fail in another way ({why})")
+        | Choice3Of3 _ -> Error "the producer kernel holds a NaN test (BLADE_NAN_POISON)"
     | Error why ->
         let notTotal = $"the producer kernel is not proved total ({why})"
         match kind with
@@ -696,7 +715,11 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                             // `0..(10 / z)`) are evaluated where it runs: they must
                             // be as total and write-free as its kernel
                             do! require (embeddedExtentExprs (IRApplyCombinator p) |> List.forall plainExtent) "an extent of the producer is not a literal, a scalar name or an extent read (it could fail or write where the consumer runs)"
-                            do! ceProducerTotal resolve deferredW gatherEv kind p pkc
+                            let nanMapTotal () =
+                                match kind with
+                                | Choice2Of3 h -> Blade.IRTotality.auditApply (nanTestsSeenThrough resolve) (fun _ -> None) (fun id -> id <> xid && deferredW id) h
+                                | _ -> Ok ()
+                            do! ceProducerTotal resolve deferredW gatherEv between.IsEmpty nanMapTotal kind p pkc
                             do! require (not (mayWrite (IRApplyCombinator p))) "the producer may write (a writing producer is evaluated once, at its definition: G45)"
                             do! require (not (p.Arrays.Length > 1
                                               && (let exts = p.ArrayTypes |> List.map staticExtents
@@ -723,6 +746,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                     [ (match gatherEv.Value with
                        | None -> "producer total (IRTotality whitelist) and write-free"
                        | Some (first :: _) when first.StartsWith "halo-terminal" -> "producer write-free; total beside its certified window reads"
+                       | Some [ one ] when one = nanProducerEvidence -> "producer write-free; total but for its NaN tests"
                        | Some _ -> "producer write-free; total but for the one checked subscript the gather certificate names")
                       $"inputs unwritten between ({between.Length} intervening statement(s) and the consumer write-free, the shared write analysis)" ]
                     @ (if p.Arrays |> List.exists (function IRCompute _ -> true | _ -> false) then
@@ -742,7 +766,9 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         match gatherEv.Value with
                         | None -> Ok []
                         | Some gev ->
-                            let pre = "the producer kernel is not proved total (body may panic (a subscript not proven in range: BL8006)); gather terminal: "
+                            let pre =
+                                if gev = [ nanProducerEvidence ] then "the producer's cells hold NaN tests (BLADE_NAN_POISON): "
+                                else "the producer kernel is not proved total (body may panic (a subscript not proven in range: BL8006)); gather terminal: "
                             admission {
                                 do! ceGatherFoldAdjacent pre between.Length
                                 let! fkc = ceGatherFoldKernel pre (resolve k)
@@ -758,7 +784,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                         let ev = [ "single consumer fold `reduce` (the whole value of its statement)" ] @ common @ gatherNotes @ [ seedNote; "the fold reads the map in place: no pool, no separate loop"; ceLegality; costLine ]
                         match admission {
                                   do! require enabled "disabled by BLADE_COMPUTE_ELIDE"
-                                  do! require (gatherNotes.IsEmpty || gatherElideEnabled ()) "disabled by BLADE_GATHER_ELIDE" } with
+                                  do! require (gatherNotes.IsEmpty || gatherEv.Value = Some [ nanProducerEvidence ] || gatherElideEnabled ()) "disabled by BLADE_GATHER_ELIDE" } with
                         | Error why -> decline why ev
                         | Ok () ->
                             recordComputeElision subj Blade.Effects.Applied ev

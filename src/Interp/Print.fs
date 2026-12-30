@@ -572,7 +572,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | Some names -> Set.contains b.Name names
             // Elaborator-internal `__` names are not echoed (genPrintStatements'
             // twin, CodeGen.isInternalBindingName).
-            | None -> not (Blade.CodeGen.isInternalBindingName b.Name || irModule.StaticTables.Contains b.Id)
+            | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
         if isPrintable && wanted then
             // Type dispatch mirrors genPrintStatements after IR.stripUnits.
             match stripUnits b.Type with

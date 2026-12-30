@@ -1,0 +1,21 @@
+// TEST: A Subscript By An Array Of Positions Gathers
+// Decision L2: the lifted read over any array of positions. It passed the checker and g++ refused the code (BL9002).
+// WARN: BL4003
+type Obs = Idx<3>
+type Slot = Idx<4>
+let v: Array<Float64 like Slot> = [1.0, 2.0, 3.0, 4.0]
+let ix: Array<Int64 like Obs> = [3, 0, 3]
+let at: Array<Nat<Slot> like Obs> = method_for(ix) <@> lambda(i) -> (i : Slot) |> compute
+let a = v(ix)
+let b = v(at)
+let m: Array<Int64 like Idx<2>, Idx<3>> = [[0, 1, 2], [10, 11, 12]]
+let c = m(1, [2, 0])
+let d = m([1, 0], [2, 1])
+let r = v(range<Slot>)
+let grid = v([[0, 1], [2, 3]])
+// EXPECT: a = [4.0, 1.0, 4.0]
+// EXPECT: b = [4.0, 1.0, 4.0]
+// EXPECT: c = [12, 10]
+// EXPECT: d = [[12, 11], [2, 1]]
+// EXPECT: r = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: grid = [[1.0, 2.0], [3.0, 4.0]]

@@ -1,0 +1,12 @@
+// TEST: An unnamed axis of another length beside a named one (aborts)
+// Decision G1091: the lengths must agree on every axis; one only the run knows is
+// compared before the walk starts.
+// ABORT: BL8011
+type Lat = Idx<2>
+type Lon = Idx<3>
+let t: Array<Float64 like Lat, Lon> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let n = reduce(Int64(mask([1, 2, 3, 4], lambda(x) -> x > 0)), (+))
+let same = method_for(0..2, 0..n - 1) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let a = t + same
+let wide = method_for(0..2, 0..n) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let b = t + wide

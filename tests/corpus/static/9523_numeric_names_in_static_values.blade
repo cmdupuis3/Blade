@@ -1,0 +1,23 @@
+// TEST: the numeric names fold in `let static` to the value the program computes
+let static r = round(2.5)
+let static t = trunc(-1.5)
+let static s = sign(-2.0)
+let static m = max(3, 7)
+let static k = min(2.5, 1.5)
+let static h = hypot(3.0, 4.0)
+let static e = erf(0.5)
+let half: Float64 = 0.5
+let static e64: Float64 = erf(0.5)
+let same = e64 == erf(half)
+type I = Idx<m>
+let xs: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
+let n = extents(xs)
+// EXPECT: r = 2.0
+// EXPECT: t = -1.0
+// EXPECT: s = -1.0
+// EXPECT: m = 7
+// EXPECT: k = 1.5
+// EXPECT: h = 5.0
+// EXPECT: e = 0.5205
+// EXPECT: same = true
+// EXPECT: n = 7

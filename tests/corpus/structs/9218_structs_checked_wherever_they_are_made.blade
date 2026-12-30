@@ -1,0 +1,37 @@
+// TEST: Structs Checked Wherever They Are Made
+// Gap G1340. The checks change no value: a struct made in a field read, an argument, a kernel, a tuple,
+// an array literal, a branch, a returned value and a functional update.
+let lim: Int64 = 100
+struct P { a: Int64<min=0, max=99>, b: Int64 } where a <= b, b <= lim
+struct Q { p: P, w: Float64 }
+let n = extents([1, 2, 3])
+function first(p: P) = p.a
+function make(a: Int64) = P { a = a, b = a + 1 }
+function bump(p: P) = P { b = p.b + 1, ..p }
+function pick(c: Bool, lim: Int64) = if c then P { a = lim, b = 50 } else make(lim)
+
+let x = P { a = n, b = 4 }.b
+// EXPECT: x = 4
+let y = first(P { a = n, b = 4 })
+// EXPECT: y = 3
+let xs = method_for(0..3) <@> lambda(i) -> P { a = i, b = 9 }.a + 1 |> compute
+// EXPECT: xs = [1, 2, 3]
+let ps = method_for(0..3) <@> lambda(i) -> make(i) |> compute
+let ys = method_for(ps) <@> lambda(p) -> p.a * 10 + p.b |> compute
+// EXPECT: ys = [1, 12, 23]
+let t = (n, P { a = n, b = 4 })
+// EXPECT: t = (3, P { a = 3, b = 4 })
+let cells = [P { a = 1, b = 2 }, P { a = n, b = 4 }]
+let c = cells(1).a
+// EXPECT: c = 3
+let q = Q { p = P { a = n, b = 5 }, w = 0.5 }
+// EXPECT: q = Q { p = P { a = 3, b = 5 }, w = 0.5 }
+let u = bump(bump(make(n)))
+// EXPECT: u = P { a = 3, b = 6 }
+// (a parameter spelled like a name of the clause is not the clause's)
+let v = pick(true, 7).a + pick(false, 8).b
+// EXPECT: v = 16
+let mut m = make(1)
+m = P { a = n, b = 60 }
+m.b = m.b + 1
+// EXPECT: m = P { a = 3, b = 61 }

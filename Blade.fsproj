@@ -130,6 +130,8 @@
          their constants, written by tools/blade-math/generate.py. -->
     <Compile Include="src/BladeMathConstants.fs" />
     <Compile Include="src/BladeMath.fs" />
+    <!-- the real functions the compiler evaluates itself; needs Platforms.fs -->
+    <Compile Include="src/RealFns.fs" />
     <!-- The print selection (BLADE_PRINT, the print flag): one parser and the
          conservative pre-qualification resolver every optimizer plan and
          printer reads (gap G200). Dependency-free. -->
@@ -209,13 +211,15 @@
          GradExpand.fs (pre-sweep expansions: sort-as-permutation, renaming,
          hoisting, rec-arrays, static extents), GradFusion.fs (C7 pipeline
          fusion + peel classification), GradPackUnroll.fs (Route A pack
-         unrolling + grouped-peel lowering), GradNormalize.fs (inlining +
+         unrolling + grouped-peel lowering), GradBranches.fs (if and match as
+         statements), GradNormalize.fs (inlining +
          AD-able-subset analysis), GradSweeps.fs (the adjoint and tangent
          sweeps), Grad.fs (synthesize/expand drivers + the public surface). -->
     <Compile Include="src/GradCommon.fs" />
     <Compile Include="src/GradExpand.fs" />
     <Compile Include="src/GradFusion.fs" />
     <Compile Include="src/GradPackUnroll.fs" />
+    <Compile Include="src/GradBranches.fs" />
     <Compile Include="src/GradNormalize.fs" />
     <Compile Include="src/GradSweeps.fs" />
     <!-- Whole sums of a finished gradient written as folds (rule ad-fold). -->
@@ -259,6 +263,8 @@
     <!-- A projection of a named wholly-deferred tuple is its member (gap G326):
          the IR normalization Lowering runs before its write judgments. -->
     <Compile Include="src/IRDeferredTupleProj.fs" />
+    <!-- A compound array over packed symmetric blocks as every pass after it sees it (decision G1095). -->
+    <Compile Include="src/PackedBlocks.fs" />
     <Compile Include="src/IRMono.fs" />
     <!-- The closed purity/totality whitelist (G35 row slots, G7 threaded
          joins), lane-neutral so the optimizer's sibling-fold pass and the C++
@@ -278,6 +284,7 @@
          driver plus the surface other files name as `Optimize.<name>` (the
          families' re-exports). -->
     <Compile Include="src/OptimizeGates.fs" />
+    <Compile Include="src/NanPoison.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
     <Compile Include="src/OptimizePlans.fs" />
@@ -306,7 +313,10 @@
     <Compile Include="src/OptimizeDecompact.fs" />
     <Compile Include="src/OptimizeCallElision.fs" />
     <Compile Include="src/OptimizeTranspose.fs" />
+    <!-- The escape rule copy elision and the storage of small arrays share. -->
+    <Compile Include="src/OptimizeEscape.fs" />
     <Compile Include="src/OptimizeCopyElision.fs" />
+    <Compile Include="src/OptimizeSmallStorage.fs" />
     <Compile Include="src/OptimizeInPlace.fs" />
     <Compile Include="src/OptimizeStreaming.fs" />
     <Compile Include="src/OptimizeAssemblyDest.fs" />
@@ -338,6 +348,8 @@
     <!-- Provider registry: the core<->provider seam (ProviderSpec records
          keyed by surface module name). Compiles after IR.fs and before the
          provider implementations that register into it. -->
+    <!-- The spelling of the recurring C++ shapes: strings only. The providers write arrays too. -->
+    <Compile Include="src/EmitCpp.fs" />
     <Compile Include="src/providers/ProviderRegistry.fs" />
     <Compile Include="src/providers/NetcdfProvider.fs" />
     <Compile Include="src/providers/ZarrProvider.fs" />
@@ -623,7 +635,6 @@
     <Compile Include="src/ModuleResolve.fs" />
     <Compile Include="src/Ide.fs" />
     <Compile Include="src/Lowering.fs" />
-    <Compile Include="src/EmitCpp.fs" />
     <!-- The C++ emitter, eight layers in dependency order. CodeGenState.fs
          (AsyncLocal cells, env gates as functions, shape predicates, type
          rendering) is what the interpreter and Build/Cli reach through the
@@ -647,6 +658,7 @@
     <Compile Include="src/CodeGenSmallStorage.fs" />
     <Compile Include="src/CodeGenExpr.fs" />
     <Compile Include="src/CodeGenLoopNest.fs" />
+    <Compile Include="src/CodeGenNanLoops.fs" />
     <!-- What a function returns, rewritten into the forms whose storage the caller is
          proved to own; its one caller is CodeGen. -->
     <Compile Include="src/CodeGenReturns.fs" />
@@ -849,6 +861,8 @@
          (NEW vs BLADE_CELL_EPILOGUE=0), plus the LLVM lane's parity. g++. -->
     <Compile Include="tests/CellEpilogueTests.fs" />
     <Compile Include="tests/OwnedMoveTests.fs" />
+    <Compile Include="tests/FlatRowsTests.fs" />
+    <Compile Include="tests/SmallStorageTests.fs" />
     <!-- Cleanup K10: IR.(|ExprShape|) checked against a reflection oracle over
          IRExpr's fields, over every single-file corpus program that lowers
          (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
@@ -909,6 +923,7 @@
     <Compile Include="tests/RingProverTests.fs" />
     <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
     <Compile Include="tests/PrivateMemoTests.fs" />
+    <Compile Include="tests/NanPoisonTests.fs" />
     <Compile Include="tests/ExamplesTests.fs" />
     <Compile Include="tests/TestMap.fs" />
     <Compile Include="tests/CheckoutGuard.fs" />

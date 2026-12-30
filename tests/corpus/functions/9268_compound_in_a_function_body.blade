@@ -1,0 +1,11 @@
+// TEST: A Compound In A Function Body
+// Refused (BL6002, "only valid as a top-level let-binding value") until decision D2.5; diagnostics/090
+// pinned the refusal.
+function f(x: Array<Float64 like Idx<5>>) -> Float64 = {
+    let m = mask(x, lambda(q) -> q > 2.0)
+    let c = compound(x, m)
+    reduce(c, (+))
+}
+let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let s = f(a)
+// EXPECT: s = 12.0

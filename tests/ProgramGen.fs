@@ -1,8 +1,9 @@
 // The PROGRAM GENERATOR (review card T1): seeded, well-typed programs whose
 // values the generator KNOWS, run on every lane. tests/BorrowGen.fs covers one
 // class (writes around uncomputed values, two readings of the interpreter);
-// this one covers five: guards, choices, structs, functions as values, and
-// ordinary everyday programs.
+// this one covers guards, choices, structs, functions as values, ordinary
+// everyday programs, symmetric, filtered and ragged arrays as values, and
+// recurrences.
 //
 // THE MODEL. Every generated expression carries, beside its text, a function
 // that computes its value from the values of the names in scope. So a program
@@ -64,6 +65,14 @@ type Ty =
     | Fn
     /// The sum type `Reading`.
     | Reading
+    /// A Float64 array over a symmetric pair of `J` axes, or an antisymmetric one.
+    | Packed of anti: bool
+    /// The Float64 cells of an array over `I` where the named mask holds.
+    | Kept of mask: string
+    /// Float64 rows of several lengths, all arrays of one name with the same lengths.
+    | Ragged of rows: string
+    /// One number for each of those rows.
+    | PerRow of rows: string
 
 type Value =
     | F of float
@@ -75,6 +84,8 @@ type Value =
     | T of Value list
     | Func of (Value list -> Value)
     | Case of string * Value option
+    /// A symmetric or antisymmetric matrix, held whole; the stored triangle prints.
+    | Tri of anti: bool * Value[][]
 
 type Env = Map<string, Value ref>
 
@@ -100,6 +111,8 @@ let rec private tyText (ty: Ty) : string =
     | Tuple ts -> "(" + (ts |> List.map tyText |> String.concat ", ") + ")"
     | Fn -> "Float64 -> Float64"
     | Reading -> "Reading"
+    | Packed anti -> $"""Array<Float64 like {(if anti then "AntisymIdx" else "SymIdx")}<2, J>>"""
+    | Kept _ | Ragged _ | PerRow _ -> raise OutOfRange // (nothing writes these types down)
 
 /// The fields of the generator's structs, in declaration order.
 let private fieldsOf (name: string) : (string * Ty) list =
@@ -129,7 +142,8 @@ let rec private zeroOf (ty: Ty) : Value =
     | Arr (axis :: rest, el) -> A (Array.init (extentOf axis) (fun _ -> zeroOf (if rest.IsEmpty then el else Arr (rest, el))))
     | Tuple ts -> T (List.map zeroOf ts)
     | Struct n -> R (n, fieldsOf n |> List.map (fun (f, t) -> (f, zeroOf t)))
-    | Arr ([], _) | Fn | Reading -> raise OutOfRange
+    | Packed anti -> Tri (anti, Array.init 3 (fun _ -> Array.create 3 (F 0.0)))
+    | Arr ([], _) | Fn | Reading | Kept _ | Ragged _ | PerRow _ -> raise OutOfRange
 
 let private checkRange (v: Value) : Value =
     match v with
@@ -149,6 +163,8 @@ let private withField (name: string) (x: Value) v =
     | _ -> raise OutOfRange
 
 let private isZero v = match v with F x when x <> 0.0 && abs x < 1.0e-9 -> raise OutOfRange | F x -> x = 0.0 | I x -> x = 0L | B b -> not b | _ -> raise OutOfRange
+
+let private asTri v = match v with Tri (_, rows) -> rows | _ -> raise OutOfRange
 
 let rec private mapCells (f: Value -> Value) v = match v with A xs -> A (Array.map (mapCells f) xs) | x -> f x
 let rec private map2Cells (f: Value -> Value -> Value) a b =
@@ -200,6 +216,8 @@ let rec private printed (v: Value) : string option =
     | R (n, fs) ->
         all (List.map snd fs)
         |> Option.map (fun ps -> n + " { " + (List.map2 (fun (f, _) p -> $"{f} = {p}") fs ps |> String.concat ", ") + " }")
+    | Tri (anti, rows) ->
+        printed (A (rows |> Array.mapi (fun i row -> A (Array.skip (if anti then i + 1 else i) row))))
     | Func _ | Case _ -> None
 and private all (xs: Value seq) : string list option =
     let ps = xs |> Seq.map printed |> List.ofSeq
@@ -337,8 +355,8 @@ let rec private blockOf (name: string) (body: Stmt list) (result: Expr) : Stmt =
 // The grammar
 // ---------------------------------------------------------------------------
 
-/// The five classes, in the order the programs take them.
-let classes = [ "guards"; "choices"; "structs"; "functions"; "everyday" ]
+/// The classes, in the order the programs take them.
+let classes = [ "guards"; "choices"; "structs"; "functions"; "everyday"; "symmetric"; "filtered"; "ragged"; "recurrences" ]
 
 /// A name in scope.
 type private Var =
@@ -690,6 +708,8 @@ let rec private gen (s: Scope) (ty: Ty) (depth: int) : Expr =
               2, (fun () -> node ty [ typed (gen s f64 (min 1 depth)) ] (fun ks -> ($"Valid({ks[0].Text})", false, fun env -> Case ("Valid", Some (ks[0].Eval env)))))
               1, (fun () -> node ty [ typed (gen s f64 0); typed (gen s i64 0) ] (fun ks -> ($"Both(({ks[0].Text}, {ks[1].Text}))", false, fun env -> Case ("Both", Some (T [ ks[0].Eval env; ks[1].Eval env ])))))
               1, (fun () -> leaf ty "Missing" (fun _ -> Case ("Missing", None))) ]
+    // its idioms make one; the grammar only uses it
+    | Packed _ | Kept _ | Ragged _ | PerRow _ -> useVar (pick rng vars)
     | Fn ->
         let named =
             [ for v in vars -> useVar v
@@ -720,7 +740,7 @@ let private after (s: Scope) (name: string) (e: Expr) (waits: bool) : Scope =
 
 let private letStmt (s: Scope) (ty: Ty) (depth: int) : Stmt * Scope =
     let e = typed (gen s ty depth)
-    let prefix = match ty with Num _ -> "s" | Boolean -> "c" | Arr _ -> "a" | Struct _ -> "p" | Tuple _ -> "t" | Fn -> "f" | Reading -> "r"
+    let prefix = match ty with Num _ -> "s" | Boolean -> "c" | Arr _ -> "a" | Struct _ -> "p" | Tuple _ -> "t" | Fn -> "f" | Reading -> "r" | Packed _ -> "p" | Kept _ -> "k" | Ragged _ -> "g" | PerRow _ -> "a"
     let name = fresh s prefix
     if e.Waiting then
         // left waiting, or computed
@@ -858,6 +878,10 @@ let rec private statement (s: Scope) : Stmt * Scope =
           (if s.Inside then 0 else 1), block
           1, destructured
           (if s.Class = "everyday" && not s.Inside then 14 else 0), (fun () -> everyday s)
+          (if s.Class = "symmetric" && not s.Inside then 14 else 0), (fun () -> symmetric s)
+          (if s.Class = "filtered" && not s.Inside then 14 else 0), (fun () -> filtered s)
+          (if s.Class = "ragged" && not s.Inside then 14 else 0), (fun () -> ragged s)
+          (if s.Class = "recurrences" && not s.Inside then 14 else 0), (fun () -> recurrence s)
           (if s.Class = "functions" && not s.Inside then 6 else 0), (fun () -> functionIdiom s)
           (if s.Class = "structs" && not s.Inside && s.Vars |> List.exists (fun v -> v.Name = "pts") then 5 else 0), (fun () -> structIdiom s) ]
 
@@ -1071,6 +1095,8 @@ and private everyday (s: Scope) : Stmt * Scope =
                 (fixedStmt [ kept; total ] [ $"let {kept} = compound({a}, mask({b}, lambda(v) -> v > {k}.0))"; $"let {total} = reduce({kept}, (+))" ]
                     (fun env ->
                         let cells = Array.zip (cells a env) (cells b env) |> Array.filter (fun (_, q) -> q > float k) |> Array.map fst
+                        // a fold of no cells without a start stops the program (BL8003)
+                        if cells.Length = 0 then raise OutOfRange
                         env |> bind kept (vecOf cells) |> bind total (F (Array.sum cells))),
                  withVar total f64 false s))
           1, (fun () ->
@@ -1125,6 +1151,334 @@ and private everyday (s: Scope) : Stmt * Scope =
                     (fun env -> let x = asA env["ks"].Value |> Array.item k |> asI in bind label (Text (if x = 0L then "none" elif x > int64 k then "many" else "some")) env), s))
           1, (fun () -> let name = fresh s "tr" in (fixedStmt [ name ] [ $"let {name} = method_for(range<I, J>) <@> lambda(i, j) -> {m}(j, i) |> compute" ] (fun env -> let r = rows m env in bind name (A [| for i in 0 .. 4 -> vecOf [ for j in 0 .. 2 -> r[j][i] ] |]) env), s)) ]
 
+/// Symmetric and antisymmetric arrays as values: read on both sides of the
+/// diagonal, combined, mapped, folded over the full array, passed, chosen,
+/// made dense, and made by a `comm` or `anticomm` map. `sym` and `anti` are
+/// there from the start.
+and private symmetric (s: Scope) : Stmt * Scope =
+    let rng = s.Rng
+    let sym, anti = Packed false, Packed true
+    let some ty = (pick rng (varsOf s ty)).Name
+    let vec = (pick rng (varsOf s (Arr ([ "J" ], f64)) |> List.filter (fun v -> not v.Waits))).Name
+    let (a, b, t, u) = (some sym, some sym, some anti, some anti)
+    let full name (env: Env) = asTri env[name].Value
+    let at name env p q = (let rows = full name env in rows[p][q])
+    let cells name (env: Env) = asA env[name].Value
+    let k = rng.Next(1, 4)
+    let (i, j) = (rng.Next 3, rng.Next 3)
+    let number = F (float k)
+    /// A matrix from its cell (p, q).
+    let tri anti (cell: int -> int -> Value) = Tri (anti, Array.init 3 (fun p -> Array.init 3 (cell p)))
+    let total (rows: Value[][]) = rows |> Array.map (Array.reduce (arith "+")) |> Array.reduce (arith "+")
+    let one ty prefix (text: string) (value: Env -> Value) =
+        let name = fresh s prefix
+        let annotated = match ty with Packed _ when rng.Next 2 = 0 -> $": {tyText ty}" | _ -> ""
+        (fixedStmt [ name ] [ $"let {name}{annotated} = {text}" ] (fun env -> bind name (value env) env), withVar name ty false s)
+    let op = pick rng [ "+"; "-"; "*" ]
+    let sign = pick rng [ "+"; "-" ]
+    /// Two matrices cell by cell.
+    let pair anti op x y env = tri anti (fun p q -> arith op (at x env p q) (at y env p q))
+    weighted rng
+        [ 3, (fun () -> one f64 "s" $"{a}({i}, {j}) + {t}({i}, {j}) * {k}.0" (fun env -> arith "+" (at a env i j) (arith "*" (at t env i j) number)))
+          2, (fun () -> one sym "p" $"{a} {op} {b} |> compute" (pair false op a b))
+          2, (fun () -> one sym "p" $"{a} {op} {k}.0 |> compute" (fun env -> tri false (fun p q -> arith op (at a env p q) number)))
+          2, (fun () -> one anti "q" $"{t} {sign} {u} |> compute" (pair true sign t u))
+          2, (fun () -> one sym "p" $"{t} * {u} |> compute" (pair false "*" t u))
+          2, (fun () -> one anti "q" $"{a} * {t} |> compute" (pair true "*" a t))
+          1, (fun () -> one anti "q" $"-{t} |> compute" (fun env -> tri true (fun p q -> arith "-" (F 0.0) (at t env p q))))
+          1, (fun () -> one (Arr ([ "J"; "J" ], f64)) "m" $"{a} {sign} {t} |> compute" (fun env -> A (Array.map2 (fun x y -> A (Array.map2 (arith sign) x y)) (full a env) (full t env))))
+          2, (fun () -> one sym "p" $"method_for({a}) <@> lambda(x) -> x * x - {k}.0 |> compute" (fun env -> tri false (fun p q -> let x = (at a env p q) in arith "-" (arith "*" x x) number)))
+          1, (fun () -> one sym "p" $"method_for(zip({a}, {b})) <@> lambda(x, y) -> x * {k}.0 + y |> compute" (fun env -> tri false (fun p q -> arith "+" (arith "*" (at a env p q) number) (at b env p q))))
+          2, (fun () -> one f64 "s" $"reduce({a}, (+), axes = 2)" (fun env -> total (full a env)))
+          1, (fun () -> one f64 "s" $"reduce({a} * {b}, (+), axes = 2)" (fun env -> total (Array.map2 (Array.map2 (arith "*")) (full a env) (full b env))))
+          1, (fun () -> one f64 "s" $"reduce(decompact({t}, 0), (+), axes = 2) + reduce({t} * {t}, (+), axes = 2)" (fun env -> total (full t env |> Array.map (Array.map (fun x -> arith "*" x x)))))
+          2, (fun () -> let x = pick rng [ a; t ] in one (Arr ([ "J"; "J" ], f64)) "m" $"decompact({x}, 0)" (fun env -> A (full x env |> Array.map A)))
+          2, (fun () ->
+                one (Arr ([ "J" ], f64)) "a" $"method_for(range<J>) <@> lambda(p) -> reduce(method_for(range<J>) <@> lambda(q) -> {a}(p, q) * {vec}(q), (+)) |> compute"
+                    (fun env -> A (full a env |> Array.map (fun row -> Array.map2 (arith "*") row (cells vec env) |> Array.reduce (arith "+")))))
+          2, (fun () ->
+                one sym "p" $"method_for({vec}, {vec}) <@> lambda(x, y) where comm(x, y) -> x * y + (x + y) * {k}.0 |> compute"
+                    (fun env -> let v = cells vec env in tri false (fun p q -> arith "+" (arith "*" (v[p]) (v[q])) (arith "*" (arith "+" (v[p]) (v[q])) number))))
+          2, (fun () ->
+                one anti "q" $"method_for({vec}, {vec}) <@> lambda(x, y) where anticomm(x, y) -> x * x - y * y |> compute"
+                    (fun env -> let v = cells vec env in tri true (fun p q -> arith "-" (arith "*" (v[p]) (v[p])) (arith "*" (v[q]) (v[q])))))
+          1, (fun () ->
+                one sym "p" "method_for(grid, grid) <@> lambda(x: T^1, y: T^1) where comm(x, y) -> reduce(x * y, (+)) |> compute"
+                    (fun env -> let r = cells "grid" env in tri false (fun p q -> Array.map2 (arith "*") (asA r[p]) (asA r[q]) |> Array.reduce (arith "+"))))
+          1, (fun () ->
+                one (Arr ([ "J"; "J" ], f64)) "m" $"method_for(range<J, J>) <@> lambda(p, q) -> {a}(p, q) + Float64(p) * {t}(q, p) |> compute"
+                    (fun env -> A (Array.init 3 (fun p -> A (Array.init 3 (fun q -> arith "+" (at a env p q) (arith "*" (F (float p)) (at t env q p))))))))
+          1, (fun () -> one sym "p" $"if {vec}({i}) > {k}.0 then {a} else {b}" (fun env -> if asB (compare ">" (Array.item i (cells vec env)) number) then env[a].Value else env[b].Value))
+          1, (fun () -> one sym "p" $"guard({vec}({i}) > {k}.0, {a}) |> compute" (fun env -> if asB (compare ">" (Array.item i (cells vec env)) number) then env[a].Value else zeroOf sym))
+          2, (fun () ->
+                let (f, name) = (fresh s "both", fresh s "p")
+                (fixedStmt [ name ]
+                    [ $"function {f}(x: {tyText sym}, y: {tyText anti}, by: Float64) -> {tyText sym} = x * by + y * y"
+                      $"let {name} = {f}({a}, {t}, {k}.0)" ]
+                    (fun env -> bind name (tri false (fun p q -> let y = (at t env p q) in arith "+" (arith "*" (at a env p q) number) (arith "*" y y))) env),
+                 withVar name sym false s))
+          1, (fun () ->
+                let (cube, name) = (fresh s "cube", fresh s "s")
+                (fixedStmt [ cube; name ]
+                    [ $"let {cube} = method_for({vec}, {vec}, {vec}) <@> lambda(x, y, z) where comm(x, y, z) -> x * y * z + x + y + z |> compute"
+                      $"let {name} = {cube}({i}, {j}, 0) + reduce({cube}, (+), axes = 3)" ]
+                    (fun env ->
+                        let v = cells vec env
+                        let sumAt p q r = arith "+" (arith "+" (arith "+" (arith "*" (arith "*" (v[p]) (v[q])) (v[r])) (v[p])) (v[q])) (v[r])
+                        // the stored cells print in one run, in lexical order
+                        let kept = A [| for p in 0 .. 2 do for q in p .. 2 do for r in q .. 2 -> sumAt p q r |]
+                        let sum = [ for p in 0 .. 2 do for q in 0 .. 2 do for r in 0 .. 2 -> sumAt p q r ] |> List.reduce (arith "+")
+                        env |> bind cube kept |> bind name (arith "+" (sumAt i j 0) sum)),
+                 withVar name f64 false s)) ]
+
+/// Filtered arrays as values: masks and their combinations, the present cells of
+/// an array kept in a name, read by position, mapped, combined with another array
+/// under the same mask, folded and counted; a mask over both axes of the grid, and
+/// one over its rows. `held` is a mask and `kept` an array under it from the start.
+and private filtered (s: Scope) : Stmt * Scope =
+    let rng = s.Rng
+    let vec, masks = Arr ([ "I" ], f64), Arr ([ "I" ], Boolean)
+    let stored ty = varsOf s ty |> List.filter (fun v -> not v.Waits && not v.Assignable)
+    let (a, b) = ((pick rng (stored vec)).Name, (pick rng (stored vec)).Name)
+    /// The names a statement here made: a mask is a value, not the text of one.
+    let maskNames = stored masks |> List.map _.Name |> List.filter (fun n -> n = "held" || n.StartsWith "mask")
+    let (m, n) = (pick rng maskNames, pick rng maskNames)
+    let (c, under) =
+        pick rng (s.Vars |> List.choose (fun v -> match v.Type with Kept mask -> Some (v.Name, mask) | _ -> None))
+    /// Another array under the same mask, or the same one.
+    let d = (pick rng (varsOf s (Kept under))).Name
+    let k = rng.Next(1, 4)
+    let i = rng.Next 5
+    let number = F (float k)
+    let cells name (env: Env) = asA env[name].Value
+    /// The present cells of the array `name` holds whole, under a mask of the scope.
+    let choose (mask: string) (xs: Value[]) (env: Env) = Array.zip (cells mask env) xs |> Array.filter (fst >> asB) |> Array.map snd
+    /// The value at position `at` of a filtered array, 0.0 where it has none.
+    let at name mask at (env: Env) =
+        let bits = cells mask env
+        if asB bits[at] then (cells name env)[bits |> Array.take at |> Array.filter asB |> Array.length] else F 0.0
+    let sum (xs: Value[]) = if xs.Length = 0 then raise OutOfRange else Array.reduce (arith "+") xs
+    let one ty prefix (text: string) (value: Env -> Value) =
+        let name = fresh s prefix
+        (fixedStmt [ name ] [ $"let {name} = {text}" ] (fun env -> bind name (value env) env), withVar name ty false s)
+    /// A value nothing else reads.
+    let shown prefix (text: string) (value: Env -> Value) =
+        let name = fresh s prefix
+        (fixedStmt [ name ] [ $"let {name} = {text}" ] (fun env -> bind name (value env) env), s)
+    let relation = pick rng [ ">"; "<"; ">="; "<=" ]
+    let op = pick rng [ "+"; "-"; "*" ]
+    let rows (env: Env) = cells "grid" env |> Array.map asA
+    weighted rng
+        [ 3, (fun () -> one masks "mask" $"mask({a}, lambda(v) -> v {relation} {k}.0)" (fun env -> A (cells a env |> Array.map (fun x -> compare relation x number))))
+          2, (fun () -> let word = pick rng [ "&&"; "||" ] in one masks "mask" $"{m} {word} {n}" (fun env -> A (Array.map2 (fun p q -> B (if word = "&&" then asB p && asB q else asB p || asB q)) (cells m env) (cells n env))))
+          1, (fun () -> one masks "mask" $"mask({a}, lambda(v) -> contains({b}, v))" (fun env -> A (cells a env |> Array.map (fun x -> B (cells b env |> Array.exists (fun y -> asB (compare "==" x y)))))))
+          4, (fun () -> one (Kept m) "k" $"compound({a}, {m})" (fun env -> A (choose m (cells a env) env)))
+          2, (fun () -> one (Kept under) "k" $"method_for({c}) <@> lambda(v) -> v * v - {k}.0 |> compute" (fun env -> A (cells c env |> Array.map (fun x -> arith "-" (arith "*" x x) number))))
+          2, (fun () -> one (Kept under) "k" $"{c} {op} {d} |> compute" (fun env -> A (Array.map2 (arith op) (cells c env) (cells d env))))
+          2, (fun () -> one (Kept under) "k" $"{c} {op} {k}.0 |> compute" (fun env -> A (cells c env |> Array.map (fun x -> arith op x number))))
+          2, (fun () -> one (Kept under) "k" $"method_for(zip({c}, {d})) <@> lambda(x, y) -> if x > y then x else y + {k}.0 |> compute" (fun env -> A (Array.map2 (fun x y -> if asB (compare ">" x y) then x else arith "+" y number) (cells c env) (cells d env))))
+          3, (fun () -> one f64 "s" $"reduce({c}, (+))" (fun env -> sum (cells c env)))
+          2, (fun () -> one f64 "s" $"reduce({c}, (+), {k}.0)" (fun env -> Array.fold (arith "+") number (cells c env)))
+          1, (fun () -> one f64 "s" $"reduce({c} * {d}, (+), 0.0)" (fun env -> Array.fold (arith "+") (F 0.0) (Array.map2 (arith "*") (cells c env) (cells d env))))
+          2, (fun () -> one i64 "s" $"extents({c})" (fun env -> I (int64 (cells c env).Length)))
+          1, (fun () -> one i64 "s" $"reduce(Int64({m}), (+))" (fun env -> I (cells m env |> Array.filter asB |> Array.length |> int64)))
+          2, (fun () -> one f64 "s" $"if {under}({i}) then {c}({i}) else 0.0" (at c under i))
+          2, (fun () -> one vec "a" $"method_for(range<I>) <@> lambda(i) -> if {under}(i) then {c}(i) else {a}(i) + {k}.0 |> compute" (fun env -> A (cells under env |> Array.mapi (fun p bit -> if asB bit then at c under p env else arith "+" (Array.item p (cells a env)) number))))
+          1, (fun () ->
+                let (mask, name) = (fresh s "mask", fresh s "k")
+                (fixedStmt [ mask; name ]
+                    [ $"let {mask} = {m} && mask({a}, lambda(v) -> v {relation} {k}.0)"
+                      $"let {name} = compound({b}, {mask})" ]
+                    (fun env ->
+                        let bits = Array.map2 (fun p x -> B (asB p && asB (compare relation x number))) (cells m env) (cells a env)
+                        let env = bind mask (A bits) env
+                        bind name (A (choose mask (cells b env) env)) env),
+                 s |> withVar mask masks false |> withVar name (Kept mask) false))
+          // a mask over both axes keeps cells in row order; its folds are given their start
+          2, (fun () ->
+                let (name, total, count) = (fresh s "cells", fresh s "s", fresh s "s")
+                (fixedStmt [ name; total; count ]
+                    [ $"let {name} = compound(grid, mask(grid, lambda(v) -> v {relation} {k}.0))"
+                      $"let {total} = reduce({name}, (+), 0.0)"
+                      $"let {count} = extents({name})" ]
+                    (fun env ->
+                        let kept = rows env |> Array.concat |> Array.filter (fun x -> asB (compare relation x number))
+                        env |> bind name (A kept) |> bind total (Array.fold (arith "+") (F 0.0) kept) |> bind count (I (int64 kept.Length))),
+                 s |> withVar total f64 false |> withVar count i64 false))
+          // a mask over the rows keeps whole rows
+          2, (fun () ->
+                let (name, sums) = (fresh s "rows", fresh s "sums")
+                (fixedStmt [ name; sums ]
+                    [ $"let {name} = compound(grid, mask(zs, lambda(v) -> v {relation} {k}.0))"
+                      $"let {sums} = method_for({name}) <@> lambda(row: Array<Float64 like I>) -> reduce(row * {a}, (+)) |> compute" ]
+                    (fun env ->
+                        let kept = Array.zip (cells "zs" env) (rows env) |> Array.filter (fun (z, _) -> asB (compare relation z number)) |> Array.map snd
+                        env |> bind name (A (kept |> Array.map A)) |> bind sums (A (kept |> Array.map (fun r -> sum (Array.map2 (arith "*") r (cells a env)))))), s))
+          1, (fun () -> shown "cells" $"compound(grid, mask(grid, lambda(v) -> v {relation} {k}.0) && mask(grid, lambda(v) -> v != 0.0))" (fun env -> A (rows env |> Array.concat |> Array.filter (fun x -> asB (compare relation x number) && not (isZero x))))) ]
+
+/// Ragged arrays as values: the groups of an array under one set of keys and a
+/// ragged literal, mapped cell by cell and row by row, combined with other rows
+/// of the same lengths, folded, counted and read. `keys`, `groups` and `uneven`
+/// are there from the start.
+and private ragged (s: Scope) : Stmt * Scope =
+    let rng = s.Rng
+    let v = (pick rng (varsOf s (Arr ([ "I" ], f64)) |> List.filter (fun v -> not v.Waits && not v.Assignable))).Name
+    let (g, shape) = pick rng (s.Vars |> List.choose (fun v -> match v.Type with Ragged shape -> Some (v.Name, shape) | _ -> None))
+    /// Rows of the same lengths, or the same ones.
+    let h = (pick rng (varsOf s (Ragged shape))).Name
+    let perRow = varsOf s (PerRow shape)
+    let k = rng.Next(1, 4)
+    let number = F (float k)
+    let rows name (env: Env) = asA env[name].Value |> Array.map asA
+    let first name (env: Env) = (rows name env |> Array.head |> Array.head)
+    let cells name (env: Env) = asA env[name].Value
+    let sum (xs: Value[]) = Array.reduce (arith "+") xs
+    let op = pick rng [ "+"; "-"; "*" ]
+    let relation = pick rng [ ">"; "<" ]
+    let one ty prefix (text: string) (value: Env -> Value) =
+        let name = fresh s prefix
+        (fixedStmt [ name ] [ $"let {name} = {text}" ] (fun env -> bind name (value env) env), withVar name ty false s)
+    let byRow (kernel: string) (value: Value[] -> Value) =
+        one (PerRow shape) "a" $"method_for({g}) <@> lambda(r) -> {kernel} |> compute" (fun env -> A (rows g env |> Array.map value))
+    let count (xs: Value[]) = F (float xs.Length)
+    weighted rng
+        [ 3, (fun () ->
+                one (Ragged "keys") "g" $"group_by({v}, keys)" (fun env ->
+                    let pairs = Array.zip (cells "ks" env) (cells v env)
+                    A [| for key in pairs |> Array.map (fst >> asI) |> Array.distinct do
+                           if key >= 0L then A (pairs |> Array.filter (fun (q, _) -> asI q = key) |> Array.map snd) |]))
+          2, (fun () -> one (Ragged shape) "g" $"{g} {op} {k}.0 |> compute" (fun env -> A (rows g env |> Array.map (fun r -> A (r |> Array.map (fun x -> arith op x number))))))
+          2, (fun () -> one (Ragged shape) "g" $"method_for({g}) <@> lambda(r) -> r * {k}.0 - 1.0 |> compute" (fun env -> A (rows g env |> Array.map (fun r -> A (r |> Array.map (fun x -> arith "-" (arith "*" x number) (F 1.0)))))))
+          3, (fun () -> byRow "reduce(r, (+))" sum)
+          2, (fun () -> byRow "reduce(r, (+)) / Float64(extents(r))" (fun r -> arith "/" (sum r) (count r)))
+          2, (fun () -> byRow "prodsum(r, r)" (fun r -> sum (Array.map2 (arith "*") r r)))
+          2, (fun () -> byRow "reduce(r, lambda(x, y) -> if x > y then x else y)" (Array.reduce (fun x y -> if asB (compare ">" x y) then x else y)))
+          1, (fun () -> byRow $"r(0) * {k}.0" (fun r -> arith "*" r[0] number))
+          1, (fun () -> byRow "Float64(extents(r))" count)
+          1, (fun () -> byRow $"if extents(r) {relation} {k} then r(0) else 0.0" (fun r -> if (if relation = ">" then r.Length > k else r.Length < k) then r[0] else F 0.0))
+          // (two groupings walk together; two arrays over `RaggedIdx` are refused, BL3027)
+          (if shape = "keys" then 2 else 0), (fun () ->
+                one (PerRow shape) "a" $"method_for(zip({g}, {h})) <@> lambda(p, q) -> prodsum(p, q) |> compute"
+                    (fun env -> A (Array.map2 (fun p q -> sum (Array.map2 (arith "*") p q)) (rows g env) (rows h env))))
+          2, (fun () ->
+                let (f, name) = (fresh s "span", fresh s "a")
+                (fixedStmt [ name ]
+                    [ $"function {f}(row: T^1) -> T^0 = reduce(row, (+)) - row(0)"
+                      $"let {name} = method_for({g}) <@> {f} |> compute" ]
+                    (fun env -> bind name (A (rows g env |> Array.map (fun r -> arith "-" (sum r) r[0]))) env),
+                 withVar name (PerRow shape) false s))
+          2, (fun () -> one f64 "s" $"{g}(0)(0) + {h}(0)(0)" (fun env -> arith "+" (first g env) (first h env)))
+          (if perRow.IsEmpty then 0 else 3), (fun () ->
+                let a = (pick rng perRow).Name
+                one f64 "s" $"reduce({a}, (+))" (fun env -> sum (cells a env)))
+          (if perRow.IsEmpty then 0 else 2), (fun () ->
+                let (a, b) = ((pick rng perRow).Name, (pick rng perRow).Name)
+                one (PerRow shape) "a" $"{a} * {k}.0 + {b} |> compute" (fun env -> A (Array.map2 (fun x y -> arith "+" (arith "*" x number) y) (cells a env) (cells b env)))) ]
+
+/// Recurrences (`let rec`): one to three steps back, forced by another array,
+/// with a condition, of integers, stopped by a `while`, over rows, over the
+/// neighbours of the row before, and inside a function. The step axis is `I`, so
+/// a recurrence is an array like the others, or `J` for one of rows.
+and private recurrence (s: Scope) : Stmt * Scope =
+    let rng = s.Rng
+    let vec, mat = Arr ([ "I" ], f64), Arr ([ "J"; "I" ], f64)
+    let some ty = (pick rng (varsOf s ty |> List.filter (fun v -> not v.Waits && not v.Assignable))).Name
+    let (a, b) = (some vec, some vec)
+    let k = rng.Next(1, 4)
+    let number = F (float k)
+    let cells name (env: Env) = asA env[name].Value
+    /// The array of a step rule: `step back i` is cell i, `back n` the cell n
+    /// steps earlier, zero before the start.
+    let run (length: int) (zero: Value) (first: Value) (step: (int -> Value) -> int -> Value) =
+        let out = Array.create length zero
+        out[0] <- first
+        for i in 1 .. length - 1 do out[i] <- step (fun n -> if i - n < 0 then zero else out[i - n]) i
+        A out
+    let rec' ty prefix (first: string) (guard: string) (step: string -> string) (value: Env -> Value) =
+        let (name, i) = (fresh s prefix, fresh s "i")
+        let guard = guard.Replace("#", i)
+        (fixedStmt [ name ]
+            [ $"let rec {name}: {tyText ty} ="
+              $"    match {name} with"
+              "    | zero -> zero"
+              $"    | zero :: {i} -> zero :: {first}"
+              $"    | prefix :: {i}{guard} -> prefix :: {(step i)}" ]
+            (fun env -> bind name (value env) env),
+         withVar name ty false s)
+    let scalar first step (value: Env -> Value) = rec' vec "a" first "" step value
+    let row (env: Env) name = cells name env
+    let rowOf (f: int -> Value) = A (Array.init 5 f)
+    let plus, minus, times = arith "+", arith "-", arith "*"
+    weighted rng
+        [ 3, (fun () ->
+                scalar $"{a}(0)" (fun i -> $"prefix({i} - 1) * {k}.0 - {b}({i})")
+                    (fun env -> let (x, y) = (cells a env, cells b env) in run 5 (F 0.0) x[0] (fun back i -> minus (times (back 1) number) y[i])))
+          3, (fun () ->
+                scalar "1.0" (fun i -> $"prefix({i} - 1) + prefix({i} - 2) * {k}.0")
+                    (fun _ -> run 5 (F 0.0) (F 1.0) (fun back _ -> plus (back 1) (times (back 2) number))))
+          2, (fun () ->
+                scalar $"{a}(1)" (fun i -> $"{a}({i}) - prefix({i} - 3) + prefix({i} - 1)")
+                    (fun env -> let x = cells a env in run 5 (F 0.0) x[1] (fun back i -> plus (minus x[i] (back 3)) (back 1))))
+          2, (fun () ->
+                scalar $"{a}(0)" (fun i -> $"if {a}({i}) > {k}.0 then prefix({i} - 1) + {a}({i}) else {b}({i})")
+                    (fun env -> let (x, y) = (cells a env, cells b env) in run 5 (F 0.0) x[0] (fun back i -> if asB (compare ">" x[i] number) then plus (back 1) x[i] else y[i])))
+          2, (fun () ->
+                scalar "2.0" (fun i -> $"prefix({i} - 1) + Float64({i}) * {k}.0")
+                    (fun _ -> run 5 (F 0.0) (F 2.0) (fun back i -> plus (back 1) (times (F (float i)) number))))
+          2, (fun () ->
+                rec' (Arr ([ "I" ], i64)) "n" $"{k}" "" (fun i -> $"if {i} %% 2 == 0 then prefix({i} - 1) - ks({i}) else prefix({i} - 1) * 2 + prefix({i} - 2)")
+                    (fun env -> let q = cells "ks" env in run 5 (I 0L) (I (int64 k)) (fun back i -> if i % 2 = 0 then minus (back 1) q[i] else plus (times (back 1) (I 2L)) (back 2))))
+          // a `while` that turns false keeps the cell before it to the end
+          2, (fun () ->
+                rec' vec "a" "1.0" $" while prefix(# - 1) < {k * 4}.0" (fun i -> $"prefix({i} - 1) * 2.0 + 1.0")
+                    (fun _ ->
+                        let mutable stopped = false
+                        run 5 (F 0.0) (F 1.0) (fun back _ ->
+                            stopped <- stopped || not (asB (compare "<" (back 1) (F (float (k * 4)))))
+                            if stopped then back 1 else plus (times (back 1) (F 2.0)) (F 1.0))))
+          3, (fun () ->
+                rec' mat "m" a "" (fun i -> $"prefix({i} - 1) * {k}.0 + {b}")
+                    (fun env ->
+                        let y = row env b
+                        run 3 (rowOf (fun _ -> F 0.0)) env[a].Value (fun back _ -> let p = asA (back 1) in rowOf (fun j -> plus (times p[j] number) y[j]))))
+          2, (fun () ->
+                rec' mat "m" a "" (fun i -> $"(method_for(range<I>) <@> lambda(j) -> if j > 0 then prefix({i} - 1, j - 1) + prefix({i} - 1, j) else {b}(j) |> compute)")
+                    (fun env ->
+                        let y = row env b
+                        run 3 (rowOf (fun _ -> F 0.0)) env[a].Value (fun back _ -> let p = asA (back 1) in rowOf (fun j -> if j > 0 then plus p[j - 1] p[j] else y[j]))))
+          1, (fun () ->
+                rec' mat "m" a "" (fun i -> $"(method_for(range<I>) <@> lambda(j) -> prefix({i} - 1, j) - prefix({i} - 2, j) + grid({i}, j) |> compute)")
+                    (fun env ->
+                        let grid = cells "grid" env
+                        run 3 (rowOf (fun _ -> F 0.0)) env[a].Value (fun back i ->
+                            let (p, q, g) = (asA (back 1), asA (back 2), asA grid[i])
+                            rowOf (fun j -> plus (minus p[j] q[j]) g[j]))))
+          2, (fun () ->
+                let (f, u, v) = (fresh s "settle", fresh s "s", fresh s "s")
+                (fixedStmt [ u; v ]
+                    [ $"function {f}(x: Float64) -> Float64 = {{"
+                      "    let rec state: Array<Float64 like I> ="
+                      "        match state with"
+                      "        | zero -> zero"
+                      "        | zero :: i -> zero :: x"
+                      $"        | prefix :: i -> prefix :: prefix(i - 1) * {k}.0 - {a}(i)"
+                      "    state(4) + state(1)"
+                      "}"
+                      $"let {u} = {f}(1.0)"
+                      $"let {v} = {f}({u})" ]
+                    (fun env ->
+                        let x = cells a env
+                        let settle first = let st = asA (run 5 (F 0.0) first (fun back i -> minus (times (back 1) number) x[i])) in plus st[4] st[1]
+                        let y = settle (F 1.0)
+                        env |> bind u y |> bind v (settle y)),
+                 s |> withVar u f64 false |> withVar v f64 false))
+          1, (fun () ->
+                let name = fresh s "s"
+                let m = some mat
+                (fixedStmt [ name ] [ $"let {name} = reduce({m}, (+), axes = 2) + {a}(4)" ]
+                    (fun env -> bind name (plus (cells m env |> Array.collect asA |> Array.reduce plus) (Array.item 4 (cells a env))) env),
+                 withVar name f64 false s)) ]
+
 /// The arrays every program starts from.
 let private inputs (s: Scope) : Stmt list * Scope =
     let floats n = List.init n (fun _ -> s.Rng.Next(-2, 5))
@@ -1144,6 +1498,14 @@ let private inputs (s: Scope) : Stmt list * Scope =
         (fixedStmt [ "pts" ] [ $"""let pts: Array<Pt like J> = [{ps |> List.map (fun p -> $"Pt {{ x = {p[0]}.0, y = {p[1]}.0, n = {p[2]} }}") |> String.concat ", "}]""" ]
             (bind "pts" (A [| for p in ps -> R ("Pt", [ "x", F (float p[0]); "y", F (float p[1]); "n", I (int64 p[2]) ]) |])),
          "pts", Arr ([ "J" ], Struct "Pt"))
+    let packed (name: string) (anti: bool) =
+        let first p = if anti then p + 1 else p
+        let rows = List.init 3 (fun p -> floats (3 - first p))
+        let cell p q = if p >= 3 || q < first p then 0.0 else float (List.item (q - first p) rows[p])
+        let value p q = if p <= q then cell p q elif anti then -(cell q p) else cell q p
+        (fixedStmt [ name ] [ $"""let {name}: {tyText (Packed anti)} = [{rows |> List.map (literal f64) |> String.concat ", "}]""" ]
+            (bind name (Tri (anti, Array.init 3 (fun p -> Array.init 3 (fun q -> F (value p q)))))),
+         name, Packed anti)
     let made =
         [ yield vector "xs" "I" f64
           yield vector "ys" "I" f64
@@ -1151,7 +1513,39 @@ let private inputs (s: Scope) : Stmt list * Scope =
           yield vector "zs" "J" f64
           yield grid
           // (nor does it take an array of structs)
-          if s.Class = "structs" && s.Rng.Next 2 = 0 then yield points ]
+          if s.Class = "structs" && s.Rng.Next 2 = 0 then yield points
+          if s.Class = "symmetric" then
+              yield packed "sym" false
+              yield packed "anti" true
+          if s.Class = "filtered" then
+              yield
+                  (fixedStmt [ "held" ] [ "let held = mask(ys, lambda(v) -> v > 0.0)" ]
+                      (fun env -> bind "held" (A (asA env["ys"].Value |> Array.map (fun y -> B (asF y > 0.0)))) env),
+                   "held", Arr ([ "I" ], Boolean))
+              yield
+                  (fixedStmt [ "kept" ] [ "let kept = compound(xs, held)" ]
+                      (fun env -> bind "kept" (A (Array.zip (asA env["held"].Value) (asA env["xs"].Value) |> Array.filter (fst >> asB) |> Array.map snd)) env),
+                   "kept", Kept "held")
+          if s.Class = "ragged" then
+              yield
+                  (fixedStmt [ "groups" ] [ "let keys = group_keys(ks)"; "let groups = group_by(xs, keys)" ]
+                      (fun env ->
+                          // the groups stand in the order of their first member; a negative key is in none
+                          let pairs = Array.zip (asA env["ks"].Value |> Array.map asI) (asA env["xs"].Value)
+                          let rows = [| for key in Array.distinct (Array.map fst pairs) do if key >= 0L then A (pairs |> Array.filter (fst >> (=) key) |> Array.map snd) |]
+                          if rows.Length = 0 then raise OutOfRange
+                          bind "groups" (A rows) env),
+                   "groups", Ragged "keys")
+              let rows = List.init 3 (fun _ -> List.init (s.Rng.Next(1, 4)) (fun _ -> s.Rng.Next(-2, 5)))
+              yield
+                  (fixedStmt [ "lens"; "uneven" ]
+                      [ $"""let lens: Array<Int64 like J> = [{rows |> List.map (List.length >> string) |> String.concat ", "}]"""
+                        $"""let uneven: Array<Float64 like J, RaggedIdx<lens>> = [{rows |> List.map (literal f64) |> String.concat ", "}]""" ]
+                      (fun env ->
+                          env
+                          |> bind "lens" (A [| for r in rows -> I (int64 r.Length) |])
+                          |> bind "uneven" (A [| for r in rows -> A [| for x in r -> F (float x) |] |])),
+                   "uneven", Ragged "uneven") ]
     (made |> List.map (fun (st, _, _) -> st), made |> List.fold (fun s (_, n, t) -> withVar n t false s) s)
 
 /// Program `k` of seed `seed`.
@@ -1388,7 +1782,7 @@ type Options =
 
 /// The default run: every class five times, three lanes, a minute or two.
 let defaults =
-    { Classes = classes; Seed = 1; Count = 25; Only = None; Lanes = [ "interp"; "cpp"; "llvm" ]
+    { Classes = classes; Seed = 1; Count = 5 * classes.Length; Only = None; Lanes = [ "interp"; "cpp"; "llvm" ]
       Out = Path.Combine(Path.GetTempPath(), "blade_program_gen_findings"); Emit = false; Refusals = false }
 
 let private classOf (o: Options) (k: int) = o.Classes[k % o.Classes.Length]

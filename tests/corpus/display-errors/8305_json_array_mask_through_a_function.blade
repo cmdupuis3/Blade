@@ -1,0 +1,9 @@
+// TEST: a function that masks one argument with another walks them together, so their axes agree at its call
+// ERROR: BL3027
+import display as d
+type I = Idx<3>
+type J = Idx<3>
+function show(a: T^1, m: M^1) = d.json_array(a, m)
+let x: Array<Float64 like I> = [0.5, 1.0, 2.25]
+let w: Array<Float64 like J> = [0.0, 2.0, 0.0]
+let s = show(x, w > 1.0)

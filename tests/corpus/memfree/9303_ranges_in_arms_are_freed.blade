@@ -1,0 +1,26 @@
+// TEST: a range kept in an arm, or returned, is freed after the call that made it
+// G1150: the arm of an `if` or a `match` that is a range is an array of its own; none may be left behind per call.
+// The memory test runs this program for 40 and for 4 steps and wants as many arrays left (tests/CellEpilogueTests.fs).
+type Steps = Idx<40>
+function in_if(x: Int64) -> Int64 = {
+    let a = if x % 2 == 0 then 0..3 else 1..4
+    reduce(a, (+))
+}
+function in_match(x: Int64) -> Int64 = {
+    let a = match x % 2 with
+        | 0 -> 0..3
+        | _ -> 2..5
+    reduce(a, (+))
+}
+function run_time_bounds(x: Int64) -> Int64 = reduce((if x > 3 then 0..x else 0..2) + 1, (+))
+function returned(x: Int64) = x..x + 3
+function of_returned(x: Int64) -> Int64 = reduce(returned(x), (+))
+function bound_and_returned(x: Int64) = {
+    let a = 0..x + 1
+    a
+}
+function step(x: Int64) -> Float64 =
+    Float64(in_if(x) + in_match(x) + run_time_bounds(x) + of_returned(x) + reduce(bound_and_returned(x), (+)))
+let cells = method_for(range<Steps>) <@> lambda(k) -> step(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 24202.0

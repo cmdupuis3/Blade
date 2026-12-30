@@ -96,6 +96,12 @@ present cells return their dense value; cardinality is the pass count.
   identity). The masked leading dims collapse into a single `CompoundIdx` axis;
   remaining dims become a trailing stride.
 - `compound(A, mask(A, p))` inline auto-materializes the mask first.
+- A symmetric or antisymmetric pair behind the masked dims stays packed (`B(i, b, c)` reads either order); what
+  such an array can do is in [formalism](../formalism.md) §3.5, packed blocks.
+- A function may make a `compound` or a `sparse` array and return it, and so may an expression
+  (`reduce(compound(A, m), (+))`). In the body of a lambda kernel, or in a block that is an arm of an `if`, the
+  C++ back end refuses it (BL7004): call a declared function there. The mask passes of the next section are
+  joined for arrays made at the top of the program only.
 - The **static** type-annotation form `CompoundIdx<mask>` exists (v10 §4.4–4.5)
   and is the reserved compile-time path; the runtime `compound()` builder is the
   exercised route in v7. Both denote the same index semantics.
@@ -212,7 +218,8 @@ An INTEGER NetCDF variable is refused only on an explicit attribute:
 `NC_FILL_INT`, `NC_FILL_SHORT` and `NC_FILL_BYTE` are representable integers,
 so an unwritten integer cell is indistinguishable from a stored one.
 NaN that a program COMPUTES is untouched — the rule is about values entering
-the program, not arithmetic inside it. The rule holds in every lane: the
+the program, not arithmetic inside it (that is the NaN rule, `BLADE_NAN_POISON`, off by
+default: formalism §2.4). The rule holds in every lane: the
 compiled reader scans the buffer it filled, the interpreter scans the same
 cells with the same predicate, and a compile-time fold (`let static ... |>
 read`) fails the `let static` assertion (BL4002, the code of every
@@ -307,9 +314,14 @@ pass over a first-occurrence key index (`src/cpp/blade_first_index.hpp`), which 
 `group_keys` use too. VALUE EQUALITY is the class of §9's key order, in every lane:
 every NaN is ONE value, `-0.0` and `+0.0` are one value, other values by `==`;
 each class keeps its FIRST occurrence (a `-0.0` before a `0.0` stays `-0.0`).
+(With the NaN rule on, no array holds a NaN, so the first of these never comes up.)
 The same holds for `unique` (§4). `contains` (§5) stays the scalar `==`: a NaN
 target matches nothing (gap G126, `sql-set-ops/014`). Contrast with §1's positional mask combination — masks preserve
 coordinates, set ops produce fresh dense value arrays.
+
+A set operation may be written where its result is used: `reduce(unique(xs), (+))`,
+`extents(union(a, b))`, `join(unique(a), b, 0)`. The result has its own length there too
+(`sql-set-ops/9800`). The LLVM lane has no set operations; such a program runs in the C++ lane.
 
 Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 "Union A Subsumes B"); Reynolds composition in `reynolds/019–020`.
@@ -814,6 +826,10 @@ One offsets table drives the whole walk, so this is the ordinary ragged peel wit
 k row params bound at the same group — the ragged axis is *not* a product axis
 and no outer product is formed.
 
+- **A map that keeps the rows keeps the grouping.** `let h = ga * 2.0 |> compute` or a per-group row
+  map (`lambda(r) -> r - reduce(r, (+)) / Float64(extents(r))`) walks with `ga`, `gb` and other maps of
+  them (`sql-group-by/9710`). Arrays of two `group_keys` calls do not walk together, whatever their
+  keys (BL3027, `sql-group-by/9711`).
 - **A parameter binds the ROW when its written annotation is rank-1**, and the
   element otherwise. Any rank-1 spelling counts — `Array<T like RaggedIdx<_>>`,
   the abstract `T^1` / `T<unit>^1`, or a concrete rank-1 array type — and a
@@ -897,7 +913,8 @@ scalar: a complex key (no order), a tuple key and an array key are refused at
 the type check (BL3033), as is a range over a non-plain record
 (`range<SymIdx<2, n>>`, whose cells are index tuples) (gap G126,
 `sql-sort/011`-`014`). A descending key `-x` therefore still puts NaN
-keys first (a negated NaN is a NaN). The result is unique -- the order by
+keys first (a negated NaN is a NaN). With the NaN rule on (`BLADE_NAN_POISON`), a key
+that is a NaN stops the program instead (BL8018). The result is unique -- the order by
 (key, input position) -- so how often or in what order the key is evaluated
 is unspecified; the compiler evaluates a total, write-free key once per
 element (`sort-form v1`, `BLADE_SORT_FORM`). A range operand sorts its own
@@ -991,10 +1008,11 @@ and unseeded twins). In the PARTIAL form the seed applies **per folded group**,
 not once globally: `reduce(grid, (+), 100.0)` adds 100 to every row, while
 `reduce(grid, (+), 100.0, axes = 2)` adds it once to the grand total.
 
-**Restrictions**, inherited unchanged by both forms: the folded axes must be
-plain (non-compact) storage — folding the canonical cells and the logical
-(mirrored) cells of a symmetric/antisymmetric/Hermitian record differ, so those
-are rejected with a `decompact(A, d)` steer — and the kernel must be
+Over symmetric, antisymmetric and Hermitian storage both forms fold the logical
+(mirrored) cells, as over the decompacted array; what is refused there is listed in
+[symmetric-arrays.md](symmetric-arrays.md).
+
+**Restrictions**, inherited unchanged by both forms: the kernel must be
 **unit-endomorphic** (`T × T -> T` above is literal: `+`/`-` preserve an
 element's unit, `*`/`/` do not, since folding n of them yields a grade that
 depends on the extent). **The `omp` fold licence is honoured by the rank-1 fold

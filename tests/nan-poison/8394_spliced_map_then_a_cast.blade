@@ -1,0 +1,11 @@
+// TEST: a map spliced into the next one keeps its own test where the next one casts its cells (aborts)
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 4.0, 0.0, 9.0]
+function f(x: Array<Float64 like I>) -> Array<Float64 like I> = {
+    let q = method_for(x) <@> lambda(v) -> v / v |> compute
+    let r = method_for(q) <@> lambda(u) -> u + Float64(Int64(floor(u))) |> compute
+    r
+}
+let s = f(a)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'q'

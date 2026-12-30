@@ -362,9 +362,11 @@ let private ejDemand (census: Result<'a, string>) : Result<'a, string> =
     | Ok x -> Ok x
 
 /// Plan the hash equijoin over the module's top-level rank-2 compounds
-/// (`compound` is top-level only, BL6002). Records into `EquiJoinTable` and
-/// the decision collector (`hash-join`); the IR is untouched. Every rank >= 2
-/// compound gets one record (applied, or the first failed condition).
+/// (`CompoundInits`). One made inside a function or inside an expression is an
+/// `IRFiltered` node, which is not planned and gets no record. Records into
+/// `EquiJoinTable` and the decision collector (`hash-join`); the IR is
+/// untouched. Every planned-over compound of rank >= 2 gets one record
+/// (applied, or the first failed condition).
 let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs

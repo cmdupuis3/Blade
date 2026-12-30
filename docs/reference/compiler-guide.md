@@ -110,10 +110,16 @@ the functions it exposes.
 - A notebook or REPL lowers every cell again for each new cell, so a later call counts. It keeps finished values
   only. It must never keep a closure or a waiting map of an earlier cell.
 
-One pass works on the finished text of both compiled lanes: `CodeGenSmallStorage.fs` moves small arrays
-into the frame. Which scope frees a pool is known only when every ownership pass has run, and the free
-lines are what they decided. An emitter that frees or hands on an array in a new way needs no change
-there: a line the pass does not know keeps the array on the heap.
+**Small arrays in the frame need two answers.** `OptimizeSmallStorage.fs` decides on the IR which small arrays
+may live in the frame. Who frees an array is decided by each lane's emitter, and only the two together put it
+there. An emitter that frees an array where the array's own block ends, whatever ran before, marks that free
+(`CodeGenState.plainFreeMark`); `CodeGenSmallStorage.fs` joins the marks and the IR's answers when the module's
+text is assembled. Mark no other free: not one under a test, not one that is part of a move. An emitter that takes
+an array over in a new way needs no change there, because without a mark the array stays on the heap. Of the
+holders that free arrays later (`frame_pools`) only the one on the stack of the array's own call may keep an array of
+the frame, `FrameHolder.StackHolder`. Every other holder is an `OtherHolder` and refuses it. The IR's
+answer is one verdict for each let (`Ok`, or the first reason against), not an `admission { }` block, because one
+function gives many of them and the writer joins them for the `blade plan` line.
 
 ## Settings from the environment
 
@@ -179,18 +185,48 @@ the one place that decides what null means. `src/Nullness.fs` has the common cas
 
 The C++ generator frees an array at the end of the statements that made it, as soon as it can prove that no
 name of it is left (`CodeGenLoopNest.computeScopeEscapes`, the owned moves, `CodeGenExpr.blockReleases`).
-Three answers are possible for an array it cannot place:
+These answers are possible for an array it cannot place:
 
 - The function knows that nothing outlives a call but what it returns (`computeClosedFrames`). Then the array
   is handed to the call's `frame_pools` (`src/cpp/nested_array_types.hpp`) where it is made. It is freed when
   the call ends, unless the returned value names it. This covers views, second names, assignments in a branch,
   and closures that store or return an array of the body.
-- A block written into one of main's loops, whose value is plain data, holds such arrays in the same way.
-- Otherwise it stays allocated: a module variable, a returned closure or a caller's array may name it.
+- A step of a loop, a row of a map, a block or a single expression whose value is plain data holds such arrays
+  in the same way, for itself (`stepHolder`, `holdRowArrays`, `withOwnHolder`). So the memory of a loop does not
+  grow with its steps, and threads share no holder.
+- The function returns a closure that may read the array later (`computeClosureFrames`). Its `frame_pools` is then
+  counted (`std::shared_ptr`), each closure made over an array of the body owns it too, and the last copy of a
+  closure frees the arrays. What such a closure returns must not name what it captured. A closure that another
+  function made may read such an array too (`over(t)`): where the body has one, every function in the returned value
+  is made an owner on its way out (`holdsForeignClosures`).
+- Otherwise it stays allocated: a module variable or a caller's array may name it.
 
-A function tells its caller whether it owns the result (`computeFreshReturnFacts`). To add a form that makes
+The index of a `compound` or a `sparse` array is shared: a map over the array, a copy of it and a mask over it
+hold a share (`share_compound_index`, `share_sparse_index`), and the last holder frees it. So a returned one
+owns its cells and a share, and needs nothing of the arrays it was made from.
+
+A function tells its caller whether it owns the result (`computeFreshReturnFacts`). Where no fact holds, the call
+tells it at run time: a function of the first kind takes its caller's `frame_pools` as a hidden last argument and
+hands up the arrays its value names (`computeHandsUp`). The caller frees them where that holder ends, or hands them
+up again. A fact frees earlier, so it is asked first. The arms of a choice that no fact covers hand over what
+their calls make where they stand, for a let, a returned value and an assignment (`keepChosenCalls`). A function
+that something names without calling it does not hand up.
+
+`blade run --memcheck` prints the blocks left at the end (`outstanding_blocks`) and the most alive at one time
+(`peak_blocks`). Compare two trip counts, with `BLADE_STACK_CELLS=0`: small arrays in the frame hide a fault.
+
+To add a form that makes
 an array, register the array (`registerPoolAlloc`); do not write a free by hand. The LLVM back end tracks
-every array of a call and needs only the second fact.
+every array of a call and needs only the facts of `computeFreshReturnFacts`.
+
+## How a dense array is written in C++
+
+A dense array of rank 2 and more has a table of row pointers, or, under `BLADE_FLAT_ROWS=1`, none (decision
+G1285). `CodeGenState.flatRows` answers for the whole program. No emitter spells the type, the allocation or the
+free of a dense array itself: `denseType`, `denseRowsType`, `denseAlloc`, `denseDecl`, `denseDeclShort`, `denseFree`,
+`rowView` and `blockView` do (`CodeGenState.fs`, over `EmitCpp.fs`), and `cppArrayTypeStr` for a type of the program. Reading
+needs no care: `a[i][j]`, `a.data[i]` and `a.extents[d]` are the same in both. A routine that takes a `T**` gets
+`row_table(a.data, rows)`.
 
 ## Names in generated C++
 

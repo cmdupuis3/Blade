@@ -1,0 +1,12 @@
+// TEST: inv of a singular matrix inside the kernel of a map names the line of the call (aborts)
+// ABORT: error[BL8007]
+// ABORT: lu(A): the matrix is SINGULAR
+// ABORT: .blade:9
+import math as m
+let good: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 5.0]]
+let bad: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 4.0]]
+let ks = method_for(0..2) <@> lambda(k) -> {
+    let a: Array<Float64 like Idx<2>, Idx<2>> = if k == 0 then good else bad
+    let v = m.inv(a)
+    v(0, 0)
+} |> compute

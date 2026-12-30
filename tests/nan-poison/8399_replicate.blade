@@ -1,0 +1,5 @@
+// TEST: the value a replicate stores (aborts)
+let nought: Float64 = 0.0
+let c = replicate(3, nought / nought) |> compute
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'c'

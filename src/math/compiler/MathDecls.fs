@@ -169,12 +169,36 @@ let sBudgetSpent (cond: Expr) (msg: string) =
 // aim for (a converged factorization is many orders inside it), far below any residual that would make the result
 // wrong in print.
 
-/// `cond`, but false when `x` is not finite: `x - x` is 0.0 exactly for a
-/// finite x and NaN for an infinite or NaN one, so an Inf operand -- whose
-/// norms are Inf, against which every relative test passes (inf <= tol * inf)
-/// -- is refused too.
+/// Is `x` finite: `|x|` is at most the width's largest number. False for an
+/// infinity and for a NaN, and no NaN is made to find out (`x - x == 0.0`, the
+/// usual spelling, makes one out of an infinity).
+let isFiniteP (p: Prec) (x: Expr) =
+    let largest = match p.Width with
+                  | Blade.ElabShapes.W32 -> float System.Single.MaxValue
+                  | Blade.ElabShapes.W64 -> System.Double.MaxValue
+    cmp OpLe (absE x) (fLitP p largest)
+
+/// `cond`, but false when `x` is not finite: an Inf operand -- whose norms are
+/// Inf, against which every relative test passes (inf <= tol * inf) -- is
+/// refused too.
 let finiteAndP (p: Prec) (x: Expr) (cond: Expr) =
-    syn (ExprIf (cmp OpEq (sub x x) (fLitP p 0.0), cond, syn (ExprLit (LitBool false))))
+    syn (ExprIf (isFiniteP p x, cond, syn (ExprLit (LitBool false))))
+
+let private svdRefused = "svd: the one-sided Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+let private eighRefused = "eigh: the Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+let private eigRefused = "eig: the operand holds NaN/Inf -- the Francis QR iteration did not converge"
+
+/// Under the NaN rule (BLADE_NAN_POISON), the refusal of an operand with an infinity BEFORE the iteration: its first
+/// rotation makes NaNs of the infinities and stores them, which would stop with the rule's BL8018 instead of the
+/// routine's own BL8008. With the rule off there is nothing here, and the verdict behind the iteration says it.
+let finiteOperand (p: Prec) (rows: int) (cols: int) (msg: string) : Stmt list =
+    if not (Blade.Knobs.nanPoisonOn ()) then [] else
+    [ sLetMut "unbounded" (fLitP p 0.0)
+      sFor "i" 0 rows
+        [ sFor "j" 0 cols
+            [ sLet "cell" (idx2 "a" (v "i") (v "j"))
+              sAccum (v "unbounded") (syn (ExprIf (isFiniteP p (v "cell"), fLitP p 0.0, fLitP p 1.0))) ] ]
+      sConverged (cmp OpEq (v "unbounded") (fLitP p 0.0)) msg ]
 
 /// Statements setting the mut `amaxName` to max |cell| over the flat work
 /// array cells `cellAt i j` (i < rows, j < cols), and `invName` (a fresh let)
@@ -240,6 +264,20 @@ let leadingSignFlip (p: Prec) (flip: string) (n: int) (cellAt: Expr -> Expr) : S
           sAssign (v "best") (ifE (cmp OpGe (absE (cellAt (v "i"))) (v "lead"), v "i", v "best")) ]
       sLet flip (ifE (cmp OpLt (cellAt (v "best")) (fLit 0.0), syn (ExprUnaryOp (OpNeg, fLit 1.0)), fLit 1.0)) ]
 
+/// One insertion sort of the index array `perm` (declared and filled by the caller): the entry at kk moves down past
+/// every entry it belongs before, by adjacent compare-swaps. `before later earlier` is the integer 1 where the later of
+/// two neighbours belongs first and 0 where it does not, so entries that are equal keep their order.
+let private permPass (perm: string) (n: int) (before: Expr -> Expr -> Expr) : Stmt =
+    sFor "kk" 1 n
+        [ sForE "jj" (iLit 0) (v "kk")
+            [ sLet "pj" (sub (sub (v "kk") (iLit 1)) (v "jj"))
+              sLet "pa" (idx perm (v "pj"))
+              sLet "pb" (idx perm (add (v "pj") (iLit 1)))
+              // d = (pb - pa) * before(pb, pa), exact integer arithmetic (no if-values: the write rules' cost is per `if`)
+              sLet "pd" (mul (sub (v "pb") (v "pa")) (before (v "pb") (v "pa")))
+              sAssign (idx perm (v "pj")) (add (v "pa") (v "pd"))
+              sAssign (idx perm (add (v "pj") (iLit 1))) (sub (v "pb") (v "pd")) ] ]
+
 /// The descending order svd / eigh / eig return their values (and value-carrying columns) in: STABLE -- descending by
 /// the key, equal keys in EXTRACTION order (the order the algorithm produced them before the sort; R26). Fills the mut
 /// Int64 work array `perm` (n cells, `zerosIntLit`, declared by the caller) so that output position kk takes extracted
@@ -251,17 +289,7 @@ let leadingSignFlip (p: Prec) (flip: string) (n: int) (cellAt: Expr -> Expr) : S
 /// the prefix is already sorted and the rest of the pass swaps nothing. Always a permutation, whatever the keys hold.
 let stableDescPerm (perm: string) (n: int) (keyAt: Expr -> Expr) : Stmt list =
     [ sFor "j" 0 n [ sAssign (idx perm (v "j")) (v "j") ]
-      sFor "kk" 1 n
-        [ sForE "jj" (iLit 0) (v "kk")
-            [ sLet "pj" (sub (sub (v "kk") (iLit 1)) (v "jj"))
-              sLet "pa" (idx perm (v "pj"))
-              sLet "pb" (idx perm (add (v "pj") (iLit 1)))
-              // swap iff the later key is strictly larger: d = (pb - pa) * Int64(key(pb) > key(pa)), exact integer
-              // arithmetic (no if-values: the write rules' cost is per `if`)
-              sLet "pd" (mul (sub (v "pb") (v "pa"))
-                             (syn (ExprApp (v "Int64", [ cmp OpGt (keyAt (v "pb")) (keyAt (v "pa")) ]))))
-              sAssign (idx perm (v "pj")) (add (v "pa") (v "pd"))
-              sAssign (idx perm (add (v "pj") (iLit 1))) (sub (v "pb") (v "pd")) ] ] ]
+      permPass perm n (fun later earlier -> syn (ExprApp (v "Int64", [ cmp OpGt (keyAt later) (keyAt earlier) ]))) ]
 
 // matmul is NOT synthesized here: `math.matmul` is a first-class codegen intrinsic (MathElaborate rewrites the call to the
 // `__math_matmul` marker, TypeCheck.inferMatmul types it, codegen emits one `blade_linalg::blade_matmul` call). The native
@@ -297,7 +325,8 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
     let uAt = flat "u" n
     let body =
         blockE (
-            [ // working copy of a (row-major flat, stride n)
+            finiteOperand p m n svdRefused
+            @ [ // working copy of a (row-major flat, stride n)
               sLetMut "w" (zerosLit (m * n))
               sFor "i" 0 m
                 [ sFor "j" 0 n [ sAssign (wAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
@@ -364,7 +393,7 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
                                                           (mul (wAt (v "i") (v "q")) (v "winv"))) ]
                       sAccum (v "offc") (mul (v "cc") (v "cc")) ] ]
               sConverged (finiteAnd (v "wmax") (cmp OpLe (sqrtE (v "offc")) (mul (fLit p.ConvTol) (v "nrm2"))))
-                  "svd: the one-sided Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+                  svdRefused
               // singular values, in extraction order = column norms of w
               sLetMut "sraw" (zerosLit n)
               sFor "j" 0 n
@@ -427,7 +456,8 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
     let qAt = flat "qm" n
     let body =
         blockE (
-            [ // working copy of the symmetric input
+            finiteOperand p n n eighRefused
+            @ [ // working copy of the symmetric input
               sLetMut "aw" (zerosLit (n * n))
               sFor "i" 0 n
                 [ sFor "j" 0 n [ sAssign (aAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
@@ -489,7 +519,7 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
                     [ sLet "apq" (mul (aAt (v "p") (v "qq")) (v "ainv"))
                       sAccum (v "offa") (mul (v "apq") (v "apq")) ] ]
               sConverged (finiteAnd (v "amx") (cmp OpLe (sqrtE (v "offa")) (mul (fLit p.ConvTol) (sqrtE (v "nrma")))))
-                  "eigh: the Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+                  eighRefused
               // eigenvalues, in extraction order = diagonal
               sLetMut "ld" (zerosLit n)
               sFor "j" 0 n [ sAssign (idx "ld" (v "j")) (aAt (v "j") (v "j")) ]
@@ -513,8 +543,18 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
 
 // eig (general non-symmetric: Hessenberg + Francis double-shift QR)
 
-/// General real eigenvalues for a fixed (n, maxIter): (LRE, LIM) sorted by DESCENDING modulus, STABLY (equal moduli
-/// keep their extraction order, `stableDescPerm`), so a conjugate pair comes out adjacent with +im first, as extracted.
+/// The moduli of two eigenvalues of `m.eig` are a TIE when they differ by at most this many times n * EigEps, relative
+/// to the largest modulus (decision G570): 4e-12 n at Float64, 4e-6 n at Float32. EigEps, the size of a subdiagonal the
+/// iteration drops, sets the scale and not machine epsilon, because that is what decides the last digits of a modulus.
+/// Measured on `oracles/math/Eig.fs` with matrices Q T Q^T of known moduli, 2,000 for each size: for a normal matrix
+/// (n = 3 .. 12) the largest error was 30 eps; with an upper triangle of size 0.1 it was 1.5e4 eps (3.4e-12), and with
+/// one of size 1 it was over the tolerance in under 1% of the matrices up to n = 8.
+let eigTieFactor = 4.0
+
+/// General real eigenvalues for a fixed (n, maxIter): (LRE, LIM) sorted by DESCENDING modulus. Moduli that are a tie
+/// (`eigTieFactor`) are ordered by the larger real part, then by the larger imaginary part, so 0.7 comes before -0.7 and
+/// a conjugate pair is adjacent with +im first. A tie is not transitive, so it is a RUN that is ordered: the sorted
+/// moduli are cut where one is more than the tolerance below the one before it.
 /// A non-finite operand panics BL8008; a budget the iteration does not converge within panics BL8010.
 /// Mirrors math/Eig.fs operation-for-operation (Householder Hessenberg, windowed Francis double-shift QR with a
 /// fixed budget, quasi-triangular extraction), so values agree with the oracle to the ulp.
@@ -536,6 +576,8 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
     let bint c = ifE (c, iLit 1, iLit 0)
     let isOne e = cmp OpEq e (iLit 1)
     let one_ = iLit 1
+    /// A comparison as the integer 0 or 1.
+    let flag (op: BinOp) a b = syn (ExprApp (v "Int64", [ cmp op a b ]))
     let epsE = fLit p.EigEps
     let tinyE = fLit p.Tiny
     let kp1 = add (v "k") one_
@@ -682,15 +724,14 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
     //      a budget too small for the operand leaves one open: BL8010, the language's "budget ran out" code ----
     let converged =
         if n < 3 then [] else
-        // one scan of the operand (as the max scan it replaces): |x| - |x| is +0.0 for a finite cell and NaN for a NaN
-        // or infinite one, so the sum is exactly 0.0 iff every cell is finite
+        // one scan of the operand: the number of cells that are not finite
         [ sLetMut "fin" (fLit 0.0)
           sFor "i" 0 n
             [ sFor "j" 0 n
-                [ sLet "mag" (absE (idx2 "a" (v "i") (v "j")))
-                  sAccum (v "fin") (sub (v "mag") (v "mag")) ] ]
+                [ sLet "cell" (idx2 "a" (v "i") (v "j"))
+                  sAccum (v "fin") (ifE (isFiniteP p (v "cell"), fLit 0.0, fLit 1.0)) ] ]
           sConverged (cmp OpEq (v "fin") (fLit 0.0))
-              "eig: the operand holds NaN/Inf -- the Francis QR iteration did not converge"
+              eigRefused
           sBudgetSpent (cmp OpLe (v "hi") (iLit 1))
               $"eig: the Francis QR iteration did not converge within its budget (MAXITER = {maxIter}) -- its spectrum stalls the shift strategy (e.g. equal-modulus roots of unity) or the budget is too small for it: raise it with m.eig(A, MAXITER)" ]
     // ---- extraction: 1x1 blocks real, 2x2 blocks via the quadratic ----
@@ -734,15 +775,32 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
                                ifE (isOne (v "fdpos"), fLit 0.0, syn (ExprUnaryOp (OpNeg, v "rt"))),
                                idx "lim" (v "k2")))
               sAssign (v "skip") (v "fpair") ]
-          // sort keys: modulus^2, computed once per eigenvalue (a conjugate pair's two keys are the same bits)
-          sLetMut "mk" (zerosLit n)
+          // the moduli, over the largest component: no square overflows or underflows
+          sLetMut "big" (fLit 0.0)
           sFor "j" 0 n
-            [ sAssign (idx "mk" (v "j")) (add (mul (idx "lre" (v "j")) (idx "lre" (v "j")))
-                                             (mul (idx "lim" (v "j")) (idx "lim" (v "j")))) ]
-          // the stable descending order by modulus (ties keep extraction order, so a conjugate pair stays adjacent and
-          // +im first), applied by one gather per output
+            [ sAssign (v "big") (ifE (cmp OpGt (absE (idx "lre" (v "j"))) (v "big"), absE (idx "lre" (v "j")), v "big"))
+              sAssign (v "big") (ifE (cmp OpGt (absE (idx "lim" (v "j"))) (v "big"), absE (idx "lim" (v "j")), v "big")) ]
+          sLet "scale" (ifE (cmp OpGt (v "big") (fLit 0.0), v "big", fLit 1.0))
+          sLetMut "mk" (zerosLit n)
+          sLetMut "top" (fLit 0.0)
+          sFor "j" 0 n
+            [ sLet "xr" (divE (idx "lre" (v "j")) (v "scale"))
+              sLet "xi" (divE (idx "lim" (v "j")) (v "scale"))
+              sAssign (idx "mk" (v "j")) (sqrtE (add (mul (v "xr") (v "xr")) (mul (v "xi") (v "xi"))))
+              sAssign (v "top") (ifE (cmp OpGt (idx "mk" (v "j")) (v "top"), idx "mk" (v "j"), v "top")) ]
           sLetMut "perm" (zerosIntLit n) ]
+        // descending modulus; then the runs of moduli that are a tie, and the tie rule inside each run
         @ stableDescPerm "perm" n (idx "mk")
+        @ [ sLet "tie" (mul (fLit (eigTieFactor * float n * p.EigEps)) (v "top"))
+            sLetMut "run" (zerosIntLit n)
+            sFor "kk" 1 n
+              [ sLet "pa" (idx "perm" (sub (v "kk") one_))
+                sLet "pb" (idx "perm" (v "kk"))
+                sAssign (idx "run" (v "pb"))
+                        (add (idx "run" (v "pa")) (flag OpGt (sub (idx "mk" (v "pa")) (idx "mk" (v "pb"))) (v "tie"))) ]
+            permPass "perm" n (fun later earlier ->
+                let at (arr: string) (op: BinOp) = flag op (idx arr later) (idx arr earlier)
+                mul (at "run" OpEq) (add (at "lre" OpGt) (mul (at "lre" OpEq) (at "lim" OpGt)))) ]
         @ [ sLetMut "sre" (zerosLit n)
             sLetMut "sim" (zerosLit n)
             sFor "j" 0 n
@@ -750,7 +808,7 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
                 sAssign (idx "sre" (v "j")) (idx "lre" (v "pc"))
                 sAssign (idx "sim" (v "j")) (idx "lim" (v "pc")) ] ]
     let body =
-        blockE (copyIn @ scratch @ hess @ francis @ converged @ extract,
+        blockE ((if n < 3 then [] else finiteOperand p n n eigRefused) @ copyIn @ scratch @ hess @ francis @ converged @ extract,
                    Some (tupleE [ v "sre"; v "sim" ]))
     mkFunc name [ ("a", tyFloatMat n n) ] (TyTuple [ tyFloatArr n; tyFloatArr n ]) body
 

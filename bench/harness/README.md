@@ -1,6 +1,6 @@
 # bench/harness -- the Blade-vs-Fortran driver
 
-`run.py` is a Python 3.14 driver (harness version 2.3). Smoke dump validators require numpy. It
+`run.py` is a Python 3.14 driver (harness version 2.4). Smoke dump validators require numpy. It
 discovers kernels, builds every arm of a kernel/regime up front, validates BOTH checksums of
 EVERY run against independent pins, runs the interleaved timing protocol, and writes an
 immutable session bundle. The protocol's entry point is `bench/README.md` (fairness,
@@ -228,24 +228,30 @@ disagreed the later, driver rule is kept and marked "driver:"; the bullets witho
     `inconclusive` (`verdict_delta` 0.10 in `config.json`).
 - **Disqualification:** pin mismatch (kernels/README.md §3.4); a missing, duplicate or malformed line; a
   nonpositive duration; a run longer than 2.5 s (charter safety rule 3; the child
-  watchdog is 3x that, 7.5 s); a thermal excursion — any run, warm-up or control included,
-  slower than 3x the block's running median aborts the block and the session pauses (M19);
-  the machine on battery (the whole session is refused). **Excursion rule (DECIDED by the
-  user, 2026-10-18; D45):** an ISOLATED single-run excursion (one run above 3x the block's
-  running median while both controls in that round are normal) is DROPPED AND RECORDED —
-  the sample stays in the bundle, marked, excluded from inference, and the planned-cell
-  manifest says so; the session ABORTS on a second excursion in the same block, on any
-  control excursion, or on AC loss. (Session 2's saxpy mt8 block was lost to a single 43
-  ms stall of a 6 ms input-only twin under the previous always-abort rule; RESULTS.md
-  §12.2.)
-  - driver: an arm run more than 3x that arm's running median in the block (once the median
-    is >= 5 ms) is an EXCURSION. The first one in a block (the round's controls necessarily in
-    bounds, since a control excursion aborts at once) is DROPPED from inference and RECORDED:
-    the sample stays in session.json with `excursion_dropped: true` and its `excursion_ratio`,
-    the block lists it under `excursions`, summary.md prints a note, the round continues; the
-    bootstrap then uses that arm's remaining rounds. A SECOND excursion in the same block, ANY
-    control run more than 3x the control's own running median, or AC power lost ABORTS the
-    session; the partial bundle is written. The run timeout is 7.5 s (3 x the 2.5 s limit).
+  watchdog is 3x that, 7.5 s); a thermal excursion of a CONTROL, one control run slower than
+  3x its running median, which ends the session (M19); the machine on battery (the whole
+  session is refused).
+- **Slow runs of an arm (decided by the user, 27 Dec 2026, G1209; it replaces the abort half
+  of D45).** Only a slow control stops a block: heat slows the controls too, and a slow run
+  of one arm beside normal controls is a stall of that process, however many there are. Such
+  a run is SET ASIDE by a threshold in milliseconds that all arms of the block share, so the
+  same loss is treated alike in a fast arm and a slow one. It stays in the bundle, marked, and
+  the count is reported.
+  - driver: when the rounds of a block are over, a run is set aside if it took more than
+    2 x M longer than its own arm's median, where M is the median of the slowest arm of the
+    block, twins included, and at least 5 ms (`STALL_FACTOR`, `_set_stalls_aside`). For the
+    slowest arm that is the old limit of 3 medians; a faster arm is no longer held to a
+    smaller one. The sample keeps `excursion_dropped: true` and its `excursion_ratio`; the
+    block records `stall_threshold_s` and lists the runs under `excursions`; summary.md and
+    the `note` of `stats.csv` give the count. The bootstrap uses the arm's other rounds; a draw
+    that holds none of them takes the arm's median, which narrows the interval a little. At
+    most half of an arm's runs can lie above its own median, so an arm always keeps half.
+  - the factor 2 is proposed, not ruled (`bench/RESULTS.md` section 12.2 has the check). With it
+    almost no run is set aside. How many runs of an arm may be set aside before the arm loses its
+    verdict was not ruled: there is no limit now, and `stats.csv` counts them in `note`.
+  - the rule for the controls is not changed by this ruling: a control is still judged by a ratio,
+    and a run over 3x its own running median ends the session, unless `--drop-control-excursions` is given.
+  - the run timeout is 7.5 s (3 x the 2.5 s limit).
 - **Host conditions (M19).** The session records at start and per block: AC state, the
   active power plan and `powercfg /q` processor settings (maximum processor state, boost
   policy), OEM thermal mode where readable. The reference configuration caps the maximum
@@ -467,9 +473,8 @@ diagnostic correctness check.
 - shared links are recorded from `objdump -p` NEEDED entries and resolved with `ldd`.
 
 Session options added with the port (both platforms): `--threads 1,2,4` overrides config.json
-`threads`; `--drop-control-excursions` (bench) applies the arms' isolated-excursion rule to the drift
-controls (one dropped and recorded per control per block, a second aborts) and flags the session --
-for shared machines where isolated 3x spikes are routine.
+`threads`; `--drop-control-excursions` (bench) tolerates one run over 3x the running median of each drift
+control in a block (dropped and recorded; a second aborts) and flags the session -- for shared machines where isolated 3x spikes are routine.
 
 ## Limits: hygiene, not safety (2026-10-18)
 
@@ -487,9 +492,8 @@ so what remains below is measurement hygiene, not crash protection.
 2. **Interleaved rounds and drift controls** (the "Protocol and statistics" section above): seeded random permutation of all arms
    per round, two controls per round, within-block and rolling drift checks; a block that
    trips them is reported as indicative.
-3. **The excursion rule** (the "Protocol and statistics" section above, D45): an isolated single-run excursion with normal controls
-   is dropped and recorded; a second excursion in the block, a control excursion, or AC
-   loss aborts the block.
+3. **Slow runs** (the "Protocol and statistics" section above, G1209): a slow control run or AC loss
+   ends the session; slow runs of an arm are set aside, recorded and counted.
 4. **AC check** (free): the harness records AC/battery and the power plan, refuses the
    suite on battery, and rechecks per block.
 5. **Cooldowns:** 0.5 s between runs, 3 s between kernels, 60 s between sessions (D46;
@@ -511,7 +515,8 @@ and `bench/notes/design-decisions.md` (D45); its two spelling facts are
 New bundles retain checkpoint block order within a session. The first control breach
 suppresses every later comparison in that session. Session taint also covers earlier
 blocks. The exporter checks the requested rounds against distinct successful samples,
-allows one recorded isolated excursion and requires usable statistics. Incomplete
+allows recorded slow runs that were set aside, up to half of an arm's rounds, and requires
+usable statistics. Incomplete
 blocks keep their numbers and lose their verdicts. The note records any session abort.
 Completed blocks before an abort remain eligible subject to the other rules.
 Re-ingesting matching raw records refreshes their eligibility. The summary uses live

@@ -1,0 +1,11 @@
+// TEST: a first row shorter than the run-time slice axis its annotation states stops the program (aborts)
+// ABORT: BL8011
+// ABORT: a row of recursive array 'u' has another length than its annotation states for slice axis 1
+type Step = Idx<4>
+let xs = Float64([1.0, 2.0, 3.0])
+let n = extents(xs) + 2
+let rec u: Array<Float64 like Step, Idx<n>> =
+    match u with
+    | zero -> zero
+    | zero :: s -> zero :: xs
+    | prefix :: k -> prefix :: prefix(k - 1) * 2.0

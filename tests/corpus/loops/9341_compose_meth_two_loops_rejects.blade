@@ -1,0 +1,8 @@
+// TEST: Apply-Then-Compose Over Two Different Loops (rejects)
+// Decision G336: the right side's loop was ignored.
+// ERROR: BL3045 @ 7:36
+// ERROR-CONTAINS: the two sides walk different loops
+let xs = Float64([1.0, 2.0, 3.0])
+let ys = Float64([4.0, 5.0, 6.0])
+let f = lambda(x) -> x + 1.0
+let r = (method_for(xs) <@> f) @>> (method_for(ys) <@> f) |> compute

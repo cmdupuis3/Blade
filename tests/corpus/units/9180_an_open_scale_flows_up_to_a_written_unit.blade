@@ -1,0 +1,73 @@
+// TEST: A value of an open scale flows up to the unit that is written for it
+// Decision G769 (27 Dec): the forms that hand such a value on, each to one written place. With d of
+// 2 km and h of 500 meters.
+from stats import mean
+Unit meter
+Unit km = 1000 * meter
+Unit km2 = km^2
+type Len = Float64<km>
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function dbl(y) = y * 2.0
+function ap(k, v) = k(v)
+let a: Float64<km> = dbl(f(d))
+let b: Float64<meter> = f(d) / 2.0
+let c: Float64<km2> = f(d)^2
+let e: Float64<km> = sqrt(f(d) * f(d))
+let g: Float64<km> = mean(method_for(xs) <@> lambda(x) -> x + h |> compute)
+let i: Float64<km> = reduce(method_for(xs) <@> lambda(x) -> x + h, (+))
+let j: Float64<km> = (dbl >> dbl)(f(d))
+let k: Float64<km> = ap(dbl, f(d))
+let l: Len = ap(f, d)
+let m = (f(d) : Float64<meter>)
+function member(x) = { let t = (x + h, 1)
+    t[0] }
+let n: Float64<km> = member(d)
+function apart(x) = { let (y, n) = (x + h, 1)
+    y }
+let o: Float64<meter> = apart(d)
+// a number without a dimension takes a written plain number
+let p: Float64 = f(d) / d
+// a function that is only called in its block
+function local(x, z) = { let y = x + h
+    let k = lambda(v) -> v + y
+    k(z) + k(z) }
+let q: Float64<km> = local(d, d)
+// two scales that never met inside a callable are both written
+let r = mean(xs) + h
+let s = dbl(d) + h
+let t = reduce(xs, lambda(a, b) -> a + b) + h
+let u = f(d) > d
+// an index made of a ratio: the unit first, then the ratio
+let w = { let y: Float64<meter> = f(d)
+    Int64(floor(y / h)) }
+let v = f(d) < 0.0
+// a predicate by name, as the kernel of a map, and a cell read off a parameter without a type
+function near(x) = (x + h) > d
+let x = method_for(xs) <@> near |> compute
+function at(cells, i) = cells(i) + h
+let y: Float64<km> = at(xs, 1)
+// EXPECT: a = 5.0
+// EXPECT: b = 1250.0
+// EXPECT: c = 6.25
+// EXPECT: e = 2.5
+// EXPECT: g = 2.0
+// EXPECT: i = 4.0
+// EXPECT: j = 10.0
+// EXPECT: k = 5.0
+// EXPECT: l = 2.5
+// EXPECT: m = 2500.0
+// EXPECT: n = 2.5
+// EXPECT: o = 2500.0
+// EXPECT: p = 1.25
+// EXPECT: q = 9.0
+// EXPECT: r = 2.0
+// EXPECT: s = 4.5
+// EXPECT: t = 3.5
+// EXPECT: u = true
+// EXPECT: v = false
+// EXPECT: w = 5
+// EXPECT: x = [false, true]
+// EXPECT: y = 2.5

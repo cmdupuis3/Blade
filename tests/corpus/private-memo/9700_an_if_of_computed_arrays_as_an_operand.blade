@@ -1,0 +1,33 @@
+// TEST: An If Of Computed Arrays As An Operand Of A Top-Level Statement
+// Gap G1440. As the whole value of a let such an `if` was computed arm by arm; as an operand of anything else it was
+// refused (BL7004, "array-valued elementwise kernel body"). Its arm is evaluated only where it is taken: `ws` has a
+// zero, and the arm that divides by it is never run.
+type J = Idx<3>
+struct P { v: Array<Float64 like J>, n: Int64 }
+let k = 2
+let zs: Array<Float64 like J> = [3.0, 1.0, 2.0]
+let ws: Array<Int64 like J> = [0, 1, 2]
+function tot(a: Float64^1) -> Float64 = reduce(a, (+))
+let a = reduce((if k > 1 then zs * 2.0 |> compute else zs * 3.0 |> compute), (+))
+let b = reduce((if k > 9 then method_for(ws) <@> lambda(w) -> 10 / w |> compute else ws), (+))
+let c = prodsum((if k > 1 then zs * 2.0 |> compute else zs), zs)
+let d = tot(if k > 9 then zs * 2.0 |> compute else zs + 1.0 |> compute)
+let e = (if k > 1 then zs * 2.0 |> compute else zs)(1)
+let f = -(if k > 1 then zs * 2.0 |> compute else zs)
+let g = [(if k > 1 then zs * 2.0 |> compute else zs), zs]
+let (h, i) = ((if k > 1 then zs * 2.0 |> compute else zs), 1)
+let p = P { v = (if k > 1 then zs * 2.0 |> compute else zs), n = 1 }
+let j = p.v(2)
+let l = sort((if k > 1 then zs * 2.0 |> compute else zs), lambda(q) -> q)
+let m = 1.0 + reduce((if k > 1 then method_for(zs + 1.0) <@> lambda(v) -> v * 2.0 |> compute else zs), (+))
+// EXPECT: a = 12.0
+// EXPECT: b = 3
+// EXPECT: c = 28.0
+// EXPECT: d = 9.0
+// EXPECT: e = 2.0
+// EXPECT: f = [-6.0, -2.0, -4.0]
+// EXPECT: g = [[6.0, 2.0, 4.0], [3.0, 1.0, 2.0]]
+// EXPECT: h = [6.0, 2.0, 4.0]
+// EXPECT: j = 4.0
+// EXPECT: l = [2.0, 4.0, 6.0]
+// EXPECT: m = 19.0

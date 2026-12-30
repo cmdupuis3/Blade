@@ -1,0 +1,9 @@
+// TEST: the product of gram is scanned (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let i = 1.0 / z
+let r: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, i], [i, 0.0]]
+let g = gram(r, r)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'g'

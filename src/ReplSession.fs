@@ -1568,7 +1568,8 @@ type ReplSession(runCwd: string) =
         // must not let an ambient selection license a plan to drop a binding
         // that demand then prints (gap G200).
         let lowerIt () = Blade.Interp.Repl.lowerSessionDiag (Some srcPath) src
-        match (if printOnly.IsSome then Blade.PrintSelection.withoutSelection lowerIt else lowerIt ()) with
+        let forDemand (f: unit -> 'r) = match printOnly with Some demand -> Blade.PrintSelection.forSession demand f | None -> f ()
+        match forDemand lowerIt with
         | Error (ds, sm) ->
             watch.Stop()
             CandidateRejected (LaneInterp, ds |> List.map (sessionBorrowForm candidate current srcPath (originOf candidate) this.Noun), sm)
@@ -1621,7 +1622,7 @@ type ReplSession(runCwd: string) =
                     // suppression, so the ambient selection neither licenses a
                     // plan nor filters the print the echo is read from (G200)
                     let runIt () = run srcPath this.RunCwd
-                    if printOnly.IsSome then Blade.PrintSelection.withoutSelection runIt else runIt ()
+                    forDemand runIt
             /// An interpreter run that came back with an answer.
             let interpDone (r: Blade.Interp.Run.InterpResult) (memoOut: Blade.Interp.Run.SessionMemo) =
                 // Interpreter is authoritative (exit 0 or guard panic 1).

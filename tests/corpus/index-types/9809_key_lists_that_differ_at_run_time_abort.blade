@@ -1,0 +1,10 @@
+// TEST: a key list changed between two arrays is found when they are added (aborts)
+// Gap G1467 (deep review 5). One name, two lists of the same length: only the run can tell, and it compared the lengths alone.
+let mut ks: Array<Int64 like Idx<3>> = [0, 5, 2]
+let vs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let sp = sparse(vs, ks)
+ks(0) = 7
+let sq = sparse(vs, ks)
+let e = sp + sq
+let s = reduce(e, (+))
+// ABORT: BL8011

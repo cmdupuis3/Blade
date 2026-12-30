@@ -1,0 +1,64 @@
+// TEST: A lambda applied where it is written, in a kernel, converts
+// Gap G1326: its parameter had no unit where the conversions are put in; the first was 502000.0.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function once(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> w + c)(v) |> compute
+    m(1) }
+function two(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w, z) -> w + z)(v, c) |> compute
+    m(1) }
+function nested(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (lambda(z) -> z + c)(w))(v) |> compute
+    m(1) }
+function members(a, c) = { let m = method_for(a) <@> lambda(v) -> { let t = (lambda(w) -> (w, c))(v)
+    t[0] + t[1] } |> compute
+    m(1) }
+function taken(a, c) = { let m = method_for(a) <@> lambda(v) -> { let (p, q) = (lambda(w) -> (w, c))(v)
+    max(p, q) } |> compute
+    m(1) }
+function beside(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (w, w))(v)[0] + c |> compute
+    m(1) }
+function composed(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> (w, c)) >> (lambda(p) -> p[0]))(v) + c |> compute
+    m(1) }
+function scaled(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w * c) >> (lambda(z) -> z / c))(v) + c |> compute
+    m(1) }
+function cells(a, c) = { let m = method_for(a) <@> lambda(v) -> (v, c)
+    let q = method_for(m) <@> lambda(p) -> p[0] + p[1] |> compute
+    q(1) }
+function longer(a, c) = method_for(a) <@> lambda(v) -> (lambda(w) -> w > c)(v) |> compute
+let b: Float64<meter> = once(xs, h)
+let c: Float64<meter> = two(xs, h)
+let d: Float64<meter> = nested(xs, h)
+let e: Float64<meter> = members(xs, h)
+let f: Float64<meter> = taken(xs, h)
+let g: Float64<meter> = beside(xs, h)
+let i: Float64<meter> = composed(xs, h)
+let j: Float64<meter> = scaled(xs, h)
+let k: Float64<meter> = cells(xs, h)
+let l = longer(xs, h)
+// at the top of a module
+let m: Float64<meter> = (method_for(xs) <@> lambda(x) -> (lambda(v) -> v + h)(x) |> compute)(1)
+let n: Float64<meter> = (method_for(xs) <@> lambda(x) -> (lambda(v) -> h + v)(x) |> compute)(1)
+let o = (method_for(xs) <@> lambda(x) -> (lambda(v) -> v > h)(x) |> compute)(1)
+let p: Float64<meter> = (method_for(xs) <@> lambda(x) -> { let t = (lambda(v) -> (v, h))(x)
+    t[0] + t[1] } |> compute)(1)
+let q: Float64<meter> = (method_for(xs) <@> lambda(x) -> ((lambda(v) -> (v, h)) >> (lambda(w) -> w[0]))(x) + h |> compute)(1)
+let r: Float64<meter> = reduce(method_for(xs) <@> lambda(x) -> (lambda(v) -> v + h)(x), (+))
+// EXPECT: b = 2500.0
+// EXPECT: c = 2500.0
+// EXPECT: d = 2500.0
+// EXPECT: e = 2500.0
+// EXPECT: f = 2000.0
+// EXPECT: g = 2500.0
+// EXPECT: i = 2500.0
+// EXPECT: j = 2500.0
+// EXPECT: k = 2500.0
+// EXPECT: l = [true, true]
+// EXPECT: m = 2500.0
+// EXPECT: n = 2500.0
+// EXPECT: o = true
+// EXPECT: p = 2500.0
+// EXPECT: q = 2500.0
+// EXPECT: r = 4000.0

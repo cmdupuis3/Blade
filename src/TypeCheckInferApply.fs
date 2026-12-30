@@ -1309,10 +1309,6 @@ and buildApplyInfo (env: TypeEnv)
                 writtenWidth p = arrays.Length
                 && rest |> List.forall (fun q -> writtenWidth q = 1 && q.Default.IsSome)
             | [] -> false)
-    let genericCell (at: IRArrayType) =
-        match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
-        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v
-        | _ -> false
     let tupleCellParams : TypeResult<Set<IRId>> =
         // The parameters in step with the operands: one each, except that a
         // virtual operand (`range<I, J>`) hands one per index it iterates.
@@ -1331,12 +1327,16 @@ and buildApplyInfo (env: TypeEnv)
                         Error (KernelPackArity
                                  ($"kernel parameter '{p.Name}' is declared a {writtenWidth p}-tuple, but each cell of the operand in that position is a {ts.Length}-tuple. Annotate the cell's own type, or leave the parameter unannotated to take it."))
                     | IRTTuple _ -> pair pt rest (Set.add p.VarId acc)
-                    // An enclosing lambda's row, its cells still open: this
-                    // parameter decides them, and the outer application judges
-                    // the row against its operand.
-                    | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
-                                      && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                    // Cells still open: this parameter decides them, as `lambda(x: Float64)`
+                    // does. An enclosing lambda's row is judged against its operand by the
+                    // outer application; a declaration's own type variable (`ts: T^1`) is the
+                    // tuple from here on, for every call (decision G635).
+                    | IRTInfer v when (env.Shared.Subst.GetLiteralDefault v).IsNone
                                       && (env.Shared.Subst.GetElemCast v).IsNone ->
+                        // (`Tuple<2>` says a pair and not of what: its members are the declaration's
+                        // to keep open, for each call to decide)
+                        if env.Shared.Subst.IsPolymorphicId v then
+                            freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve p.Type) |> Set.iter env.Shared.Subst.MarkPolymorphic
                         pair pt rest (Set.add p.VarId acc)
                     | _ -> pair pt rest acc
         if zipTakenWhole || arrays.Length <> arrayTypes.Length
@@ -1406,13 +1406,6 @@ and buildApplyInfo (env: TypeEnv)
                         Error (KernelPackArity
                                  ($"kernel parameter '{p.Name}' is declared `Tuple<{k}>` but the operand in that position is a {tw}-tuple. Widths are matched at the TOP LEVEL only -- a `Tuple<{k}>` cannot re-count across nesting. Write the operands flat, or change the annotation to `Tuple<{tw}>`."))
                     | None, 1 -> walk pt nt (n :: acc)
-                    | None, k when (match env.Shared.Subst.Resolve n.Type with
-                                    | ArrayElem at -> genericCell at
-                                    | _ -> false) ->
-                        // A GENERIC operand's cell is no known tuple here (the
-                        // unannotated spelling's projection is refused too).
-                        Error (KernelPackArity
-                                 ($"kernel parameter '{p.Name}' is declared a {k}-tuple, but the operand in that position is an array whose cell type is GENERIC in this declaration, so its cells are not known to be tuples. Declare the operand with its cell type (`ts: Array<(Int64, Float64) like Idx<n>>`)."))
                     | None, k ->
                         // The REGROUP is retired: k plain operands are not
                         // gathered into a `Tuple<k>` parameter.
@@ -1843,9 +1836,8 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     let isCoIterApply = not (List.isEmpty sharedIndexTypes)
     // FOLD LEAVES STORE NOTHING. An apply that is the direct operand of a
     // `reduce` (see `FoldOperandApplies`) has no output storage to compact, and
-    // pinning `where comm` there is refused (BL3026, reduce over a compact
-    // computation) -- the suggestion would be both false ("DENSE today") and
-    // unactionable (an unfixable build break under --strict-pins).
+    // pinning `where comm` there would store one for the fold to read (decision
+    // L11) -- the suggestion would be false ("DENSE today") and a loss.
     let isFoldLeaf = FoldOperandApplies.contains tLoop.Span || FoldOperandApplies.contains tKernel.Span
     // TEXT OPERANDS GET NO ADVICE (G502): stage 3 read `x + y` while the parameters' types were still open, as a
     // sum; over Strings it joins, in order, and a pinned `comm` would read half the table back wrong.
@@ -3269,6 +3261,34 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             let sharesEarlier (i: int) = List.truncate i vars |> List.exists (fun earlier -> not (Set.intersect earlier vars[i]).IsEmpty)
             let ofLater (i: int) (paramTy: IRType) (row: IRType) =
                 if sharesEarlier i && (carriedUnits env paramTy).IsSome then IR.dropElemUnits (env.Shared.Subst.Resolve row) else row
+            // ...and where the cells do not agree, the call that made the two one type says so, judged at the cells (`td(x,
+            // y)` over a length and an integer, as `td(h, n)` is).
+            let clashOfLinkingCall () =
+                let rowOf (a: TypedExpr) =
+                    match a.Kind with
+                    | TExprVar (_, vid, _) -> lambdaInfo.Params |> List.tryFindIndex (fun p -> p.VarId = vid) |> Option.bind (fun i -> List.tryItem i rows)
+                    | _ -> None
+                let rec find (e: TypedExpr) =
+                    // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+                    StackGuard.check "type checking" e.Span
+                    match e.Kind with
+                    // (a lambda the program wrote; a function named as the kernel has no call in the source)
+                    | _ when lambdaInfo.Params |> List.exists (fun p -> env.Shared.Builder.IsCompilerName p.Name) -> None
+                    | TExprApp (f, args) when (args |> List.choose rowOf).Length > 1 && not (env.Shared.Subst.Resolve f.Type).IsIRTInfer ->
+                        let atCells = args |> List.map (fun a -> match rowOf a with Some row -> { a with Type = row } | None -> a)
+                        // (the function as it is declared: the body's own node has the first cell's type by now)
+                        let declared =
+                            match f.Kind with
+                            | TExprVar (name, vid, _) ->
+                                (match lookupVar name env with
+                                 | Some vi when vi.VarId = vid -> { f with Type = vi.Type }
+                                 | _ -> f)
+                            | _ -> f
+                        (match dispatchAppOrIndex env declared atCells with
+                         | Error e -> Some e
+                         | Ok _ -> None)
+                    | _ -> typedExprChildren e |> List.tryPick find
+                find lambdaInfo.Body
             // ...and where one of the two cells is still open (the rows of a function's own parameter, of an outer
             // kernel's), it keeps its variable: bound to the other's type it would take that unit too, for every call.
             // Its number is demanded instead, at each call or once it is known; its unit is the walk's (G949).
@@ -3289,7 +3309,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                             | _ -> Some (Ok ())
                         match meets, env.CurrentGenericObligations with
                         | Some (Ok ()), Some acc when subst.IsPolymorphicId e -> acc.Add (GOElemIs (e, et))
-                        | Some (Ok ()), _ when not (subst.IsPolymorphicId e) -> env.Shared.OpenCellElems.Add ((e, et, tKernel.Span))
+                        | Some (Ok ()), _ when not (subst.IsPolymorphicId e) -> env.Shared.OpenCellElems.Add ((e, et, tKernel.Span, clashOfLinkingCall))
                         | _ -> ()
                         if subst.IsPolymorphicId e && env.CurrentGenericObligations.IsNone then None else meets
                 if not (sharesEarlier i) then None
@@ -3326,9 +3346,16 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                     let row = ofLater i paramTy row
                     match meetTupleCell env paramTy row with
                     | Error _ when indexMeetsIntParam paramTy row -> Ok ()
+                    | Error e when sharesEarlier i -> Error (clashOfLinkingCall () |> Option.defaultValue e)
                     | r -> nameMemberClash env (rowLabel i) paramTy row r))
                 (Ok ())
         | None when hasPolyParam || lambdaInfo.Params.IsEmpty || expandedRows.IsEmpty ->
+            Ok ()
+        // (an operand whose declaration failed: its error is reported, and how many cells it delivers is not known)
+        | None when arrays |> List.exists (fun a ->
+                        match (resolveTypedExprDeep env a).Kind with
+                        | TExprVar (_, id, _) -> env.Shared.FailedNames.Contains id
+                        | _ -> false) ->
             Ok ()
         | None ->
             // THE HARD ARITY ERROR. This slot used to read
@@ -3486,6 +3513,8 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
         let srcElem (o: TypedExpr) =
             match IR.stripUnits (env.Shared.Subst.Resolve o.Type) with
             | IRTScalar et -> Some et
+            // (a row: the cast lifts over its cells)
+            | ArrayElem at -> (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with IRTScalar et -> Some et | _ -> None)
             | _ -> None
         let bad =
             match e.Kind with
@@ -3499,10 +3528,10 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                                         + "real(z), imag(z), abs(z), or arg(z)."))
                  | Some (ETFloat32 | ETFloat64), Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) when
                          (match operand.Kind with
-                          | TExprUnaryOp (OpMath ("floor" | "ceil"), _) -> false
+                          | TExprUnaryOp (OpMath name, _) when Blade.GradCommon.isRoundingIntrinsic name -> false
                           | _ -> true) ->
                      Some (InvalidCast ($"{cname}() would truncate a float: spell the rounding at the cast site -- "
-                                        + $"{cname}(floor(x)) or {cname}(ceil(x))."))
+                                        + $"{cname}(floor(x)), {cname}(ceil(x)), {cname}(round(x)) or {cname}(trunc(x))."))
                  | _ -> None)
             | _ -> None
         match bad with
@@ -3907,6 +3936,25 @@ and isEnclosingParamCell (env: TypeEnv) (vid: int) : bool =
 /// chooses a value and is no part of it. A part of the value that is typed, and leaves
 /// the element that parameter is hinted with as it is, says nothing either: the value of
 /// `a + Float64(t)` over Float64 cells `a` is a's.)
+/// Is the open variable the value of an application whose head is still open (SharedTables.PendingArrowApps), or
+/// computed from one: `a(i, j)` where `a` is the parameter of a lambda bound to a name? What reaches `a` decides it.
+and awaitsApplication (env: TypeEnv) (vid: int) : bool =
+    let subst = env.Shared.Subst
+    let results =
+        env.Shared.PendingArrowApps |> Seq.choose (fun app ->
+            match IR.stripUnits (subst.Resolve app.Result) with
+            | IRTInfer r -> Some r
+            | _ -> None)
+        |> Set.ofSeq
+    let rec from (fuel: int) (v: int) =
+        results.Contains v
+        || (fuel > 0 && subst.GetElemCastSources v @ subst.GetDerivedSources v
+                        |> List.exists (fun s ->
+                            match IR.stripUnits (subst.Resolve (IRTInfer s)) with
+                            | IRTInfer leaf -> from (fuel - 1) leaf
+                            | _ -> false))
+    not results.IsEmpty && from 16 vid
+
 and returnsEnclosingParam (env: TypeEnv) (lambdaInfo: TypedLambdaInfo) (vid: int) : bool =
     let own = lambdaInfo.Params |> List.map (_.VarId) |> Set.ofList
     // (any reference outside an `if` condition answers "reads it", which is the operand's element, as before)
@@ -4014,6 +4062,10 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     let operandsProvisional =
         lazy ((arrays |> List.exists (typedExprHasProvisionalUnits env))
               || typedExprHasProvisionalUnits env lambdaInfo.Body)
+    do! (match kernelOperands env lambdaInfo.Params.Length arrays with
+         | Some operands ->
+             plainParamsMeet env Map.empty lambdaInfo.Params (operands |> List.map (fun a -> UnitLeaf (carriedUnits env a.Type |> Option.filter (fun u -> not u.Open)))) lambdaInfo.Body
+         | None -> Ok ())
     let! bodyUnits =
         match kernelBodyUnits env Map.empty lambdaInfo.Body with
         | Error _ when env.InLambdaBody && pass2CanRemodel && operandsProvisional.Value -> Ok None
@@ -4081,7 +4133,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
             match t.Kind with
             | TExprVar (_, vid, _) when restampedLets.ContainsKey vid ->
                 maybeUpgrade t (Some (restampedLets[vid]))
-            | TExprBinOp (bmode, ((OpAdd | OpSub | OpMul | OpDiv | OpCaret) as bop), l, r) ->
+            | TExprBinOp (bmode, ((OpAdd | OpSub | OpMul | OpDiv | OpCaret | OpMinMax) as bop), l, r) ->
                 let l2, r2 = walk l, walk r
                 let node = { t with Kind = TExprBinOp (bmode, bop, l2, r2) }
                 match elemOfType l2.Type, elemOfType r2.Type with
@@ -4314,7 +4366,9 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // (or a cell of one, `lambda(b: T^1) -> method_for(range<I>) <@> lambda(j) -> b(j)`: met with G1121)
         | OpenVar vid when returnsEnclosingParam env lambdaInfo vid
                            || not (env.Shared.Subst.ShapeSources vid).IsEmpty
-                           || isEnclosingParamCell env vid ->
+                           || isEnclosingParamCell env vid
+                           // ...or what an open parameter of a lambda around this one answers (`lambda(a) -> .. a(i, j)`)
+                           || awaitsApplication env vid ->
             if Map.isEmpty env.Units then resolved else IR.unitAnnotate (IRTInfer vid) unitOpen
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet

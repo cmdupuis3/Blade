@@ -66,10 +66,16 @@
 #              where it pins values (tests/DocTests.fs). Cheap; rides the
 #              pull-request opt-ins.
 #
+#   oracles    NIGHTLY-ONLY, a job of its own on Linux (`oracles` below). The five
+#              projects under oracles/, which compute the expected values that
+#              corpus pins were taken from: build each, run the self-tests of
+#              `ml` and `ppl`, and run the dumps of the other three
+#
 # Never run here: `test cuda` (no usable nvcc host compiler on hosted
 # runners), `test timing` and `test llvm-bench` (benchmarks are not pass/fail
 # signal, and a shared runner is the wrong instrument), `test diff-oracle`
-# (hours, and it needs the separate oracle build).
+# (hours, and it needs an older build of the compiler to compare with: docs/testing.md,
+# "Before a landing").
 #
 # The interpreter differential used to hang off the cpp lane behind a
 # workflow_dispatch checkbox, so no scheduled nightly ever ran it -- and when
@@ -105,7 +111,7 @@ on:
         description: 'Which test lanes to run'
         type: choice
         default: all
-        options: [all, none, cpp, providers, netcdf, zarr, csv, icechunk, provider-desugar, hybrid, llvm, llvm-suite, interp, opt-diff, differentials, docs]
+        options: [all, none, cpp, providers, netcdf, zarr, csv, icechunk, provider-desugar, hybrid, llvm, llvm-suite, interp, opt-diff, differentials, docs, oracles]
 
 # The group keys on the ref AND on whether this is the nightly. The schedule
 # runs on refs/heads/master, the ref every master push uses too, so with the
@@ -150,8 +156,10 @@ jobs:
           dotnet-version: '10.0.x'
 
       # Blade.fsproj is the one exe project: compiler, domain elaborators and
-      # the whole test harness in a single binary. The oracles/ projects are
-      # separate and only feed `test diff-oracle`, which CI does not run.
+      # the whole test harness in a single binary. The five oracles/ projects are
+      # separate programs that compute expected values; the nightly `oracles` job
+      # builds them. They have nothing to do with `test diff-oracle`, whose
+      # "oracle" is an older build of this compiler.
       - name: Build
         run: dotnet build Blade.fsproj -c Release
 
@@ -329,6 +337,47 @@ jobs:
           path: ci-logs
           retention-days: 7
           if-no-files-found: ignore
+
+  # ------------------------------------------------------------------------
+  # The value oracles (decision T10): programs that compute, without the compiler,
+  # the numbers that corpus pins hold. No other job builds them, so a change of the
+  # SDK or of a shared file could break them unseen. `ml` and `ppl` end with
+  # self-tests, whose exit code counts. `math`, `spectra` and `sgs` have none: their
+  # dumps are run, which shows that they still run and not that their numbers equal
+  # the pins. No toolchain beyond the SDK.
+  # ------------------------------------------------------------------------
+  oracles:
+    name: value oracles (build and self-tests)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.lanes == 'oracles')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the five projects
+        run: |
+          for p in oracles/math/BladeMath oracles/ml/BladeML oracles/ppl/MomentAlgebra oracles/sgs/BladeSgs oracles/spectra/BladeSpectra; do
+            dotnet build "$p.fsproj" -c Release
+          done
+
+      - name: Self-tests of ml
+        run: dotnet run --project oracles/ml/BladeML.fsproj -c Release --no-build
+
+      - name: Self-tests of ppl
+        run: dotnet run --project oracles/ppl/MomentAlgebra.fsproj -c Release --no-build
+
+      - name: Dumps of math, spectra and sgs
+        run: |
+          dotnet run --project oracles/math/BladeMath.fsproj -c Release --no-build
+          dotnet run --project oracles/spectra/BladeSpectra.fsproj -c Release --no-build
+          for d in dump-oracle dump-training dump-formers dump-burgers; do
+            dotnet run --project oracles/sgs/BladeSgs.fsproj -c Release --no-build -- "$d"
+          done
+
   # ------------------------------------------------------------------------
   # Decide which heavy lanes this event asks for, and emit the matrix. Runs on
   # Linux because it is pure arithmetic over the event payload -- no checkout,

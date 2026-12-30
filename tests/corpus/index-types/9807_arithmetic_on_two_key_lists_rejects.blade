@@ -1,0 +1,10 @@
+// TEST: sparse arrays over two key lists do not add (rejects)
+// Gap G1467 (deep review 5). The cells were paired by position: f(5) was 4.0, the sum of the cells of keys 5 and 0. By
+// key it is 3.0. Two key lists are two indexes, as two masks are.
+let ks: Array<Int64 like Idx<3>> = [0, 5, 2]
+let qs: Array<Int64 like Idx<3>> = [5, 0, 2]
+let vs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let sp = sparse(vs, ks)
+let sq = sparse(vs, qs)
+let f = sp + sq
+// ERROR: BL3016

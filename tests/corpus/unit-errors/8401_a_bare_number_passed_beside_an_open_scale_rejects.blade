@@ -1,0 +1,45 @@
+// TEST: A bare number that reaches an open scale through a call is refused as beside it (rejects)
+// Gap G1328: the 3.0 was read as 3 km, 5500.0 meters, in all but the last, which is written in place. The refusal stands
+// where the two meet, so each call has a callee of its own.
+// ERROR: BL3041 @ 19:24
+// ERROR: BL3041 @ 20:24
+// ERROR: BL3041 @ 21:24
+// ERROR: BL3041 @ 22:24
+// ERROR: BL3041 @ 23:24
+// ERROR: BL3041 @ 25:34
+// ERROR: BL3041 @ 26:31
+// ERROR: BL3041 @ 33:49
+// ERROR: BL3041 @ 35:24
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let three: Float64 = 3.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ls: Array<Float64 like Idx<2>> = [3.0, 4.0]
+function add_b(a, c) = a + c
+function add_c(a, c) = a + c
+function add_e(a, c) = a + c
+function add_f(a, c) = a + c
+function add_k(a, c) = a + c
+function outer(a, c) = add_f(a, c)
+function chosen(a, c, t: Bool) = if t then a else c
+function members(p: (T, U)) = p[0] + p[1]
+function by_call(x) = add_b(x + h, 3.0)
+function first(x) = add_c(3.0, x + h)
+function by_name(x) = add_e(x + h, three)
+function two_deep(x) = outer(x + h, three)
+function an_arm(x) = chosen(x + h, 3.0, true)
+function a_member(x) = members((x + h, three))
+function a_local(x) = { let k = lambda(a, c) -> a + c
+    k(x + h, three) }
+function in_place(x) = x + h + 3.0
+let b: Float64<meter> = by_call(d)
+let c: Float64<km> = first(d)
+let e: Float64<meter> = by_name(d)
+let f: Float64<meter> = two_deep(d)
+let g: Float64<meter> = an_arm(d)
+let i: Float64<meter> = a_member(d)
+let j: Float64<meter> = a_local(d)
+let k: Array<Float64<meter> like Idx<2>> = method_for(zip(xs, ls)) <@> lambda(v, w) -> add_k(v + h, w) |> compute
+let l: Float64<meter> = in_place(d)

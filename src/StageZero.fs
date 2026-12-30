@@ -368,8 +368,8 @@ let private mathOne (name: string) (x: float) : float option =
     | "tan" -> Some (tan x) | "sinh" -> Some (sinh x) | "cosh" -> Some (cosh x)
     | "tanh" -> Some (tanh x) | "asin" -> Some (asin x) | "acos" -> Some (acos x)
     | "atan" -> Some (atan x) | "abs" -> Some (abs x) | "floor" -> Some (floor x)
-    | "ceil" -> Some (ceil x) | "trunc" -> Some (truncate x)
-    | _ -> None
+    | "ceil" -> Some (ceil x)
+    | _ -> Map.tryFind name Blade.RealFns.unary |> Option.map (fun f -> f x)
 
 let private intPow et (b: int64) (e: int64) : ZVal option =
     if e < 0L then None
@@ -399,6 +399,7 @@ let private evalBin (op: BinOp) (a: ZVal) (b: ZVal) : ZVal option =
         | OpDiv -> if y = 0L then None elif y = -1L then Some (ZI (wrapInt et (0L - x), et)) else Some (ZI (wrapInt et (x / y), et))
         | OpMod -> if y = 0L then None elif y = -1L then Some (ZI (0L, et)) else Some (ZI (wrapInt et (x % y), et))
         | OpCaret -> intPow et x y
+        | OpMath2 (("min" | "max") as name) -> Some (ZI (Blade.RealFns.integerPick name x y, et))
         | _ -> cmp (compare x y)
     | ZF (x, et), ZF (y, _) ->
         match op with
@@ -408,6 +409,7 @@ let private evalBin (op: BinOp) (a: ZVal) (b: ZVal) : ZVal option =
         | OpDiv -> Some (ZF (roundTo et (x / y), et))
         | OpCaret -> Some (ZF (roundTo et (Blade.BladeMath.powOfBuild x y), et))
         | OpMath2 "atan2" -> Some (ZF (roundTo et (System.Math.Atan2 (x, y)), et))
+        | OpMath2 name when Map.containsKey name Blade.RealFns.binary -> Some (ZF (roundTo et (Blade.RealFns.binary[name] x y), et))
         // a NaN compares false both ways; `compare` would order it
         | OpEq -> Some (ZB (x = y)) | OpNeq -> Some (ZB (x <> y))
         | OpLt -> Some (ZB (x < y)) | OpLe -> Some (ZB (x <= y))

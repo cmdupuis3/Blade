@@ -171,7 +171,7 @@ function f() -> Int64 = {
 | the sum of an array | `reduce(A, (+))` for one axis, `reduce(A, (+), axes = k)` for k. **Without `axes`, only the innermost axis is summed** |
 | several statistics in one pass | `reduce((L <@> k1) <&!> (L <@> k2), (+))`, then take the tuple apart |
 | only some cells | `mask(xs, pred)` and `compound(data, mask)`; join masks with `&&`, `\|\|` |
-| a stretch of an axis, an array cut in two | `subset(A, d, lo..hi)`, `let (l, r) = split(A, d, i)`, the inverse of `join(A, B, d)` ([subset and split](docs/features/subset-split.md)) |
+| a stretch of an axis, cells at given positions, an array cut in two | `v(1..3)`, `v(ix)`, `subset(A, d, lo..hi)`, `let (l, r) = split(A, d, i)`, the inverse of `join(A, B, d)` ([subset and split](docs/features/subset-split.md)) |
 | a band, a triangle, a selection rule | a `static struct` with a `where` clause, and `range<Band>` ([domains](docs/features/domains.md)) |
 | neighbours, differences, windows | `method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) -> A(w(1)) - A(w(-1))` |
 | the numbers 0 to n-1 | `0..n` (the end is excluded), or `range<I>` to keep the axis's name |

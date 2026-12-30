@@ -134,71 +134,17 @@ let elideLocalCopies (programFuncs: IRCallable list) (modul: IRModule) : IRModul
         for root in e :: embeddedExtentExprs e do iterIRExpr visit root
         stores
     let names (id: IRId) (e: IRExpr) = e |> existsIRExpr (function IRVar (i, _) -> i = id | _ -> false)
-    // THE ESCAPE RULE: what may still name b's cells when its scope is over. `heldBy` closes over the ids that
-    // may hold them: b, a let of a view or a waiting map of one, a callable that reads one. `escapes` asks whether
-    // any of those is left where the scope's end does not end it: the result, a member of a tuple, an array or a
-    // struct, an assigned value, a function value (a closure, a partial application), or a call whose result may
-    // keep an argument. The kernel of a loop or a fold and the callee of a call run there and keep nothing.
-    let numbers (e: IRExpr) = try holdsNoStorage (typeOf e) with ex when not (Blade.Failure.mustSurface ex) -> false
-    let arrayOfNumbers (e: IRExpr) =
-        try (match stripUnits (typeOf e) with ArrayElem at -> not (isFunctionTyped (typeOf e)) && holdsNoStorage at.ElemType | _ -> false)
-        with ex when not (Blade.Failure.mustSurface ex) -> false
-    let mentions (held: System.Collections.Generic.HashSet<IRId>) (e: IRExpr) =
-        e :: embeddedExtentExprs e |> List.exists (existsIRExpr (function IRVar (id, _) -> held.Contains id | _ -> false))
-    // WALKER: whitelist -- numbers and stored fresh arrays hold nothing (a call may hand back its argument); default = "holds what it names", which declines
-    let rec holds (held: System.Collections.Generic.HashSet<IRId>) (e: IRExpr) =
-        StackGuard.check "value of a scope" Blade.Ast.noSpan
-        match e with
-        | IRVar (id, _) -> held.Contains id
-        | IRLet (_, _, body) -> holds held body
-        | _ when numbers e -> false
-        | IRCompute inner when isDeferredForm inner && arrayOfNumbers e -> false
-        | _ when not (isDeferredForm e) && arrayOfNumbers e && isFreshPoolFormWith (fun _ -> false) e -> false
-        | _ -> mentions held e
-    /// The ids that may hold b in its scope, and the bodies of the callables among them.
-    let heldBy (functions: IRCallable list) (self: IRId) (b: IRId) (scope: IRExpr) =
-        let held = System.Collections.Generic.HashSet<IRId>([ b ])
-        let bodies = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-        let mutable before = 0
-        while held.Count > before do
-            before <- held.Count
-            for f in functions do
-                if f.Id <> self && not (held.Contains f.Id) && (f.Captures |> List.exists (fun c -> held.Contains c.Id) || mentions held f.Body) then
-                    held.Add f.Id |> ignore
-                    bodies[f.Id] <- f.Body
-            for e in scope :: List.ofSeq bodies.Values do
-                iterIRExpr (function
-                    | IRLet (id, v, _) when not (copies id && v.IsIRVar) && holds held v -> held.Add id |> ignore
-                    | _ -> ()) e
-        (held, List.ofSeq bodies.Values)
+    // THE ESCAPE RULE (OptimizeEscape.fs): what may still name b's cells when its scope is over. Here no call is
+    // trusted to make its result, so what names b in a call that returns an array holds b.
     let escapes (functions: IRCallable list) (self: IRId) (b: IRId) (scope: IRExpr) =
-        let (held, bodies) = heldBy functions self b scope
-        // (the kernel of a loop or a fold; anything but a name is a value like any other)
-        let rec kernel (e: IRExpr) =
-            match e with
-            | IRVar _ -> false
-            | IRTuple ks -> List.exists kernel ks
-            | IRReynolds (k, _) -> kernel k
-            | _ -> left e
-        // (every node is visited; the arms say where a held name is left behind)
-        and left (e: IRExpr) : bool =
-            StackGuard.check "escape of a copy" Blade.Ast.noSpan
-            let inside () = childrenOf e |> List.exists left
-            match e with
-            | IRVar (id, ty) -> held.Contains id && (isFunctionTyped ty || (callable id).IsSome)
-            | IRApplyCombinator info ->
-                (match info.Loop with IRObjectFor o -> kernel o.Kernel | loop -> left loop) || kernel info.Kernel || List.exists left info.Arrays
-            | IRReduce (array, k, init) -> left array || kernel k || Option.exists left init
-            | IRReduceCompute (computation, k, init) -> left computation || kernel k || left init
-            | IRApp (f, args, _) ->
-                (not (numbers e || arrayOfNumbers e) && mentions held e) || (match f with IRVar _ -> false | _ -> left f) || List.exists left args
-            | IRTuple es | IRArrayLit (es, _) -> List.exists (holds held) es || inside ()
-            | IRTupleCons _ -> childrenOf e |> List.exists (holds held) || inside ()
-            | IRStructLit (_, fields) -> fields |> List.exists (snd >> holds held) || inside ()
-            | IRAssign (_, v) -> holds held v || inside ()
-            | _ -> inside ()
-        // (what a kernel or a callee ends in is copied into a cell or an array, unless it is neither)
-        holds held scope || left scope || bodies |> List.exists (fun body -> left body || (holds held body && not (numbers body || arrayOfNumbers body)))
+        let facts =
+            { Blade.OptimizeEscape.Functions = functions |> List.map Blade.OptimizeEscape.reading
+              Blade.OptimizeEscape.IsCallable = (fun id -> (callable id).IsSome)
+              Blade.OptimizeEscape.IsCopy = copies
+              Blade.OptimizeEscape.Names = Blade.OptimizeEscape.namesOf functions [] [ scope ]
+              Blade.OptimizeEscape.MakesResult = (fun _ -> false)
+              Blade.OptimizeEscape.KeepsArguments = (fun _ -> false) }
+        Blade.OptimizeEscape.escapes facts self b scope
     let together (a: IRId) (b: IRId) (scope: IRExpr) =
         scope |> existsIRExpr (fun n ->
             match n with

@@ -1,0 +1,8 @@
+// TEST: A Computed Value That A Static Mask Dropped (aborts)
+// Decision G1008, step 2: a value of P the compiler does not know is looked up when the program runs.
+// ABORT: BL8006
+type P = EnumIdx<["a", "b", "c"]>
+let static keep: Array<Bool like P> = [true, false, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, keep)
+let back = method_for(range<P>) <@> lambda(p) -> C(p) |> compute

@@ -1,6 +1,7 @@
 // TEST: A Method-Composition Stage Given Bool Values Is Refused (rejects)
-// ERROR: BL3001 @ 10:1
-// ERROR-CONTAINS: (an `@>>` stage, given each value of the stage before it)
+// ERROR: BL3045
+// ERROR-CONTAINS: the two sides walk different loops
+// Decision G336 (2026-12-27): the two sides walk different loops, which is refused before the stage is judged (BL3045).
 // ============================================================================
 // R11: `@>>` feeds the left map's Bool cells to `twice`, whose parameter
 // `twice(1.0)` decided. Base: BL9002 in both lanes (g++ refused the code).

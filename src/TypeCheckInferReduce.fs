@@ -595,7 +595,7 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         let packed =
                             arr.IndexTypes |> List.exists (fun ix -> not ix.Symmetry.IsSymNone)
                         if packed then
-                            Error (CompactStorageErr "reduce() over a computation with compact symmetric/antisymmetric/Hermitian output is not supported: folding the canonical cells and folding the logical (mirrored) cells differ. Force with `|> compute` and decompact(A, d) first for the logical fold.")
+                            Error (CompactStorageErr "reduce() over a computation with compact symmetric/antisymmetric/Hermitian output folds its logical (mirrored) cells, and this form of it is not built. Force with `|> compute` and decompact(A, d) first, and fold the dense array.")
                         else Ok arr.ElemType
                      | IRTScalar _ as s -> Ok s
                      | _ -> Error (ReductionFormErr "reduce() over a deferred computation needs an array-producing kernel application"))
@@ -758,12 +758,102 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
         | Error _ when anonymousUnwrap -> None
         | _ -> Some built
 
+/// The name each axis is ranged over by, and the scope it is bound in: the axis's own name, or one made for
+/// an axis of a known length that has none. None: a length only the run knows.
+and internal rangedAxes (env: TypeEnv) (axes: IRIndexType list) : (string list * TypeEnv) option =
+    let names, scope =
+        axes |> List.indexed |> List.mapFold (fun (scope: TypeEnv) (slot, ix) ->
+            match ix.Tag, ix.Extent with
+            | Some tag, _ when (lookupTypeDef tag env).IsSome -> Some tag, scope
+            | (None | Some "__anon"), IRLit (IRLitInt extent) ->
+                let name = $"__fold_axis{slot}"
+                let axis = TDIIndexType (name, { ix with Rank = 1; Symmetry = SymNone }, TyIdx (mkExpr noSpan (ExprLit (LitInt extent))))
+                Some name, { scope with TypeDefs = Map.add name axis scope.TypeDefs }
+            | _ -> None, scope) env
+    if names |> List.forall Option.isSome then Some (List.choose id names, scope) else None
+
+/// A PARTIAL fold that takes axes of a compact group, `reduce(S, op[, init][, axes = n])` (decision
+/// L11): it folds the LOGICAL cells, as the same fold of the decompacted array does. Each cell of the
+/// result is the fold of the reads `S(i, .., j)` over the folded axes `j`, in their order, and a
+/// read of a cell the store does not hold is the stored one under the group's mirror
+/// (StructuralTransform.mirrorOf: as it is, negated, conjugated). So nothing here is
+/// written per index type but one question: do the axes left over keep the group's symmetry? They do
+/// when the fold commutes with the mirror's action, which every fold does with the identity, and an
+/// unseeded `+` or `-` with a negation. Otherwise the result is stored dense.
+///
+/// None: no axis of a compact group is folded, or every axis is (the full fold has its own form), or
+/// the array is outside this form -- a wreath group, an axis of a length only the run knows,
+/// two or more axes left of a group beside other axes -- and the refusals below stand.
+and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr option) (n: int)
+                               (tArrCache: Lazy<TypeResult<TypedExpr>>) : TypeResult<TypedExpr> option =
+    let span = array.Span
+    let mk k = mkExpr span k
+    let operand =
+        match tArrCache.Force() with
+        | Ok t ->
+            (match env.Shared.Subst.Resolve t.Type with
+             | ArrayElem at when not at.IsVirtual -> Some (t, at)
+             | _ -> None)
+        | Error _ -> None
+    match operand with
+    | None -> None
+    | Some (t, at) ->
+    let mirror (ix: IRIndexType) = Blade.StructuralTransform.mirrorOf ix.Symmetry
+    let simple (ix: IRIndexType) =
+        ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty && (ix.Rank = 1 && ix.Symmetry = SymNone || (mirror ix).IsSome)
+    // The logical axes, outermost first, each with the slot it belongs to.
+    let logical = at.IndexTypes |> List.indexed |> List.collect (fun (slot, ix) -> List.replicate (max 1 ix.Rank) slot)
+    let left = logical.Length - n
+    if n < 1 || left < 1 || not (List.forall simple at.IndexTypes) then None else
+    let leftSlots, foldedSlots = List.splitAt left logical
+    let compact slot = (mirror at.IndexTypes[slot]).IsSome
+    if not (List.exists compact foldedSlots) then None else
+    match rangedAxes env at.IndexTypes with
+    | None -> None
+    | Some (names, scope) ->
+    let axisOf slot = TyNamed (names[slot], [])
+    let cut = leftSlots |> List.filter compact |> List.countBy id
+    // (a group none of whose axes is folded keeps its own, whatever the kernel)
+    let commutes slot =
+        not (List.contains slot foldedSlots)
+        || (match mirror at.IndexTypes[slot] with
+            | Some Blade.StructuralTransform.Preserve -> true
+            | Some Blade.StructuralTransform.Negate -> init.IsNone && (match kernel.Kind with ExprKind.ExprSection (OpAdd | OpSub) -> true | _ -> false)
+            | _ -> false)
+    let leftover =
+        match cut |> List.filter (fun (slot, k) -> k >= 2 && commutes slot) with
+        | [] -> Some (leftSlots |> List.map axisOf)
+        | [ (slot, k) ] when k = left ->
+            let over = SymBaseIndex (axisOf slot)
+            Some [ (if at.IndexTypes[slot].Symmetry = SymAntisymmetric then TyAntisymIdx (k, over) else TySymIdx (k, over)) ]
+        | _ -> None
+    match leftover with
+    | None -> None
+    | Some leftAxes ->
+        let var k = $"__compact_i{k}_{span.StartLine}_{span.StartCol}"
+        let vars = [ for k in 0 .. logical.Length - 1 -> var k ]
+        let lambda vs body = mk (ExprLambda (vs |> List.map (fun v -> { Name = v; Type = None; Default = None; NameSpan = noSpan }), None, body))
+        let over axes vs body = mk (ExprBinOp (Elementwise, OpApply, mk (ExprMethodFor [ mk (ExprRange axes) ]), lambda vs body))
+        let stored = "__fold_operand"
+        let named = match t.Kind with TExprVar _ -> not (resolveTypedExpr env t).Kind.IsTExprApply | _ -> false
+        let source = if named then array else mk (ExprVar stored)
+        let read = mk (ExprApp (source, vars |> List.map (fun v -> mk (ExprVar v))))
+        let row = over (foldedSlots |> List.map axisOf) (List.skip left vars) read
+        // (a fold without a start over cells that are computed as it goes has one for `+` and `*` alone)
+        let row = match kernel.Kind with _ when init.IsSome -> row | ExprKind.ExprSection (OpAdd | OpMul) -> row | _ -> mk (ExprCompute row)
+        let fold = mk (ExprReduce (row, kernel, init, (if n = 1 then None else Some (mk (ExprLit (LitInt (int64 n)))))))
+        let result = mk (ExprCompute (over leftAxes (List.truncate left vars) fold))
+        let result =
+            if named then result
+            else mk (ExprBlock ([ StmtLet { Pattern = mkPat span (PatternKind.PatVar stored); Type = None; Value = mk (ExprCompute array); Mutability = BindLet } ], Some result))
+        Some (ie.InferExpr scope result)
+
 /// The operand's `<@>` leaves (through `<&!>` trees and an anonymous
 /// `|> compute`) are folded, never stored, so the WHOLE reduce inference runs
 /// inside `FoldOperandApplies.within` their spans: the BL4010 storage
 /// suggestion stands down for exactly those applies (pinning `where comm` on a
-/// fold leaf is the BL3026 compact-fold refusal, or the `axes = n` rank
-/// refusal, not a storage choice). The whole body and not just the first
+/// fold leaf makes the fold store it first, or is the `axes = n` rank refusal,
+/// not a storage choice). The whole body and not just the first
 /// operand inference, because the operand is inferred again on the main path
 /// and inside the rank-k desugar's synthesized block -- same Expr, same spans.
 and inferReduce (ie: InferEntries) (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr option) (axes: Expr option) : TypeResult<TypedExpr> =
@@ -999,8 +1089,7 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
     // logical (mirrored) cells, docs/plans/plan-compact-sym-folds.md section
     // 4.3's recommended meaning -- the value `reduce(decompact(S, 0), op[,
     // init], axes = r)` already had. (A PARTIAL fold over a compact group
-    // stays the BL3026 refusal: which half of the group it folds is the open
-    // question.) For the builtin `(+)` it is rewritten into the spelling that
+    // folds the logical cells too: compactPartialFold.) For the builtin `(+)` it is rewritten into the spelling that
     // names the logical traversal -- r nested folds over `range<I>` reading
     // `S(i_1, .., i_r)`, the seed on the outermost fold only (the dense
     // `axes = r` fold seeds once too) -- which the licence turns into the
@@ -1026,6 +1115,9 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                   | _ -> None)
              | _ -> None)
         | _ -> None
+    match compactPartialFold ie env array kernel init (defaultArg axisCountOpt 1) tArrCache with
+    | Some folded -> folded
+    | None ->
     match compactFull with
     | Some (ix, n) ->
         let span = array.Span
@@ -1169,7 +1261,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
         | Ok (ArrayElem at) when at.IndexTypes.Length >= n ->
             if at.IndexTypes |> List.skip (at.IndexTypes.Length - n)
                              |> List.exists (fun ix -> ix.Symmetry <> SymNone) then
-                Error (CompactStorageErr "reduce() over compact symmetric/antisymmetric/Hermitian storage is not supported: folding the canonical cells and folding the logical (mirrored) cells differ. decompact(A, d) first for the logical fold.")
+                Error (CompactStorageErr "reduce: this partial fold takes axes of a compact group in a form that is not built: the fold of the logical (mirrored) cells needs axes of a length known at compile time, no wreath group (OrbIdx), and, where two or more axes of the group are left over, no other axes beside them. decompact(A, d) first and fold the dense array.")
             else Ok ()
         | _ -> Ok ()
     // EMPTY GROUPS. Same reason as the units gate: the rank-1 form's

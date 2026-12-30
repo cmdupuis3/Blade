@@ -1,0 +1,32 @@
+// TEST: Partial Folds Over Compact Storage Fold The Logical Cells
+// Decision L11. Every form beside the fold of the decompacted array.
+type N = Idx<4>
+type I = Idx<2>
+let cell = lambda(i: Nat<N>, j: Nat<N>) -> Int64(i) * 7 + Int64(j) * 3 + 1
+let S: Array<Int64 like SymIdx<2, N>> = method_for(range<SymIdx<2, N>>) <@> cell |> compute
+let A: Array<Int64 like AntisymIdx<2, N>> = method_for(range<AntisymIdx<2, N>>) <@> cell |> compute
+let D = decompact(S, 0)
+let E = decompact(A, 0)
+let agree = lambda(x: Int64^1, y: Int64^1) -> reduce(abs(x - y), (+))
+// a commutative kernel, one that is not, a seed, and a sign on the mirrored cells
+let sums = reduce(S, (+))
+// EXPECT: sums = [22, 46, 66, 82]
+let differences = reduce(S, (-))
+let seeded = reduce(S, lambda(a, b) -> a * 2 - b, 5)
+let signed = reduce(A, (+))
+// EXPECT: signed = [21, 27, 3, -51]
+let largest = reduce(A, lambda(a, b) -> if a > b then a else b)
+let same = agree(sums, reduce(D, (+))) + agree(differences, reduce(D, (-))) + agree(seeded, reduce(D, lambda(a, b) -> a * 2 - b, 5)) + agree(signed, reduce(E, (+))) + agree(largest, reduce(E, lambda(a, b) -> if a > b then a else b))
+// EXPECT: same = 0
+// a plain axis before the group
+let Q: Array<Int64 like I, SymIdx<2, N>> = method_for(range<I>, range<SymIdx<2, N>>) <@> lambda(i, a, b) -> Int64(i) * 100 + Int64(a) + Int64(b) |> compute
+let q = reduce(Q, (+))
+// EXPECT: q = [[6, 10, 14, 18], [406, 410, 414, 418]]
+let q2 = reduce(Q, (+), axes = 2)
+// EXPECT: q2 = [48, 1648]
+// an unnamed axis, and an array that has no name
+let u: Array<Int64 like SymIdx<2, 3>> = [[1, 2, 3], [4, 5], [6]]
+let us = reduce(u, (+))
+// EXPECT: us = [6, 11, 14]
+let made = reduce(S + S, (+))
+// EXPECT: made = [44, 92, 132, 164]

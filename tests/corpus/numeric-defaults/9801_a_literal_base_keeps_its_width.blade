@@ -1,0 +1,31 @@
+// TEST: the literal base of a power keeps its own width beside a computed exponent
+// Gap G1462 (deep review 5). The base of `^` takes no width from its exponent (formalism 2.4). A literal base lost its
+// Int32 beside an Int32 exponent, so the compiled lanes computed the power in 64 bits: b was 1073744140 for -1073739507.
+function identity32(i: Int32) = i
+let direct = identity32((46341 ^ (1 + 1)) / 2)
+let stated: Int32 = (46341 ^ (1 + 1)) / 2
+let e: Int32 = 2
+let n: Int32 = 1
+let es: Array<Int32 like Idx<3>> = [1, 2, 3]
+let a = 46341 ^ e
+let b = (46341 ^ (n + n)) / 2
+let c = (46341 ^ es) / 2
+let d = Int64(46341 ^ e)
+let f = Float64(46341 ^ (n + 1))
+let positive = 46341 ^ (n + 1) > 0
+function under(k: Int32) = (46341 ^ k) / 2
+let g = under(2)
+let h = method_for(es) <@> lambda(x) -> (46341 ^ x) / 2 |> compute
+// an Int64 base stays one, whatever the exponent is
+let wide: Int64 = (3000000000 ^ e) / 2
+// EXPECT: direct = -1073739507
+// EXPECT: stated = -1073739507
+// EXPECT: a = -2147479015
+// EXPECT: b = -1073739507
+// EXPECT: c = [23170, -1073739507, -966392897]
+// EXPECT: d = -2147479015
+// EXPECT: f = -2147479015.0
+// EXPECT: positive = false
+// EXPECT: g = -1073739507
+// EXPECT: h = [23170, -1073739507, -966392897]
+// EXPECT: wide = 4500000000000000000

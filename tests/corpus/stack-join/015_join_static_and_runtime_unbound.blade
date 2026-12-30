@@ -1,0 +1,9 @@
+// TEST: A Join Of A Fixed And A Run-Time Extent Used Inside An Expression
+// The join's length is a run-time sum when one operand's is (`unique`). Written inside an expression the join gets a
+// let of its own, as writing one by hand (stack-join/014) does. It was refused by name (BL7004).
+// EXPECT: r = 34
+function f(xs: Array<Int64 like Idx<4>>) -> Int64 = {
+    let u = unique(xs)
+    reduce(join(xs, u, 0), (+))
+}
+let r = f([10, 2, 2, 4])

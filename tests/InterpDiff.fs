@@ -72,8 +72,6 @@ let interpExpectedUnsupported : (string * string) list =
       // LLVM lane refuses the program and falls back to C++).
       "A map whose kernel takes its first operand WHOLE inside a function body", "reduce over a non-array value"
       "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value"
-      // a map over a STORED keyed array; a map over its domain and keyed reads are interpreted
-      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input"
       // G736: an array past the interpreter's cell limit is no failure of the program: it has no room for it and says so
       // (ArrayOps.cellCount), and a session runs the program compiled. The compiled lanes stop at the allocation, BL8005.
       "Run-time lengths that multiply past a 64-bit count (aborts)", "error[BL7001]: the interpreter holds at most" ]

@@ -381,7 +381,7 @@ let s1 = s(1)
 // EXPECT: t = [[1.0, 3.0], [2.0, 4.0]]
 ```
 
-`subset(A, d, lo..hi)` takes a stretch of one axis, and `split` cuts an array
+`v(1..4)` takes a stretch of an axis, as `subset(v, 0, 1..4)` does for any axis, and `split` cuts an array
 in two, the inverse of `join` ([features/subset-split.md](features/subset-split.md)):
 
 ```blade

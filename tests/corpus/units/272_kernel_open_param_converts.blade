@@ -1,4 +1,5 @@
 // TEST: Kernel With An Unwritten Parameter Converts Magnitudes
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // G769: the parameter has the unit of the cell it receives, so `x + h` in a kernel is what it is
 // with `x: Float64<km>` written: kilometres, with the metres converted. Every kernel position.
 Unit meter
@@ -13,15 +14,15 @@ let M: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
 struct P { q: Float64<km>, w: Float64<meter> }
 let ps = [P { q = 1.0, w = 500.0 }, P { q = 2.0, w = 100.0 }]
 let written = method_for(d) <@> lambda(x: Float64<km>) -> x + h |> compute
-let map = method_for(d) <@> lambda(x) -> x + h |> compute
+let map: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> x + h |> compute
 let compared = method_for(d) <@> lambda(x) -> x > h |> compute
 let masked = mask(d, lambda(x) -> x > h)
 let sorted = sort(d, lambda(x) -> h - x)
-let zipped = method_for(zip(d, e)) <@> lambda(x, y) -> x + y |> compute
-let outer = method_for(d, e) <@> lambda(x, y) -> x - y |> compute
-let stage = (lambda(x) -> x + h) <$> (d <@> lambda(x) -> x) |> compute
-let chained = (object_for(lambda(x) -> x + h) >>@ object_for(lambda(y) -> y + h)) <@> d |> compute
-let rows = method_for(M) <@> lambda(row) -> reduce(row, (+)) + h |> compute
+let zipped: Array<Float64<km> like Idx<2>> = method_for(zip(d, e)) <@> lambda(x, y) -> x + y |> compute
+let outer: Array<Float64<km> like Idx<2>, Idx<2>> = method_for(d, e) <@> lambda(x, y) -> x - y |> compute
+let stage: Array<Float64<km> like Idx<2>> = (lambda(x) -> x + h) <$> (d <@> lambda(x) -> x) |> compute
+let chained: Array<Float64<km> like Idx<2>> = (object_for(lambda(x) -> x + h) >>@ object_for(lambda(y) -> y + h)) <@> d |> compute
+let rows: Array<Float64<km> like Idx<2>> = method_for(M) <@> lambda(row) -> reduce(row, (+)) + h |> compute
 let row_folds = method_for(M) <@> lambda(row) -> reduce(row, lambda(a, b) -> a + b + h) |> compute
 let folded = reduce(d, lambda(a, b) -> a + b + h)
 let fields = method_for(ps) <@> lambda(p) -> p.q + p.w |> compute

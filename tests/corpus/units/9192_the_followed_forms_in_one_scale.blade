@@ -1,0 +1,76 @@
+// TEST: The forms a body that is handed a function follows, in one scale
+// Decision G849, formalism 2.4: what unit-errors/9191 refuses, with one scale met.
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<3>> = [1.0, 2.0, 3.0]
+let hs: Array<Float64<meter> like Idx<3>> = [100.0, 200.0, 300.0]
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function same(x) = x
+function stacked(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(stack(m, a), (+), axes = 2) }
+function part_of(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(subset(m, 0, 0..2), (+)) + a(0) }
+function stretch(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(m(0..2), (+)) + a(0) }
+function cut(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let (l, r) = split(m, 0, 1)
+    reduce(l, (+)) + a(0) }
+function selected(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(compound(m, mask(a, lambda(v) -> true)), (+)) + a(0) }
+function distinct(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(unique(m), (+)) + a(0) }
+function all_of(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(union(m, a), (+)) }
+function common(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(intersect(m, a), (+)) }
+function first_nonzero(g, a) = reduce((method_for(a) <@> lambda(v) -> g(v)) <|> (method_for(a) <@> lambda(v) -> v) |> compute, (+))
+function first_stored(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    reduce(m <|:> a |> compute, (+)) }
+function guarded(g, a) = reduce(guard(true, method_for(a) <@> lambda(v) -> g(v)) |> compute, (+)) + a(0)
+function full(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let w = decompact(method_for(m, m) <@> lambda(x, y) where comm(x, y) -> x + y |> compute, 0)
+    w(0, 1) + a(0) }
+function lifted(g, a) = (pure(g(a)) |> compute) + a
+function ordered(g, a) = { let m = method_for(a) <@> lambda(v) -> g(v) |> compute
+    let w = sort(m, lambda(x) -> -x)
+    w(0) + a(0) }
+function turned(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) |> compute
+    let w = transpose(m, [1, 0])
+    w(0, 1) + a(0, 0) }
+function products(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) |> compute
+    let q = gram(m, m)
+    q(0, 1) + a(0, 0) * a(0, 0) }
+let b = stacked(same, xs)
+let c = part_of(same, xs)
+let e = stretch(same, xs)
+let f = cut(same, xs)
+let g = selected(same, xs)
+let i = distinct(same, xs)
+let j = all_of(same, xs)
+let k = common(same, xs)
+let l = first_nonzero(same, xs)
+let m = first_stored(same, xs)
+let n = guarded(same, xs)
+let o = full(same, xs)
+let p = lifted(same, d)
+let q = ordered(same, xs)
+let r = turned(same, kk)
+let s = products(same, kk)
+// EXPECT: b = 12.0
+// EXPECT: c = 4.0
+// EXPECT: e = 4.0
+// EXPECT: f = 2.0
+// EXPECT: g = 7.0
+// EXPECT: i = 7.0
+// EXPECT: j = 6.0
+// EXPECT: k = 6.0
+// EXPECT: l = 6.0
+// EXPECT: m = 6.0
+// EXPECT: n = 7.0
+// EXPECT: o = 4.0
+// EXPECT: p = 4.0
+// EXPECT: q = 4.0
+// EXPECT: r = 4.0
+// EXPECT: s = 12.0

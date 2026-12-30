@@ -352,6 +352,22 @@ type TrackedAlloc =
 
 type AllocScopeKind = SFunc | SLoop
 
+/// A PLAIN FREE SAYS SO. An emitter that frees an array where the array's own block ends, whatever ran before,
+/// marks the free with the array's name. The marks are read once, when the module's text is assembled: an array the
+/// IR lets live in the frame (Blade.OptimizeSmallStorage) goes there only if every declaration of it has its plain
+/// free (CodeGenSmallStorage), and no mark is left in the text either way. A free that is anything else (under a
+/// test, part of a move, of an array handed on) carries no mark, and its array stays on the heap.
+let plainFreeMark (name: string) : string = $"/*@free {name}*/"
+/// ... a free ahead of a `break`, beside the plain one at the block's end.
+let earlyFreeMark (name: string) : string = $"/*@early {name}*/"
+/// ... an array of a function's own body handed to its `frame_pools`, which free it when the call ends.
+let heldFreeMark (name: string) : string = $"/*@held {name}*/"
+/// ... and one any other holder keeps (FrameHolder): never in the frame, and the plan says why.
+let keptFreeMark (name: string) : string = $"/*@kept {name}*/"
+let private freeMarkRe = System.Text.RegularExpressions.Regex(@"/\*@(?:free|early|held|kept) [^*]*\*/", System.Text.RegularExpressions.RegexOptions.Compiled)
+let withoutFreeMarks (text: string) : string =
+    if text.Contains "/*@" then freeMarkRe.Replace (text, "") else text
+
 /// How an array handed over to the end of its function (CodeGenExpr.holdToEnd) is told
 /// from what the function returns.
 type HeldKey =
@@ -362,15 +378,35 @@ type HeldKey =
     /// A keyed, ragged or compound array: only beside a value that holds no array.
     | HeldShape
 
+/// THE RULE FOR HELD ARRAYS IN THE FRAME: an array that a holder keeps may live in the frame of its call only when the
+/// holder is `__fr_held`, the `frame_pools` object that CodeGen.withFramePools declares on the stack of that same call
+/// and that hands nothing up; every other holder, now or later, refuses it. So StackHolder is written once, beside
+/// that declaration, and the storage pass asks for it by name (CodeGenLoopNest.holdSince marks no other).
+type FrameHolder =
+    | StackHolder
+    /// Any other: shared by closures, handing arrays to the caller, lent by a maker or a loop.
+    | OtherHolder
+
 /// The `frame_pools` of the function body being rendered (Scope.FramePools).
 type FramePools = {
     /// Its value holds no dense or packed array, so storage of any shape may be held: a
     /// keyed array is returned whole or not at all. Otherwise only a pool the return can
     /// be compared with, a row of it too: `leave` spares the one it names.
     AnyShape: bool
+    /// The body is that of a function of Facts.HandsUp: what it returns is held too, so
+    /// that the return can hand it to the caller's holder.
+    HandsUp: bool
+    /// The body is that of a function of Facts.ClosureFrames: the holder is counted
+    /// (`__fr_own`), and its closures share it.
+    Shared: bool
+    /// The lets of the block these belong to (CodeGenExpr.renderLetExpr), which open none
+    /// of their own.
+    Chain: Set<IRId>
     /// The function's own body frame is open (or was): every later one is a part of it,
     /// an arm or a block, which hands its array to the statement around it.
     mutable BodyOpen: bool
+    /// Which holder it is, for the storage of small arrays (heldFreeMark).
+    Holder: FrameHolder
     /// The C++ names of the arrays handed over so far, for what the plan says of them.
     mutable Held: Set<string>
     /// What the plan is told once the body is written (settleFramePools): a block hands an
@@ -433,6 +469,12 @@ type AllocScope = {
     /// names, which need no such care. None: an arm or a block whose own value is an array
     /// may hand it to the statement around it, so nothing of it is held.
     mutable Holds: Set<IRId> option
+    /// The frame is the body of a function that hands up what it returns (Facts.HandsUp), or
+    /// returns closures over what it holds (Facts.ClosureFrames).
+    mutable HandsUp: bool
+    /// What was spared of this frame when the rendering of its return began: a name spared
+    /// later leaves with the value (CodeGenLoopNest.returnBegins).
+    mutable SparedAhead: Set<string> option
 }
 
 type internal SibStash =
@@ -598,6 +640,9 @@ type internal EmissionFacts =
       /// and hand back as itself, never as a copy (copiedChoice). Installed before
       /// FreshReturnFacts, by both compiled lanes.
       LentParamIds: Set<IRId> ref
+      /// Which small arrays may live in the frame, as the IR has it (OptimizeSmallStorage).
+      /// Installed by both compiled lanes, for the module as that lane writes it.
+      SmallArrays: Blade.OptimizeSmallStorage.SmallStorage option ref
       /// The functions (and members of what they return) whose array comes with a
       /// table of lengths fixed at compile time, though the declared type leaves one
       /// open (CodeGenExprSupport.computeFixedTableReturns): nobody frees it.
@@ -612,6 +657,14 @@ type internal EmissionFacts =
       /// The lets of those functions that a closure of theirs assigns: the closure hands
       /// what it assigns to its maker's `frame_pools` (framePoolsParam).
       FrameTargets: Map<IRId, bool> ref
+      /// The functions that hand what they return up to their caller's `frame_pools`
+      /// (CodeGenLoopNest.computeHandsUp): no fact says whose the array is, so the call
+      /// that made it tells its caller (handUpParams).
+      HandsUp: Set<IRId> ref
+      /// The functions whose arrays a closure they return may read after the call
+      /// (CodeGenLoopNest.computeClosureFrames, gap G641): their `frame_pools` is counted,
+      /// and every closure made in them over an array is one of its owners.
+      ClosureFrames: Set<IRId> ref
       /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
       ExtentsOnlyGroupBys: Set<IRId> ref
       /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
@@ -740,7 +793,10 @@ type internal EmissionUnit =
       /// on AND module uses mpi) -- MPI_Init has run and __blade_mpi_rank/size exist.
       /// Set alongside the generators' mpiOn computation; consumed by provider-I/O
       /// intercepts (distributed packed reads, rank-0 write guards).
-      MpiProgramOn: bool ref }
+      MpiProgramOn: bool ref
+      /// Why this program keeps the row tables of its dense arrays under BLADE_FLAT_ROWS=1
+      /// (flatRows); None: it has none.
+      FlatRowsDeclined: string option ref }
 
 /// The diagnostic channels the driver (or the harness) drains after an assembly.
 type internal EmissionChannels =
@@ -956,7 +1012,16 @@ type internal EmissionTables =
       ReturnedPacked: System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>
       /// The emitted functions whose returned array brings a HEAP extents table, made
       /// for that array alone: whoever frees the pool deletes the table (gap G1050).
-      ReturnedTables: System.Collections.Generic.HashSet<IRId> }
+      ReturnedTables: System.Collections.Generic.HashSet<IRId>
+      /// The let each registered pool was made for, by the pool's C++ name (None: the
+      /// value a body ends in).
+      PoolOwners: System.Collections.Generic.Dictionary<string, IRId option>
+      /// The names an expression gives an array for one use: its value holds no storage
+      /// and the use keeps no reference (IR types and the retention analysis). By C++ name, for the
+      /// whole module: a name in it answers for every array of that name (`__rowv`). So it admits
+      /// nothing by itself. Each declaration must have its own mark (`plainFreeMark`), and only a free
+      /// that is plain may be marked, whatever this set says.
+      ScratchArrays: System.Collections.Generic.HashSet<string> }
 
 /// Hand-overs set around one emitter call and consumed inside it (keyed by C++
 /// output name, group id, operand node or binding id).
@@ -1110,10 +1175,13 @@ let internal newCppEmission () : CppEmission =
             ReboundLocalIds = ref Set.empty
             FunctionParamIds = ref Set.empty
             LentParamIds = ref Set.empty
+            SmallArrays = ref None
             FixedTableReturns = ref Set.empty
             ClosedFrames = ref Set.empty
             ClosedWithoutLets = ref Set.empty
             FrameTargets = ref Map.empty
+            HandsUp = ref Set.empty
+            ClosureFrames = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
             OwnedMoveLent = ref Set.empty
@@ -1139,7 +1207,8 @@ let internal newCppEmission () : CppEmission =
             MemberUsed = ref false
             ExternalSortGrant = ref None
             ExternalSortUsed = ref false
-            MpiProgramOn = ref false }
+            MpiProgramOn = ref false
+            FlatRowsDeclined = ref None }
       Channels =
           { ExprWarnings = ref []
             ExprSentinels = ref []
@@ -1172,7 +1241,9 @@ let internal newCppEmission () : CppEmission =
             MainAllocLedger = ref Map.empty
             PackedPools = System.Collections.Generic.Dictionary<string, string * string * bool>()
             ReturnedPacked = System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>()
-            ReturnedTables = System.Collections.Generic.HashSet<IRId>() }
+            ReturnedTables = System.Collections.Generic.HashSet<IRId>()
+            PoolOwners = System.Collections.Generic.Dictionary<string, IRId option>()
+            ScratchArrays = System.Collections.Generic.HashSet<string>() }
       Handoffs =
           { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
             CompactRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
@@ -1245,6 +1316,62 @@ let emitModes () : EmitModes =
     | null -> defaultEmitModes
     | v -> v
 
+/// DENSE ARRAYS WITHOUT A ROW TABLE (decision G1285, BLADE_FLAT_ROWS=1, off by
+/// default): is every dense array of rank 2 and more of this program one block, its
+/// rows computed from the lengths? One answer for the whole program, so a name's type
+/// is the same wherever it is written: a program that needs the tables somewhere
+/// (`FlatRowsDeclined`, set before the first line is emitted) has them everywhere.
+let flatRows () : bool =
+    Blade.OptimizeGates.flatRowsEnabled ()
+    && (emission ()).Unit.FlatRowsDeclined.Value.IsNone
+
+/// EmitCpp's spellings of a dense array, as this program stores one.
+let denseType (elem: string) (rank: int) : string = denseTypeAs (flatRows ()) elem rank
+let denseRowsType (elem: string) (rank: int) : string = denseRowsTypeAs (flatRows ()) elem rank
+let denseAlloc (elem: string) (rank: int) (extents: string) : string = denseAllocAs (flatRows ()) elem rank extents
+let denseFree (elem: string) (rank: int) (name: string) : string = denseFreeAs (flatRows ()) elem rank name
+let denseDecl (ind: string) (elem: string) (rank: int) (name: string) (extents: string) : string = denseDeclAs (flatRows ()) ind elem rank name extents
+/// ... in the short spelling that group arrays and fused maps have, which leaves out the
+/// routine's default argument (tests pin it).
+let denseDeclShort (ind: string) (elem: string) (rank: int) (name: string) (extents: string) : string =
+    if flatRows () && rank >= 2 then denseDecl ind elem rank name extents
+    else $"{ind}Array<{elem}, {rank}> {name} = {{ allocate<promote<{elem}, {rank}>::type>({extents}), {extents} }};"
+let arrayAlloc (a: ArrayAlloc) : string = arrayAllocAs (flatRows ()) a
+/// The free of `name`'s pool under the arguments it was registered with.
+let poolFree (routine: string) (args: string) (name: string) : string = poolFreeAs (flatRows ()) routine args $"{name}.data" $"{name}.extents"
+/// The type of an array emitAllocRhs allocates.
+let allocatedType (spec: AllocSpec) (elem: string) (rank: int) (symmArg: string) : string =
+    if spec = AllocDense && symmArg = "nullptr" then denseType elem rank else $"Array<{elem}, {rank}>"
+/// `name`: the array that the leading index `index` of `source` leaves, as a declaration.
+/// (`sub_view` gives it `source`'s own form: a packed array's rows have a table.)
+let rowView (elem: string) (rank: int) (name: string) (source: string) (index: string) : string =
+    if flatRows () && rank >= 2 then $"auto {name} = nested_array_utilities::sub_view({source}, {index});"
+    else $"Array<{elem}, {rank}> {name} = {{ {source}.data[{index}], {source}.extents + 1 }};"
+/// ... of a pool whose routine is `deallocate`.
+let densePoolFree (args: string) (name: string) : string = poolFree "deallocate" args name
+/// The rows of a dense array that has none yet.
+let denseNoRows (rank: int) : string = if flatRows () && rank >= 2 then "{}" else "nullptr"
+/// What a dense array's storage is known by, as a pointer (`GivenUp`, `frame_pools`).
+let storageAddress (rows: string) : string = if flatRows () then $"nested_array_utilities::rows_address({rows})" else rows
+
+/// The rows of the array `name` for a routine that takes a table of pointers (`T**`):
+/// its own, or one made for the call.
+let tableOf (name: string) : string =
+    if flatRows () then $"nested_array_utilities::row_table({name}.data, {name}.extents)" else $"{name}.data"
+let addressOf (name: string) : string = storageAddress $"{name}.data"
+
+/// The arrays a provider's text declares, in this program's form: a provider writes
+/// every dense array with its table, and knows nothing of the program.
+let denseProviderText (lines: string list) : string list =
+    if not (flatRows ()) then lines
+    else
+        let declared = System.Text.RegularExpressions.Regex(@"^(\s*)Array<(.+), (\d+)> (\w+) = \{ allocate<typename promote<.+>::type, nullptr>\((\w+)\), (\w+) \};")
+        lines |> List.map (fun l ->
+            let m = declared.Match l
+            if m.Success && int m.Groups[3].Value >= 2 then
+                denseDecl m.Groups[1].Value m.Groups[2].Value (int m.Groups[3].Value) m.Groups[4].Value m.Groups[5].Value + l.Substring m.Length
+            else l)
+
 /// Install new settings in the current flow.
 let private setEmitModes (m: EmitModes) : unit = emitModesStorage.Value <- m
 
@@ -1288,10 +1415,9 @@ let shownDeclName (name: string) : string =
 /// The source span of the emitted declaration `name`: its own recorded span
 /// (IR.recordDeclSpan keys a module's functions by their emitted, prefixed
 /// name), else its source declaration's -- an array instance or a
-/// specialization clone is spanned at the declaration it was made from.
-let emittedDeclSpan (name: string) : Blade.Ast.Span =
-    let s = IR.declSpanOf name
-    if s.StartLine > 0 then s else IR.declSpanOf (shownDeclName name)
+/// specialization clone is spanned at the declaration it was made from --
+/// else, for a generated routine, the declaration it serves (IR.guardSpanOf).
+let emittedDeclSpan (name: string) : Blade.Ast.Span = IR.guardSpanOf name (shownDeclName name)
 
 /// `blade plan`'s CODEGEN half. The cost-only passes record during
 /// lowering; the decisions only emission makes -- storage and iteration shape,
@@ -1377,7 +1503,8 @@ let internal hoistDeclReserved =
 /// Split a module-level binding's emitted code into (namespace-scope
 /// declaration, rewritten body) when its definition is a single ordinary
 /// `TYPE NAME = RHS;` line -- the shape every scalar and every
-/// `Array<T,N>`/`Ragged<T>` wrapper binding emits. Returns None (caller keeps
+/// `Array<T,N>`/`Ragged<T>` wrapper binding emits -- or `TYPE NAME { ... };`, the
+/// shape of a `compound` or `sparse` one (gap G1344). Returns None (caller keeps
 /// the status quo) for anything else: an `auto`/`const`/`constexpr`/reference
 /// declaration, a binding with no definition line (deferred computations, unit
 /// values) or more than one, since none of those can be split into a
@@ -1392,7 +1519,7 @@ let tryHoistModuleBindingDecl (name: string) (lines: string list) : (string * st
     let re =
         hoistDeclRegexCache.GetOrAdd(name, fun n ->
             let pattern =
-                $"^(?<ind>\\s*)(?<ty>[A-Za-z_][A-Za-z0-9_:<>,\\* ]*?)\\s+{(System.Text.RegularExpressions.Regex.Escape n)}\\s*=\\s*(?<rhs>.*;)\\s*$"
+                $"^(?<ind>\\s*)(?<ty>[A-Za-z_][A-Za-z0-9_:<>,\\* ]*?)\\s+{(System.Text.RegularExpressions.Regex.Escape n)}\\s*(=\\s*(?<rhs>.*;)|(?<rhs>\\{{.*\\}};))\\s*$"
             System.Text.RegularExpressions.Regex(pattern))
     let reserved = hoistDeclReserved
     let matches =
@@ -1454,6 +1581,7 @@ let internal emitAllocRhs
         let allOnes = List.replicate rank 1
         let maskName = hoistSymmDecl ($"{extentsName}_anti") allOnes
         Ok ($"{{ allocate<typename promote<{elemType}, {rank}>::type, {maskName}, false>({extentsName}), {extentsName} }}")
+    | AllocDense when symmArg = "nullptr" -> Ok ($"{{ {denseAlloc elemType rank extentsName}, {extentsName} }}")
     | AllocDense | AllocSymmetric ->
         Ok ($"{{ allocate<typename promote<{elemType}, {rank}>::type, {symmArg}>({extentsName}), {extentsName} }}")
     | AllocPerGroupStrict strictVec ->
@@ -2061,20 +2189,53 @@ let recordOmpConstruct (subject: string) (construct: string) (where: string) : u
     let c = (construct.Split('\n')[0]).Trim()
     if c <> "" then recordCodegenDecision "omp" subject Blade.Effects.Applied [ c; where ]
 
-/// The thread construct over a native intrinsic's OUTPUT-ROW loop (gram /
-/// matmul / gram_apply without a BLAS route): BLADE_OMP_PARALLEL_FOR
-/// (`_DYNAMIC` for a triangular row span), or the knob's block marker --
-/// recorded for `blade plan` either way. Rows are disjoint and every cell's
+/// A native intrinsic's OUTPUT-ROW loop (gram / matmul / gram_apply without a BLAS
+/// route) under its thread construct: BLADE_OMP_PARALLEL_FOR (`_DYNAMIC` for a
+/// triangle, whose rows get shorter), or the block marker that says why there is
+/// none -- recorded for `blade plan` either way. Rows are disjoint and every cell's
 /// summation order is unchanged, so this needs no user licence.
-let intrinsicRowThreading (subject: string) (dynamic: bool) : string =
+///
+/// It does need the length: a team opened for a 2 x 2 matrix costs far more than the
+/// matrix. `trips` are the extents of the nest (rows, columns, the summed axis) as C++
+/// expressions, half of the cells being visited for a triangle. The work is
+/// `LoopLength.multiplyAddCells` plain cells for each multiply-add, and the cutoff is
+/// every loop's (BLADE_OMP_MIN_LENGTH). Literal extents are decided here; others by a
+/// test in the program, with the loop written twice, so the short arm calls nothing of
+/// the thread library. Block comments only: the lines may be joined into one.
+let intrinsicRowLoop (subject: string) (triangle: bool) (trips: string list) (loop: string list) : string list =
     let where = "output-row loop of the native intrinsic (disjoint rows, per-cell order unchanged)"
-    if ompThreadEmissionEnabled () then
-        let m = if dynamic then "BLADE_OMP_PARALLEL_FOR_DYNAMIC" else "BLADE_OMP_PARALLEL_FOR"
-        recordOmpConstruct subject m where
-        m
+    let serial (why: string) =
+        recordCodegenDecision "omp" subject (Blade.Effects.Declined why) [ where ]
+        $"/* [omp] thread pragma suppressed: {why} */" :: loop
+    if not (ompThreadEmissionEnabled ()) then serial (ompThreadsSuppressedReason ())
     else
-        recordCodegenDecision "omp" subject (Blade.Effects.Declined (ompThreadsSuppressedReason ())) [ where ]
-        ompThreadsSuppressedBlockMarker ()
+    let macro = if triangle then "BLADE_OMP_PARALLEL_FOR_DYNAMIC" else "BLADE_OMP_PARALLEL_FOR"
+    let cutoff = Blade.Knobs.ompMinLengthValue ()
+    let perPass = Blade.LoopLength.multiplyAddCells * (if triangle then 0.5 else 1.0)
+    let literal (t: string) =
+        match System.Int64.TryParse(t, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) with
+        | true, n -> Some (float n)
+        | _ -> None
+    let known = trips |> List.map literal
+    if cutoff <= 0L then
+        recordOmpConstruct subject macro where
+        macro :: loop
+    elif List.forall Option.isSome known then
+        let cells = perPass * (known |> List.choose id |> List.fold (fun a n -> a * n) 1.0)
+        if cells < float cutoff then serial (Blade.LoopLength.shortReason cells cutoff)
+        else
+            recordOmpConstruct subject macro where
+            macro :: loop
+    else
+        let product = trips |> List.map (fun t -> $"(double)({t})") |> String.concat " * "
+        let price = perPass.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture)
+        let test = $"{price} * {product} >= {cutoff}.0"
+        recordOmpConstruct subject macro $"{where}, where the run finds {Blade.LoopLength.spell (float cutoff)} plain cells or more (BLADE_OMP_MIN_LENGTH): {test}"
+        [ $"if ({test}) {{ /* long enough for a thread team (BLADE_OMP_MIN_LENGTH) */" ]
+        @ (macro :: loop |> List.map (fun l -> "    " + l))
+        @ [ "} else {" ]
+        @ (loop |> List.map (fun l -> "    " + l))
+        @ [ "}" ]
 
 /// The census marker as a BLOCK comment, for emitters whose output is a
 /// SINGLE-LINE IIFE (`[&]() { ... }()`) at an expression position, where a `//`
@@ -2742,15 +2903,16 @@ let memoGuarded (ind: string) (slot: MemoSlot) (body: string list) : string list
 /// table, a scope's free, a later move) reaches it.
 let memoStoreLines (ind: string) (slot: MemoSlot) (src: string) : string list =
     let t = $"typename promote<{slot.Elem}, {slot.Rank}>::type"
+    let rows = denseAlloc slot.Elem slot.Rank slot.Ext
     [ $"{ind}for (size_t __blade_memo_r = 0; __blade_memo_r < {slot.Rank}; __blade_memo_r++) {slot.Ext}[__blade_memo_r] = {src}.extents[__blade_memo_r];"
-      $"{ind}{slot.Slot} = {{ allocate<{t}, nullptr>({slot.Ext}), {slot.Ext} }};"
+      $"{ind}{slot.Slot} = {{ {rows}, {slot.Ext} }};"
       $"{ind}{{ const size_t __blade_memo_n = count_leaves<{t}, nullptr>({slot.Ext}); if (__blade_memo_n > 0) std::copy_n(pool_base({src}.data), __blade_memo_n, pool_base({slot.Slot}.data)); }}" ]
 
 /// The file-scope declarations of a slot (ahead of every function).
 let memoSlotDeclLines (slot: MemoSlot) : string list =
     let p = slot.Plan
     [ $"// private-memo v1 (decision 6): the slot of `{p.MapName}`, fill mode {Blade.OptimizePrivateMemo.fillModeName p.FillMode}, held to the end of main"
-      $"static {slot.CppType} {slot.Slot} = {{ nullptr, nullptr }};"
+      (let rows = if slot.Compact then "nullptr" else denseNoRows slot.Rank in $"static {slot.CppType} {slot.Slot} = {{ {rows}, nullptr }};")
       $"static size_t {slot.Ext}[{slot.Rank}] = {{ 0 }};" ]
     @ (if slot.Eager then []
        elif slot.Locked then [ $"static std::atomic<bool> {slot.Flag}{{false}};" ]
@@ -2762,8 +2924,8 @@ let memoSlotFreeLines (ind: string) (slot: MemoSlot) : string list =
     let filled = if slot.Eager then $"{slot.Slot}.data != nullptr" elif slot.Locked then $"{slot.Flag}.load()" else slot.Flag
     if slot.Compact && slot.Free.Value = "" then []   // no fill was emitted: nothing to free
     else
-    let free = if slot.Compact then slot.Free.Value else $"deallocate<typename promote<{slot.Elem}, {slot.Rank}>::type, nullptr>"
-    [ $"{ind}if ({filled}) {free}({slot.Slot}.data, {slot.Slot}.extents);" ]
+    let free = if slot.Compact then $"{slot.Free.Value}({slot.Slot}.data, {slot.Slot}.extents)" else denseFree slot.Elem slot.Rank slot.Slot
+    [ $"{ind}if ({filled}) {free};" ]
 
 /// Treat `names` as declared until the handle is disposed: a lifted function
 /// receives each capture as a parameter of that name.
@@ -3688,6 +3850,13 @@ let tabulatedTrailInit (extents: string list) : string =
 let tabulatedTrailOf (source: string) (at: IRArrayType) : string =
     if at.IndexTypes.Length > 2 then $", {source}.trailing_extents" else ""
 
+/// Is an array of this type one block of cells in row-major order, every length its axis's own? That is the array
+/// that needs no table of row pointers (flatRows). Not a packed (symmetric, antisymmetric, orbit), ragged, keyed or
+/// grouped one; the grid a per-group fold leaves is one, though its first axis is the groups'.
+let isRowMajorDense (arr: IRArrayType) : bool =
+    not (isCompoundArrayType arr || isSparseArrayType arr || isRaggedArrayType arr || isDepIdxArrayType arr || declaresAsRaggedRow arr)
+    && arr.IndexTypes |> List.forall (fun ix -> ix.Symmetry = SymNone && ix.IxKind <> IxKGroupMember)
+
 /// Convert an IRType in array-element position to a C++ type string.
 /// Dispatches via active patterns:
 ///   - PrimElem / AnyPrimElem: render the primitive (with units erased).
@@ -3776,6 +3945,8 @@ and irTypeToCpp = function
         // erase to the raw inner type rather than leaking the tag as a C++
         // type name. User aliases (no "__") render their emitted typedef.
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
+        // A position in 32 bits (`Nat32<I>`) is no `I`, which is 64 bits wide: its arithmetic wraps at 32 (G825).
+        | IRefNamed _ when inner = IRTScalar ETInt32 -> irTypeToCpp inner
         | IRefNamed name ->
             (match inner with
              | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64)
@@ -3835,7 +4006,8 @@ and irTypeToCpp = function
                 IsVirtual = isAllVirtual
                 Identity = identity
             }
-            $"promote<{(elemTypeToCpp arr.ElemType)}, {arrayRank arr}>::type"
+            if flatRows () && arrayRank arr >= 2 && isRowMajorDense arr then denseRowsType (elemTypeToCpp arr.ElemType) (arrayRank arr)
+            else $"promote<{(elemTypeToCpp arr.ElemType)}, {arrayRank arr}>::type"
         else
             let cell = exprWarningsCell ()
             cell.Value <- cell.Value @ ["IRTArrow with mixed slot kinds reached codegen (no language construct produces these yet)"]
@@ -3893,6 +4065,7 @@ and cppArrayTypeStr (arr: IRArrayType) : string =
         // group_by materializes a row-pointer skeleton (`Array<T*, 1>`), not
         // a Ragged<T>, and that representation is unchanged.
         $"Ragged<{(elemTypeToCpp arr.ElemType)}>"
+    elif isRowMajorDense arr then denseType (elemTypeToCpp arr.ElemType) (arrayRank arr)
     else
         $"Array<{(elemTypeToCpp arr.ElemType)}, {arrayRank arr}>"
 
@@ -3916,4 +4089,13 @@ and arrowSlotTypeForFuncSig (ty: IRType) : string =
     | ArrayElem arr -> cppArrayTypeStr arr
     | _ -> irTypeToCpp ty
 
-
+/// The array that leading subscripts leave of a stored one, as an expression: `rows` is what they select, `extents` the
+/// lengths of the axes left.
+let blockView (left: IRArrayType) (rows: string) (extents: string) : string =
+    if flatRows () && arrayRank left >= 2 && isRowMajorDense left then
+        $"nested_array_utilities::dense_view<{elemTypeToCpp left.ElemType}, {arrayRank left}>({rows}, {extents})"
+    else $"{cppArrayTypeStr left}{{ {rows}, {extents} }}"
+/// ... declared as `name`.
+let blockDecl (left: IRArrayType) (name: string) (rows: string) (extents: string) : string =
+    if flatRows () && arrayRank left >= 2 && isRowMajorDense left then $"auto {name} = {blockView left rows extents};"
+    else $"{cppArrayTypeStr left} {name} = {{ {rows}, {extents} }};"

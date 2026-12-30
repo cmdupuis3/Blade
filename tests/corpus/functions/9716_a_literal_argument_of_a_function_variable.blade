@@ -1,0 +1,43 @@
+// TEST: A Literal Argument Of A Function Variable Takes The Parameter's Width
+// Gap G1451: `let mut f = plain`, then `f(3)`, made the variable an (Int32) -> Float64, and the function assigned to it
+// next was BL3001. The literal takes the Int64 that `plain` declares (formalism 2.4), as it does through a struct
+// field, a tuple member and a parameter.
+struct H { f: (Int64) -> Float64, n: Int64 }
+function plain(j: Int64) -> Float64 = Float64(j) + 0.5
+function wide(x: Float64) -> Float64 = x * 2.0
+function maker(k: Float64) = lambda(j: Int64) -> k + Float64(j)
+function tripled(j: Int64) -> Float64 = Float64(j) * 3.0
+function g(k: Float64) -> Float64 = {
+    let mut f = plain
+    let a = f(3)
+    f = tripled
+    a + f(3) + k
+}
+let a = g(1.0)
+let mut f = plain
+let b = f(5000000000)
+f = lambda(j: Int64) -> Float64(j) * 2.0
+let c = f(4)
+function field(k: Float64) -> Float64 = {
+    let mut h = H { f = plain, n = 1 }
+    let a = h.f(3)
+    h.f = maker(k)
+    a + h.f(4)
+}
+let d = field(2.0)
+function ap(f: (Int64) -> Float64) -> Float64 = f(3)
+let e = ap(plain)
+function open_ap(f, k: Float64) = f(3) + k
+let h = open_ap(plain, 1.0) + open_ap(maker(2.0), 1.0)
+let mut w = wide
+let i = w(0.1)
+w = lambda(x: Float64) -> x + 1.0
+let j = w(0.5)
+// EXPECT: a = 13.5
+// EXPECT: b = 5000000000.5
+// EXPECT: c = 8.0
+// EXPECT: d = 9.5
+// EXPECT: e = 3.5
+// EXPECT: h = 10.5
+// EXPECT: i = 0.2
+// EXPECT: j = 1.5

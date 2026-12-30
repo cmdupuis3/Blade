@@ -1,0 +1,21 @@
+// TEST: The Partials Of The Arm That Did Not Run Are Not Evaluated
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+// sqrt has an infinite slope at 0: 0 * inf is nan, so the skipped arm may not be computed and gated
+function f(x: Float64) -> Float64 = (if x > 0.0 then sqrt(x) else 0.0) + 3.0 * x
+let (v0, d0) = ad.grad(f)(Float64(0.0))
+let (v1, d1) = ad.grad(f)(Float64(4.0))
+function g(x: S) -> Float64 = {
+    let y = method_for(x) <@> lambda(a) -> if a > 0.0 then sqrt(a) else 5.0 * a |> compute
+    reduce(y, (+))
+}
+let x0: S = [0.0, 1.0, 4.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let w = ad.grad(g)(x0, dx)
+// EXPECT: v0 = 0.0
+// EXPECT: d0 = 3.0
+// EXPECT: v1 = 14.0
+// EXPECT: d1 = 3.25
+// EXPECT: w = 3.0
+// EXPECT: dx = [5.0, 0.5, 0.25]

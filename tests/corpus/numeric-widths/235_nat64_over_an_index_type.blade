@@ -1,0 +1,16 @@
+// TEST: `Nat64<I>` is the index value `Nat<I>`
+// Decision G825 (27 Dec): one type, two spellings.
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let i: Nat64<I> = 2
+let j: Nat<I> = i
+function at(k: Nat64<I>) -> Float64 = a(k)
+let x = at(j)
+let before = i - 3
+let g = method_for(range<I>) <@> lambda(k: Nat64<I>) -> a(k) * 2.0 |> compute
+static struct Pair { p: Nat64<I>, q: Nat<I> } where p < q
+let pairs = reduce(method_for(range<Pair>) <@> lambda(p, q) -> 1, (+))
+// EXPECT: x = 3.0
+// EXPECT: before = -1
+// EXPECT: g = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: pairs = 6

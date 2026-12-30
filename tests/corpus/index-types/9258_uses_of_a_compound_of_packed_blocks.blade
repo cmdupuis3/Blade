@@ -1,0 +1,33 @@
+// TEST: Uses Of A Compound Of Packed Blocks
+// Decision G1095. Its cells are read with every coordinate, in either order, with the sign of an
+// antisymmetric pair; a cell-by-cell map keeps the blocks packed; a function takes and returns it.
+type I = Idx<4>
+type J = Idx<3>
+type K = Idx<2>
+let g: Array<Bool like I> = [false, true, false, true]
+let S: Array<Float64 like I, SymIdx<2, J>> = method_for(range<I, SymIdx<2, J>>) <@> lambda(a, b, c) -> Float64(a) * 100.0 + Float64(b) * 10.0 + Float64(c) |> compute
+let B = compound(S, g)
+// EXPECT: B = [[100.0, 101.0, 102.0, 111.0, 112.0, 122.0], [300.0, 301.0, 302.0, 311.0, 312.0, 322.0]]
+let D = compound(decompact(S, 1), g)
+let agree = method_for(range<J, J>) <@> lambda(b, c) -> abs(B(1, b, c) - D(1, b, c)) + abs(B(3, b, c) - D(3, b, c)) |> compute
+let far = reduce(agree, (+), axes = 2)
+// EXPECT: far = 0.0
+let A: Array<Float64 like I, AntisymIdx<2, J>> = method_for(range<I, AntisymIdx<2, J>>) <@> lambda(a, b, c) -> Float64(a) * 100.0 + Float64(b) * 10.0 + Float64(c) |> compute
+let N = compound(A, g)
+let signs = (N(3, 0, 2), N(3, 2, 0), N(3, 1, 1), N(1, 2, 1))
+// EXPECT: signs = (302.0, -302.0, 0.0, -112.0)
+let M = B * 2.0
+let m = (M(3, 2, 1), M(1, 0, 0))
+// EXPECT: m = (624.0, 200.0)
+function keep(z: Array<Float64 like I, SymIdx<2, J>>, m: Array<Bool like I>) = compound(z, m)
+let r = keep(S, g)(3, 2, 2)
+// EXPECT: r = 322.0
+let key = (Int64(3), Int64(1))
+let named = B(key[0], (key[1] : J), (key[1] + 1 : J))
+// EXPECT: named = 312.0
+// a mask over two axes, and an axis behind the pair
+let gg: Array<Bool like K, I> = [[true, false, true, false], [false, true, true, true]]
+let u: Array<Float64 like K, I, SymIdx<2, K>, K> = method_for(range<K>, range<I>, range<SymIdx<2, K>>, range<K>) <@> lambda(a, i, b, c, d) -> Float64(a) * 1000.0 + Float64(i) * 100.0 + Float64(b) * 20.0 + Float64(c) * 2.0 + Float64(d) |> compute
+let U = compound(u, gg)
+let many = (U(1, 1, 1, 0, 1), U(0, 2, 0, 1, 0), U(1, 3, 1, 1, 1))
+// EXPECT: many = (1103.0, 202.0, 1323.0)

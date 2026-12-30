@@ -1,0 +1,16 @@
+// TEST: A Compound Over An EnumIdx Is Over The Subset Its Mask Keeps
+// Decision G1008, step 1. A function that names the mask, one of open length, and arrays over the same
+// mask meet it.
+type P = EnumIdx<["a", "b", "c"]>
+let w: Array<Int64 like P> = [10, -20, 40]
+let keep = mask(w, lambda(x) -> x > 0)
+let C = compound(w, keep)
+let u: Array<Int64 like P> = [1, 2, 3]
+let k2 = keep
+let U = compound(u, k2)
+function named(x: Array<Int64 like CompoundIdx<keep>>) = x("c")
+function open(x: Int64^1) = reduce(x, (+))
+let a = (named(C), named(U), open(C))
+// EXPECT: a = (40, 3, 50)
+let s = C + U
+// EXPECT: s = [11, 43]

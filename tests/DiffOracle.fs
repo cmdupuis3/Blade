@@ -7,7 +7,8 @@
 //
 // Pinning an oracle: copy a fully-gated build to ./oracle, e.g.
 //   Copy-Item bin\Release\net10.0 oracle -Recurse
-// The harness skips cleanly (with that hint) when no oracle is pinned.
+// The pin follows master: docs/testing.md, "Before a landing", has the rule.
+// Without a pin the key fails when it is asked for by name, and skips as a block of a larger run.
 // Deliberately NOT part of the default suite: it g++-compiles every test
 // twice. Run standalone: `blade test diff-oracle [category]`.
 module Blade.Tests.DiffOracle
@@ -114,14 +115,21 @@ let private pinFpContractOff () =
         member _.Dispose() =
             for (k, v) in prior do System.Environment.SetEnvironmentVariable(k, v) }
 
-let runDiffOracleTests (oracleExe: string) (categories: string list) : BlockResult =
+/// The pinned build's program, under the name this system's build gives it (`Blade.exe` on Windows, `Blade` elsewhere).
+let pinnedExe = "./oracle/" + (if OperatingSystem.IsWindows() then "Blade.exe" else "Blade")
+
+/// `byName`: the key was asked for (`blade test diff-oracle`), so a missing pin is a failure; as one block of a larger
+/// run (`blade test --diff-oracle`) it is a skip.
+let runDiffOracleTests (byName: bool) (categories: string list) : BlockResult =
+    let oracleExe = pinnedExe
     printHeader "Differential vs Pinned Oracle"
     let blockName = "Diff Oracle"
     use _fpPin = pinFpContractOff ()
     if not (File.Exists oracleExe) then
-        printfn "Skipped: no pinned oracle at %s" (Path.GetFullPath oracleExe)
-        printfn "         Pin one from a fully-gated build:  Copy-Item bin\\Release\\net10.0 oracle -Recurse"
-        { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
+        printfn "%s: no pinned oracle at %s" (if byName then "FAILED" else "Skipped") (Path.GetFullPath oracleExe)
+        printfn "         Pin the build that landed last: copy bin/Release/net10.0 to oracle (docs/testing.md, \"Before a landing\")"
+        if byName then { Block = blockName; Passed = 0; Failed = 1; Skipped = 0; FailedNames = [ "no pinned oracle" ] }
+        else { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     elif not capabilities.Value.HasGpp then
         printfn "Skipped: requires g++."
         { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }

@@ -117,12 +117,13 @@ type BoxField = FieldBox
 /// fence's `extent`, re-exported under the name this layer's arithmetic uses.
 let fieldExtent (f: BoxField) : int64 = extent f
 
-/// The box volume as an int64 (no overflow argument needed below the cap, and
-/// int64 keeps the CAP CHECK itself honest for declarations far above it).
+/// The box volume as an int64, the largest one for a box past it (three fields of
+/// 2^31 values wrapped to a small number, and the box was enumerated).
 /// The VOLUME and its cap are this layer's, not the fence's -- the fence knows
 /// only per-field extents.
 let boxVolume (fields: BoxField list) : int64 =
-    fields |> List.fold (fun acc f -> acc * fieldExtent f) 1L
+    let cells = fields |> List.fold (fun acc f -> acc * max bigint.Zero (bigint f.Hi - bigint f.Lo + bigint.One)) bigint.One
+    if cells > bigint System.Int64.MaxValue then System.Int64.MaxValue else int64 cells
 
 /// The result of a counting call: the box it was taken over, the solutions as
 /// VALUES in lex-ascending order, and the computed cardinality.

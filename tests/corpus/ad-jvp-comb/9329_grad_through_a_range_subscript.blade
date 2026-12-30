@@ -1,0 +1,16 @@
+// TEST: A Gradient Through A Subscript By A Range
+// Decision L2: `p(0..CUT)` is `subset(p, 0, 0..CUT)` to the derivative passes too.
+import ad
+type P = Idx<5>
+let static CUT = 3
+function loss(p: Array<Float64 like P>) -> Float64 = {
+    let w = p(0..CUT)
+    let b = p(CUT..5)
+    reduce(w * w, (+)) + 10.0 * reduce(b, (+))
+}
+let p: Array<Float64 like P> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let mut g: Array<Float64 like P> = [0.0, 0.0, 0.0, 0.0, 0.0]
+let l = ad.grad(loss)(p, g)
+let d = ad.jvp(loss)(p, p)
+// EXPECT: l = 104.0
+// EXPECT: g = [2.0, 4.0, 6.0, 10.0, 10.0]
