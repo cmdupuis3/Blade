@@ -1,0 +1,825 @@
+// Lie-algebra helpers over matrices stacked along a leading generator axis, as
+// Blade source. The forward half of docs/plans/plan-latent-symmetry-learning.md
+// §4.2 (P0): everything here is generic over extents and runs on dense rank-2
+// generators; steps that use `m.svd` need a DECLARED operand shape and therefore
+// live in the program that knows its extents -- the corpus directory
+// tests/corpus/lie/ shows each of them spelled out.
+//
+//     import lie
+//     let Ls: Array<Float64 like G, D, D> = stack(Lx, Ly, Lz)
+//     let c = lie.structure_constants(Ls)        // c(i, j, k): [L_i, L_j] = Σ_k c(i, j, k) L_k
+//     let K: Array<Float64 like G, G> = lie.killing(c)   // ascribe, then m.eigh(K)
+//
+// CONVENTIONS. A generator stack is `Array<T like G, D, D>`: `L(a)` is the a-th
+// matrix by dimensional currying. Products are `gram(p, qᵀ)` (p·q), which takes
+// any extents; `m.matmul` needs an operand with a declared shape.
+// `structure_constants` divides by ‖L_k‖²_F, so it is exact for a
+// Frobenius-ORTHOGONAL basis -- what `m.svd` / `m.eigh` return -- and only a
+// projection for a general one; `closure_defect` makes the same assumption.
+// Results of the kernels below carry ANONYMOUS axes: ascribe them
+// (`let K: Array<Float64 like G, G> = ...`) before `m.eigh` / `m.svd` or before
+// mixing them with named-axis arrays (BL3999 otherwise).
+//
+// STATISTICS. `mmd2_poly_u` / `mmd2_gauss_u` are the U-statistic (diagonal
+// excluded) kernel two-sample distances of §3.2 of the plan, spelled as sample
+// × sample outer products (`method_for(x, y)` over rows) so they stay generic;
+// at large n the three-`gram` spelling is the BLAS route -- see the corpus.
+// Each sum folds its deferred pair map (`axes = 2`), so no sample × sample matrix
+// is ever stored.
+// The `_paired` forms are for y(a) = g·x(a) (the cross diagonal dropped too);
+// `mmd2_poly_v` is offered because it IS the sample moment-matching distance
+// (B2.2). A V-statistic over paired samples is biased toward the identity
+// transform (RIGOR.md B2.6): descend the U forms.
+module lie
+
+import math as m
+import rand as r
+
+/// p·q for rank-2 p, q (Gram against the transpose).
+function mm(p: T^2, q: T^2) -> T^2 = {
+    let qt = transpose(q, [0, 1])
+    let r = gram(p, qt)
+    r
+}
+
+/// The commutator [p, q] = p·q − q·p.
+function bracket(p: T^2, q: T^2) -> T^2 = {
+    let pq = mm(p, q)
+    let qp = mm(q, p)
+    let d = pq - qp
+    d
+}
+
+/// Frobenius inner product ⟨p, q⟩ = Σ_ij p(i, j) q(i, j).
+function frob(p: T^2, q: T^2) -> T^0 = reduce(reduce(p * q, (+)), (+))
+
+/// Structure constants of a Frobenius-orthogonal generator stack:
+/// c(i, j, k) = ⟨[L_i, L_j], L_k⟩ / ⟨L_k, L_k⟩, so [L_i, L_j] = Σ_k c(i, j, k) L_k
+/// exactly when the stack is closed and orthogonal.
+function structure_constants(L: T^3) -> T^3 =
+    method_for(L, L, L) <@> lambda(a: T^2, b: T^2, c: T^2) -> frob(bracket(a, b), c) / frob(c, c) |> compute
+
+/// The Killing form κ(i, j) = tr(ad_i ad_j) = Σ_kl c(i, k, l) c(j, l, k).
+/// Semisimple ⟺ nondegenerate; compact semisimple ⟺ negative definite
+/// (Cartan); its signature is basis-independent, its eigenvalues are so for
+/// a Frobenius-orthonormal basis.
+function killing(c: T^3) -> T^2 =
+    method_for(c, c) <@> lambda(ci: T^2, cj: T^2) -> frob(ci, transpose(cj, [0, 1])) |> compute
+
+/// Σ_a L(a)·L(a): the Casimir of a (−κ/2)-orthonormal basis (for so(3) with
+/// [L_x, L_y] = L_z it is −l(l+1)·I on the spin-l block).
+function casimir(L: T^3) -> T^2 = {
+    let sq = method_for(L) <@> lambda(a: T^2) -> mm(a, a) |> compute
+    // fold the generator axis: move it innermost (which transposes the matrix
+    // axes -- sqt(j, i, a) = sq(a, i, j)), fold, and transpose back
+    let sqt = transpose(sq, [0, 2])
+    let st = reduce(sqt, (+))
+    let s = transpose(st, [0, 1])
+    s
+}
+
+/// Σ_k cv(k) L(k): the matrix of the algebra element with coordinates cv
+/// (e.g. a random draw `w` for `exp(Σ w_a L_a)`).
+function comb(cv: T^1, L: T^3) -> T^2 = {
+    let Lt = transpose(L, [0, 2])
+    let r = method_for(Lt) <@> lambda(row: T^1) -> prodsum(row, cv) |> compute
+    let rt = transpose(r, [0, 1])
+    rt
+}
+
+/// Closure defect of a Frobenius-ORTHOGONAL stack: Σ_ij ‖[L_i, L_j] − proj_span(L)[L_i, L_j]‖²_F,
+/// zero iff the span is a Lie algebra. The projection is written out
+/// (‖X‖² − Σ_k ⟨X, L_k⟩²/‖L_k‖²) rather than as a rank-4 difference.
+function closure_defect(L: T^3) -> T^0 = {
+    let per_pair = method_for(L, L) <@> lambda(a: T^2, b: T^2) -> {
+        let br = bracket(a, b)
+        let proj = reduce(method_for(L) <@> lambda(lk: T^2) -> frob(br, lk) * frob(br, lk) / frob(lk, lk) |> compute, (+))
+        frob(br, br) - proj
+    } |> compute
+    reduce(reduce(per_pair, (+)), (+))
+}
+
+/// The derivation (Leibniz) action of A on an order-2 moment tensor:
+/// ρ₂(A) M = A·M + M·Aᵀ. Zero for every A in the symmetry algebra of the law
+/// whose second moment is M; for M = I exactly the antisymmetric A.
+function derivation2(A: T^2, M: T^2) -> T^2 = {
+    let am = mm(A, M)
+    let ma = mm(M, transpose(A, [0, 1]))
+    let r = am + ma
+    r
+}
+
+/// ‖ρ₂(A) M‖²_F -- the order-2 term of the moment-annihilation quadratic form.
+function annihilation2(A: T^2, M: T^2) -> T^0 = {
+    let r = derivation2(A, M)
+    frob(r, r)
+}
+
+/// Squared row norms of a sample set (rows = samples).
+function sqnorms(x: T^2) -> T^1 = method_for(x) <@> lambda(row: T^1) -> prodsum(row, row) |> compute
+
+/// Unbiased (U-statistic) polynomial-kernel MMD² between two sample sets,
+/// kernel (c + ⟨a, b⟩)^k: equals Σ_j binom(k, j) c^{k−j} ‖M_j(x) − M_j(y)‖²_F,
+/// the order-k moment-matching distance (RIGOR.md B2.1), with the diagonal
+/// pairs dropped (B2.6).
+function mmd2_poly_u(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
+    let n = Float64(extents(x)[0])
+    let m = Float64(extents(y)[0])
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let dxx = reduce(method_for(sqnorms(x)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
+    let dyy = reduce(method_for(sqnorms(y)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
+    (sxx - dxx) / (n * (n - 1.0)) + (syy - dyy) / (m * (m - 1.0)) - 2.0 * sxy / (n * m)
+}
+
+/// The Gaussian kernel exp(−‖a − b‖² / 2σ²) on two rows, from inner products.
+function gauss_kernel(a: T^1, b: T^1, s2: Float64) -> T^0 =
+    exp(-(prodsum(a, a) + prodsum(b, b) - 2.0 * prodsum(a, b)) / (2.0 * s2))
+
+/// Unbiased (U-statistic) Gaussian-kernel MMD² between two sample sets. The
+/// Gaussian kernel is characteristic: the population MMD is zero iff the two
+/// laws are equal (RIGOR.md B2.5); the diagonal terms k(x, x) = 1 are dropped.
+function mmd2_gauss_u(x: T^2, y: T^2, sigma: Float64) -> T^0 = {
+    let n = Float64(extents(x)[0])
+    let m = Float64(extents(y)[0])
+    let s2 = sigma * sigma
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    (sxx - n) / (n * (n - 1.0)) + (syy - m) / (m * (m - 1.0)) - 2.0 * sxy / (n * m)
+}
+
+/// One pair's term of the Gaussian-kernel Hessian form q_G(A) (RIGOR.md B2.5,
+/// Gram form): with xa, xb two samples and axa = A·xa, axb = A·xb,
+///     k(xa, xb) · [ ⟨axa, axb⟩/σ² − ⟨u, axa⟩⟨u, axb⟩/σ⁴ ],  u = xa − xb.
+/// Summed over all ordered pairs and divided by n², the result is q̂_G(A),
+/// whose population kernel is exactly sym(P). The pair loop is the caller's
+/// (a two-range map reading its own sample rows): a zip of (x, A·x) cannot yet
+/// be one operand of a multi-array loop.
+function gauss_hessian_pair(xa: T^1, axa: T^1, xb: T^1, axb: T^1, s2: Float64) -> T^0 = {
+    let kab = gauss_kernel(xa, xb, s2)
+    let u = xa - xb
+    kab * (prodsum(axa, axb) / s2 - prodsum(u, axa) * prodsum(u, axb) / (s2 * s2))
+}
+
+/// The V-statistic polynomial-kernel MMD² (every pair kept). For the kernel
+/// (c + ⟨a, b⟩)^k it IS the weighted moment-matching distance
+/// Σ_j binom(k, j) c^{k−j} ‖M̂_j(x) − M̂_j(y)‖²_F of the two SAMPLE moment
+/// sequences, exactly (RIGOR.md B2.2) -- so it vanishes whenever the sample
+/// moments up to order k agree, and its second derivative at the identity along
+/// e^{tA} is twice the moment-annihilation form (B2.3; `poly_hessian_pair`).
+/// As a LOSS over paired samples it is biased toward the identity transform
+/// (B2.6): descend the U forms, read identities off this one.
+function mmd2_poly_v(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
+    let n = Float64(extents(x)[0])
+    let m = Float64(extents(y)[0])
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    sxx / (n * n) + syy / (m * m) - 2.0 * sxy / (n * m)
+}
+
+/// PAIRED U-statistic polynomial-kernel MMD² for y(a) = g·x(a) -- the same n
+/// samples, transformed. Every a = b pair is dropped, in the CROSS term too:
+/// that diagonal is where the dependence between x(a) and y(a) sits, so this
+/// form (and not `mmd2_poly_u`, whose cross term assumes independent samples)
+/// is unbiased for MMD²(P, g_#P) (RIGOR.md B2.6). It can be negative.
+function mmd2_poly_u_paired(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
+    let n = Float64(extents(x)[0])
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let dxx = reduce(method_for(sqnorms(x)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
+    let dyy = reduce(method_for(sqnorms(y)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
+    let dxy = reduce(method_for(zip(x, y)) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute, (+))
+    ((sxx - dxx) + (syy - dyy) - 2.0 * (sxy - dxy)) / (n * (n - 1.0))
+}
+
+/// PAIRED U-statistic Gaussian-kernel MMD² for y(a) = g·x(a); see
+/// `mmd2_poly_u_paired`. At g = I it is exactly zero; the V-statistic exceeds
+/// (n−1)/n times it by (2/n²) Σ_a (1 − k(x(a), y(a))) ≥ 0, the pairing trap.
+function mmd2_gauss_u_paired(x: T^2, y: T^2, sigma: Float64) -> T^0 = {
+    let n = Float64(extents(x)[0])
+    let s2 = sigma * sigma
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let dxy = reduce(method_for(zip(x, y)) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute, (+))
+    ((sxx - n) + (syy - n) - 2.0 * (sxy - dxy)) / (n * (n - 1.0))
+}
+
+/// One pair's term of the polynomial-kernel Hessian form (RIGOR.md B2.4, scalar
+/// form) for κ(s) = (c + s)^k, k ≥ 2: with g = ⟨xa, xb⟩ and axa = A·xa, axb = A·xb,
+///     κ′(g) ⟨axa, axb⟩ + κ″(g) ⟨axa, xb⟩ ⟨xa, axb⟩.
+/// Summed over ALL ordered pairs and divided by n² it is q̂(A) = ½ F″(0) of
+/// F(t) = `mmd2_poly_v`(X, e^{tA} X) -- the moment-annihilation form
+/// Σ_j w_j ‖ρ_j(A) M̂_j‖²_F computed from Gram entries only; over a ≠ b and
+/// divided by n(n−1) it is the paired U-statistic's.
+function poly_hessian_pair(xa: T^1, axa: T^1, xb: T^1, axb: T^1, c: Float64, k: Int64) -> T^0 = {
+    let g = c + prodsum(xa, xb)
+    let kf = Float64(k)
+    kf * g ^ (k - 1) * prodsum(axa, axb) + kf * (kf - 1.0) * g ^ (k - 2) * prodsum(axa, xb) * prodsum(xa, axb)
+}
+
+/// `whiten` for samples that are centred already, or are vectors with no centre.
+function standardise(xc: T^2) = {
+    let n = extents(xc)[0]
+    let d = extents(xc)[1]
+    let xct = transpose(xc, [0, 1])
+    let C: Array<Float64 like Idx<d>, Idx<d>> = gram(xct, xct) / Float64(n)
+    let (Q, l) = m.eigh(C)
+    let rs = method_for(0..d, 0..d) <@> lambda(i, k) -> Q(i, k) / sqrt(l(k)) |> compute
+    let is = method_for(0..d, 0..d) <@> lambda(i, k) -> Q(i, k) * sqrt(l(k)) |> compute
+    let R = gram(rs, Q)
+    let Rinv = gram(is, Q)
+    let Z = gram(xc, R)
+    (Z, R, Rinv)
+}
+
+/// Centre a sample set (rows = samples) and give it unit covariance:
+/// (Z, R, Rinv) with Z(a) = R·(x(a) − mean), R symmetric. A generator L found on
+/// Z acts on the data around their mean as Rinv·L·R. The covariance must have
+/// full rank: drop constant or dependent coordinates first.
+function whiten(x: T^2) = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let xt = transpose(x, [0, 1])
+    let mu = method_for(xt) <@> lambda(col: T^1) -> reduce(col, (+)) / Float64(n) |> compute
+    let xc = method_for(x) <@> lambda(row: T^1) -> row - mu |> compute
+    standardise(xc)
+}
+
+// ---------------------------------------------------------------------------
+// How many symmetries does a SAMPLE show? (plan §4.3)
+//
+// The gap in an eigenvalue ladder cannot answer: there is always a largest gap,
+// so "none" is never found, and a weakly broken direction sits between the
+// exact ones and the rest. `discover` tests each count m = d(d−1)/2, .., 1
+// against the sample's own noise: under "the m lowest directions are exact
+// symmetries" the sum of their eigenvalues is a degenerate U-statistic, whose
+// law the wild (random-sign) bootstrap reproduces once two estimated things are
+// projected out -- the directions themselves and the centre they turn about.
+// The answer is the largest count that is not rejected.
+//
+// The thresholds were set on development laws and then frozen; their scores on
+// other laws and seeds are in docs/research/latent-symmetry/checks/check_count.py.
+
+/// The sample × sample Gaussian kernel, its diagonal pairs dropped.
+function kernel_offdiag(z: T^2, s2: Float64) = {
+    let n = extents(z)[0]
+    method_for(0..n, 0..n) <@> lambda(a, b) -> if a == b then 0.0 else gauss_kernel(z(a), z(b), s2) |> compute
+}
+
+/// Σ_ab w(c, a) h(a, b) w(c, b) for each draw c, h the Hessian pair kernel of the
+/// field u(a) (one direction evaluated at every sample).
+function signed_forms(u: T^2, z: T^2, K: T^2, w: T^2, s2: Float64) -> Array<Float64 like Idx<400>> = {
+    let uu = gram(u, u)
+    let uz = gram(u, z)
+    let n = extents(z)[0]
+    let own = method_for(zip(u, z)) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
+    let h = method_for(0..n, 0..n) <@> lambda(a, b) ->
+        K(a, b) * (uu(a, b) / s2 - (own(a) - uz(a, b)) * (uz(b, a) - own(b)) / (s2 * s2)) |> compute
+    let wh = gram(w, h)
+    method_for(range<Idx<400>>) <@> lambda(c) -> prodsum(wh(c), w(c)) |> compute
+}
+
+/// Standard deviation (population form).
+function spread(v: T^1) -> T^0 = {
+    let c = Float64(extents(v))
+    let mu = reduce(v, (+)) / c
+    sqrt(reduce((v - mu) ^ 2, (+)) / c)
+}
+
+/// The count behind `discover`, `discover_steps` and `discover_motion`: places(s) is 1
+/// when step s is a position, which has a centre, and 0 when it is a vector.
+function count_rotations(x: T^3, places: S^1, key: Int64) = {
+    let resolution: Float64 = 0.01      // the largest unseen break per direction of a settled count
+    let closure: Float64 = 0.1          // the largest closure defect per direction of one
+    let steps = extents(x)[0]
+    let n = extents(x)[1]
+    let d = extents(x)[2]
+    let e = d + 1
+    let p = d * e
+    let v = steps * d                   // coordinates of a whole sample: step s, axis i at s * d + i
+    let top = d * (d - 1) / 2
+    let s2 = Float64(v) / 3.0
+    let pairs = Float64(n) * (Float64(n) - 1.0)
+    let marks = Float64(n) * reduce(method_for(0..steps) <@> lambda(s) -> places(s), (+))
+    let centre = method_for(0..d) <@> lambda(i) -> reduce(method_for(0..steps, 0..n) <@> lambda(s, a) -> places(s) * x(s, a, i), (+), axes = 2) / marks |> compute
+    let pooled = method_for(0..(steps * n), 0..d) <@> lambda(sa, i) -> x(sa / n, sa % n, i) - places(sa / n) * centre(i) |> compute
+    let (white, wr, wi) = standardise(pooled)
+    let z = method_for(0..n, 0..v) <@> lambda(a, c) -> white((c / d) * n + a, c % d) |> compute
+    // each step with its mark appended (1 for a position, 0 for a vector): a generator is a d × (d + 1) matrix, rotation and shift
+    let z1 = method_for(0..n, 0..(steps * e)) <@> lambda(a, c) -> if c % e < d then z(a, (c / e) * d + c % e) else places(c / e) |> compute
+    let K = kernel_offdiag(z, s2)
+    // own(a, rt) = Σ_s z(a, s, r) z1(a, s, t); then the kernel sums Σ_b K(a, b) · of
+    // z1, own, z ⊗ z1 and z ⊗ own
+    let own = method_for(0..n, 0..p) <@> lambda(a, q) -> reduce(method_for(0..steps) <@> lambda(s) -> z(a, s * d + q / e) * z1(a, s * e + q % e), (+)) |> compute
+    let K1 = gram(K, transpose(z1, [0, 1]))
+    let Ko = gram(K, transpose(own, [0, 1]))
+    let zz1 = method_for(0..(v * steps * e), 0..n) <@> lambda(c, b) -> z(b, c / (steps * e)) * z1(b, c % (steps * e)) |> compute
+    let Kz1 = gram(K, zz1)
+    let zown = method_for(0..(v * p), 0..n) <@> lambda(c, b) -> z(b, c / p) * own(b, c % p) |> compute
+    let Kzo = gram(K, zown)
+    // W(a, c, q): the Hessian kernel summed over the second sample
+    let W = method_for(0..n, 0..v, 0..p) <@> lambda(a, c, q) -> {
+        let r1 = q / e
+        let t = q % e
+        let same = if c % d == r1 then K1(a, (c / d) * e + t) / s2 else 0.0
+        let turned = reduce(method_for(0..steps) <@> lambda(s) -> z(a, s * d + r1) * (z(a, c) * K1(a, s * e + t) - Kz1(a, c * steps * e + s * e + t)), (+))
+        same - (turned - z(a, c) * Ko(a, q) + Kzo(a, c * p + q)) / (s2 * s2)
+    } |> compute
+    // the Hessian form on generators, and its ladder from the bottom
+    let Wq = method_for(0..p, 0..(n * v)) <@> lambda(q, ac) -> W(ac / v, ac % v, q) |> compute
+    let Zq = method_for(0..p, 0..(n * v)) <@> lambda(q, ac) -> if (ac % v) % d == q / e then z1(ac / v, ((ac % v) / d) * e + q % e) else 0.0 |> compute
+    let H0 = gram(Zq, Wq) / pairs
+    let H: Array<Float64 like Idx<p>, Idx<p>> = method_for(0..p, 0..p) <@> lambda(i, j) -> (H0(i, j) + H0(j, i)) / 2.0 |> compute
+    let (Q, desc) = m.eigh(H)
+    let lam = method_for(0..p) <@> lambda(i) -> desc(p - 1 - i) |> compute
+    let B = method_for(0..p, 0..p) <@> lambda(i, q) -> Q(q, p - 1 - i) |> compute
+    // the scale: the mean form over unit off-diagonal symmetric directions
+    let offdiag = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then 0.0 else H(i * e + j, i * e + j) + H(i * e + j, j * e + i) |> compute
+    let ref = reduce(reduce(offdiag, (+)), (+)) / (Float64(d) * Float64(d - 1))
+    // random signs, one row of draws per sample
+    let signs = method_for(0..n) <@> lambda(a) -> 2.0 * Float64(floor(2.0 * r.uniform_at(key, 0, a * 400, 400))) - 1.0 |> compute
+    let w = transpose(signs, [0, 1])
+    // u(k, a) = direction k at sample a; P(k·p + j, a) pairs it with direction j there
+    let U = method_for(0..top, 0..n, 0..v) <@> lambda(k, a, c) -> reduce(method_for(0..e) <@> lambda(t) -> B(k, (c % d) * e + t) * z1(a, (c / d) * e + t), (+)) |> compute
+    let WB = gram(B, transpose(Wq, [0, 1]))
+    let P = method_for(0..(top * p), 0..n) <@> lambda(kj, a) -> reduce(method_for(0..v) <@> lambda(c) -> U(kj / p, a, c) * WB(kj % p, a * v + c), (+)) / pairs |> compute
+    let Z = gram(P, w)
+    // base(k, c): the signed statistic of direction k in draw c
+    let base = method_for(0..top) <@> lambda(k) -> signed_forms(U(k), z, K, w, s2) / pairs |> compute
+    let nul = method_for(0..top, 0..400) <@> lambda(k, c) -> {
+        let plain = reduce(method_for(0..(k + 1)) <@> lambda(i) -> base(i, c), (+))
+        let fitted = reduce(method_for(0..(k + 1)) <@> lambda(i) -> reduce(method_for((k + 1)..p) <@> lambda(j) -> Z(i * p + j, c) * Z(i * p + j, c) / (if lam(j) > 1e-12 then lam(j) else 1e-12), (+)), (+))
+        plain - fitted
+    } |> compute
+    let above = method_for(0..top) <@> lambda(k) -> {
+        let stat = reduce(method_for(0..(k + 1)) <@> lambda(i) -> lam(i), (+))
+        reduce(Int64(nul(k) >= stat), (+))
+    } |> compute
+    let rungs = method_for(0..top, 0..3) <@> lambda(k, c) -> {
+        if c == 0 then (1.0 + Float64(above(k))) / 401.0
+        else if c == 1 then 3.0 * spread(nul(k)) / (ref * Float64(k + 1))
+        else lam(k) / ref
+    } |> compute
+    let most = reduce(method_for(0..top) <@> lambda(k) -> if above(k) > 0 then k + 1 else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let sure = reduce(method_for(0..top) <@> lambda(k) -> if rungs(k, 0) > 0.05 then k + 1 else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let size = method_for(0..top) <@> lambda(k) -> sqrt(reduce(method_for(0..d, 0..d) <@> lambda(i, j) -> B(k, i * e + j) * B(k, i * e + j), (+), axes = 2)) |> compute
+    let L = method_for(0..most, 0..d, 0..d) <@> lambda(k, i, j) -> B(k, i * e + j) / size(k) |> compute
+    let count = if most != sure then -1
+                else if most == 0 then 0
+                else if rungs(most - 1, 1) > resolution then -1
+                else if closure_defect(L) > 2.0 * closure * Float64(most) then -1
+                else most
+    (count, L, rungs)
+}
+
+/// The symmetries of the law a sample came from: (count, L, rungs), for samples
+/// x(step, sample, coordinate) of one or more steps. One rotation, about one
+/// centre, turns all steps of a sample together: with `stack(now, next)` these are
+/// the symmetries that a law and its dynamics share.
+///
+/// `count` is the number of independent rotations that preserve the law, or −1
+/// for "cannot tell from this sample". L(k), k < count, are the generators in
+/// the whitened coordinates of `whiten`, all steps pooled, unit Frobenius norm; at −1 they are
+/// the unsettled candidates. Row k of
+/// `rungs` is the evidence for a count of k + 1 (rows below the answer split equal
+/// directions and say nothing against it): its p-value; the break per
+/// direction it would have seen, and the direction's own ladder value, both as
+/// fractions of the ladder value of a direction that is no symmetry.
+///
+/// The count is −1 when p-value levels of 5% and 1/401 give different counts,
+/// when the visible break exceeds 0.01, or when the directions do
+/// not close into a Lie algebra within 0.1. A break weaker than the
+/// resolution IS counted as a symmetry. Compact symmetries only (RIGOR.md B1);
+/// work and memory grow as n².
+function discover_steps(x: T^3, key: Int64) = {
+    let steps = extents(x)[0]
+    let places = method_for(0..steps) <@> lambda(s) -> Float64(1.0) |> compute
+    count_rotations(x, places, key)
+}
+
+/// `discover_steps` for a motion with position and velocity: q and v now, q2 and v2
+/// one step later, each (sample, coordinate). The rotations turn all four together;
+/// velocities have no centre, so none is fitted to them.
+function discover_motion(q: T^2, v: T^2, q2: T^2, v2: T^2, key: Int64) = {
+    let n = extents(q)[0]
+    let d = extents(q)[1]
+    let x = method_for(0..4, 0..n, 0..d) <@> lambda(s, a, i) -> if s == 0 then q(a, i) else if s == 1 then v(a, i) else if s == 2 then q2(a, i) else v2(a, i) |> compute
+    let places = method_for(0..4) <@> lambda(s) -> if s % 2 == 0 then Float64(1.0) else Float64(0.0) |> compute
+    count_rotations(x, places, key)
+}
+
+/// `discover_steps` for plain samples x(sample, coordinate).
+function discover(x: T^2, key: Int64) = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let one = method_for(0..1, 0..n, 0..d) <@> lambda(s, a, i) -> x(a, i) |> compute
+    discover_steps(one, key)
+}
+
+// ---------------------------------------------------------------------------
+// How many symmetries can DYNAMICS allow? (plan, Build note 6)
+//
+// A connected compact symmetry of a map fixes each of its isolated fixed points
+// and commutes with the Jacobian there. No change of coordinates alters that
+// Jacobian's eigenvalues, so they bound the count before any encoder is trained:
+// all real and different allow none, all equal allow every rotation.
+
+/// `spd_solve` through the eigenvalues of A, which are kept off zero.
+function spd_small(A: T^2, b: T^2) -> T^2 = {
+    let p = extents(A)[0]
+    let rows = extents(b)[0]
+    let S: Array<Float64 like Idx<p>, Idx<p>> = A
+    let (Q, l) = m.eigh(S)
+    let least = 1e-16 * l(0) + 1e-300
+    let bq = gram(b, transpose(Q, [0, 1]))
+    let scaled = method_for(0..rows, 0..p) <@> lambda(k, i) -> bq(k, i) / (if l(i) > least then l(i) else least) |> compute
+    gram(scaled, Q)
+}
+
+/// Solve the symmetric positive definite system A·c = b(k) for each row b(k). Above 24
+/// unknowns the first half is eliminated and the rest solved the same way, so that
+/// nearly all the work is in `gram`.
+function spd_solve(A: T^2, b: T^2) -> T^2 = {
+    let p = extents(A)[0]
+    let rows = extents(b)[0]
+    let large = p > 24
+    let h = if large then p / 2 else 0
+    let q = p - h
+    let P = method_for(0..h, 0..h) <@> lambda(i, j) -> A(i, j) |> compute
+    let C = method_for(0..q, 0..h) <@> lambda(i, j) -> A(h + i, j) |> compute
+    let head = method_for(0..rows, 0..h) <@> lambda(k, i) -> b(k, i) |> compute
+    let both = method_for(0..(q + rows), 0..h) <@> lambda(k, i) -> if k < q then A(h + k, i) else b(k - q, i) |> compute
+    let W = if large then spd_solve(P, both) else both
+    let V = method_for(0..q, 0..h) <@> lambda(k, i) -> W(k, i) |> compute
+    let VC = gram(V, C)
+    let bV = gram(head, V)
+    let rest = method_for(0..q, 0..q) <@> lambda(i, j) -> A(h + i, h + j) - (VC(i, j) + VC(j, i)) / 2.0 |> compute
+    let tail = method_for(0..rows, 0..q) <@> lambda(k, i) -> b(k, h + i) - bV(k, i) |> compute
+    let last = if large then spd_solve(rest, tail) else spd_small(rest, tail)
+    let back = gram(last, transpose(V, [0, 1]))
+    method_for(0..rows, 0..p) <@> lambda(k, i) -> if i < h then W(q + k, i) - back(k, i) else last(k, i - h) |> compute
+}
+
+/// The largest singular value of A (`which` = 0), or the k-th largest (`which` = k).
+function singular(A: T^2, which: Int64) -> T^0 = {
+    let p = extents(A)[0]
+    let S: Array<Float64 like Idx<p>, Idx<p>> = gram(A, A)
+    let (Q, l) = m.eigh(S)
+    sqrt(if l(which) > 0.0 then l(which) else 0.0)
+}
+
+/// Are all eigenvalues of J real and different? By Hermite's theorem, exactly when
+/// the matrix of traces tr(J^(i + j)) is positive definite. Up to 8 dimensions.
+function real_and_apart(J: T^2) -> Bool = {
+    let d = extents(J)[0]
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let C = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    let scale = singular(C, 0) + 1e-300
+    // padded with zeros to 8 axes, which changes no trace but that of the identity
+    let unit: Array<Float64 like Idx<8>, Idx<8>> = method_for(range<Idx<8>>, range<Idx<8>>) <@> lambda(i, j) -> if Int64(i) < d && Int64(j) < d then C(Int64(i), Int64(j)) / scale else 0.0 |> compute
+    let ut = transpose(unit, [0, 1])
+    let rec powers: Array<Float64 like Idx<16>, Idx<8>, Idx<8>> =
+        match powers with
+        | zero -> zero
+        | zero :: k -> zero :: unit
+        | prefix :: k -> prefix :: gram(prefix(k - 1), ut)
+    let H: Array<Float64 like Idx<d>, Idx<d>> = method_for(0..d, 0..d) <@> lambda(i, j) -> if i + j == 0 then Float64(d) else reduce(method_for(0..8) <@> lambda(q) -> powers(i + j - 1, q, q), (+)) |> compute
+    let (Q, l) = m.eigh(H)
+    l(d - 1) > 1e-12
+}
+
+/// The 2-norm distance from J to the nearest matrix with a double eigenvalue
+/// (Malyshev's formula, on a grid over the eigenvalue and the coupling).
+function merge_distance(J: T^2) -> T^0 = {
+    let d = extents(J)[0]
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let C = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    let reach = singular(C, 0)
+    let best = method_for(0..81) <@> lambda(u) where omp(u: 1) -> {
+        let shift = reach * (Float64(u) / 40.0 - 1.0)
+        let couplings = method_for(0..46) <@> lambda(g) -> {
+            let coupling = if g == 0 then 0.0 else exp(11.0 * Float64(g - 1) / 44.0 - 9.0)
+            let M = method_for(0..(2 * d), 0..(2 * d)) <@> lambda(i, j) -> {
+                let block = if i / d == j / d then C(i % d, j % d) else 0.0
+                let diag = if i == j then block - shift else block
+                if j == i + d then coupling else diag
+            } |> compute
+            singular(M, 2 * d - 2)
+        }
+        reduce(couplings, lambda(a, b) -> if a > b then a else b)
+    }
+    reduce(best, lambda(a, b) -> if a < b then a else b)
+}
+
+/// The monomials of degree up to 4 in d variables, one row of four factors each;
+/// factor 0 is the constant 1. Row 0 is 1, rows 1..d the variables, and the
+/// monomials of degree up to 3 come before the others.
+function monomials(d: Int64) = {
+    let e = d + 1
+    let codes = e * e * e * e
+    let digit = method_for(0..codes, 0..4) <@> lambda(q, k) -> if k == 0 then q / (e * e * e) else if k == 1 then (q / (e * e)) % e else if k == 2 then (q / e) % e else q % e |> compute
+    let sorted = method_for(0..codes) <@> lambda(q) -> Int64(digit(q, 0) <= digit(q, 1) && digit(q, 1) <= digit(q, 2) && digit(q, 2) <= digit(q, 3)) |> compute
+    let place = method_for(0..codes) <@> lambda(q) -> reduce(method_for(0..(q + 1)) <@> lambda(p) -> sorted(p), (+)) - 1 |> compute
+    let count = reduce(sorted, (+))
+    method_for(0..count, 0..4) <@> lambda(f, k) -> reduce(method_for(0..codes) <@> lambda(q) -> if sorted(q) == 1 && place(q) == f then digit(q, k) else 0, (+)) |> compute
+}
+
+/// The weighted monomials F(f, a), the weighted targets G(i, a) and the least-squares
+/// coefficients (i, f) of a polynomial fit of the map x(a) → y(a) around c. Samples are
+/// weighted by a Gaussian of width h; the first `most` monomials are used.
+function regression(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let terms = most + 0
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let u = method_for(0..n, 0..(d + 1)) <@> lambda(a, i) -> if i == 0 then 1.0 else (x(a, i - 1) - c(i - 1)) / h |> compute
+    let w = method_for(0..n) <@> lambda(a) -> exp(-reduce(method_for(0..d) <@> lambda(i) -> u(a, i + 1) * u(a, i + 1), (+)) / 4.0) |> compute
+    let F = method_for(0..terms, 0..n) <@> lambda(f, a) -> w(a) * u(a, table(f, 0)) * u(a, table(f, 1)) * u(a, table(f, 2)) * u(a, table(f, 3)) |> compute
+    let G = method_for(0..d, 0..n) <@> lambda(i, a) -> w(a) * (y(a, i) - c(i)) |> compute
+    let FF = gram(F, F)
+    let ridge = 1e-10 * reduce(method_for(0..terms) <@> lambda(f) -> FF(f, f), (+)) / Float64(terms) + 1e-200
+    let A = method_for(0..terms, 0..terms) <@> lambda(f, g) -> if f == g then FF(f, g) + ridge else FF(f, g) |> compute
+    let GF = gram(G, F)
+    let coef = spd_solve(A, GF)
+    (F, G, coef)
+}
+
+/// The fit's value at c minus c, its Jacobian at c, and the total weight.
+function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let d = extents(x)[1]
+    let (F, G, coef) = regression(x, y, c, h, table, most)
+    let value = method_for(0..d) <@> lambda(i) -> coef(i, 0) |> compute
+    let J = method_for(0..d, 0..d) <@> lambda(i, j) -> coef(i, j + 1) / h |> compute
+    (value, J, prodsum(F(0), F(0)))
+}
+
+/// A limit on what noise in the measured x does to the fitted Jacobian J: the matrix
+/// R·J⁻ᵀ·H, or a block of it. On average the true state lies N·∇log p(x) from the measured
+/// one (Tweedie), N the covariance of the noise, so the slopes lose J·N·H with
+/// H = −∇∇log p. The fit's residual covariance is R = N' + J·N·Jᵀ, N' the noise of y, so
+/// J·N is at most R·J⁻ᵀ, however the noise is shared between x and y. H is the inverse
+/// covariance of the weighted samples less 1/h².
+function noise_loss(x: T^2, y: T^2, c: T^1, J: U^2, h: Float64, table: S^2, most: Int64) = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let (F, G, coef) = regression(x, y, c, h, table, most)
+    let Ft = transpose(F, [0, 1])
+    let fitted = gram(coef, Ft)
+    let left = method_for(0..d, 0..n) <@> lambda(i, a) -> G(i, a) - fitted(i, a) |> compute
+    let total = prodsum(F(0), F(0))
+    let fourth = reduce(method_for(0..n) <@> lambda(a) -> F(0, a)^4.0, (+))
+    let free = total - fourth / total * Float64(most)
+    let scale = 1.0 / (if free > 1.0 then free else 1.0)
+    let R = gram(left, left)
+    let centre = method_for(0..d) <@> lambda(i) -> reduce(method_for(0..n) <@> lambda(a) -> F(0, a) * F(0, a) * x(a, i), (+)) / total |> compute
+    let near = method_for(0..d, 0..n) <@> lambda(i, a) -> F(0, a) * (x(a, i) - centre(i)) |> compute
+    let packed = gram(near, near)
+    let S = method_for(0..d, 0..d) <@> lambda(i, j) -> packed(i, j) |> compute
+    let one = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then Float64(1.0) else Float64(0.0) |> compute
+    let inverse = spd_solve(S, one)
+    let H = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then inverse(i, j) * total - 1.0 / (h * h) else inverse(i, j) * total |> compute
+    // R·J⁻ᵀ by the normal equations
+    let Jt = method_for(0..d, 0..d) <@> lambda(i, j) -> J(j, i) |> compute
+    let JJ = gram(Jt, Jt)
+    let A = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then JJ(i, j) + 1e-14 else JJ(i, j) |> compute
+    let RJ = method_for(0..d, 0..d) <@> lambda(i, j) -> scale * reduce(method_for(0..d) <@> lambda(k) -> R(i, k) * J(k, j), (+)) |> compute
+    let JN = spd_solve(A, RJ)
+    gram(JN, H)
+}
+
+/// The size of `noise_loss`: its largest singular value.
+function slope_bias(x: T^2, y: T^2, c: T^1, J: U^2, h: Float64, table: S^2, most: Int64) -> Float64 = {
+    let loss = noise_loss(x, y, c, J, h, table, most)
+    singular(loss, 0)
+}
+
+function newton_step(x: T^2, y: T^2, c: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
+    let d = extents(x)[1]
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    // (I - J)·step = value, by the normal equations
+    let Mt = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then 1.0 - J(j, i) else -J(j, i) |> compute
+    let MM = gram(Mt, Mt)
+    let A = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then MM(i, j) + 1e-14 else MM(i, j) |> compute
+    let right = method_for(0..1, 0..d) <@> lambda(o, i) -> reduce(method_for(0..d) <@> lambda(j) -> Mt(i, j) * value(j), (+)) |> compute
+    let step = spd_solve(A, right)
+    let size = sqrt(reduce(method_for(0..d) <@> lambda(i) -> step(0, i) * step(0, i), (+)))
+    let part = if size > 0.5 then 0.5 / size else 1.0
+    method_for(range<Idx<9>>) <@> lambda(i) -> {
+        if Int64(i) == 8 then size
+        else if Int64(i) >= d then 0.0
+        else {
+            let to = c(i) + part * step(0, Int64(i))
+            if to > 6.0 then 6.0 else if to < -6.0 then -6.0 else to
+        }
+    } |> compute
+}
+
+/// Up to 25 Newton steps from c0 towards a fixed point of the fitted map; the first d
+/// entries are the point, entry 8 the length of the last step (1 at the start).
+function fixed_point(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
+    let rec path: Array<Float64 like Idx<26>, Idx<9>> =
+        match path with
+        | zero -> zero
+        | zero :: k -> zero :: c0
+        | prefix :: k -> prefix :: (if prefix(k - 1, 8) > 1e-9 then newton_step(x, y, prefix(k - 1), h, table, terms) else prefix(k - 1))
+    path(25)
+}
+
+function one_draw(key: Int64, stream: Int64, a: Int64) -> Float64 = {
+    let u = r.uniform_at(key, stream, a, 1)
+    u(0)
+}
+
+/// The fixed point near c0 and the fit there, as one row: the Jacobian in 8 × 8
+/// cells, the point (64 to 71), the last Newton step (72), the total weight (73).
+function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<74>> = {
+    let d = extents(x)[1]
+    let c = fixed_point(x, y, c0, h, table, terms)
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    method_for(range<Idx<74>>) <@> lambda(q) -> {
+        let k = Int64(q)
+        if k == 73 then weight
+        else if k >= 64 then c(k - 64)
+        else if k / 8 < d && k % 8 < d then J(k / 8, k % 8)
+        else 0.0
+    } |> compute
+}
+
+/// The fits behind `allowed` and `allowed_motion`, of a state xs(a) and its next state
+/// ys(a): (x, y, J, fits, good, base, weight). The first `space` coordinates are a
+/// position, the rest, if any, its velocity. x and y are the two states with the
+/// positions now whitened, and velocities in the same axes at one common scale.
+///
+/// J is the Jacobian at the fixed point, the mean of the good fits. Row q of `fits` (a
+/// `fit_row`) is fit q % 4 of `widths` on resample q / 4, resample 0 being the sample
+/// itself; the first two are cubic, the others quartic. good(q) is 1 when that fit has a
+/// fixed point and a total weight of `need`. `base` is the fixed point of the cubic fit
+/// of width `first`, where the state moves least, and `weight` that fit's total weight,
+/// 0 for no fixed point.
+function jacobians(xs: T^2, ys: T^2, space: Int64, widths: S^1, first: Float64, need: Float64, key: Int64) = {
+    let n = extents(xs)[0]
+    let d = extents(xs)[1]
+    let s = space + 0
+    let mu = method_for(0..d) <@> lambda(i) -> if i < s then reduce(method_for(0..n) <@> lambda(a) -> xs(a, i), (+)) / Float64(n) else 0.0 |> compute
+    let xc = method_for(0..n, 0..d) <@> lambda(a, i) -> xs(a, i) - mu(i) |> compute
+    let yc = method_for(0..n, 0..d) <@> lambda(a, i) -> ys(a, i) - mu(i) |> compute
+    let places = method_for(0..n, 0..s) <@> lambda(a, i) -> xs(a, i) |> compute
+    let (white, turn, back) = whiten(places)
+    let speeds = method_for(0..(n * s)) <@> lambda(c) -> if d > s then reduce(method_for(0..s) <@> lambda(j) -> xs(c / s, d - s + j) * turn(c % s, j), (+)) else 0.0 |> compute
+    let pace = if d > s then spread(speeds) else 1.0
+    let axes = method_for(0..d, 0..d) <@> lambda(i, j) -> if i / s != j / s then 0.0 else if i < s then turn(i, j) else turn(i % s, j % s) / pace |> compute
+    let x = gram(xc, axes)
+    let y = gram(yc, axes)
+    let table = monomials(d)
+    let quartic = extents(table)[0]
+    let cubic = quartic * 4 / (d + 4)         // C(d + 3, 3) of the C(d + 4, 4)
+    // start where the state moves least; keep the best of the four stillest samples
+    let moved = method_for(0..n) <@> lambda(a) -> reduce(method_for(0..d) <@> lambda(i) -> (y(a, i) - x(a, i)) * (y(a, i) - x(a, i)), (+)) |> compute
+    let stillness = method_for(0..n) <@> lambda(a) -> reduce(method_for(0..n) <@> lambda(b) -> Int64(moved(b) < moved(a)), (+)) |> compute
+    let tries = method_for(0..4) <@> lambda(k) where omp(k: 1) -> {
+        let c0 = method_for(range<Idx<9>>) <@> lambda(i) -> if Int64(i) < d then reduce(method_for(0..n) <@> lambda(a) -> if stillness(a) == k then x(a, Int64(i)) else 0.0, (+)) else 1.0 |> compute
+        fit_row(x, y, c0, first, table, cubic)
+    } |> compute
+    let score = method_for(0..4) <@> lambda(k) -> if tries(k, 72) < 1e-6 then tries(k, 73) else 0.0 |> compute
+    let top = reduce(score, lambda(a, b) -> if a > b then a else b)
+    let pick = reduce(method_for(0..4) <@> lambda(k) -> if score(k) == top then k else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let base: Array<Float64 like Idx<9>> = method_for(range<Idx<9>>) <@> lambda(i) -> if Int64(i) < 8 then tries(pick, 64 + Int64(i)) else 1.0 |> compute
+    // the sample and six resamples, four fits each
+    let fits = method_for(0..28) <@> lambda(q) where omp(q: 1) -> {
+        let draw = q / 4
+        let u = method_for(0..n) <@> lambda(a) -> one_draw(key, draw, a) |> compute
+        let chosen = method_for(0..n) <@> lambda(a) -> if draw == 0 then a else Int64(floor(u(a) * Float64(n))) |> compute
+        let xq = method_for(0..n, 0..d) <@> lambda(a, i) -> x(chosen(a), i) |> compute
+        let yq = method_for(0..n, 0..d) <@> lambda(a, i) -> y(chosen(a), i) |> compute
+        let h: Float64 = widths(q % 4)
+        fit_row(xq, yq, base, h, table, if q % 4 < 2 then cubic else quartic)
+    } |> compute
+    let good = method_for(0..28) <@> lambda(q) -> Int64(fits(q, 72) < 1e-6 && fits(q, 73) >= need) |> compute
+    let used = reduce(good, (+))
+    let share = 1.0 / Float64(if used > 0 then used else 1)
+    let J = method_for(0..d, 0..d) <@> lambda(i, j) -> reduce(method_for(0..28) <@> lambda(q) -> if good(q) == 1 then fits(q, i * 8 + j) else 0.0, (+)) * share |> compute
+    (x, y, J, fits, good, base, top)
+}
+
+/// The largest disagreement between the good fits and their mean J, in the wide × wide
+/// block of the Jacobian that starts at row `down`, column `right`.
+function disagreement(J: T^2, fits: T^2, good: S^1, down: Int64, right: Int64, wide: Int64) -> Float64 = {
+    let size = wide + 0
+    let off = method_for(0..28) <@> lambda(q) -> {
+        let D = method_for(0..size, 0..size) <@> lambda(i, j) -> if good(q) == 1 then fits(q, (down + i) * 8 + right + j) - J(down + i, right + j) else 0.0 |> compute
+        singular(D, 0)
+    } |> compute
+    reduce(off, lambda(a, b) -> if a > b then a else b) + 1e-12
+}
+
+/// How far J is from the matrices that allow more symmetries: the 2-norm distances to
+/// the nearest multiple of the identity and to the nearest matrix with a double
+/// eigenvalue (0 when J has complex ones).
+function distances(J: T^2) -> Array<Float64 like Idx<2>> = {
+    let d = extents(J)[0]
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let round = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    [singular(round, 0), if real_and_apart(J) then merge_distance(J) else 0.0]
+}
+
+/// The distance from J to the nearest matrix with eigenvalue 1: 0 when the fixed point
+/// is not isolated.
+function isolation(J: T^2) -> Float64 = {
+    let d = extents(J)[0]
+    let moving = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - 1.0 else J(i, j) |> compute
+    singular(moving, d - 1)
+}
+
+/// The most symmetries in d dimensions that commute with a matrix at these distances.
+function cap_at(to_round: Float64, to_double: Float64, d: Int64) -> Int64 = {
+    let real_part = (d - 1) * (d - 2) / 2
+    let complex_part = (d / 2) * (d / 2)
+    if to_double > 3.0 then 0
+    else if to_round > 3.0 then (if real_part > complex_part then real_part else complex_part)
+    else d * (d - 1) / 2
+}
+
+/// The most symmetries that the dynamics now(a) → next(a) allow: (cap, evidence).
+/// No encoder is needed, and the answer does not depend on the coordinates.
+///
+/// In d ≤ 8 coordinates the cap is 0 when the Jacobian at an isolated fixed point
+/// has real, different eigenvalues, d(d − 1)/2 when it can be a multiple of the
+/// identity, and max((d − 1)(d − 2)/2, floor(d/2)²) otherwise (in three dimensions 0, 3
+/// and 1). It is −1 for "no answer": no fixed point inside the data, or one that
+/// may not be isolated. A cap is not a count, and a law can break a symmetry that
+/// its dynamics allow.
+///
+/// `evidence` holds distances from the fitted Jacobian, in units of its uncertainty:
+/// to the nearest multiple of the identity, to the nearest matrix with a double
+/// eigenvalue (0 for complex ones), and to the nearest one with eigenvalue 1. Each
+/// must exceed 3 to count. The uncertainty is the largest disagreement between
+/// four local fits on the sample and on six resamples of it,
+/// or, if that is larger, a limit on the bias that noise in `now` gives all fits alike
+/// (`slope_bias`; plan, Build notes 9 and 10).
+function allowed(now: T^2, next: T^2, key: Int64) = {
+    let d = extents(now)[1]
+    let table = monomials(d)
+    let quartic = extents(table)[0]
+    let need = 60.0 * Float64(quartic) / 35.0
+    let widths: Array<Float64 like Idx<4>> = [0.45, 0.6, 0.6, 0.8]
+    let (x, y, J, fits, good, base, weight) = jacobians(now, next, d, widths, 0.45, need, key)
+    let rest = method_for(0..d) <@> lambda(i) -> base(i) |> compute
+    let scatter = disagreement(J, fits, good, 0, 0, d)
+    let shared = slope_bias(x, y, rest, J, 0.6, table, quartic)
+    let doubt = if shared > scatter then shared else scatter
+    let far = distances(J)
+    let alone = isolation(J) / doubt
+    let evidence: Array<Float64 like Idx<3>> = [far(0) / doubt, far(1) / doubt, alone]
+    let used = reduce(good, (+))
+    let cap = if d > 8 || weight < need || used < 23 || alone < 3.0 then -1 else cap_at(evidence(0), evidence(1), d)
+    (cap, evidence)
+}
+
+/// `allowed` for a motion with position and velocity: q and v now, q2 and v2 one step
+/// later, in d ≤ 4 dimensions of space. (cap, evidence, isolation).
+///
+/// A symmetry of space acts on positions, and by its derivative on velocities. At rest
+/// it commutes with each of the four d × d blocks of the Jacobian of (position,
+/// velocity), and the smallest of their caps holds. The rest point must be isolated;
+/// energy may be conserved. Rotations of a (position, velocity) plane, which every
+/// damped oscillator has, are not symmetries of space and are not counted.
+///
+/// evidence(b) holds the first two distances of `allowed` for block b: next position
+/// by position and by velocity, then next velocity by each. `isolation` is the third.
+/// The fits are in 2d dimensions and need more samples: 4000 in the tests at d = 3.
+function allowed_motion(q: T^2, v: T^2, q2: T^2, v2: T^2, key: Int64) = {
+    let n = extents(q)[0]
+    let d = extents(q)[1]
+    let p = 2 * d
+    let xs = method_for(0..n, 0..p) <@> lambda(a, i) -> if i < d then q(a, i) else v(a, i - d) |> compute
+    let ys = method_for(0..n, 0..p) <@> lambda(a, i) -> if i < d then q2(a, i) else v2(a, i - d) |> compute
+    let table = monomials(p)
+    let quartic = extents(table)[0]
+    let widths: Array<Float64 like Idx<4>> = [0.5, 0.6, 0.6, 0.8]
+    let (x, y, J, fits, good, base, weight) = jacobians(xs, ys, d, widths, 0.6, 1e-300, key)
+    let rest = method_for(0..p) <@> lambda(i) -> base(i) |> compute
+    let loss = noise_loss(x, y, rest, J, 0.8, table, quartic)
+    let scatter = disagreement(J, fits, good, 0, 0, p)
+    let shared = singular(loss, 0)
+    let alone = isolation(J) / (if shared > scatter then shared else scatter)
+    let evidence = method_for(0..4, 0..2) <@> lambda(b, k) -> {
+        let down = (b / 2) * d
+        let right = (b % 2) * d
+        let block = method_for(0..d, 0..d) <@> lambda(i, j) -> J(down + i, right + j) |> compute
+        let lost = method_for(0..d, 0..d) <@> lambda(i, j) -> loss(down + i, right + j) |> compute
+        let far = distances(block)
+        let apart = disagreement(J, fits, good, down, right, d)
+        let bias = singular(lost, 0)
+        far(k) / (if bias > apart then bias else apart)
+    } |> compute
+    let used = reduce(good, (+))
+    let least = reduce(method_for(0..4) <@> lambda(b) -> cap_at(evidence(b, 0), evidence(b, 1), d), lambda(a, b) -> if a < b then a else b, d * d)
+    let cap = if d > 4 || weight <= 0.0 || used < 23 || alone < 3.0 then -1 else least
+    (cap, evidence, alone)
+}

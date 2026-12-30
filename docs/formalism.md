@@ -3437,7 +3437,8 @@ differently named axes that one of these three contracts are BL3027, as in
 library's `stats.mean`/`variance`/`stddev`/`median`/`covariance`/`correlation`
 and `arrays.any`/`all`/`argmax`/`argmin`/`cumsum`/`sum`, and `import math as m` for `m.matmul`, `m.solve`,
 `m.lu`/`m.lu_solve`, `m.det`, `m.inv`, `m.cholesky`, `m.qr`, `m.svd`, `m.eigh`, `m.eig`,
-`m.hosvd`. Equivariance signatures live in the ML module
+`m.hosvd`, `m.expm` (scaling-and-squaring Taylor-18, synthesized as plain Blade;
+corpus `math/217`–`219`). Equivariance signatures live in the ML module
 ([features/equivariant-nn.md](features/equivariant-nn.md)); the core carries
 the annotation hook only.
 

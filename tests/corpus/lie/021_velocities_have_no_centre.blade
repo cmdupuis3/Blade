@@ -1,0 +1,27 @@
+// TEST: lie: positions turn about their centre, velocities about zero
+// A round cloud around (3, 0) at velocities around zero has one rotation.
+// `discover_steps` gives all steps the same centre and misses it. A common drift of the
+// velocities breaks it: no shift of the origin takes a drift away. (150 points show the rotation, but
+// are too few to settle the count.)
+import lie
+import rand as r
+type N = Idx<150>
+type D = Idx<2>
+let q: Array<Float64 like N, D> = method_for(range<N>, range<D>) <@> lambda(a, i) -> if Int64(i) == 0 then Float64(3.0) else Float64(0.0) |> compute
+let g: Array<Float64 like N, D> = r.normal_at(16, 1, 0, [150, 2])
+let v: Array<Float64 like N, D> = r.normal_at(16, 2, 0, [150, 2])
+let place: Array<Float64 like N, D> = q + g
+let place2: Array<Float64 like N, D> = place + 0.5 * v
+let v2: Array<Float64 like N, D> = v - 0.4 * g
+let (count, gens, rungs) = lie.discover_motion(place, v, place2, v2, 5)
+let turns = rungs(0, 0) > 0.05
+let steps = stack(place, v, place2, v2)
+let (one_centre, gens1, rungs1) = lie.discover_steps(steps, 5)
+let missed = rungs1(0, 0) < 0.01
+let w: Array<Float64 like N, D> = v + 0.5 * q
+let far: Array<Float64 like N, D> = place + 0.5 * w
+let w2: Array<Float64 like N, D> = w - 0.4 * g
+let (drift, gens2, rungs2) = lie.discover_motion(place, w, far, w2, 5)
+// EXPECT: turns = true
+// EXPECT: missed = true
+// EXPECT: drift = 0

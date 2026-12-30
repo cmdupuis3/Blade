@@ -21,7 +21,8 @@
 ///   m.cholesky(A)                  -- symmetric positive definite -> lower L, A = L L^T (else BL8008)
 ///   m.qr(A)                        -- thin QR -> (Q, R), Q m x r, R r x n, r = min(m, n), R's diagonal >= 0
 ///   m.svd(A) | m.svd(A, SWEEPS)    -- thin SVD, m >= n -> (U, S, V), S descending
-///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending
+///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending; S's size may be known only at run time
+///   m.expm(A)                      -- matrix exponential, A n x n (scaled Taylor-18 + squarings)
 ///   m.unfold(X, MODE)              -- Kolda-Bader mode-n matricization
 ///   m.mode_product(X, U, MODE)     -- tensor x matrix along MODE
 ///   m.hosvd(X) | m.hosvd(X, R1..RN)-- Tucker/HOSVD -> (G, U1, ..., UN)
@@ -121,7 +122,7 @@ let private ensureAtCall (st: GenState) (op: string) (parts: objnull) (make: str
 
 // Op elaboration
 
-let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, unfold, mode_product, hosvd"
+let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, expm, unfold, mode_product, hosvd"
 
 /// The width part of a generated routine's fingerprint: one routine per (op, shape, config, width).
 let private widthKey (p: Prec) = widthName p.Width
@@ -219,6 +220,17 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         Ok (syn (ExprApp (v marker, [luE; pivE; bE])))
     | ("lu_solve" | "lu_solve_t"), _ ->
         Error $"{op}: expected {op}(f, b) with f = lu(A), or {op}(LU, piv, b) -- b a length-n vector, returning x"
+    | "expm", [aE] ->
+        // Synthesized like svd/eigh (a plain Blade body: scaled Taylor-18 Horner plus squarings), so the interpreter
+        // runs it unchanged and a later grad rule can inline it; the shape is the fingerprint.
+        dimsOf env scope "expm" aE |> Result.bind (fun dims ->
+            match dims with
+            | [n; n2] when n = n2 ->
+                ensure st (fingerprint "expm" (box (n, widthKey p))) "expm" (fun nm -> Ok (expmDecl p nm n))
+                |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+            | [n; n2] -> Error $"expm: the argument must be square (got {n}x{n2})"
+            | _ -> Error "expm: the argument must be rank-2 (Array<Float64 like Idx<n>, Idx<n>>)")
+    | "expm", _ -> Error "expm: expected expm(A) with A a square matrix"
     | ("det" | "inv" | "cholesky"), [ aE ] ->
         // (inv's body factors with the `__math_lu` marker and is generated all the same: its operand is the routine's
         // own parameter, so an inline literal argument needs no refusal here.)
@@ -259,6 +271,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
     | "eigh", (aE :: rest) ->
         let markerRoute = List.isEmpty rest && Blade.LinAlgPatterns.lapackAvailable ()
         sweepsArg statics "eigh" rest |> Result.bind (fun sweeps ->
+        match shapeOf env scope aE with
+        // Rank 2 with a length the program knows only when it runs: one routine for every size. It is the Jacobi
+        // routine with the LAPACK gate on too.
+        | Ok (VArray ({ Extents = [ r; c ] } as s)) when r.IsNone || c.IsNone ->
+            elemWidth env "eigh" (labelOf env aE) s |> Result.bind (fun _ ->
+                ensure st (fingerprint "eigh" (box ("runtime", sweeps, widthKey p))) "eigh" (fun nm -> Ok (eighRuntimeDecl p nm sweeps)))
+            |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+        | _ ->
         (if markerRoute then dimsOfMarker else dimsOf) env scope "eigh" aE |> Result.bind (fun dims ->
             match dims with
             | [n; n2] when n = n2 ->
