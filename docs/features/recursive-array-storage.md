@@ -59,7 +59,7 @@ that the steps reuse, and the third holds row 9999.
 |---|---|---|---|
 | in a function or block, later read only at fixed rows, `u(9999)` | a ring of K + 1 rows, plus one row for each row read | `rec-window` | `BLADE_REC_WINDOW=0` |
 | in a function or block, later only folded, with or without a few fixed rows | the ring, with each fold advanced as its row is written | `rec-fold-ring` | `BLADE_REC_FOLD=0` |
-| in a function or block, with a `while` guard or its hand-written form, later read only at its last rows, `x(29)` | the ring; the repeated row is copied into the ring alone | `guard-ring` | `BLADE_REC_WINDOW=0` |
+| in a function or block, with a `while` guard or its hand-written form, later read only at its last rows, `x(29)`, and read by no kernel or nested function | the ring; the repeated row is copied into the ring alone | `guard-ring` | `BLADE_REC_WINDOW=0` |
 | at the top level, where its value is printed | the ring; the loop runs a second time to print | `rec-print-replay` | `BLADE_REC_REPLAY=0` |
 
 K is the largest lag: 1 for `prefix(n - 1)`, 3 for `prefix(n - 3)`. None of this changes a value. Reads

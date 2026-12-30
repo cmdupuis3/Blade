@@ -1,0 +1,59 @@
+// TEST: A Guarded Recursion That A Kernel Or A Nested Function Reads Keeps Every Row
+// The ring of a guarded recursion (`guard-ring`) moves the reads of its last rows to their slot of the ring.
+// A read in the body of a kernel or of a nested function is not moved, so the rule declines there and the
+// recursion keeps its whole budget of rows (gap G1532: such a read took row 50 of a table of 2 rows).
+// The guard stops after row 3, so every later row repeats [3.0, 3.0, 3.0, 3.0].
+type W = Idx<4>
+function refine(v: Array<Float64 like W>) -> Array<Float64 like W> = v + 1.0
+
+// a kernel behind the recursion reads the last row
+function later_kernel(v0: Array<Float64 like W>) -> Array<Float64 like W> = {
+    let rec walk: Array<Float64 like Idx<51>, W> =
+        match walk with
+        | zero -> zero
+        | zero :: q -> zero :: v0
+        | prefix :: n while prefix(n - 1, 3) < 2.5 -> prefix :: refine(prefix(n - 1))
+    let u: Array<Float64 like W> = method_for(range<W>) <@> lambda(i) -> walk(50, i) |> compute
+    u
+}
+
+// the kernel of the step reads the row before
+function step_kernel(v0: Array<Float64 like W>) -> Float64 = {
+    let rec walk: Array<Float64 like Idx<51>, W> =
+        match walk with
+        | zero -> zero
+        | zero :: q -> zero :: v0
+        | prefix :: n while prefix(n - 1, 3) < 2.5 -> prefix :: (method_for(range<W>) <@> lambda(i) -> prefix(n - 1, i) + 1.0)
+    walk(50, 2)
+}
+
+// a nested function reads the last two rows
+function nested(v0: Array<Float64 like W>) -> Float64 = {
+    let rec walk: Array<Float64 like Idx<51>, W> =
+        match walk with
+        | zero -> zero
+        | zero :: q -> zero :: v0
+        | prefix :: n while prefix(n - 1, 3) < 2.5 -> prefix :: refine(prefix(n - 1))
+    function last(scale: Float64) -> Float64 = scale * (walk(50, 1) + walk(49, 2))
+    last(0.5)
+}
+
+// the same read with no callable between: the ring
+function plain(v0: Array<Float64 like W>) -> Float64 = {
+    let rec walk: Array<Float64 like Idx<51>, W> =
+        match walk with
+        | zero -> zero
+        | zero :: q -> zero :: v0
+        | prefix :: n while prefix(n - 1, 3) < 2.5 -> prefix :: refine(prefix(n - 1))
+    walk(50, 2)
+}
+
+let start: Array<Float64 like W> = [0.0, 0.0, 0.0, 0.0]
+let by_later_kernel = later_kernel(start)
+// EXPECT: by_later_kernel = [3.0, 3.0, 3.0, 3.0]
+let by_step_kernel = step_kernel(start)
+// EXPECT: by_step_kernel = 3.0
+let by_nested = nested(start)
+// EXPECT: by_nested = 3.0
+let by_plain = plain(start)
+// EXPECT: by_plain = 3.0

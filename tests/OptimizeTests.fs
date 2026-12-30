@@ -14010,6 +14010,10 @@ let private wholeProgramCases () : bool list =
       // G1261 / G1262: a guarded recursion's ring, and its stacked row
       judge "recursive-arrays" solver None
         [ "guard-ring", "solve", None; "guard-ring", "halve", None; "guard-ring", "pair", None; "row-dest", "solve", None ]
+      // G1532: a kernel or a nested function reads the trajectory in its own body, so the ring is declined
+      judge "recursive-arrays" "9364_guard_ring_declines_a_callable_read.blade" None
+        [ "guard-ring", "later_kernel", Some "in a body of its own"; "guard-ring", "step_kernel", Some "in a body of its own"
+          "guard-ring", "nested", Some "in a body of its own"; "guard-ring", "plain", None ]
       // G1264: a factor with a running sum of its own
       judge "functions" "7703_scalar_factor_with_local_sum.blade" None
         [ "invariant-hoist", "(*) in called", None; "invariant-hoist", "(*) in in_place", None; "invariant-hoist", "(*) in recursion", None ]
