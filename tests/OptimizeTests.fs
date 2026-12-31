@@ -8255,6 +8255,19 @@ let private planCases () =
           (fun d -> applied d && evidenceMentioning "fold form: orbit-class fold (rank 3, 3 classes)" d && evidenceMentioning "weights 1/3/6" d)
           "orbit-class fold, rank 3, weights 1/3/6"
       orbitPass (fun () ->
+          planCase "plan_orbit_fold_sym_permuted" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (fun d -> applied d && evidenceMentioning "orbit-class fold (rank 2, 2 classes)" d)
+              "two permutations of one symmetric cell share its class")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_repeated_axis" (planOrbitSrc (planOrbitNest "g(i, j) * g(i, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "a repeated axis changes the cell")
+      withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_orbit_fold_declined_permuted_repro" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "the ordered mirror walk stays serial")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_antisym_permutation" (planOrbitAntisymSrc.Replace("l(i, j) * l(i, j)", "l(i, j) * l(j, i)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "swapping an antisymmetric pair changes the sign")
+      orbitPass (fun () ->
       planCase "plan_orbit_fold_antisym_even" planOrbitAntisymSrc "fold-form"
           (fun d -> applied d && evidenceMentioning "even kernel" d && evidenceMentioning "strict orbits weight 2" d)
           "strict pool, even kernel, weight 2")

@@ -323,7 +323,7 @@ let private levelOf (resolveCl: IRExpr -> IRCallable option) (comp: IRExpr) (ker
 
 /// The logical walk's SHAPE: everything the licensed plan (the orbit-class
 /// fold) and the strict plan (the ordered orbit scatter) share -- the levels,
-/// the ONE compact read at a permutation of the level coordinates, the group,
+/// reads of ONE compact cell at permutations of the level coordinates, the group,
 /// the cell function `f` (Body, the read substituted by `readVarId`), static
 /// extent and accumulator type. Below `recogniseWalk`'s structural checks the
 /// program IS a logical walk over a compact array.
@@ -399,9 +399,19 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
         let ks = tupleKey idxs0
         levelKeys |> List.forall (fun alts -> ks |> List.exists (fun k -> alts |> List.contains k))
         && (ks |> List.distinct |> List.length) = r
+    // A symmetric accessor is constant on permutations (BladeRep.orbit_perm).
+    // Compare the entire multiset, so g(i,i) cannot alias g(i,j). Keep the
+    // strict route's order checks and never discard an antisymmetric sign.
+    let original = tupleKey idxs0
+    let sameCell xs =
+        let keys = tupleKey xs
+        keys = original
+        || (gix.Symmetry = SymSymmetric && not (fpReproEnabled ())
+            && List.sort keys = List.sort original
+            && levels |> List.forall (fun l -> foldKernelBuiltinOp l.Fold = Some IRAdd && foldReorderLicensed l.Fold))
     let decline why = WalkDeclined why
     if not coversEveryLevel then decline "the read does not use every level coordinate exactly once"
-    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || tupleKey xs <> tupleKey idxs0) then
+    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || not (sameCell xs)) then
         decline "the kernel reads the compact array at more than one coordinate order, or reads a second compact array"
     else
     match gix.Symmetry with
@@ -413,7 +423,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact array's elements are not real numbers (complex / non-numeric storage has no real orbit)"
     | Some et ->
     let readTy = IRTScalar et
-    let body' = substReads gid (fun xs -> tupleKey xs = tupleKey idxs0 && xs |> List.forall isLevel) readTy body
+    let body' = substReads gid (fun xs -> List.forall isLevel xs && sameCell xs) readTy body
     match pureScalarBody levelIds (Set.ofList (levels |> List.map _.ParamName)) Set.empty body' with
     | Some why -> decline why
     | None ->
