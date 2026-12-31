@@ -1662,6 +1662,49 @@ let private orbitCardinalityCases () =
       withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "off" folded None false)
       withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" folded None false) ]
 
+/// These are emission tests. Integer-valued inputs in symmetry/812 exercise
+/// the numerical result separately, including signed reads and a nonzero seed.
+let private orbitFmaCases () =
+    let a = "type N = Idx<2>\nlet A: Array<Float64 like SymIdx<2,N>> = [[1.0,2.0],[3.0]]\n"
+    let product = a + "let s = reduce(method_for(range<N,N>) <@> lambda(i,j) -> A(i,j)*A(i,j), (+), axes = 2)\n"
+    let nested = a + "let s = reduce(method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> A(i,j)*A(i,j), (+)), (+))\n"
+    let classes =
+        "type M = Idx<2>\nlet S: Array<Float64 like SymIdx<3,M>> = [[[1.0,2.0],[3.0]],[[4.0]]]\n"
+        + "let s = reduce(S,(+),axes = 3)\n"
+    let column =
+        "type N = Idx<4>\n"
+        + "let S: Array<Float64 like SymIdx<4,N>> = method_for(range<SymIdx<4,N>>) <@> lambda(i,j,k,l) -> Float64(i) + Float64(l) |> compute\n"
+        + "let r = reduce(S,(+),axes = 3)\n"
+    let repro =
+        a + "function ordered(B: Array<Float64 like SymIdx<2,N>>) where repro -> Float64 = reduce(B,(+),axes = 2)\nlet r = ordered(A)\n"
+    let check label src reassoc contract wantFma wantColumn =
+        let name = "orbit_fma_" + label
+        let emit () =
+            let ll = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+            cppOfSource name src, ll
+        match withGate "BLADE_FP_REASSOC" reassoc (fun () -> withGate "BLADE_FP_CONTRACT" contract emit) with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let c = cpp.Contains "std::fma("
+            let l = ll.Contains "call double @llvm.fma.f64("
+            let cw = cpp.Contains "__orbit_counts[]"
+            let lw = ll.Contains "@.blade.orbit_counts."
+            if c = wantFma && l = wantFma && cw = wantColumn && lw = wantColumn &&
+               (not wantColumn || (cpp.Contains "std::fma(double(__orbit_counts[" && ll.Contains "uitofp i8")) then
+                resultLine Pass name $"both emitters FMA={c} column={cw}"; true
+            else resultLine Fail name $"C++ FMA={c} column={cw}, LLVM FMA={l} column={lw}"; false
+    [ check "auto_product" product null null true false
+      check "nested_product" nested null null true false
+      check "product_off" product null "off" false false
+      check "class_default" classes null null false false
+      check "class_weight" classes "1" "fast" true false
+      check "class_off" classes "1" "off" false false
+      check "suffix" column "1" "fast" true true
+      check "suffix_off" column "1" "0" false false
+      check "function_repro" repro "1" "fast" false false
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" column "1" "fast" false false)
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "fold_disabled" classes "1" "fast" false false) ]
+
 /// The rank-2 orbit-class PASS itself, for the pins that read it: compact
 /// row classes (BLADE_COMPACT_ROW_CLASSES) would otherwise replace it behind
 /// the producer.
@@ -15373,6 +15416,7 @@ let runOptimizeTests () =
           yield! joinAggCases () ]
         @ planCases ()
         @ orbitCardinalityCases ()
+        @ orbitFmaCases ()
         @ coIterIdentityPins ()
         @ siblingCases ()
         @ [ parallelEmissionIsolated (); foldLanesIncludePerProgram (); planTablesPerCompilation (); declSpanResetIsolated () ]

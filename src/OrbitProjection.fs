@@ -27,6 +27,7 @@ type Projection =
       Variables: IRId list
       Tree: Nest list
       Column: byte[] option
+      Arithmetic: Arithmetic
       Logical: int64
       Kept: int }
 
@@ -40,7 +41,7 @@ let private sizes (b: Block) =
         dense, stored, stored * OrbitCardinality.factorial b.Rank
     else dense, binom (b.N + int64 b.Rank - 1L) b.Rank, dense
 
-/// Only for a small, reused integer suffix. Enumerate the suffix itself,
+/// Only for a small, reused suffix with licensed weight products. Enumerate the suffix itself,
 /// never the full array or the dense words. The order follows the value nest.
 let private column (b: Block) =
     let weights = ResizeArray<byte>()
@@ -85,7 +86,7 @@ let private combine (weights: int64 list) (signed: bool) parity zeros =
     let terms = if zeros = 0L then terms else CRep (CZero,zeros) :: terms
     parts * weights.Length, List.reduce (fun a b -> CAdd (a,b)) terms
 
-let private makePlan (source: IRExpr) sid sourceName et acc body (fold: IRCallable) seed
+let private makePlan mode (source: IRExpr) sid sourceName et acc body (fold: IRCallable) seed
                      (read: IRExpr) vars kept (blocks: Block list) =
     let dense, stored, live =
         blocks |> List.map sizes |> List.fold (fun (d,s,l) (x,y,z) -> d*x,s*y,l*z) (1I,1I,1I)
@@ -94,11 +95,12 @@ let private makePlan (source: IRExpr) sid sourceName et acc body (fold: IRCallab
     else
     // When the same short suffix is visited across rows, a byte per
     // suffix cell buys a single branch-free nest. Integer multiplication
-    // wraps like repeated addition. Never use it for floating point.
+    // wraps like repeated addition. A floating column requires the
+    // stronger weight-product licence and uses one FMA per cell.
     let table =
         match blocks with
         | [b] when kept > 0 && b.Rank >= 3 && b.Rank <= 5 && not (strict b)
-                   && b.N >= 4L && stored <= 4096I && acc = ETInt64 -> Some (column b)
+                   && b.N >= 4L && stored <= 4096I && (acc = ETInt64 || mode = WeightFma) -> Some (column b)
         | _ -> None
     let tree = nest table.IsSome blocks
     let rec leaves = function
@@ -114,7 +116,7 @@ let private makePlan (source: IRExpr) sid sourceName et acc body (fold: IRCallab
     let parity = if signed then parityOf body else PEven
     let zeros = int64 (dense - live)
     let count, total = combine weights signed parity zeros
-    let level = { VarId = List.head vars; ParamName = ""; Fold = fold; Seed = seed; MapOmp = false }
+    let level = { VarId = List.head vars; ParamName = ""; Fold = fold; Seed = seed; MapOmp = false; MapRepro = false }
     let p =
         { SourceId = sid; SourceExpr = source; SourceName = sourceName; ElemTy = et; AccTy = acc
           Rank = List.length vars; Extent = blocks.Head.N; Strict = signed
@@ -122,7 +124,7 @@ let private makePlan (source: IRExpr) sid sourceName et acc body (fold: IRCallab
           PoolCells = int64 stored; ZeroCells = zeros; Weights = weights; AccCount = count
           Total = total; ClassCount = weights.Length }
     Ok { Fold = p; Read = read; Variables = vars; Tree = tree; Column = table
-         Logical = int64 dense; Kept = kept }
+         Logical = int64 dense; Kept = kept; Arithmetic = mode }
 
 let private suffix (axes: IRIndexType list) kept =
     let _, blocks =
@@ -140,7 +142,7 @@ let private plainScalar = function
     | IRTScalar (ETFloat64 | ETInt64 as et) -> Ok et
     | _ -> Error "the value and accumulator must be Float64 or Int64"
 
-let private plan resolve name (axes: IRIndexType list) (range: IRIndexType list)
+let private plan allowContract resolve name (axes: IRIndexType list) (range: IRIndexType list)
                  (map: IRCallable) (fold: IRCallable) seed sid ty (idx: IRExpr list) read elem =
     let vars = map.Params |> List.map _.VarId
     let ids = Set.ofList vars
@@ -162,6 +164,7 @@ let private plan resolve name (axes: IRIndexType list) (range: IRIndexType list)
         do! require (orbitFoldEnabled ()) "disabled by BLADE_ORBIT_FOLD=0"
         do! require (not (fpReproEnabled ()) && foldReorderLicensed fold && isPlainAdd fold)
                 "the fold needs a licensed builtin + without reproducible mode"
+        do! require (not map.IsRepro) "the map requires separate rounding (where repro)"
         do! require (not (map.IsOmpParallel || fold.IsOmpParallel)) "retain the requested thread schedule"
         do! require (vars.Length >= 2 && vars.Length <= 6 && vars.Length = range.Length &&
                      kept >= 0 && idx.Length = (axes |> List.sumBy _.Rank) && List.forall staticPlain axes)
@@ -188,12 +191,12 @@ let private plan resolve name (axes: IRIndexType list) (range: IRIndexType list)
                      identity || parityOf body = PEven)
                 "a strict prefix collision needs both positive-zero reads"
         do! require (match seed with IRLit _ -> true | _ -> false) "keep the seed's evaluation order"
-        return! makePlan (IRVar (sid,ty)) sid (name sid) et acc body fold seed read vars kept blocks
+        return! makePlan (arithmetic allowContract acc) (IRVar (sid,ty)) sid (name sid) et acc body fold seed read vars kept blocks
     }
 
 /// Only a complete range over plain logical slots. The nested single-group
 /// path and the ordered scatter stay with OrbitFold.
-let recognise (resolve: IRExpr -> IRCallable option) name comp kernel seed =
+let recognise allowContract (resolve: IRExpr -> IRCallable option) name comp kernel seed =
     match comp with
     | IRApplyCombinator info when info.KernelOutputRank = 0 && not info.HasReynolds && not info.IsCoIteration ->
         match info.Arrays, resolve info.Kernel, resolve kernel with
@@ -204,7 +207,7 @@ let recognise (resolve: IRExpr -> IRCallable option) name comp kernel seed =
                 match node with
                 | IndexOfNamed (sid,(ArrayElem a as ty),idx,_) when not a.IsVirtual &&
                      (a.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone)) ->
-                    found <- Some (plan resolve name a.IndexTypes range map fold seed sid ty idx node a.ElemType)
+                    found <- Some (plan allowContract resolve name a.IndexTypes range map fold seed sid ty idx node a.ElemType)
                     false
                 | _ -> true)
             found
@@ -217,4 +220,7 @@ let form (p: Projection) =
         | Some bytes -> $"static suffix column ({bytes.Length} bytes)"
         | None when p.Fold.Weights.Length = 1 -> "constant counts"
         | None -> "factorized runs"
-    $"orbit cardinality: {mode}, {p.Kept} fixed, {p.Fold.PoolCells} canonical visits for {p.Logical} logical terms, {p.Fold.ZeroCells} suffix collisions"
+    let operations =
+        if p.Column.IsSome && p.Arithmetic = WeightFma then "orbit-weight FMA per suffix cell"
+        else arithmeticForm p.Arithmetic p.Fold
+    $"orbit cardinality: {mode}, {p.Kept} fixed, {p.Fold.PoolCells} canonical visits for {p.Logical} logical terms, {p.Fold.ZeroCells} suffix collisions; {operations}"

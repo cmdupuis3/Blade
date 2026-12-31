@@ -207,9 +207,9 @@ let math =
 let fpReassoc =
     knob "BLADE_FP_REASSOC" Policy [ Compiler ] "on: the licensed fast fold forms"
         [ v "0 / off" "the compatibility spelling of BLADE_FP_REPRO=1"
-          v "1" "explicit: also lets the Reynolds term merger flatten float `+` / `*` chains (corpus reynolds/026)" ]
+          v "1" "explicit: allow Reynolds flattening and, with contraction, weighted orbit FMA" ]
         Cleared EnvOnly true
-        "Default on; 0/off is the compatibility spelling of BLADE_FP_REPRO=1, and an explicit 1 lets the Reynolds merger flatten float chains."
+        "Default on for licensed folds. An explicit 1 also allows Reynolds flattening and orbit-weight FMA when contraction is enabled."
 
 // ---- AD ----
 let adHaloGather =
@@ -496,8 +496,8 @@ let tileTune =
         Cleared EnvOnly true
         "Speed-only key=value parameters of the packed-tile drivers, cell epilogues and scatters; no bit depends on them."
 let orbitFold =
-    armOn "BLADE_ORBIT_FOLD" []
-        "A licensed (+) fold over a compact array's logical cells is one orbit-class pass over the packed pool."
+    gateOn "BLADE_ORBIT_FOLD" []
+        "A licensed (+) fold over compact logical cells can use orbit classes or a shared suffix column. Floating-point contraction follows the build settings."
 let domainDiagonal =
     armOn "BLADE_DOMAIN_DIAGONAL" [ v "single" "one diagonal per inner run, not four (the C++ lane)" ]
         "A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest."

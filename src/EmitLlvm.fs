@@ -1813,6 +1813,16 @@ let private ln (c: Ctx) (s: string) = c.Fn.Body.Add("  " + s)
 let private lbl (c: Ctx) (l: string) = c.Fn.Body.Add(l + ":")
 let private need (c: Ctx) (decl: string) = c.Out.Externs.Add decl |> ignore
 
+/// Explicit and planner-selected FMA share a single-rounding intrinsic.
+/// Selection is the caller's job. Source fma is unconditional.
+let private fusedMultiplyAdd c w (va: Val) (vb: Val) (vc: Val) : Val =
+    let sfx = if w = ScF32 then "f32" else "f64"
+    need c ($"declare {llTy w} @llvm.fma.{sfx}({llTy w}, {llTy w}, {llTy w})")
+    let dest = freshReg c
+    ln c (renderCall { Dest = Some dest; RetTy = w; Callee = "@llvm.fma." + sfx
+                       Args = [ w, va.Reg; w, vb.Reg; w, vc.Reg ] })
+    { Reg = dest; Ty = w }
+
 /// Claim an attribute group and render its `#N` reference (empty when function
 /// attributes are switched off).
 let private attrRef (c: Ctx) (g: int) : string =
@@ -4412,15 +4422,10 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
     // float) in the C++ lane): the IR types that node Float32.
     | IRFma (a, b, cc) ->
         let w = match scalarTyOf (typeOf e) with Some ScF32 -> ScF32 | _ -> ScF64
-        let sfx = if w = ScF32 then "f32" else "f64"
-        need c ($"declare {llTy w} @llvm.fma.{sfx}({llTy w}, {llTy w}, {llTy w})")
         let va = coerce c w (emitExpr c a)
         let vb = coerce c w (emitExpr c b)
         let vc = coerce c w (emitExpr c cc)
-        let dest = freshReg c
-        ln c (renderCall { Dest = Some dest; RetTy = w; Callee = "@llvm.fma." + sfx
-                           Args = [ w, va.Reg; w, vb.Reg; w, vc.Reg ] })
-        { Reg = dest; Ty = w }
+        fusedMultiplyAdd c w va vb vc
 
     | IRIf (cond, tb, fb) ->
         let resTy = requireScalar "an if-expression" (typeOf e)
@@ -7455,6 +7460,7 @@ and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: 
                   let fold = (List.last p.Levels).Fold
                   let licensed = foldFmfDecorable c fold
                   let negBody = Blade.OrbitFold.negatedBody p
+                  let mode = Blade.OrbitFold.arithmetic (contractLicensed () && not (inReproBody c)) p.AccTy
                   let ptr = allocPool c a.Elem (string (shapeCells a.Groups))
                   let parts = [ for _ in 1 .. p.AccCount -> allocPool c accTy (string n) ]
                   let evalAt (body: IRExpr) (v: Val) : Val =
@@ -7483,9 +7489,13 @@ and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: 
                           let trips = if from = "0" then len else i64Bin c "sub" len from
                           emitCountedLoopTo c trips (fun k ->
                               let x = loadCell c a.Elem (gepCell c a.Elem ptr (i64Add c rb (i64Add c from k)))
-                              let f = evalAt body x
                               let cur = loadSlot c acc accTy
-                              let next = withFoldFmf c licensed (fun () -> coerce c accTy (applyKernel c fold [ KScalar cur; KScalar f ]))
+                              let next =
+                                  match Blade.OrbitFold.productOperands mode body with
+                                  | Some (a,b) -> fusedMultiplyAdd c accTy (evalAt a x) (evalAt b x) cur
+                                  | None ->
+                                      let f = evalAt body x
+                                      withFoldFmf c licensed (fun () -> coerce c accTy (applyKernel c fold [ KScalar cur; KScalar f ]))
                               ln c ($"store {(llTy accTy)} {next.Reg}, ptr {acc}"))
                           storeCell c accTy (gepCell c accTy dst i) (loadSlot c acc accTy)
                       if strict then
@@ -7504,7 +7514,7 @@ and private tryBindCompactRowProducer (c: Ctx) (id: IRId) (name: string) (plan: 
 
 /// The compact row-class CONSUMER: each class total is its rank-1 pool of row
 /// partials summed in ASCENDING ROW ORDER from zero (no licence flags), then
-/// the orbit plan's addition-only combine and outer seed (orbitCombineLlvm).
+/// the orbit plan's class combine and outer seed (orbitCombineLlvm).
 and private compactRowConsumer (c: Ctx) (plan: Blade.Optimize.CompactRowPlan) : Val option =
     let srcName i = match Map.tryFind i c.Mod.ModuleNames with Some n -> n | None -> $"__v{i}"
     match Blade.OrbitFold.recognise (fun e -> e) resolveCallable srcName plan.ConsumerComp plan.ConsumerKernel plan.ConsumerSeed, plan.EmittedLlvm.Value with
@@ -12414,7 +12424,8 @@ and private emitOrbitFold (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (a: ArrVal) (a
     let r = p.Rank
     let negBody = Blade.OrbitFold.negatedBody p
     let formLine = Blade.OrbitFold.planForm p
-    ln c ($"; {formLine}: the logical sum over the pool of `{p.SourceName}`, regrouped (licensed)")
+    let mode = Blade.OrbitFold.arithmetic (contractLicensed () && not (inReproBody c)) p.AccTy
+    ln c ($"; {formLine}: the logical sum over the pool of `{p.SourceName}`, regrouped (licensed); {Blade.OrbitFold.arithmeticForm mode p}")
     // f at a value: bind the read variable to it for the body's emission.
     let evalAt (body: IRExpr) (v: Val) : Val =
         let slot = allocaOf c (llTy v.Ty)
@@ -12439,18 +12450,21 @@ and private emitOrbitFold (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (a: ArrVal) (a
     let zeroAcc = coerce c accTy (emitExpr c (if isFloatSc accTy then IRLit (IRLitFloat 0.0) else IRLit (IRLitInt 0L)))
     let accs = [ for _ in 1 .. p.AccCount -> allocaOf c (llTy accTy) ]
     for s in accs do ln c ($"store {(llTy accTy)} {zeroAcc.Reg}, ptr {s}")
-    let bump (k: int) (v: Val) =
+    let bump (k: int) body x =
         let cur = loadSlot c (accs[k]) accTy
-        let next = add true cur v
+        let next =
+            match Blade.OrbitFold.productOperands mode body with
+            | Some (a,b) -> fusedMultiplyAdd c accTy (evalAt a x) (evalAt b x) cur
+            | None -> add true cur (evalAt body x)
         ln c ($"store {(llTy accTy)} {next.Reg}, ptr {accs[k]}")
     let weightIndex (mults: int list) =
         let w = Blade.OrbitFold.orbitWeight mults
         p.Weights |> List.findIndex ((=) w)
     let cell (mults: int list) (x: Val) =
         if p.Strict then
-            bump 0 (evalAt p.Body x)
-            if p.AccCount = 2 then bump 1 (evalAt negBody x)
-        else bump (weightIndex mults) (evalAt p.Body x)
+            bump 0 p.Body x
+            if p.AccCount = 2 then bump 1 negBody x
+        else bump (weightIndex mults) p.Body x
     if p.PoolCells > 0L then
         let oo = allocaOf c "i64"
         ln c ($"store i64 0, ptr {oo}")
@@ -12484,7 +12498,7 @@ and private emitOrbitFold (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (a: ArrVal) (a
 /// Scoped slots keep the map parameters out of the enclosing function.
 and private tryOrbitProjection (c: Ctx) comp kernel seed : Val option =
     let name id = Map.tryFind id c.Mod.ModuleNames |> Option.defaultValue $"__v{id}"
-    match Blade.OrbitProjection.recognise resolveCallable name comp kernel seed with
+    match Blade.OrbitProjection.recognise (contractLicensed () && not (inReproBody c)) resolveCallable name comp kernel seed with
     | Some (Ok plan) when not c.Scope.FoldOperandWrites ->
         let p = plan.Fold
         match c.Fn.ArrSlots.TryGetValue p.SourceId with
@@ -12513,19 +12527,26 @@ and private tryOrbitProjection (c: Ctx) comp kernel seed : Val option =
                     let data = bytes |> Array.map (fun w -> $"i8 {w}") |> String.concat ", "
                     c.Out.Globals.Add($"{symbol} = private unnamed_addr constant [{bytes.Length} x i8] [{data}]")
                     symbol, cursor ())
-            let weighted (v: Val) =
-                match column with
-                | None -> v
-                | Some (symbol, cursor) ->
-                    let i = (advance cursor).Reg
-                    let address, b, w = freshReg c, freshReg c, freshReg c
-                    ln c ($"{address} = getelementptr inbounds i8, ptr {symbol}, i64 {i}")
-                    ln c ($"{b} = load i8, ptr {address}")
-                    ln c ($"{w} = zext i8 {b} to i64")
-                    { Reg = i64Bin c "mul" v.Reg w; Ty = ScI64 }
-            let add k value =
+            let updateAcc k body =
                 let cur = loadSlot c accs[k] ty
-                let next = withFoldFmf c false (fun () -> coerce c ty (applyKernel c fold [KScalar cur; KScalar value]))
+                let eval expr = coerce c ty (emitExpr c expr)
+                let add value = withFoldFmf c false (fun () -> coerce c ty (applyKernel c fold [KScalar cur; KScalar value]))
+                let next =
+                    match column, Blade.OrbitFold.productOperands plan.Arithmetic body with
+                    | Some (symbol, cursor), _ ->
+                        let i = (advance cursor).Reg
+                        let address, b, w = freshReg c, freshReg c, freshReg c
+                        ln c ($"{address} = getelementptr inbounds i8, ptr {symbol}, i64 {i}")
+                        ln c ($"{b} = load i8, ptr {address}")
+                        let v = eval body
+                        if ty = ScF64 then
+                            ln c ($"{w} = uitofp i8 {b} to double")
+                            fusedMultiplyAdd c ty { Reg = w; Ty = ty } v cur
+                        else
+                            ln c ($"{w} = zext i8 {b} to i64")
+                            add { Reg = i64Bin c "mul" v.Reg w; Ty = ScI64 }
+                    | None, Some (a,b) -> fusedMultiplyAdd c ty (eval a) (eval b) cur
+                    | None, None -> add (eval body)
                 ln c ($"store {llTy ty} {next.Reg}, ptr {accs[k]}")
             let scoped id (v: Val) work =
                 let old = c.Fn.Slots.TryGetValue id
@@ -12555,8 +12576,8 @@ and private tryOrbitProjection (c: Ctx) comp kernel seed : Val option =
                             | None -> emitExpr c plan.Read
                         scoped Blade.OrbitFold.readVarId x (fun () ->
                             let k = List.findIndex ((=) w) p.Weights * (if dual then 2 else 1)
-                            add k (weighted (coerce c ty (emitExpr c p.Body)))
-                            if dual then add (k+1) (coerce c ty (emitExpr c (Blade.OrbitFold.negatedBody p))))
+                            updateAcc k p.Body
+                            if dual then updateAcc (k+1) (Blade.OrbitFold.negatedBody p))
                     let bind (id,d) next = fun () -> scoped id { Reg = coords[d]; Ty = ScI64 } next
                     if ordinal.IsSome then update ()
                     else List.foldBack bind (List.zip plan.Variables levels) update ()
@@ -12565,10 +12586,8 @@ and private tryOrbitProjection (c: Ctx) comp kernel seed : Val option =
         | _ -> None
     | _ -> None
 
-/// The orbit plan's ADDITION-ONLY combine of the class totals `accVals` into
-/// `seed + total` (no `reassoc`, so LLVM may not rewrite `rep(S, w)` into a
-/// product it could contract). Shared by the orbit-class pass and the compact
-/// row-class consumer.
+/// The shared orbit total. Keep reassociation off the repetition tree.
+/// Only the planner can introduce an explicit weight FMA.
 and private orbitCombineLlvm (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (elem: Sc) (accTy: Sc) (accVals: Val list) : Val =
     let fold = (List.last p.Levels).Fold
     let evalAt (body: IRExpr) (v: Val) : Val =
@@ -12603,13 +12622,17 @@ and private orbitCombineLlvm (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (elem: Sc) 
             let x' = combine x
             let y' = combine y
             add x' y'
+        | Blade.OrbitFold.CFma (w,x,tail) ->
+            let weight = coerce c accTy (emitExpr c (IRLit (IRLitFloat (float w))))
+            fusedMultiplyAdd c accTy weight (combine x) (combine tail)
         | Blade.OrbitFold.CRep (x, w) ->
             let b = combine x
             let mutable acc = b
             for dbl in Blade.OrbitFold.repSteps w do
                 acc <- add acc (if dbl then acc else b)
             acc
-    let total = combine p.Total
+    let mode = Blade.OrbitFold.arithmetic (contractLicensed () && not (inReproBody c)) p.AccTy
+    let total = combine (Blade.OrbitFold.contractedTotal mode p)
     let seed = coerce c accTy (emitExpr c p.OuterSeed)
     add seed total
 

@@ -9398,6 +9398,17 @@ and private reduceFoldCoIterationGuards (ctxForced: CodeGenContext) (compExpr: I
         | _ -> []
     own @ cross
 
+/// Both orbit walks use the same per-cell arithmetic. A byte-column
+/// weight multiplies the complete kernel result, even for a product body.
+and private orbitUpdateCpp (ctx: CodeGenContext) (p: Blade.OrbitFold.OrbitPlan)
+                           mode column (xName: string) (acc: string) =
+    let c = { ctx with VarNames = ctx.VarNames.Add(Blade.OrbitFold.readVarId, xName) }
+    let render e = exprToCppCtx c e
+    if not column then orbitProductUpdateCpp mode p.Body render acc
+    elif mode = Blade.OrbitFold.WeightFma then
+        $"std::fma(double(__orbit_counts[__oi++]), ({render p.Body}), {acc})"
+    else $"{acc} + int64_t(__orbit_counts[__oi++]) * ({render p.Body})"
+
 /// The orbit-class fold's C++ (Blade.OrbitFold, whose header carries the
 /// regrouping proof). One pass over the packed pool in storage (lex) order:
 /// the nest splits every level after the first into its EQUAL case (the
@@ -9405,30 +9416,27 @@ and private reduceFoldCoIterationGuards (ctxForced: CodeGenContext) (compExpr: I
 /// has a static equality pattern -- hence a static orbit weight and a
 /// static accumulator -- and the innermost greater case is a contiguous run
 /// of the pool, an `omp simd` reduction into its class accumulator. The
-/// class sums then combine by additions only (`OrbitFold.repSteps`), never a
-/// multiply a contracting compiler could fuse.
+/// class sums then combine according to the orbit arithmetic licence.
 and genOrbitFoldCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: string) (p: Blade.OrbitFold.OrbitPlan) : string list =
     let accCpp = primTypeToCpp p.AccTy
     let elemCpp = primTypeToCpp p.ElemTy
     let n = p.Extent
     let r = p.Rank
-    let renderF (xName: string) =
-        let c = { ctx with VarNames = Map.add Blade.OrbitFold.readVarId xName ctx.VarNames }
-        exprToCppCtx c p.Body
+    let mode = Blade.OrbitFold.cppArithmetic p
     let accName (k: int) = $"__oa{k}"
     let weightIndex (mults: int list) =
         let w = Blade.OrbitFold.orbitWeight mults
         p.Weights |> List.findIndex ((=) w)
-    let fx = renderF "__ox"
-    let fxn = renderF "__oxn"
+    let update k = orbitUpdateCpp ctx p mode false "__ox" (accName k)
+    let mirror = orbitUpdateCpp ctx p mode false "__oxn" (accName 1)
     let cellUpdates (mults: int list) (i2: string) : string list =
         if p.Strict then
-            [ yield $"{i2}{accName 0} = {accName 0} + ({fx});"
+            [ yield $"{i2}{accName 0} = {update 0};"
               if p.AccCount = 2 then
-                  yield $"{i2}{{ const {elemCpp} __oxn = -__ox; {accName 1} = {accName 1} + ({fxn}); }}" ]
+                  yield $"{i2}{{ const {elemCpp} __oxn = -__ox; {accName 1} = {mirror}; }}" ]
         else
             let k = weightIndex mults
-            [ $"{i2}{accName k} = {accName k} + ({fx});" ]
+            [ $"{i2}{accName k} = {update k};" ]
     let single (mults: int list) (i2: string) : string list =
         [ yield $"{i2}{{"
           yield $"{i2}    const {elemCpp} __ox = __opool[__oo++];"
@@ -9475,7 +9483,7 @@ and genOrbitFoldCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: s
     let strictLit = if p.Strict then "true" else "false"
     [ yield $"{ind}{accCpp} {name} = {exprToCppCtx ctx p.OuterSeed};"
       yield $"{ind}{{"
-      yield $"{i1}// {Blade.OrbitFold.planFormCpp p}: the logical sum over the {group}<{r}, {n}> pool of `{p.SourceName}`, regrouped (licensed); class sums combine by additions only"
+      yield $"{i1}// {Blade.OrbitFold.planFormCpp p}: the logical sum over the {group}<{r}, {n}> pool of `{p.SourceName}`, regrouped (licensed); {Blade.OrbitFold.arithmeticForm mode p}"
       yield! ompMarker
       yield $"{i1}{accCpp} {accDecl};"
       if p.PoolCells > 0L && threaded then
@@ -9537,10 +9545,8 @@ and genOrbitFoldCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: s
 and private genProjectionCpp (ctx: CodeGenContext) (ind: string) (name: string) (plan: Blade.OrbitProjection.Projection) =
     let p = plan.Fold
     let ty = primTypeToCpp p.AccTy
-    let render x =
-        exprToCppCtx { ctx with VarNames = ctx.VarNames.Add(Blade.OrbitFold.readVarId, x) } p.Body
-    let pos = render "__ox"
-    let neg = render "__on"
+    let pos = orbitUpdateCpp ctx p plan.Arithmetic plan.Column.IsSome "__ox"
+    let neg = orbitUpdateCpp ctx p plan.Arithmetic false "__on"
     let dual = p.Strict && p.Parity = Blade.OrbitFold.PUnknown
     let coord d = $"__oc{d}"
     let rec emit i = function
@@ -9556,13 +9562,13 @@ and private genProjectionCpp (ctx: CodeGenContext) (ind: string) (name: string) 
                 if plan.Kept = 0 then "__opool[__opos++]"
                 else exprToCppCtx { ctx with VarNames = names } plan.Read
             let slot = (List.findIndex ((=) w) p.Weights) * (if dual then 2 else 1)
-            let term = if plan.Column.IsSome then $"int64_t(__orbit_counts[__oi++]) * ({pos})" else $"({pos})"
+            let acc, mirror = $"__oa{slot}", $"__oa{slot+1}"
             [ yield $"{i}{{"
               yield $"{i}    const {primTypeToCpp p.ElemTy} __ox = {read};"
-              yield $"{i}    __oa{slot} += {term};"
+              yield $"{i}    {acc} = {pos acc};"
               if dual then
                   yield $"{i}    const {primTypeToCpp p.ElemTy} __on = -__ox;"
-                  yield $"{i}    __oa{slot+1} += ({neg});"
+                  yield $"{i}    {mirror} = {neg mirror};"
               yield $"{i}}}" ]
     let i = ind + "    "
     let lines,total = genOrbitTotalCpp ctx i p
@@ -9587,9 +9593,7 @@ and private genProjectionCpp (ctx: CodeGenContext) (ind: string) (name: string) 
       yield $"{i}{name} += {total};"
       yield $"{ind}}}" ]
 
-/// The orbit plan's ADDITION-ONLY combine of its class accumulators
-/// `__oa<k>` into the logical total (`rep(S, w)` as doubling / adding
-/// steps, never a multiply a compiler could contract), plus the strict
+/// Combine the class accumulators by the shared rounding plan, plus the strict
 /// group's `f(+0)` zero-class value: the lines (at indent `i1`) and the
 /// total's name. Shared by the orbit-class pass and the compact row-class
 /// consumer, so both combine the same way.
@@ -9616,31 +9620,36 @@ and genOrbitTotalCpp (ctx: CodeGenContext) (i1: string) (p: Blade.OrbitFold.Orbi
             let a' = emitC a
             let b' = emitC b
             fresh $"{a'} + {b'}"
+        | Blade.OrbitFold.CFma (w,x,tail) ->
+            let a = emitC x
+            let b = emitC tail
+            fresh $"std::fma({accCpp}({w}LL), {a}, {b})"
         | Blade.OrbitFold.CRep (x, w) ->
             let b = emitC x
             let mutable acc = b
             for dbl in Blade.OrbitFold.repSteps w do
                 acc <- fresh (if dbl then $"{acc} + {acc}" else $"{acc} + {b}")
             acc
-    let total = emitC p.Total
+    let total = emitC (Blade.OrbitFold.contractedTotal (Blade.OrbitFold.cppArithmetic p) p)
     (List.ofSeq combineLines, total)
 
 /// The compact row-class CONSUMER (Blade.Optimize.planCompactRowClasses, B3):
 /// the producer's nest stored each packed row's class partials into
 /// `parts` (one rank-1 array per accumulator, `n` rows); each class total is
 /// their sum in ASCENDING ROW ORDER from +0, then the orbit plan's own
-/// addition-only combine and outer seed -- the same multiset, regrouped by
+/// class combine and outer seed -- the same multiset, regrouped by
 /// rows (licensed, as the orbit pass is), and a function of the data alone.
 and genCompactRowCombineCpp (ctx: CodeGenContext) (ind: string) (name: string) (p: Blade.OrbitFold.OrbitPlan) (parts: string list) : string list =
     let accCpp = primTypeToCpp p.AccTy
     let i1 = ind + "    "
     let (combineLines, total) = genOrbitTotalCpp ctx i1 p
     let classes = parts.Length
+    let method = Blade.OrbitFold.combineForm (Blade.OrbitFold.cppArithmetic p) p
     recordCodegenDecision "compact-row-classes" "" Blade.Effects.Applied
         [ $"compact row classes ({classes} classes), per-row partials, combined in row order"
-          $"`{p.SourceName}`'s packed rows each stored their class partials as they were produced; no second pass over the {p.PoolCells}-cell pool; addition-only combine (licensed regrouping); bits independent of team size" ]
+          $"`{p.SourceName}`'s packed rows each stored their class partials as they were produced; no second pass over the {p.PoolCells}-cell pool; {method}; bits independent of team size" ]
     recordFoldForm "" $"compact row classes (rank {p.Rank}, {p.ClassCount} classes)"
-        $"the orbit-class sums of `{p.SourceName}` (rank {p.Rank}, extent {p.Extent}) taken per packed row behind the producer, combined in row order by additions only (licensed regrouping); no pass over the pool"
+        $"the orbit-class sums of `{p.SourceName}` (rank {p.Rank}, extent {p.Extent}) taken per packed row behind the producer, combined in row order; {method}; no pass over the pool"
     let ompMarker =
         if Blade.OrbitFold.ompRequested p then
             let phrase = ompSuppressedPhrase "compact row classes: the fold's terms were summed per row inside the producer's nest (its team, when it has one); the row combine is a serial pass over the row partials"
@@ -9648,7 +9657,7 @@ and genCompactRowCombineCpp (ctx: CodeGenContext) (ind: string) (name: string) (
         else []
     [ yield $"{ind}{accCpp} {name} = {exprToCppCtx ctx p.OuterSeed};"
       yield $"{ind}{{"
-      yield $"{i1}// compact row classes: the class partials of each packed row of `{p.SourceName}` were stored as the row was produced; each class sums them in ascending row order, then the orbit plan's addition-only combine"
+      yield $"{i1}// compact row classes: the class partials of each packed row of `{p.SourceName}` were stored as the row was produced; each class sums them in ascending row order, then {method}"
       yield! ompMarker
       for k in 0 .. classes - 1 do
           yield $"{i1}{accCpp} __oa{k} = {accCpp}(0);"
@@ -9948,7 +9957,7 @@ and genReduceComputeBindingCore (ctx: CodeGenContext) (binding: IRBinding) (buil
         | _ -> e
     let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
     let projection =
-        match Blade.OrbitProjection.recognise resolveCallable sourceName (resolveDeferred compExpr) kernelExpr seedExpr with
+        match Blade.OrbitProjection.recognise (not (Blade.LinAlgPatterns.reproScopeActive ())) resolveCallable sourceName (resolveDeferred compExpr) kernelExpr seedExpr with
         | Some (Ok plan) when ctx.VarNames.ContainsKey plan.Fold.SourceId &&
                                not (ctx.DeferredComputations.ContainsKey plan.Fold.SourceId) -> Some plan
         | None -> None

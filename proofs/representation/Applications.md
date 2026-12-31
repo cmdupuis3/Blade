@@ -163,6 +163,38 @@ The measurements below use GCC 16.2.0 on the development machine. Entries give n
 
 The fastest layout changes with the inner width. At $m=3$ each inner row has just three cells. A row reduction pays its setup cost 528 times, and the flat double column wins. At $m=64$ the inner width is 2,016. Both row factors and runs take about 0.39 ns per cell, versus 0.57 for the double column. This supports choosing by row width and available bandwidth. Four cases cannot establish a portable crossover threshold. These figures compare standalone loops, with no claim about end-to-end compiler speedup.
 
+### How to tell whether the weight fused
+
+Take a rank-three symmetric array over two coordinates. Its stored keys
+are `000`, `001`, `011`, `111`, with weights $1,3,3,1$. Set the first two
+values to $y=-3-2^{-50}$ and $x=1+2^{-52}$ and the others to zero.
+In Float64, $(x+x)+x$ rounds to $-y$. The default class sum therefore gives
+zero. A single rounding of $3x+y$ gives $-2^{-52}$.
+
+```blade
+type M = Idx<2>
+let hi: Float64 = 1.0000000000000002
+let lo: Float64 = -3.000000000000001
+let S: Array<Float64 like SymIdx<3,M>> = [[[lo,hi],[0.0]],[[0.0]]]
+let cls = reduce(S,(+),axes = 3)
+let residual = cls * 4503599627370496.0
+let reference = fma(hi,3.0,lo) * 4503599627370496.0
+```
+
+The scale makes one unit of error in the last place of `hi` visible.
+C++ and LLVM gave the following results on the same input.
+
+| Build | `residual` | `reference` |
+| --- | ---: | ---: |
+| Default class totals | 0 | −1 |
+| `BLADE_FP_REASSOC=1` | −1 | −1 |
+| `BLADE_FP_REASSOC=1 BLADE_FP_CONTRACT=off` | 0 | −1 |
+| `BLADE_FP_REPRO=1` (serial logical walk) | −2 | −1 |
+
+The serial walk accumulates one cell at a time in a different order.
+This example distinguishes the three evaluations. It does not imply that
+one rounding order minimizes the error for every tensor.
+
 ### Where an anyon calculation needs more data
 
 An ordinary swap squares to the identity. `swap_phase_sq` proves that every multiplicative map out of the permutation group preserves this constraint. Independent symmetric and antisymmetric blocks therefore describe separate ordinary exchange rules. They impose no rule for exchanging positions *between* the blocks.
@@ -173,4 +205,4 @@ In two dimensions two consecutive exchanges can retain a phase even when the fin
 
 The Lean model verifies the counts, layout laws and reduction identities. The F# recognizer and emitted programs are tested separately. The compiler shares eligible symmetric reads across operand permutations and derives the logical count from each independent index type. [OrbitProjection.fs](../../src/OrbitProjection.fs) uses the remaining permutations after fixing a prefix. It plans full products and partial sums for both C++ and LLVM. [The language guide](../../docs/features/symmetric-arrays.md#how-blade-represents-counts) describes the queries, limits and choice of physical layout.
 
-For [the mixed regression](../../tests/corpus/symmetry/804_orbit_mixed.blade) the compiler visits 30 packed values, representing 96 non-colliding logical positions, and accounts for the other 48 positions through the kernel's value at zero. It loads no counts. [The rank-four example](../../tests/corpus/symmetry/803_orbit_reused_column.blade) uses a 20-byte column shared across four output rows. Both are counts of work or storage derived from the generated plan. The microbenchmark above measures separate C++ loops. The compiler keeps floating-point repetition addition-based and does not introduce general mixed FMA contraction.
+For [the mixed regression](../../tests/corpus/symmetry/804_orbit_mixed.blade) the compiler visits 30 packed values, representing 96 non-colliding logical positions, and accounts for the other 48 positions through the kernel's value at zero. It loads no counts. [The rank-four example](../../tests/corpus/symmetry/803_orbit_reused_column.blade) uses a 20-byte column shared across four output rows. Both are counts of work or storage derived from the generated plan. The microbenchmark above measures separate C++ loops. The compiler can fuse written products into floating-point orbit accumulators. With explicit reassociation and contraction enabled it can also fuse a class weight or stream a shared byte column into the accumulator. These [rounding choices](../../docs/features/symmetric-arrays.md#automatic-fused-multiply-add) are tested in the compiled lanes. The Lean identities concern exact arithmetic.

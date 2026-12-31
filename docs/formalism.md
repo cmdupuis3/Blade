@@ -1585,6 +1585,14 @@ leaves `11` with weight one. Different groups never exchange positions.
 [The reduction planner](features/symmetric-arrays.md#how-blade-represents-counts)
 can exploit these laws without changing the array layout.
 
+**Rounding.** For licensed floating-point sums a product consumed directly
+by the sum may contract into its accumulator. Multiplicity normally means
+repeated addition. Explicit `BLADE_FP_REASSOC=1` also permits converting
+a multiplicity to an exactly representable weight and fusing its product
+with a sum. This extra rounding permission applies only with contraction
+enabled, outside reproducible folds. It covers the class sum and the
+fixed-prefix suffix column. See [automatic fused multiply-add](features/symmetric-arrays.md#automatic-fused-multiply-add).
+
 #### Nested and coupled symmetries (planned)
 
 Independent products already allow distinct symmetry laws on separate

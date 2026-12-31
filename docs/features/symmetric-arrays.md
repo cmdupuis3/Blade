@@ -80,8 +80,9 @@ array's accessor to combine the fixed prefix with each suffix.
 For example, a rank-four `Int64` array of extent four folded over three
 axes can use one 20-byte column. The current heuristic chooses a column
 for a single symmetric suffix of rank 3–5, extent at least four, a fixed
-prefix, an `Int64` accumulator and at most 4,096 suffix cells. Larger
-cases use the pattern sums. There is no new field in a Blade array.
+prefix and at most 4,096 suffix cells. The accumulator must be `Int64`
+or a `Float64` with the weight-product permission below. Larger cases
+use the pattern sums. There is no new field in a Blade array.
 
 For `SymIdx<2,N>, AntisymIdx<2,M>`, `axes = 4` takes all four coordinates.
 The key `01,02` has weight four, split evenly between positive and negative
@@ -93,11 +94,45 @@ leaves a symmetric pair followed by a plain axis.
 The new C++ and LLVM paths handle licensed builtin sums of `Int64` or
 `Float64` over two through six folded coordinates of independent static
 groups. They require a stored operand, a matching logical suffix and a
-pure scalar expression of the read. Floating-point weights use additions.
+pure scalar expression of the read.
 Use `blade plan` to inspect the chosen form and visit counts.
 `BLADE_ORBIT_FOLD=0` disables this optimization. Reproducible mode
 and ineligible folds keep the ordinary reduction order. See
 [the count laws](../formalism.md#orbit-cardinality) for query limits.
+
+## Automatic fused multiply-add
+
+A sum of products can accumulate a multiply and an addition with one
+rounding. The packed loop reads each canonical value once. For example,
+the mixed sum below can use `fma(x,x,acc)` for each stored value.
+
+```blade
+type M = Idx<3>
+let T: Array<Float64 like SymIdx<2,M>, AntisymIdx<2,M>> = method_for(range<SymIdx<2,M>>, range<AntisymIdx<2,M>>) <@> lambda(i,j,k,l) -> Float64(i) + Float64(j) + 1.0 |> compute
+let energy = reduce(method_for(range<M,M,M,M>) <@> lambda(i,j,k,l) -> T(i,j,k,l)*T(i,j,k,l), (+), 7.0, axes = 4)
+// EXPECT: energy = 565.0
+```
+
+| Build | Product written in the map | Weight inferred by the compiler |
+| --- | --- | --- |
+| Default | Eligible products fuse into the accumulator | Combine classes by addition |
+| `BLADE_FP_REASSOC=1` with contraction enabled | Same | Fuse eligible class weights or use a shared suffix column |
+| `BLADE_FP_CONTRACT=off` | Round the multiply and add separately | Combine classes by addition |
+| `where repro` | Keep separate rounding in that body | Keep the logical walk |
+
+The ordinary regrouping licence permits changing the order of additions.
+Turning three copies of a class sum into `fma(3.0, sum, acc)` can give a
+rounded result that no such tree produces. That step needs the explicit
+setting. The planner only converts exactly representable counts. It keeps
+the two signs of a strict orbit together so an odd kernel cancels without
+leaving a rounding residual. A stored byte weight applies to the entire
+kernel result. The seed is added once.
+
+`blade plan` identifies product FMA, class-weight FMA and per-cell
+suffix FMA. The fixed dot-product tree keeps its separate product
+roundings. Explicit `fma(a,b,c)` always rounds once. To match interpreter
+order and rounding across a build, use `BLADE_FP_REPRO=1` with
+`BLADE_FP_CONTRACT=off` and BLAS disabled.
 
 ## What the storage is worth
 

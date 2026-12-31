@@ -35,7 +35,7 @@
 /// that (every level's kernel a builtin `+` with `foldReorderLicensed`, and
 /// not under BLADE_FP_REPRO=1).
 ///
-/// WHY ADDITIONS, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
+/// WHY ADDITIONS BY DEFAULT, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
 /// is exact), so without contraction the multiply form is the same number.
 /// But the user default is `-ffp-contract=fast` (and LLVM `contract`): a
 /// product the COMPILER introduced, `S1 + 3.0 * S3`, may be fused into
@@ -44,7 +44,8 @@
 /// rewrite `S + S` to `S * 2.0` (exact), and contract `(S * 2.0) + S` into
 /// `fma(S, 2.0, S)` = round(3S), the same value; its result feeds an ADD, not
 /// a multiply, so nothing further fuses. The combine is also emitted without
-/// `reassoc` in the LLVM lane, so no rewrite to `S * 3.0` is licensed there.
+/// `reassoc` in the LLVM lane. Only the stronger, explicit arithmetic
+/// licence in contractedTotal permits creating the weight product.
 ///
 /// ANTISYMMETRIC. A strict canonical cell `c` (all coordinates distinct) has
 /// r! orbit members: r!/2 even permutations read `+x`, r!/2 odd ones read
@@ -97,7 +98,8 @@ type OrbitLevel =
       Fold: IRCallable
       Seed: IRExpr
       /// The level's MAP kernel asked for threads (`where omp(...)`).
-      MapOmp: bool }
+      MapOmp: bool
+      MapRepro: bool }
 
 /// How the class accumulators combine into the logical total.
 type Combine =
@@ -109,6 +111,8 @@ type Combine =
     /// `rep(e, w)`: e added to itself w times, by an addition-only tree
     | CRep of Combine * int64
     | CAdd of Combine * Combine
+    /// Round once after w*x + tail. Only introduced at emission.
+    | CFma of int64 * Combine * Combine
 
 type OrbitPlan =
     { /// The compact array's binding id (the reads' `IRVar`).
@@ -143,6 +147,50 @@ type OrbitPlan =
       /// Classes for `blade plan`: weight classes (symmetric), or the strict
       /// orbit class plus the repeated-coordinate zero class (strict).
       ClassCount: int }
+
+/// Contracting a written product into (+) needs only the usual contraction
+/// licence. Replacing a repetition tree by a multiplication changes the
+/// rounded expression itself, so require explicit reassociation as well.
+type Arithmetic = Separate | ProductFma | WeightFma
+
+let arithmetic allowed acc =
+    if not allowed || fpReproEnabled () || not (Blade.Knobs.fpContracting ()) ||
+       (acc <> ETFloat32 && acc <> ETFloat64) then Separate
+    elif fpReassocExplicitOptIn () then WeightFma
+    else ProductFma
+
+let cppArithmetic (p: OrbitPlan) =
+    arithmetic (not (Blade.LinAlgPatterns.reproScopeActive ())) p.AccTy
+
+/// Only a product consumed directly by the sum. Never distribute across
+/// another operation, a rounded let, an explicit FMA or an element cast.
+let productOperands mode (body: IRExpr) =
+    match body with
+    | IRBinOp (_, IRMul, a, b, _) when mode <> Separate -> Some (a,b)
+    | _ -> None
+
+/// Keep the signed pair together. In particular fma(-w, s, round(w*s))
+/// can leave a residual for an odd kernel. A large collision count must
+/// never be rounded to a nearby floating-point integer.
+let contractedTotal mode (p: OrbitPlan) =
+    let exactLimit = if p.AccTy = ETFloat32 then 16777216L else 9007199254740992L
+    let rec fuse = function
+        | CAdd (CRep (CAcc _,_), CRep ((CNeg _ | CAcc _),_)) as pair when p.Strict -> pair
+        | CAdd (x, CRep (y,w)) when w > 1L && w <= exactLimit -> CFma (w,y,fuse x)
+        | CAdd (CRep (x,w), y) when w > 1L && w <= exactLimit -> CFma (w,x,fuse y)
+        | CAdd (x,y) -> CAdd (fuse x, fuse y)
+        | other -> other
+    if mode = WeightFma then fuse p.Total else p.Total
+
+let combineForm mode (p: OrbitPlan) =
+    if contractedTotal mode p <> p.Total then "orbit-weight FMA (explicit reassociation)"
+    else "addition-only combine (licensed regrouping of the logical sum)"
+
+let arithmeticForm mode (p: OrbitPlan) =
+    let combine = combineForm mode p
+    if p.PoolCells > 0L && (productOperands mode p.Body).IsSome then
+        "product FMA in the accumulator; " + combine
+    else combine
 
 type Recognition =
     /// Not a logical walk over a compact array: say nothing.
@@ -316,7 +364,7 @@ let private levelOf (resolveCl: IRExpr -> IRCallable option) (comp: IRExpr) (ker
                 when info.KernelOutputRank = 0 && not info.IsCoIteration && not info.HasReynolds
                      && cl.Params.Length = 1 && fold.Params.Length = 2 ->
             let p = cl.Params.Head
-            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel }, ix, cl.Body)
+            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel; MapRepro = cl.IsRepro }, ix, cl.Body)
          | _ -> None)
     | _ -> None
 
@@ -553,7 +601,9 @@ let planLicensed (shape: WalkShape) : Recognition =
     let gty = shape.SourceType
     let badFold =
         levels |> List.indexed |> List.tryPick (fun (i, l) ->
-            if foldKernelBuiltinOp l.Fold <> Some IRAdd then
+            if l.MapRepro then
+                Some $"level {i + 1}'s map requires separate rounding (`where repro`)"
+            elif foldKernelBuiltinOp l.Fold <> Some IRAdd then
                 Some $"level {i + 1} folds with a kernel that is not the builtin `+` (only a `+` fold's terms regroup)"
             elif not (foldReorderLicensed l.Fold) then
                 Some $"level {i + 1}'s fold carries no reorder licence (`where repro`)"
@@ -1149,7 +1199,7 @@ let planEvidence (p: OrbitPlan) : string =
         else
             let ws = p.Weights |> List.map string |> String.concat "/"
             $"weights {ws}"
-    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; addition-only combine (licensed regrouping of the logical sum)"
+    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; {arithmeticForm (cppArithmetic p) p}"
 
 /// Record the decision for `blade plan` (rule `fold-form`; the C++ lane's
 /// form, threaded or not -- and, when threaded, the `omp` construct).
