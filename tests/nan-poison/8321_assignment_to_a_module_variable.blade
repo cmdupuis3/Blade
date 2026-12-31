@@ -1,0 +1,12 @@
+// TEST: an assignment to a module-level let mut is a store (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let mut s: Float64 = 1.0
+function set(d: Float64) -> Float64 = {
+    s = d / d
+    1.0
+}
+let y = set(z)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 's'

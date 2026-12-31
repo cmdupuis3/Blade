@@ -1,0 +1,21 @@
+// TEST: A Range Over A Static Mask Is Over The Kept Values
+// Decision G1008, step 2: `range<CompoundIdx<keep>>` iterates the EnumIdx of the values `keep` keeps, so a map
+// over it meets `compound(w, keep)`. A kept value reads an array over the whole EnumIdx too.
+type P = EnumIdx<["a", "b", "c"]>
+type R = EnumIdx<[100, -200, 1]>
+type J = Idx<2>
+let static keep: Array<Bool like P> = [true, false, true]
+let static keep_r: Array<Bool like R> = [false, true, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let v: Array<Float64 like R> = [1.0, 2.0, 3.0]
+let labels = method_for(range<CompoundIdx<keep>>) <@> lambda(p) -> w(p) * 2 |> compute
+let sums = (compound(w, keep) + labels, labels + compound(w, keep), labels("c"))
+// EXPECT: sums = ([30, 120], [30, 120], 80)
+let read = method_for(range<CompoundIdx<keep_r>>) <@> lambda(r) -> v(r) |> compute
+// EXPECT: read = [2.0, 3.0]
+let keys = method_for(range<CompoundIdx<keep_r>>) <@> lambda(r) -> Int64(r) |> compute
+// EXPECT: keys = [-200, 1]
+let both = compound(v, keep_r) + read
+// EXPECT: both = [4.0, 6.0]
+let table = method_for(range<CompoundIdx<keep_r>, J>) <@> lambda(r, j) -> v(r) + Float64(j) |> compute
+// EXPECT: table = [[2.0, 3.0], [3.0, 4.0]]

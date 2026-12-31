@@ -112,17 +112,23 @@ module private NcFFI =
     extern int nc_get_att_longlong(int fileId, int varid, string name, int64[] data)
 
     [<DllImport("netcdf", CallingConvention = CallingConvention.Cdecl)>]
+    extern int nc_get_att_ulonglong(int fileId, int varid, string name, uint64[] data)
+
+    [<DllImport("netcdf", CallingConvention = CallingConvention.Cdecl)>]
     extern int nc_inq_varid(int fileId, string name, int& varid)
 
     // Data reads for the compile-time fold (provider-backed statics): libnetcdf
-    // converts any numeric type to the requested C type (double + longlong
-    // cover the whole ncTypeToElemType surface) -- the same functions
+    // converts any numeric type to the requested C type (double, longlong and
+    // ulonglong cover the whole ncTypeToElemType surface) -- the same functions
     // CppNetcdf.genReadVar emits as source text.
     [<DllImport("netcdf", CallingConvention = CallingConvention.Cdecl)>]
     extern int nc_get_var_double(int fileId, int varid, double[] data)
 
     [<DllImport("netcdf", CallingConvention = CallingConvention.Cdecl)>]
     extern int nc_get_var_longlong(int fileId, int varid, int64[] data)
+
+    [<DllImport("netcdf", CallingConvention = CallingConvention.Cdecl)>]
+    extern int nc_get_var_ulonglong(int fileId, int varid, uint64[] data)
 
     // The teardown twin of the calls above. netcdf-c >= 4.9 only; a build
     // without it raises EntryPointNotFoundException at the call, which the
@@ -281,9 +287,19 @@ type NcVarData = {
 and NcPayload =
     | NcFloats of float[]
     | NcInts of int64[]
+    /// An unsigned variable's cells, and the type they are read as (`unsignedElemOf`).
+    | NcNats of cells: uint64[] * elem: ElemType
+
+/// The type an UNSIGNED variable is read as (decision G824): Nat32 for a stored width of 8, 16 or 32 bits, Nat64 for
+/// 64. None for every other type code; a signed integer is an Int64 at every stored width.
+let unsignedElemOf (typeCode: int) : ElemType option =
+    match typeCode with
+    | 7 | 8 | 9 -> Some ETNat32  // NC_UBYTE, NC_USHORT, NC_UINT
+    | 11 -> Some ETNat64         // NC_UINT64
+    | _ -> None
 
 /// Reads a variable's full payload at compile time. Float-coded variables
-/// arrive as doubles; every integer coding arrives as int64 (mirrors ncTypeToElemType's collapse).
+/// arrive as doubles, signed integers as int64, unsigned ones as uint64 (ncTypeToElemType's classes).
 let readVarData (path: string) (varName: string) : Result<NcVarData, string> =
     let path = Blade.ProviderRegistry.SourceBase.resolve path
     try
@@ -308,6 +324,10 @@ let readVarData (path: string) (varName: string) : Result<NcVarData, string> =
                     let buf : float[] = Array.zeroCreate (max count 1)
                     NcFFI.check (NcFFI.nc_get_var_double(fileId, vid, buf)) $"reading '{varName}'"
                     Ok { DimLengths = lens; Payload = NcFloats buf }
+                | tc when (unsignedElemOf tc).IsSome ->
+                    let buf : uint64[] = Array.zeroCreate (max count 1)
+                    NcFFI.check (NcFFI.nc_get_var_ulonglong(fileId, vid, buf)) $"reading '{varName}'"
+                    Ok { DimLengths = lens; Payload = NcNats (buf, (unsignedElemOf tc).Value) }
                 | _ ->
                     let buf : int64[] = Array.zeroCreate (max count 1)
                     NcFFI.check (NcFFI.nc_get_var_longlong(fileId, vid, buf)) $"reading '{varName}'"
@@ -343,11 +363,16 @@ let private numericAttr (fileId: int) (varId: int) (name: string) : float list o
         else Some (List.ofArray buf)
 
 /// An attribute's values as int64 -- an INTEGER variable's sentinels, exact
-/// (a double would merge NC_FILL_INT64 with its neighbours).
-let private intAttr (fileId: int) (varId: int) (name: string) : int64 list option =
+/// (a double would merge NC_FILL_INT64 with its neighbours). An unsigned
+/// variable's are read unsigned and kept as their 64 bits (MissingRule.Unsigned).
+let private intAttr (unsigned: bool) (fileId: int) (varId: int) (name: string) : int64 list option =
     let mutable xtype = 0
     let mutable len = 0un
     if NcFFI.nc_inq_att(fileId, varId, name, &xtype, &len) <> 0 || xtype = 2 (* NC_CHAR *) || len = 0un then None
+    elif unsigned then
+        let buf : uint64[] = Array.zeroCreate (int len)
+        if NcFFI.nc_get_att_ulonglong(fileId, varId, name, buf) <> 0 then None
+        else Some (buf |> Array.map int64 |> List.ofArray)
     else
         let buf : int64[] = Array.zeroCreate (int len)
         if NcFFI.nc_get_att_longlong(fileId, varId, name, buf) <> 0 then None
@@ -420,6 +445,9 @@ let missingRuleOf (path: string) (varName: string) : Blade.ProviderRegistry.Miss
                 else
                     // An integer variable: the same attributes, read and
                     // compared as int64 (exact at any magnitude).
+                    let unsigned = (unsignedElemOf tc).IsSome
+                    let intAttr = intAttr unsigned
+                    let shown (n: int64) = if unsigned then string (uint64 n) else string n
                     let ifill = intAttr fileId vid "_FillValue" |> Option.bind List.tryHead
                     let imv = intAttr fileId vid "missing_value" |> Option.defaultValue []
                     let (ilo, ihi) =
@@ -428,17 +456,17 @@ let missingRuleOf (path: string) (varName: string) : Blade.ProviderRegistry.Miss
                         | _ -> (intAttr fileId vid "valid_min" |> Option.bind List.tryHead,
                                 intAttr fileId vid "valid_max" |> Option.bind List.tryHead)
                     let idescribe =
-                        [ match ifill with Some f -> yield $"_FillValue {f}" | None -> ()
-                          if not imv.IsEmpty then yield "missing_value " + (imv |> List.map string |> String.concat ", ")
+                        [ match ifill with Some f -> yield $"_FillValue {shown f}" | None -> ()
+                          if not imv.IsEmpty then yield "missing_value " + (imv |> List.map shown |> String.concat ", ")
                           match ilo, ihi with
-                          | Some a, Some b -> yield $"outside valid_range [{a}, {b}]"
-                          | Some a, None -> yield $"below valid_min {a}"
-                          | None, Some b -> yield $"above valid_max {b}"
+                          | Some a, Some b -> yield $"outside valid_range [{shown a}, {shown b}]"
+                          | Some a, None -> yield $"below valid_min {shown a}"
+                          | None, Some b -> yield $"above valid_max {shown b}"
                           | None, None -> () ]
                         |> String.concat "; "
                     { Blade.ProviderRegistry.noMissingRule with
                         IntSentinels = (Option.toList ifill @ imv) |> List.distinct
-                        IntLo = ilo; IntHi = ihi; Describe = idescribe }
+                        IntLo = ilo; IntHi = ihi; Unsigned = unsigned; Describe = idescribe }
         finally
             NcQuery.closeFile fileId
     with _ -> Blade.ProviderRegistry.noMissingRule
@@ -454,12 +482,11 @@ let ncTypeToElemType (tc: int) : ElemType =
     | 4  -> ETInt64     // NC_INT      (32-bit signed -> Int)
     | 5  -> ETFloat32   // NC_FLOAT
     | 6  -> ETFloat64   // NC_DOUBLE
-    | 7  -> ETInt64     // NC_UBYTE    (unsigned 8    -> Int)
-    | 8  -> ETInt64     // NC_USHORT   (unsigned 16   -> Int)
-    | 9  -> ETInt64     // NC_UINT     (unsigned 32   -> Int)
     | 10 -> ETInt64     // NC_INT64
-    | 11 -> ETInt64     // NC_UINT64   (unsigned 64   -> Int)
-    | _  -> unsupported $"Unsupported NetCDF type code: {tc}"
+    | _  ->
+        match unsignedElemOf tc with
+        | Some elem -> elem
+        | None -> unsupported $"Unsupported NetCDF type code: {tc}"
 
 /// Builds a named IRIndexType from an NcDim; the name is this index space's nominal identity.
 let ncDimToNamedIndexType (builder: IRBuilder) (dim: NcDim) : string * IRIndexType =
@@ -545,11 +572,18 @@ let ncFileToModule
             let dm = pairs |> Map.ofList
             (typeDefs, dm)
 
-    // dims struct: coordinate arrays (one per dimension)
+    // dims struct: coordinate arrays (one per dimension), at the type of the
+    // coordinate variable's cells. (A dimension without a variable is an Int64
+    // axis: nothing can be read of it.)
+    let coordElem (dim: string) : ElemType =
+        file.Vars
+        |> List.tryFind (fun v -> v.Name = dim && v.Dims.Length = 1 && v.Dims[0].Name = dim)
+        |> Option.map (fun v -> ncTypeToElemType v.TypeCode)
+        |> Option.defaultValue ETInt64
     let dimsFields =
         file.Dims |> List.map (fun dim ->
             let idx = dimMap[dim.Name]
-            let arrType = mkArrayArrow [idx] (IRTScalar ETInt64) (Some (providerVarIdentity storeKey ("dims." + dim.Name)))
+            let arrType = mkArrayArrow [idx] (IRTScalar (coordElem dim.Name)) (Some (providerVarIdentity storeKey ("dims." + dim.Name)))
             (dim.Name, arrType))
 
     let dimsStruct = IRTDStruct($"{moduleName}__dims", dimsFields)
@@ -604,6 +638,8 @@ module CppNetcdf =
         | ETFloat64 -> "NC_DOUBLE"
         | ETInt32   -> "NC_INT"
         | ETInt64   -> "NC_INT64"
+        | ETNat32   -> "NC_UINT"
+        | ETNat64   -> "NC_UINT64"
         | _         -> "NC_DOUBLE"  // fallback
 
     /// Wraps a fallible nc_* call: captures its status into <cppVarName>_ncstat
@@ -678,11 +714,25 @@ module CppNetcdf =
 
     /// The cast a read's destination needs at the libnetcdf call. An Int64 pool is
     /// `int64_t`, the type every consumer names; the `_longlong` entry points take
-    /// `long long`, which is another type where `int64_t` is `long` (Linux, G621).
+    /// `long long`, which is another type where `int64_t` is `long` (Linux, G621);
+    /// `uint64_t` and `_ulonglong` the same.
     let private ncCell (et: ElemType) : string =
         match et with
         | ETInt64 -> "(long long*)"
+        | ETNat64 -> "(unsigned long long*)"
         | _ -> ""
+
+    /// The entry point's suffix and its C type for an element type
+    /// (`nc_get_var_<suffix>`, `nc_get_vara_<suffix>`, `nc_put_var_<suffix>`).
+    let private ncEntry (et: ElemType) : string * string =
+        match et with
+        | ETFloat32 -> "float", "float"
+        | ETInt32 -> "int", "int"
+        | ETInt64 -> "longlong", "long long"
+        | ETNat32 -> "uint", "unsigned int"
+        | ETNat64 -> "ulonglong", "unsigned long long"
+        | ETBool -> "schar", "signed char"
+        | _ -> "double", "double"
 
     /// Generate C++ code to open a NetCDF file and read a variable
     let genReadVar (filePath: string) (varName: string) (cppVarName: string) (arrType: IRArrayType) : string list =
@@ -711,13 +761,7 @@ module CppNetcdf =
 
         let extentNames =
             arrType.IndexTypes |> List.mapi (fun i _ -> $"{cppVarName}_extent_{i}")
-        let ncGetSuffix =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32 -> "int"
-            | ETInt64 -> "longlong"
-            | _ -> "double"
+        let ncGetSuffix = fst (ncEntry primElem)
         // Flat read: NetCDF variables are stored contiguous (row-major), so
         // read into a flat buffer first; each nc_* call is status-checked so a
         // silent failure can't hand the copy loop an uninitialized buffer.
@@ -767,7 +811,7 @@ module CppNetcdf =
         let materialize =
             [
                 $"""size_t {cppVarName}_extents[] = {{ {(String.concat ", " extentNames)} }};"""
-                $"Array<{elemCpp}, {rank}> {cppVarName} = {{ allocate<typename promote<{elemCpp}, {rank}>::type, nullptr>({cppVarName}_extents), {cppVarName}_extents }};"
+                Blade.EmitCpp.denseDeclAs false "" elemCpp rank cppVarName ($"{cppVarName}_extents")
             ]
             @ openLoops
             @ [ $"{bodyInd}{cppVarName}{nestedSub} = {cppVarName}_flat[{flatIdx}];" ]
@@ -802,21 +846,9 @@ module CppNetcdf =
             match maskArrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETInt64
-        let maskCpp =
-            match maskElem with
-            | ETInt32 -> "int"
-            | ETInt64 -> "long long"
-            | ETBool  -> "signed char"
-            | _       -> "long long"
+        let maskCpp = snd (ncEntry maskElem)
         // nc_get_var_<suffix> for an ElemType (mask reads via schar when bool).
-        let ncGet et =
-            match et with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "longlong"
-            | ETBool    -> "schar"
-            | _         -> "double"
+        let ncGet et = fst (ncEntry et)
 
         let extentsFromDims =
             varArrType.IndexTypes
@@ -942,14 +974,9 @@ module CppNetcdf =
             $"nc_enddef({cppVarName}_ncid)"
         @ ncChecked cppVarName $"writing variable '{varName}' to '{filePath}'"
             (sprintf "nc_put_var_%s(%s_ncid, %s_varid, %s%s_flat)"
-                (match primElem with
-                 | ETFloat32 -> "float"
-                 | ETFloat64 -> "double"
-                 | ETInt32 -> "int"
-                 | ETInt64 -> "longlong"
-                 | _ -> "double")
+                (fst (ncEntry primElem))
                 cppVarName cppVarName
-                (match primElem with ETInt64 -> "(const long long*)" | _ -> "")
+                (match primElem with ETInt64 -> "(const long long*)" | ETNat64 -> "(const unsigned long long*)" | _ -> "")
                 cppVarName)
         // nc_close flushes buffered writes, so its status matters here (unlike the read paths).
         @ ncChecked cppVarName $"closing '{filePath}' after writing {varName}"
@@ -998,10 +1025,8 @@ module CppNetcdf =
         let v = cppVarName
         let suffix, dest =
             match arrType.ElemType with
-            | IRTScalar ETFloat32 -> "float", destBuf
-            | IRTScalar ETFloat64 -> "double", destBuf
-            | IRTScalar ETInt32 -> "int", destBuf
-            | IRTScalar ETInt64 -> "longlong", $"{ncCell ETInt64}({destBuf})"
+            | IRTScalar ((ETInt64 | ETNat64) as et) -> fst (ncEntry et), $"{ncCell et}({destBuf})"
+            | IRTScalar et -> fst (ncEntry et), destBuf
             | _ -> "double", destBuf
         // The boundary rule per FIBER (BL8015): there is no pre-scan at open
         // (that would be a second full read), so a missing cell refuses
@@ -1027,9 +1052,7 @@ module CppNetcdf =
         let v = cppVarName
         let suffix, ncCpp =
             match stripUnits arrType.ElemType with
-            | IRTScalar ETFloat32 -> "float", "float"
-            | IRTScalar ETInt32 -> "int", "int"
-            | IRTScalar ETInt64 -> "longlong", "long long"
+            | IRTScalar et -> ncEntry et
             | _ -> "double", "double"
         let extents =
             arrType.IndexTypes |> List.map (fun ix ->

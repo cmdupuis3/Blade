@@ -55,7 +55,7 @@ export interface SurfaceDiagnostic {
  *  (`Grad.mathIntrinsics` / `binaryMathIntrinsics` / `complexMathIntrinsics`). */
 export interface SurfaceMathIntrinsics {
   unary: string[];
-  /** Exactly ["atan2", "log_base"] today. */
+  /** Exactly ["atan2", "hypot", "log_base", "max", "min"] today. */
   binary: string[];
   complex: string[];
 }

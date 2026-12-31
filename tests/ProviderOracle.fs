@@ -46,12 +46,15 @@ let private readBack (spec: ProviderWriteSpec) : Result<ProviderPayload, string>
 /// The first cell that differs. A CSV reads back whole numbers as integers, so the two kinds are compared by value;
 /// floats to 1e-9 (the compiled program is the default build, whose sums are reordered).
 let private cellsDiffer (wanted: ProviderPayload) (stored: ProviderPayload) : string option =
-    let floats = function PFloats xs -> xs | PInts xs -> xs |> Array.map float
-    let count = function PFloats xs -> xs.Length | PInts xs -> xs.Length
+    let floats = function PFloats xs -> xs | PInts xs -> xs |> Array.map float | PNats (xs, _) -> xs |> Array.map float
+    let count = function PFloats xs -> xs.Length | PInts xs -> xs.Length | PNats (xs, _) -> xs.Length
     if count wanted <> count stored then Some $"the interpreter writes {count wanted} cells, the store holds {count stored}"
     else
     match wanted, stored with
     | PInts a, PInts b ->
+        Seq.zip a b |> Seq.tryFindIndex (fun (x, y) -> x <> y)
+        |> Option.map (fun i -> $"cell {i}: the interpreter writes {a[i]}, the store holds {b[i]}")
+    | PNats (a, _), PNats (b, _) ->
         Seq.zip a b |> Seq.tryFindIndex (fun (x, y) -> x <> y)
         |> Option.map (fun i -> $"cell {i}: the interpreter writes {a[i]}, the store holds {b[i]}")
     | _ ->

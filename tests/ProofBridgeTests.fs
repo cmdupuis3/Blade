@@ -1292,7 +1292,7 @@ let private borrowTransitions () : Group =
               Hits = ResizeArray()
               HitKeys = System.Collections.Generic.HashSet<IRId * Blade.Ast.Span>()
               ReadsOfExpr = ref (fun _ _ -> Set.empty)
-              Splices = { Producers = System.Collections.Generic.Dictionary(); Copies = System.Collections.Generic.Dictionary() }
+              Splices = { Producers = System.Collections.Generic.Dictionary(); ZipMembers = System.Collections.Generic.Dictionary(); NamedZips = System.Collections.Generic.HashSet(); Copies = System.Collections.Generic.Dictionary() }
               Origins = Map.empty }
         let write s r = Blade.Lowering.borrowWrite ctx s (Set.singleton r) site "probe"
         let bind s = Blade.Lowering.borrowBind s borrower
@@ -1377,7 +1377,7 @@ let private walkBorrows (m: IRModule) : Set<IRId> * Blade.OptimizePlans.BorrowJu
         { Funcs = setup.Funcs; Lets = setup.Lets; Deferred = setup.Deferred; View = setup.View; BindingById = setup.BindingById
           AliasClasses = Blade.IRLift.deferredAliasClasses m.Bindings (Blade.IRLift.computeDeferredIds m.Bindings) }
     let printing = Blade.Lowering.borrowPrintingClasses ctx m.Bindings
-    let splices : Blade.Lowering.SpliceTable = { Producers = System.Collections.Generic.Dictionary(); Copies = System.Collections.Generic.Dictionary() }
+    let splices : Blade.Lowering.SpliceTable = { Producers = System.Collections.Generic.Dictionary(); ZipMembers = System.Collections.Generic.Dictionary(); NamedZips = System.Collections.Generic.HashSet(); Copies = System.Collections.Generic.Dictionary() }
     let bodies = setup.Sites |> List.choose (fun (span, owner, _) -> owner |> Option.map (fun f -> f, span))
     let hits = Blade.Lowering.judgeBorrowsTables ignore splices (fun () -> printing) setup.Judgment [ m ] m.Functions bodies setup.Deferred
     match (Blade.OptimizePlans.plans ()).BorrowFacts with

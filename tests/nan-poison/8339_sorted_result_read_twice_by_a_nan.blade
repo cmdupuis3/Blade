@@ -1,0 +1,9 @@
+// TEST: the same with a key that is a NaN (aborts)
+type I = Idx<4>
+let a: Array<Float64 like I> = [3.0, 0.0, 1.0, 4.0]
+function order(xs: Array<Float64 like I>, key: Float64 -> Float64) = sort(xs, key)
+let out = order(a, lambda(v) -> v / v)
+let second = out
+out
+// ABORT: BL8018
+// ABORT: a NaN would decide `a sort key`

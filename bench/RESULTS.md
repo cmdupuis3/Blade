@@ -3884,7 +3884,8 @@ Against the best rival in parts B to F (rival/now, so 0.5 is twice as slow):
 - **Spikes at 4 threads.** Of the 4-thread runs, 3.8% in the final build were more than 10 ms over their arm's median, 2.7% on master, 1.3% in gfortran and 0.0% in ifx. More than three times the median: 2.9%, 0.7%, 0.5% and 0.0% (`results/stalls.txt`, all sessions, the aborted ones too). A fast arm reaches three times its median sooner. The four kernels that needed
   a second session passed on that second try. The cause is not known from this run.
 - **`stencil` at 4 threads has no valid number**: it aborted on drift twice.
-- **24 of the 32 kernels were not audited for their stores.** The memory check that chose the other eight misses small arrays.
+- **24 of the 32 kernels were not audited for their stores** under a memory watch. Their emitted C++ was read on 28 Dec 2026, and no
+  array that a spec names is missing (`bench/micro/measurement/store-audit.md`). The memory check that chose the other eight misses small arrays.
 - **One cell is left out:** the `library` script printed -1.52 ms for master's LLVM lane on `bandmv`. That program subtracts its set-up time, and a negative time
   is no result.
 - **The two builds of `stencils`, `math` and `library` were not alternated.** Each has its rivals beside it; between the two runs the machine may have changed.
@@ -3943,7 +3944,49 @@ exercises the compiler's own licence mechanism (the suite's thesis), and it isol
 G3 as the remaining mt8 losses instead of hiding them behind Amdahl. Until decided, the
 mt8 group-A numbers are presented under (C).
 
-### 12.2 The 3x-running-median abort on a single isolated excursion (DECIDED: B)
+### 12.2 The 3x-running-median abort on a single isolated excursion (DECIDED: B; its abort half replaced on 27 Dec 2026)
+
+**Replaced (decision G1209, 27 Dec 2026).** Option (B) below still stopped a block at the second
+slow run of an arm, and judged "slow" by a multiple of that arm's own median. In the final
+measurement of the performance review five kernels were stopped at 4 threads by it, and
+`stencil` has no number: a loss of 25 to 60 ms is over 3 times a median of 5 to 20 ms and not over 3
+times one of 66 ms, so the faster build was stopped for a loss that the slower build hid. The rule is now:
+
+1. Only a slow control stops a block.
+2. A slow run of an arm is set aside when it lost more than a threshold in milliseconds that all
+   arms of the block share. It stays in the bundle, marked, and the count is reported.
+
+The threshold is 2 x the median of the slowest arm of the block, and at least 10 ms. The factor is
+proposed, not ruled. What it was checked against: `results/stats.csv`, which holds the median
+and the slowest kept run of 13,224 arms in 1,943 blocks. The raw bundles, with every run, are not in the
+repository, so the runs that the old rule had dropped or that ended a block could not be judged again.
+
+| Factor | Arms whose slowest run would be set aside, serial (11,182 arms) | 8 threads (1,568) | 4 threads (150) |
+|---|---|---|---|
+| 0.5 | 27 | 18 | 40 |
+| 1 | 4 | 5 | 18 |
+| **2** | **0** | **2** | **5** |
+| 3 | 0 | 1 | 3 |
+
+(Rows with `mode` bench, `status` ok and `n` of 5 or more, in blocks keyed by bundle, kernel, regime and size; serial
+is every regime that starts with `serial`. At 1 and 2 threads, 162 arms each: 4 and 17 arms at factor 0.5, 0
+and 1 at factor 1, none at 2.)
+
+What the factor 2 does not do: it hardly ever sets a run aside when one arm of the block is much slower than the
+others. An arm of 10 ms beside one of 66 ms keeps runs of 35 and 70 ms, and beside an arm of 1 s it keeps every run
+under 2 s. Its median carries that, as long as fewer than half of its runs are slow.
+
+Not ruled either: how many runs of an arm may be set aside before the arm loses its verdict. The old exporter allowed
+one; now there is no limit but the arithmetic one, half of the runs. An arm with four runs of 10 ms and three of
+200 ms is published with a median of 10 ms and the note "3 slow run(s) set aside".
+
+Not changed by this ruling: a control is still judged by a ratio, 3 times its own running median.
+
+At 2 the slowest arm of a block keeps the limit it had, 3 medians, and the other arms get that same
+loss. A run is thrown out rarely, and the median hardly moves with the runs that stay. The 43 ms run
+below is still set aside, as long as the slowest arm of its block was under 18 ms. The losses of 25 to 60 ms
+are kept in every arm of a block whose slowest arm takes 30 ms or more. The five kernels are owed a new
+measurement when benchmarking resumes.
 
 **Finding.** The saxpy mt8 block was lost to one run (blade-cpp-inputonly, 43 ms, 7.0x its
 6 ms running median) in round 7 of 21, with both controls normal and all other runs in the

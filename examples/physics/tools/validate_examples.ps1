@@ -28,6 +28,8 @@ function Num-Match([double]$got, [double]$want) {
 function Is-FloatSpelled([string]$txt) { return ($txt.Trim() -match '[.eE]|nan|inf') }
 # One pinned token against its printed twin: "" when they match, else the reason.
 function Token-Verdict([string]$gotTxt, [string]$wantTxt) {
+    # a Bool pin is its spelling: it matches the same word and nothing else (example 49 pins two)
+    if ($wantTxt.Trim() -cmatch '^(true|false)$') { if ($gotTxt.Trim() -ceq $wantTxt.Trim()) { return "" } else { return "value" } }
     if (-not (Num-Match (Parse-Num $gotTxt) (Parse-Num $wantTxt))) { return "value" }
     $wf = Is-FloatSpelled $wantTxt; $gf = Is-FloatSpelled $gotTxt
     if ($wf -ne $gf) {

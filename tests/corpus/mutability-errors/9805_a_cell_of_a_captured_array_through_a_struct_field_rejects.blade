@@ -1,0 +1,12 @@
+// TEST: a parallel kernel may not write a captured array through a field of its own struct (rejects)
+// The other side of gap G1465: the struct is the kernel's own, the array its field names is not (formalism 2.7).
+struct Box { a: Array<Float64 like Idx<3>>, b: Float64 }
+let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let mut shared: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function threaded(z: Float64) where omp(z: 1) -> Float64 = {
+    let mut h = Box { a = shared, b = z }
+    h.a(1) = z
+    h.a(1) + h.b
+}
+let cells = method_for(xs) <@> threaded |> compute
+// ERROR: BL4005

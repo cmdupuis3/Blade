@@ -267,8 +267,8 @@ let rec extentShapeErrors (declName: string) (span: Span) (ty: TypeExpr) : Valid
             mkErr $"the extent of {what} must be a non-negative integer, but {v} is not an integer. An extent counts positions."
         | ExprLit (LitInt v) when v < 0L ->
             mkErr $"the extent of {what} must be a non-negative integer, but it is {v}."
-        | AstNegIntLit v when v > 0L ->
-            mkErr $"the extent of {what} must be a non-negative integer, but it is -{v}."
+        | AstNegIntLit v when -v < 0L ->
+            mkErr $"the extent of {what} must be a non-negative integer, but it is {-v}."
         | ExprUnaryOp (OpNeg, { Kind = ExprLit (LitFloat _) }) ->
             mkErr $"the extent of {what} must be a non-negative integer."
         | _ -> []

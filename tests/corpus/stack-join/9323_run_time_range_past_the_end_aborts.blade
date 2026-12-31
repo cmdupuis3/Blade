@@ -1,0 +1,7 @@
+// TEST: A Run-Time Range Past The End Of Its Axis (aborts)
+// ABORT: BL8006
+// ABORT: subset out of bounds: the range reaches a position that axis 0 does not have
+let v = Float64([1.0, 2.0, 3.0])
+let n = Int64(floor(v(2))) + 1
+let a = subset(v, 0, 1..n - 1)
+let w = v(1..n)

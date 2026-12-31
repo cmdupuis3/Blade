@@ -207,9 +207,9 @@ let math =
 let fpReassoc =
     knob "BLADE_FP_REASSOC" Policy [ Compiler ] "on: the licensed fast fold forms"
         [ v "0 / off" "the compatibility spelling of BLADE_FP_REPRO=1"
-          v "1" "explicit: also lets the Reynolds term merger flatten float `+` / `*` chains (corpus reynolds/026)" ]
+          v "1" "explicit: allow Reynolds flattening and, with contraction, weighted orbit FMA" ]
         Cleared EnvOnly true
-        "Default on; 0/off is the compatibility spelling of BLADE_FP_REPRO=1, and an explicit 1 lets the Reynolds merger flatten float chains."
+        "Default on for licensed folds. An explicit 1 also allows Reynolds flattening and orbit-weight FMA when contraction is enabled."
 
 // ---- AD ----
 let adHaloGather =
@@ -426,6 +426,16 @@ let privateMirror =
 let shortFolds =
     gateOn "BLADE_SHORT_FOLDS" []
         "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
+let shortFuse =
+    knob "BLADE_SHORT_FUSE" AbArm [ Compiler ] "off"
+        [ v "1 / on" "the products of a short fold may fuse with its additions"; v "0 / off" "each product is rounded first" ]
+        Cleared EnvOnly true
+        "Opt-in: a licensed fold of products over a short row leaves out the rounding of each product. Last digits may change."
+let flatRows =
+    knob "BLADE_FLAT_ROWS" AbArm [ Compiler ] "off"
+        [ v "1 / on" "a dense array is one block, its rows computed from the lengths"; v "0 / off" "it has a table of row pointers too" ]
+        Cleared EnvOnly true
+        "Opt-in: the dense arrays of the C++ back end lose their table of row pointers. Last digits may change, but not in a reproducible build; not timed."
 let directRows =
     gateOn "BLADE_DIRECT_ROWS" []
         "Direct rows: a nest's innermost loop reads a plain dense operand's rows as runs of its pool, not through the row table, so it can vectorize."
@@ -486,8 +496,8 @@ let tileTune =
         Cleared EnvOnly true
         "Speed-only key=value parameters of the packed-tile drivers, cell epilogues and scatters; no bit depends on them."
 let orbitFold =
-    armOn "BLADE_ORBIT_FOLD" []
-        "A licensed (+) fold over a compact array's logical cells is one orbit-class pass over the packed pool."
+    gateOn "BLADE_ORBIT_FOLD" []
+        "A licensed (+) fold over compact logical cells can use orbit classes or a shared suffix column. Floating-point contraction follows the build settings."
 let domainDiagonal =
     armOn "BLADE_DOMAIN_DIAGONAL" [ v "single" "one diagonal per inner run, not four (the C++ lane)" ]
         "A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest."
@@ -803,12 +813,24 @@ let grDir =
         Untouched EnvOnly false
         "GR's own install-root variable, which the gr-render display helper needs; Blade validates it before spawning."
 
+let nanPoison =
+    knob "BLADE_NAN_POISON" Policy [ Compiler ] "off"
+        [ v "off / 0" "a NaN is stored, printed and compared like any number (the default)"
+          v "on / 1" "the program stops with BL8018 where a NaN would be stored, shown or used to decide something"
+          v "trace" "as `on`; the message also names the operation that made the NaN, and the program counts the NaNs it threw away" ]
+        Cleared EnvOnly true
+        "The NaN rule (decision G848): a NaN may be computed and carried, not stored, shown or used to decide."
+
+let nanProve =
+    gateOn "BLADE_NAN_PROVE" []
+        "Under BLADE_NAN_POISON: drops a NaN test that a later one covers, or whose value is proved not to be a NaN."
+
 /// Every knob, in the order of the notes table, the undocumented ones
 /// last.
 let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; math; fpReassoc
       adHaloGather; adGatherFuse; adFold; adCheckpoint; adReplayPrune; blockFloat
-      signFreeDivision; collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
+      signFreeDivision; collapseRows; rangeProof; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; nanProve; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps; blockedSweep
@@ -816,8 +838,8 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; wrapSplit; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; walkedReads; nativeBodies; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
-      orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
+      orbitFold; domainDiagonal; walkedReads; nativeBodies; foldLanes; shortFolds; shortFuse; flatRows; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitActions; joinThreads; march; fpContract; nanPoison; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolMid; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
@@ -1004,6 +1026,21 @@ let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
 /// `-ffp-contract=<mode>`.
 let fpContractMode () : string =
     Parse.fpContractMode (raw fpContract)
+
+/// The settings of BLADE_NAN_POISON.
+type NanPoisonMode =
+    | NanOff
+    | NanOn
+    | NanTrace
+
+/// BLADE_NAN_POISON's setting. Unset and any unknown word are off.
+let nanPoisonMode () : NanPoisonMode =
+    match Parse.switch (raw nanPoison) with
+    | Parse.On -> NanOn
+    | Parse.Other word when word.ToLowerInvariant() = "trace" -> NanTrace
+    | Parse.Off | Parse.Unset | Parse.Other _ -> NanOff
+/// Is the NaN rule on?
+let nanPoisonOn () : bool = nanPoisonMode () <> NanOff
 
 /// The three settings of BLADE_VECTOR_WIDTH.
 type VectorWidth =

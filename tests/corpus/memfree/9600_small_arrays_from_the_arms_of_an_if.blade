@@ -1,0 +1,48 @@
+// TEST: A small array that the arms of an `if` return is written where the caller keeps it
+// Gap G1314, decision G685 design: `pick` ends in an `if` between two maps, `pick2` in one between an array of its own
+// and a call, `either` in one between calls, `nested` in an `if` inside an `if`. `use` drops every result, so none of
+// them is a heap block, in both compiled back ends. `chosen` keeps one of two small arrays of a tuple.
+type R = Idx<3>
+type M = Array<Float64 like R, R>
+type V = Array<Float64 like R>
+let id: M = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+function pick(k: Float64, m: M) -> M =
+    if k > 1.0 then (range<R, R> <@> lambda(i, j) -> m(i, j) + k) |> compute else (range<R, R> <@> lambda(i, j) -> m(j, i) * k) |> compute
+function pick2(k: Float64, m: M) -> M = {
+    let a = (range<R, R> <@> lambda(i, j) -> m(i, j) + k) |> compute
+    if k > 1.0 then a else pick(k, a)
+}
+function scaled(k: Float64) -> V = (range<R> <@> lambda(i) -> k * Float64(Int64(i) + 1)) |> compute
+function either(k: Float64) -> V = if k > 1.0 then scaled(k) else scaled(10.0 * k)
+function nested(k: Float64) -> V = if k > 1.0 then either(k) else (if k > 0.5 then scaled(0.0) else [k, k, 9.0])
+function tri(k: Float64) -> V = match k > 0.5 with
+    | true -> [k, k + 1.0, 2.0]
+    | false -> [0.0, 1.0, k]
+function both(k: Float64) -> (M, V) = (pick(k, id), either(k))
+function use(k: Float64) -> Float64 = {
+    let a = pick(k, id)
+    let b = pick2(k, a)
+    let v = tri(k)
+    let w = either(k)
+    let n = nested(k)
+    reduce(a, (+), axes = 2) + reduce(b, (+), axes = 2) + reduce(v, (+)) + 100.0 * w(1) + 1000.0 * n(2)
+}
+function chosen(k: Float64) -> Float64 = {
+    let (m, v) = both(k)
+    let (n, w) = both(k + 1.0)
+    let e = if m(0, 1) > 1.5 then m else n
+    reduce(e, (+), axes = 2) + v(0) + w(0)
+}
+let u1 = use(0.5)
+let u2 = use(2.0)
+let u3 = use(0.75)
+let c1 = chosen(0.25)
+let c2 = chosen(2.0)
+// one a trip
+let trips = method_for(range<Idx<4>>) <@> lambda(i) -> use(Float64(Int64(i))) + chosen(Float64(Int64(i))) |> compute
+// EXPECT: u1 = 10006.0
+// EXPECT: u2 = 6467.0
+// EXPECT: u3 = 1513.5
+// EXPECT: c1 = 18.0
+// EXPECT: c2 = 26.0
+// EXPECT: trips = [9014.0, 2053.0, 6493.0, 9733.0]

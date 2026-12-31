@@ -1,0 +1,38 @@
+// TEST: Only a unit the program wrote fixes a scale (rejects)
+// Decision G769 (27 Dec), point 3. The unit on the parameter of a lambda in place comes from its
+// argument, and `(Float64<km>, Float64)` writes one for its first member alone.
+// ERROR: BL3041 @ 22:18
+// ERROR: BL3041 @ 25:23
+// ERROR: BL3041 @ 26:9
+// ERROR: BL3041 @ 27:35
+// ERROR: BL3041 @ 29:9
+// ERROR: BL3041 @ 30:15
+// ERROR: BL3041 @ 31:33
+// ERROR: BL3041 @ 33:33
+// ERROR: BL3041 @ 34:17
+// ERROR: BL3041 @ 36:9
+// ERROR: BL3041 @ 37:52
+Unit meter
+Unit km = 1000 * meter
+type Len = Long : Float64<km> | Plain : Float64
+struct T { t: (Float64<km>, Float64) }
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function gt(v) = v > 3.0
+function dbl(v) = v * 2.0
+let pr = (gt, 1)
+let a = (lambda(v) -> v > 3.0)(f(d))
+let b = (lambda(v) -> v * 2.0)(f(d))
+let c = (f(d), 1) |> lambda(p) -> p[0] > 3.0
+let e = pr[0](f(d))
+let g = (dbl >> dbl)(f(d))
+let i = Plain(f(d))
+let j: (Float64<km>, Float64) = (d, f(d))
+function pair(x) = (x, x + h)
+let k: (Float64<km>, Float64) = pair(d)
+let l = T { t = (d, f(d)) }
+function second(a: (Float64<km>, Float64)) = a[1]
+let m = second((d, f(d)))
+let n: Array<(Float64<km>, Float64) like Idx<2>> = method_for(xs) <@> lambda(x) -> (x, x + h) |> compute

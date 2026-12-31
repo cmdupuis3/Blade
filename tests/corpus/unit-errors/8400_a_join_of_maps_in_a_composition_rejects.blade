@@ -1,0 +1,26 @@
+// TEST: A join of maps inside a part of a composition, beside another scale or unit (rejects)
+// Gap G1326: 1004.0 for 5000 meters on master, and 14.0 for kilometers and seconds.
+// ERROR: BL3006 @ 23:32
+// ERROR: BL3006 @ 24:35
+// ERROR: BL3006 @ 25:17
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function beside(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    let (p, q) = reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> h), (+))
+    p + q }) >> (lambda(y) -> y))(v) |> compute
+    m(1) }
+function passed_on(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> h), (+)) }) >> (lambda(p) -> p[0] + p[1]))(v) |> compute
+    m(1) }
+function seconds(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    let (p, q) = reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> s), (+))
+    p + q }) >> (lambda(y) -> y))(v) |> compute
+    m(1) }
+let b: Float64<meter> = beside(xs)
+let c: Float64<meter> = passed_on(xs)
+let e = seconds(xs)

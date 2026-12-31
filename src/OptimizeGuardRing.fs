@@ -23,8 +23,10 @@
 // stop - 1 - i < R steps wrote after it, each to another slot. A freeze that writes into the slot it reads
 // (k = stop - 1 + R) copies the row onto itself.
 //
-// DECLINED: no seed row (a guard that fails at once reads zeros), a read at any other row, the trajectory used whole,
-// a step that may keep a view of a row outside the loop, a threaded step, fewer than 4 R rows.
+// DECLINED: a slice axis of run-time length, no seed row (a guard that fails at once reads zeros), a read at any other row, the trajectory used whole,
+// a step that may keep a view of a row outside the loop, a threaded step, fewer than 4 R rows, and a trajectory that a kernel or a nested function
+// reads: that read stands in the callable's own body, which the walks below do not enter, so it would keep its row number against a table of R rows
+// (the step's kernel `lambda(i) -> prefix(n - 1, i)`, a later `lambda(i) -> x(50, i)`, a local function that reads `x(50, k)`).
 //
 // An IR rewrite, every lane. Gate: BLADE_REC_WINDOW, as the checker's window.
 module Blade.OptimizeGuardRing
@@ -79,8 +81,12 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
     let namesIn (id: IRId) (e: IRExpr) =
         existsIRExpr (function IRVar (x, _) -> x = id | _ -> false) e
         || (embeddedExtentExprs e |> List.exists (existsIRExpr (function IRVar (x, _) -> x = id | _ -> false)))
+    /// Does a callable other than `self` read `id` in a body of its own: it captures it, or its body names it.
+    let readInAnotherBody (self: IRId option) (id: IRId) =
+        modul.Functions |> List.exists (fun f ->
+            (f.Captures |> List.exists (fun c -> c.Id = id)) || (Some f.Id <> self && namesIn id f.Body))
     // `let t = <guarded recursion> in body`
-    let tryRing (subject: string) (tId: IRId) (block: IRExpr) (body: IRExpr) : IRExpr option =
+    let tryRing (self: IRId option) (subject: string) (tId: IRId) (block: IRExpr) (body: IRExpr) : IRExpr option =
         let (lets, tail) = chainOf [] block
         let arr = List.toArray lets
         let loopAt = arr |> Array.tryFindIndex (fun (_, v) -> match v with IRForRange (_, _, _, b) -> existsIRExpr (function IRBreakIf _ -> true | _ -> false) b | _ -> false)
@@ -95,6 +101,7 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
                                      | Some b when b < at -> (match snd arr[b] with IRUninit _ | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> true | _ -> false)
                                      | _ -> false) "the trajectory is not a buffer of this block"
                         do! require (match bt.IndexTypes.Head.Extent, bt.IndexTypes.Head.IxKind with IRLit (IRLitInt e), IxKPlain -> e = rows | _ -> false) "the loop does not run over the whole leading axis"
+                        do! require (bt.IndexTypes.Tail |> List.forall (fun ix -> match ix.Extent with IRLit (IRLitInt _) -> true | _ -> false)) "a slice axis has a length only the run knows: the ring is sized when the program is compiled"
                         do! require (match uncast lo with IRLit (IRLitInt 1L) -> true | _ -> false) "the recursion has no seed row"
                         do! require ((RecStepTable.tryStep n).IsNone) "the step is threaded"
                         // before the loop: row 0 alone, and it is written
@@ -182,6 +189,8 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
                         restUse body
                         do! noProblem bad
                         do! require (not (embeddedExtentExprs body |> List.exists (namesIn tId))) "a type afterwards names the trajectory"
+                        // a callable's body is outside every walk above and outside the rewrite below
+                        do! require (not (readInAnotherBody self tId || readInAnotherBody self bufId)) "a kernel or a nested function reads the trajectory in a body of its own, which keeps its row numbers"
                         return (r, frz) }
                 (match verdict with
                  | Error why ->
@@ -224,17 +233,17 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
                     Some (IRLet (tId, rebuild lets' (IRVar (bufId, ringT)), body')))
              | _ -> None)
         | _ -> None
-    let rec rw (subject: string) (e: IRExpr) : IRExpr =
+    let rec rw (self: IRId option) (subject: string) (e: IRExpr) : IRExpr =
         // TAILCALLS-OFF: grows with the nesting of the body; guarded by StackGuard.
         StackGuard.check "guarded ring" noSpan
         match e with
         | IRLet (tId, block, body) ->
-            let block' = rw subject block
-            let body' = rw subject body
-            tryRing subject tId block' body' |> Option.defaultValue (IRLet (tId, block', body'))
+            let block' = rw self subject block
+            let body' = rw self subject body
+            tryRing self subject tId block' body' |> Option.defaultValue (IRLet (tId, block', body'))
         | ExprShape ([], _) -> e
-        | ExprShape (kids, rebuild) -> rebuild (kids |> List.map (rw subject))
+        | ExprShape (kids, rebuild) -> rebuild (kids |> List.map (rw self subject))
     { modul with
-        Functions = modul.Functions |> List.map (fun f -> { f with Body = rw f.SourceName f.Body })
+        Functions = modul.Functions |> List.map (fun f -> { f with Body = rw (Some f.Id) f.SourceName f.Body })
         // (a module binding is printed whole: only a recursion inside its value rings)
-        Bindings = modul.Bindings |> List.map (fun b -> { b with Value = rw b.Name b.Value }) }
+        Bindings = modul.Bindings |> List.map (fun b -> { b with Value = rw None b.Name b.Value }) }

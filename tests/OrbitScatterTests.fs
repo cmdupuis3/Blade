@@ -642,11 +642,10 @@ let runOrbitScatterTests () : BlockResult =
         finally
             for g in List.rev guards do g.Dispose()
     // Run at OMP_NUM_THREADS=threads (dynamic teams off; `limit` = an
-    // OMP_THREAD_LIMIT, else none inherited), printing raw bits; returns the
-    // output and the run record's text.
-    let runAt (exe: string) (threads: string) (limit: string option) : Result<string * string, string> =
-        let record = Path.Combine(work, (Blade.Nullness.fileStem exe) + $"_t{threads}" + (match limit with Some l -> $"_l{l}" | None -> "") + ".json")
-        (try File.Delete record with _ -> ())
+    // OMP_THREAD_LIMIT, else none inherited), printing raw bits. `record` = where the
+    // run writes its run record: asked of a C++ executable only, since an LLVM one
+    // refuses to start with BLADE_RUN_RECORD set (gap G1461).
+    let runWith (record: string option) (exe: string) (threads: string) (limit: string option) : Result<string, string> =
         let psi = ProcessStartInfo(exe, "")
         psi.RedirectStandardOutput <- true
         psi.RedirectStandardError <- true
@@ -658,7 +657,9 @@ let runOrbitScatterTests () : BlockResult =
          | Some l -> psi.Environment["OMP_THREAD_LIMIT"] <- l
          | None -> psi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore)
         psi.Environment["BLADE_PRINT_BITS"] <- "1"
-        psi.Environment["BLADE_RUN_RECORD"] <- record
+        (match record with
+         | Some path -> psi.Environment["BLADE_RUN_RECORD"] <- path
+         | None -> psi.Environment.Remove("BLADE_RUN_RECORD") |> ignore)
         use proc = Blade.Nullness.startProcess psi
         let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let e = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -666,7 +667,14 @@ let runOrbitScatterTests () : BlockResult =
             (try proc.Kill(true) with _ -> ())
             Error "timed out"
         elif proc.ExitCode <> 0 then Error ($"exit {proc.ExitCode}: {e.Result.Trim()}")
-        else Ok (o.Result, (try File.ReadAllText record with _ -> ""))
+        else Ok o.Result
+    // One run, its output.
+    let runAt (exe: string) (threads: string) : Result<string, string> = runWith None exe threads None
+    // One run of a C++ executable, with the text of the run record it wrote.
+    let runRecorded (exe: string) (threads: string) (limit: string option) : Result<string * string, string> =
+        let record = Path.Combine(work, (Blade.Nullness.fileStem exe) + $"_t{threads}" + (match limit with Some l -> $"_l{l}" | None -> "") + ".json")
+        (try File.Delete record with _ -> ())
+        runWith (Some record) exe threads limit |> Result.map (fun out -> (out, (try File.ReadAllText record with _ -> "")))
     // every pull site's observed team and executed form (omp test mode)
     let teamsOf (out: string) =
         Text.RegularExpressions.Regex.Matches(out, @"\[omp-coverage\] region=a(\d+) teamsz=(\d+) distinct=(\d+) maxth=(\d+) form=(\S+) requested=(\d+) actual=(\d+)")
@@ -718,7 +726,7 @@ let runOrbitScatterTests () : BlockResult =
         for (t, limit) in [ (1, None); (3, None); (8, None); (8, Some "1") ] do
             let label = match limit with Some l -> $"T = {t}, OMP_THREAD_LIMIT={l} (restricted team)" | None -> $"T = {t}"
             let name = $"pull build at {label}: {pcases} cases, raw bits == the reference; executed form from the run record"
-            match runAt exe (string t) limit with
+            match runRecorded exe (string t) limit with
             | Error e -> fail name ("run: " + e)
             | Ok (out, record) ->
             match pullCheck out with
@@ -750,9 +758,9 @@ let runOrbitScatterTests () : BlockResult =
         | Ok (exe, cpp) ->
         if pullCount cpp <> pcases then fail name $"{pullCount cpp} pull3 site(s), wanted {pcases}"
         else
-        match runAt exe "8" None with
+        match runAt exe "8" with
         | Error e -> fail name ("run: " + e)
-        | Ok (out, _) ->
+        | Ok out ->
         match pullCheck out with
         | Some why -> fail name why
         | None -> compareBits name out $"every e<k> true; {pcases} pull3 sites at row groups of {g}"
@@ -764,9 +772,9 @@ let runOrbitScatterTests () : BlockResult =
         | Ok (exe, _) ->
         for t in [ 1; 3; 8 ] do
             let name = $"pull build, omp test mode, at T = {t}: teams observed, raw bits == the reference"
-            match runAt exe (string t) None with
+            match runAt exe (string t) with
             | Error e -> fail name ("run: " + e)
-            | Ok (out, _) ->
+            | Ok out ->
             match pullCheck out with
             | Some why -> fail name why
             | None ->
@@ -799,9 +807,9 @@ let runOrbitScatterTests () : BlockResult =
         match routeWhy text with
         | Some why -> fail name ("route: " + why)
         | None ->
-        match runAt exe "8" None with
+        match runAt exe "8" with
         | Error e -> fail name ("run: " + e)
-        | Ok (out, _) ->
+        | Ok out ->
         match pullCheck out with
         | Some why -> fail name why
         | None -> compareBits name out "every e<k> true; routes as expected"
@@ -862,9 +870,9 @@ let runOrbitScatterTests () : BlockResult =
             let rc = routeCount lane text
             if rc <> 2 * routesPerRank then fail name $"route census: {rc} scatter site(s), wanted {2 * routesPerRank}"
             else
-            match runAt exe "1" None with
+            match runAt exe "1" with
             | Error e -> fail name ("run: " + e)
-            | Ok (out, _) ->
+            | Ok out ->
             let bits = bitsOf out
             let missing = names |> List.filter (fun c -> not (bits.ContainsKey c))
             if not missing.IsEmpty then fail name $"""no raw bits for {String.concat ", " missing}"""
@@ -995,9 +1003,9 @@ let runOrbitScatterTests () : BlockResult =
             match (match licensedFormOk with Some w -> Some w | None -> recordWhy) with
             | Some why -> fail name ("route: " + why)
             | None ->
-            match runAt exe "8" None with
+            match runAt exe "8" with
             | Error e -> fail name ("run: " + e)
-            | Ok (out, _) ->
+            | Ok out ->
             let bits = bitsOf out
             let bad = names |> List.filter (fun k -> Map.tryFind k bits <> Some (want[k]))
             if bad.IsEmpty then pass name $"""c = jb = 1.0 (#3ff0000000000000), n = ja = -0.0 (#8000000000000000); {(if lane = "cpp" then "the one simd reduction is `lic`" else "no `reassoc` outside main")}"""
@@ -1071,10 +1079,10 @@ let runOrbitScatterTests () : BlockResult =
             | Error e when lane = "llvm" && e.Contains "refused" -> skip name ("the LLVM lane refuses the program: " + e)
             | Error e -> fail name e
             | Ok (exe, _) ->
-            match runAt exe "1" None with
+            match runAt exe "1" with
             | Error e when e.Contains "BL8003" -> pass name "aborts BL8003"
             | Error e -> fail name ("run failed without BL8003: " + e)
-            | Ok (out, _) -> fail name ("ran to completion, wanted BL8003: " + out.Trim())
+            | Ok out -> fail name ("ran to completion, wanted BL8003: " + out.Trim())
         // (4) THE EFFECTIVE ROUTE, witnessed in every lane (W4B-D; the second
         // Codex look of W4-3, NEW 1 / NEW 2 / scope): one program per case,
         // built C++ and LLVM and run through the interpreter, in the default
@@ -1099,9 +1107,9 @@ let runOrbitScatterTests () : BlockResult =
                 match routeWhy lane text with
                 | Some why -> fail name ("route: " + why)
                 | None ->
-                match runAt exe "8" None with
+                match runAt exe "8" with
                 | Error e -> fail name ("run: " + e)
-                | Ok (out, _) ->
+                | Ok out ->
                     let bits = bitsOf out
                     match wantBits |> List.filter (fun (k, b) -> Map.tryFind k bits <> Some b) with
                     | [] -> pass name (String.concat ", " (wantBits |> List.map (fun (k, b) -> $"{k} #{b}")))
@@ -1452,9 +1460,9 @@ let runOrbitScatterTests () : BlockResult =
         elif lane = "llvm" && routes > 0 && isNull (snd (pins |> List.find (fun (k, _) -> k = "BLADE_TILE_TUNE"))) && not (text.Contains "fadd <4 x double>") then
             fail name "the LLVM row chains of a builtin `+` action did not take the <4 x double> form (G % 4 = 0)"
         else
-        match runAt exe "1" None with
+        match runAt exe "1" with
         | Error e -> fail name ("run: " + e)
-        | Ok (out, _) ->
+        | Ok out ->
         let ls = linesOf out
         let missing = (caseKeys @ [ "wmn"; "bseedless"; "bnan"; "vnh" ]) |> List.filter (fun c -> not (ls.ContainsKey c))
         if not missing.IsEmpty then fail name $"""not printed: {String.concat ", " (List.truncate 4 missing)}"""

@@ -1,0 +1,10 @@
+// TEST: stats: the median of cells near the largest number is finite, for an odd and an even length
+from stats import median
+let odd: Array<Float64 like Idx<3>> = [1.0e308, 1.7e308, 1.5e308]
+let even: Array<Float64 like Idx<4>> = [1.7e308, 1.0e308, 1.5e308, 1.6e308]
+let a = median(odd)
+let b = median(even)
+let same = median(-even) == -b
+// EXPECT: a = 1.5e+308
+// EXPECT: b = 1.55e+308
+// EXPECT: same = true

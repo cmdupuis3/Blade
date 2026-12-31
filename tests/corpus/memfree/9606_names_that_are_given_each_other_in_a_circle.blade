@@ -1,0 +1,57 @@
+// TEST: names that are given each other in a circle
+// Gap G685: the rule that asks what a name is bound to followed `let t = a`, `a = b`, `b = t` round and round, and the
+// compiler ran out of stack. A swap of two tuples (the test runner's program), three names in a ring, a tuple made of
+// its own members, two structs and two arrays that change places.
+type A = Array<Float64 like Idx<3>>
+struct P { x: Float64, y: Float64 }
+function make(k: Float64) -> A = method_for(0..3) <@> lambda(i) -> k + Float64(i) |> compute
+function swap(k: Float64) -> Float64 = {
+    let mut a = (k, 1.0)
+    let mut b = (k + 1.0, 2.0)
+    let t = a
+    a = b
+    b = t
+    a[0] - b[0]
+}
+function ring(k: Float64) -> Float64 = {
+    let mut a = (k, 1.0)
+    let mut b = (k + 1.0, 2.0)
+    let mut c = (k + 2.0, 3.0)
+    let t = a
+    a = b
+    b = c
+    c = t
+    a[0] * 100.0 + b[0] * 10.0 + c[0]
+}
+function of_itself(k: Float64) -> Float64 = {
+    let mut a = (k, Float64(1.0))
+    let v = make(k)
+    a = (a[1] + v(0), a[0])
+    a[0] + a[1] * 10.0
+}
+function structs(k: Float64) -> Float64 = {
+    let mut a = P { x = k, y = 1.0 }
+    let mut b = P { x = k + 1.0, y = 2.0 }
+    let t = a
+    a = b
+    b = t
+    a.x * 10.0 + b.x + a.y
+}
+function arrays(k: Float64) -> Float64 = {
+    let mut p = make(k)
+    let mut q = make(k + 1.0)
+    let t = p
+    p = q
+    q = t
+    p(0) * 10.0 + q(0)
+}
+let r = swap(2.0)
+let s = ring(2.0)
+let u = of_itself(2.0)
+let w = structs(2.0)
+let z = arrays(2.0)
+// EXPECT: r = 1.0
+// EXPECT: s = 342.0
+// EXPECT: u = 23.0
+// EXPECT: w = 34.0
+// EXPECT: z = 32.0

@@ -1,0 +1,38 @@
+// TEST: T(1) Where A Bare T Is An Array At The Call
+// Gap G1450: `T(1)` is one cell of T, the letter's T^0 (formalism 2.4, 5.1), and meets `x: T` as a scalar meets an
+// array. It was BL3019 at an array instance.
+function one(x: T) = x + T(1)
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let a = one(2.0)
+let b = one(xs)
+let c = one([[1, 2], [3, 4]])
+let d = one(3)
+function half(x: T) = (x - T(1)) * T(0.5)
+let e = half(xs)
+let f = half(5.0)
+function bias(x: T, y: T) = x * y + T(1)
+let g = bias(xs, xs)
+let h = bias(xs, 2.0)
+function up(x: T) = method_for(x) <@> lambda(c) -> c + T(1) |> compute
+let i = up(xs)
+function clip(x: T) = if x > T(0) then x else T(0)
+let j = clip(-2.0)
+function twice(x: T, n: Int64) = { let mut acc = T(0)
+    acc = acc + x
+    acc = acc + x
+    acc }
+let k = twice(4, 1)
+function weighted(x: T, y: T^0) = x + y * T(2)
+let l = weighted(xs, xs(0))
+// EXPECT: a = 3.0
+// EXPECT: b = [2.0, 3.0, 4.0]
+// EXPECT: c = [[2, 3], [4, 5]]
+// EXPECT: d = 4
+// EXPECT: e = [0.0, 0.5, 1.0]
+// EXPECT: f = 2.0
+// EXPECT: g = [2.0, 5.0, 10.0]
+// EXPECT: h = [3.0, 5.0, 7.0]
+// EXPECT: i = [2.0, 3.0, 4.0]
+// EXPECT: j = 0.0
+// EXPECT: k = 8
+// EXPECT: l = [3.0, 4.0, 5.0]

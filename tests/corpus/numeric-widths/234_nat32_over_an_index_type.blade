@@ -1,0 +1,33 @@
+// TEST: `Nat32<I>` is an index value of 32 bits
+// Decision G825 (27 Dec). A position is signed in every width (formalism 3.10), and its arithmetic
+// wraps at the width it has: C++ computed it in 64 bits (`Int32<I>`, the older spelling, too).
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let i: Nat32<I> = 2
+let x = a(i)
+let before = i - 3
+let same = i == 2
+let wide = Int64(i) + 1
+let wrapped = i + 2147483647
+function at(k: Nat32<I>) -> Float64 = a(k)
+let y = at(i)
+let z = at((1 : Nat32<I>))
+// stored in 32 bits, and read as positions
+let p: Array<Nat32<I> like Idx<3>> = [3, 0, 2]
+let g = method_for(p) <@> lambda(k) -> a(k) |> compute
+let q = method_for(p) <@> lambda(k) -> k - 1 |> compute
+let n: Int32 = 3
+let r = a((n : Nat32<I>))
+let j: Nat<I> = 1
+let s = at((Int32(j) : Nat32<I>))
+// EXPECT: x = 3.0
+// EXPECT: before = -1
+// EXPECT: same = true
+// EXPECT: wide = 3
+// EXPECT: wrapped = -2147483647
+// EXPECT: y = 3.0
+// EXPECT: z = 2.0
+// EXPECT: g = [4.0, 1.0, 3.0]
+// EXPECT: q = [2, -1, 1]
+// EXPECT: r = 4.0
+// EXPECT: s = 2.0

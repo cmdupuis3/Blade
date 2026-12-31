@@ -1,0 +1,11 @@
+// TEST: A quantity in meters stored in a variable that holds kilometers (rejects)
+// Decision G769 (27 Dec): nothing on `s` writes a unit, so nothing converts the store.
+// ERROR: BL3006 @ 10:28
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+function other(x) = { let mut s = x
+    s = h
+    s }
+let a: Float64<km> = other(d)

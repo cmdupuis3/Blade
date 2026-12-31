@@ -2095,6 +2095,19 @@ let recordAliasIdentity (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
     let entries = Blade.Types.StoredAliasIdentity.all ()
     if not entries.IsEmpty then
         let byId = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
+        // The checker judged the program as it is written. The NaN rule (NanPoison.sortKey) has since put a call
+        // of the key into a function of its own where the program only hands the key to `sort`, and a call of an
+        // unknown function counts as a write: read here as the key's name again, as `sort(xs, key)` is.
+        let programFuncs, modul =
+            if not (Blade.Knobs.nanPoisonOn ()) then programFuncs, modul
+            else
+                let asWritten (f: IRCallable) =
+                    { f with
+                        Body =
+                            f.Body |> mapIRExpr (function
+                                | IRUnaryOp (IRNanTest (NanDecides (what, _), _), IRApp (key, args, _)) when what = nanSortKey -> IRTuple (key :: args)
+                                | e -> e) }
+                programFuncs |> List.map asWritten, { modul with Functions = modul.Functions |> List.map asWritten }
         let admission = aliasPlanAdmission programFuncs foreignRefs modul
         for e in entries do
             match Map.tryFind e.AliasId byId with

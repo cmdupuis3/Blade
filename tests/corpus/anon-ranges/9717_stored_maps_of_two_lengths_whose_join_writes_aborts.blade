@@ -1,0 +1,14 @@
+// TEST: Two Maps Of Different Lengths Stored For A Join Whose Seeds Write (aborts)
+// Gaps G1449, G1452: the seeds write what the bounds read, so both maps are stored at their lets. Their lengths are
+// compared before the first cell (formalism 10.2); without that the C++ lane folded three of the four cells of `v`.
+// ABORT: BL8011
+let mut order: Int64 = 0
+function note(v: Int64) -> Int64 = { order = order * 10 + v; v }
+function f(n: Int64, m: Int64) = {
+    let w = method_for(0..note(n)) <@> lambda(k) -> k * 2
+    let v = method_for(0..note(m)) <@> lambda(k) -> k * 3
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), note(1)), reduce(v, (+), note(2)))
+    (a, b)
+}
+let r = f(3, 3)
+let s = f(3, 4)

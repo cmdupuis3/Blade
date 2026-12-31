@@ -1,4 +1,5 @@
 // TEST: a bare argument adopts the unit it meets, and two cells of one type variable keep theirs
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // ============================================================================
 // Gap G949: `add(2.0, q)` was a bare number, where `add(q, 2.0)` was in q's unit;
 // and a map whose kernel passes its two parameters to a function with one type
@@ -24,8 +25,8 @@ let a4: Array<Float64<km> like Idx<2>> = add(2.0, d)
 let a5: Float64<km^2> = pick(true, 2.0, q)
 let a6: Float64<meter> = both(2.0, q)[0]
 let a7 = add(2.0, 3.0)
-let a8 = method_for(d) <@> lambda(x) -> add(bare, x) + h |> compute
-let a9 = method_for(d) <@> lambda(x) -> add(x, bare) + h |> compute
+let a8: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> add(bare, x) + h |> compute
+let a9: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> add(x, bare) + h |> compute
 // two units over one type variable
 function td(x, y) = x * y
 function rows(a: T^1, b: T^1) = reduce(a, (+)) * reduce(b, (+))

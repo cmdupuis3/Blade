@@ -414,7 +414,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                 | _ ->
                     match env.StructStatics.TryFind alias with
                     | Some info -> info.FieldDecls |> List.map (fun f ->
-                        (env, match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type))
+                        (env, match f.Type with TyNamed (("Nat" | "Nat32" | "Nat64"),[t]) -> t | _ -> f.Type))
                     | None -> []
             | _ -> []
         let factorEdges = List.map axisEdge factors

@@ -29,6 +29,110 @@ open Blade.TypeCheckInferEntries
 open Blade.TypeCheckInferRecArray
 open Blade.TypeCheckInferArrayOps
 
+/// Counts are a property of the index type. A named array supplies that type
+/// without a read or a force. Evaluate the coordinates once, in source order.
+let inferOrbitCount ({ InferEntries.InferExpr = infer }) (env: TypeEnv) (span: Span) (name: string) (args: Expr list) =
+    let slice = name = "orbit_count_at"
+    let err text = Error (BuiltinArgErr $"{name}: {text}")
+    let intTy = IRTScalar ETInt64
+    let mk kind ty = mkTypedSpan kind ty span
+    let lit n = mk (TExprLit (LitInt n)) intTy
+    let bin op x y = mk (TExprBinOp (Elementwise, op, x, y)) intTy
+    let eq x y = mk (TExprBinOp (Elementwise, OpEq, x, y)) (IRTScalar ETBool)
+    let choose c x y = mk (TExprIf (c,x,y)) intTy
+    let occurrences x ys =
+        ys |> List.map (fun y -> choose (eq x y) (lit 1L) (lit 0L))
+           |> List.fold (bin OpAdd) (lit 0L)
+    let factor (ix: IRIndexType) law output xs =
+        let r = ix.Rank
+        let numer =
+            match output with
+            | None -> lit (int64 (OrbitCardinality.maximum law))
+            | Some a -> bin OpMul (lit (int64 (OrbitCardinality.factorial (r-1)))) (occurrences a xs)
+        // The j-th appearance of a coordinate contributes j to its
+        // factorial. No sort, inversion table or scalar division in the value type.
+        let repeats = xs |> List.mapi (fun i x -> occurrences x (List.take i xs)) |> List.tail
+        match law with
+        | OrbitCardinality.Strict _ ->
+            choose (eq (List.fold (bin OpAdd) (lit 0L) repeats) (lit 0L)) numer (lit 0L)
+        | OrbitCardinality.Singleton -> numer
+        | OrbitCardinality.Multinomial _ ->
+            let denominator = repeats |> List.fold (fun d m -> bin OpMul d (bin OpAdd (lit 1L) m)) (lit 1L)
+            bin OpDiv numer denominator
+    match args with
+    | ({ Kind = ExprKind.ExprVar _ } as source) :: coords ->
+      infer env source |> Result.bind (fun a ->
+        match env.Shared.Subst.Resolve a.Type with
+        | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
+            let axes = at.IndexTypes
+            let unsupported (ix: IRIndexType) =
+                ix.OrbitCardinality.IsNone || ix.Rank < 1 || ix.Rank > 20 ||
+                slotIsEnumIdx env ix || (tryEvalIntIR ix.Extent).IsNone
+            let logical = axes |> List.sumBy _.Rank
+            let required = logical + (if slice then 1 else 0)
+            if required <> coords.Length then err $"expected {required} coordinates after the array, got {coords.Length}"
+            elif axes |> List.exists unsupported then
+                err "use independent static Idx, SymIdx, AntisymIdx or HermitianIdx axes of rank up to 20"
+            else
+            let laws = axes |> List.choose _.OrbitCardinality
+            let limit = List.fold (fun w law -> w * OrbitCardinality.maximum law) 1I laws
+            if limit > bigint System.Int64.MaxValue then err "the product of the maximum orbit sizes exceeds Int64"
+            else
+            let slots = axes |> List.collect (fun ix -> List.replicate ix.Rank ix)
+            let slots = if slice then axes.Head :: slots else slots
+            let slots = slots |> List.map (fun ix -> { ix with Rank = 1; Symmetry = SymNone })
+            let one (ix: IRIndexType) (e: Expr) =
+                infer env e |> Result.bind (fun t ->
+                    match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
+                    | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64)
+                    | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64), _) -> Ok t
+                    | IRTInfer _ when (subscriptLiteralValue t).IsSome -> Ok { t with Type = intTy }
+                    | IRTInfer _ ->
+                        let expected =
+                            match ix.Tag with
+                            | Some tag when not (tag.StartsWith "__") -> IRTIdxTagged (intTy, IRefNamed tag)
+                            | _ -> intTy
+                        unify env.Shared.Subst t.Type expected |> Result.map (fun _ -> { t with Type = expected })
+                    | _ -> err "coordinates must be scalar integers or index values")
+            List.zip slots coords |> List.fold (fun state (ix,e) ->
+                state |> Result.bind (fun acc -> one ix e |> Result.map (fun t -> t :: acc))) (Ok [])
+            |> Result.bind (fun rev ->
+                let ts = List.rev rev
+                checkArrayIndexTags env a { at with IndexTypes = slots } ts |> Result.map (fun () ->
+                    let literals = List.choose subscriptLiteralValue ts
+                    if literals.Length = ts.Length then
+                        let coords = if slice then literals.Tail else literals
+                        let w, _ =
+                            (List.zip axes laws |> List.indexed) |> List.fold (fun (w,rest) (i,(ix,law)) ->
+                                let key, tail = List.splitAt ix.Rank rest
+                                let m =
+                                    if slice && i = 0 then OrbitCardinality.at law literals.Head key
+                                    else OrbitCardinality.count law key
+                                w*m, tail) (1I, coords)
+                        lit (int64 w)
+                    else
+                    let bindings =
+                        List.map2 (fun (ix: IRIndexType) t ->
+                            let id = env.Shared.Builder.FreshId()
+                            let label = $"__orbit_arg{id}"
+                            let v =
+                                match subscriptLiteralValue t with
+                                | Some k -> lit k
+                                | None ->
+                                    let cast = mk (TExprUnaryOp (OpCast "Int64", t)) intTy
+                                    checkedIndexConversion env cast intTy (defaultArg ix.Tag "axis") (Option.get (tryEvalIntIR ix.Extent)) span
+                            label, id, v) slots ts
+                    let vs = bindings |> List.map (fun (label,id,_) -> mk (TExprVar (label,id,None)) intTy)
+                    let values = if slice then List.tail vs else vs
+                    let result, _ =
+                        (List.zip axes laws |> List.indexed) |> List.fold (fun (w,rest) (i,(ix,law)) ->
+                            let xs, tail = List.splitAt ix.Rank rest
+                            let output = if i = 0 && slice then Some vs.Head else None
+                            bin OpMul w (factor ix law output xs), tail) (lit 1L, values)
+                    List.foldBack (fun (label,id,v) body -> mk (TExprLet (label,id,v,body)) intTy) bindings result))
+        | _ -> err "expected a named array with concrete index types")
+    | _ -> err "expected an array name followed by its logical coordinates"
+
 let rec inferLoadCompound ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (varE: Expr) (maskE: Expr) (alias: string) : TypeResult<TypedExpr> =
     inferExpr env varE |> Result.bind (fun tVar ->
     inferExpr env maskE |> Result.bind (fun tMask ->
@@ -1076,8 +1180,42 @@ and inferDisplayEmitId ({ InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (
 // element type are transparent (stripUnits) -- a Float<meter> array
 // serializes like a Float array. Compact/ragged storage is rejected with
 // a decompact steer: JSON has no triangular layout, and silently
-// densifying here would hide an allocation.
-and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) : TypeResult<TypedExpr> =
+// densifying here would hide an allocation. `maskE` is the second form's Bool
+// array: plain dense and of the data's shape. Lengths both known here must
+// agree; the others are compared when the program runs (BL8011).
+and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) (maskE: Expr option) : TypeResult<TypedExpr> =
+    let withMask (at: IRArrayType) (tArr: TypedExpr) : TypeResult<TypedExpr> =
+        let json mask = mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr, mask)) (IRTScalar ETString)
+        match maskE with
+        | None -> Ok (json None)
+        | Some m ->
+            inferExpr env m |> Result.bind (fun tMask ->
+                // a parameter of open type (`m: M^1`) takes its shape here, as the data's does
+                (match env.Shared.Subst.Resolve tMask.Type with
+                 | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some at.IndexTypes.Length ->
+                     (match requireArrayArgMinRank env tMask "display.json_array" at.IndexTypes.Length with
+                      | Ok shaped -> unify env.Shared.Subst shaped.ElemType (IRTScalar ETBool) |> ignore
+                      | Error _ -> ())
+                 | _ -> ())
+                match env.Shared.Subst.Resolve tMask.Type with
+                | ArrayElem mt when (match IR.stripUnits (env.Shared.Subst.Resolve mt.ElemType) with IRTScalar ETBool -> true | _ -> false)
+                                    && mt.IndexTypes.Length = at.IndexTypes.Length
+                                    && mt.IndexTypes |> List.forall isPlainDenseIx ->
+                    let clash =
+                        List.zip at.IndexTypes mt.IndexTypes
+                        |> List.tryPick (fun (a, b) ->
+                            match a.Extent, b.Extent with
+                            | IRLit (IRLitInt n), IRLit (IRLitInt k) when n <> k -> Some (n, k)
+                            | _ -> None)
+                    (match clash with
+                     | Some (n, k) -> Error (BuiltinArgErr $"display.json_array: the mask must have the array's shape (an axis of {n} against one of {k})")
+                     | None ->
+                         // two named axes are two axes, whatever their lengths (BL3027), as in `x + w`
+                         List.zip at.IndexTypes mt.IndexTypes
+                         |> List.map (fun (a, b) -> contractedNamesAgree "display.json_array" [ ("the array", a); ("its mask", b) ])
+                         |> List.tryPick (function Error e -> Some e | Ok () -> None)
+                         |> function Some e -> Error e | None -> Ok (json (Some tMask)))
+                | other -> Error (BuiltinArgErr $"display.json_array: the mask must be a dense Bool array of the array's shape, got {ppIRType other}"))
     inferExpr env arrE |> Result.bind (fun tArr ->
         // An abstract-rank parameter (`x: T^1`) is still an
         // inference var carrying only its EXACT-rank arity constraint;
@@ -1132,7 +1270,7 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
                  // site supplies it, and both serializers reject
                  // non-numeric elements there.
                  | IRTInfer _ ->
-                     Ok (mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr)) (IRTScalar ETString))
+                     withMask at tArr
                  | other ->
                      Error (BuiltinArgErr $"display.json_array: element type must be numeric (Float64/Float32/Int64/Int32), got {ppIRType other}"))
         | ArrayElem at ->

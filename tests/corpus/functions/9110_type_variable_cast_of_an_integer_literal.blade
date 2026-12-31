@@ -1,0 +1,38 @@
+// TEST: Functions: `T(0)` and `T(1)` are the zero and one of every numeric instance
+// Decision G1087: an integer literal under the type-variable cast, at integer and float
+// instances; a fold writes its start once. (A complex one: 9113.)
+function start(x: T) = x * T(0) + T(1)
+let a = start(3)
+let b = start(Int64(3))
+let u: Nat32 = 5
+let c = start(u)
+let d = start(2.5)
+let x: Float64 = 0.1
+let e = start(x)
+function total(row: T^1) = reduce(row, (+), T(0))
+let g = total([1, 2, 3])
+let h = total([0.5, 0.25])
+function below(x: T) = x + T(-1)
+let i = below(3)
+function outer(row: T^1) = total(row) + T(2)
+let j = outer([1, 2])
+let m: Array<Int64 like Idx<2>, Idx<2>> = [[1, 2], [3, 4]]
+let k = method_for(m) <@> total |> compute
+let l = method_for(m) <@> lambda(r) -> total(r) |> compute
+// every literal the type checker reads as one: `abs` of one was refused when code was generated
+function of_abs(x: T) = x + T(abs(0 - 2)) - T(7 % 4)
+let n = of_abs(3)
+let o = of_abs(2.5)
+// EXPECT: a = 1
+// EXPECT: b = 1
+// EXPECT: c = 1
+// EXPECT: d = 1.0
+// EXPECT: e = 1.0
+// EXPECT: g = 6
+// EXPECT: h = 0.75
+// EXPECT: i = 2
+// EXPECT: j = 5
+// EXPECT: k = [3, 7]
+// EXPECT: l = [3, 7]
+// EXPECT: n = 2
+// EXPECT: o = 1.5

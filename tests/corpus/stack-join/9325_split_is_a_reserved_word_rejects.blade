@@ -1,0 +1,5 @@
+// TEST: Split Is A Reserved Word (rejects)
+// Decision L2: `subset` and `split` are reserved, as `join` and `stack` are.
+// ERROR: BL1999 @ 4:5
+let v = Float64([1.0, 2.0, 3.0])
+let split = v * 2.0

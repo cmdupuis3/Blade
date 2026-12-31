@@ -17,24 +17,26 @@
 // proves that through its own flag; this module supplies print DEMAND only.
 //
 // A REPL / notebook supplies its own print demand AFTER lowering (an
-// explicit `printOnly`): it lowers under `withoutSelection`, so no plan is
-// licensed by an ambient BLADE_PRINT the session then overrides.
+// explicit `printOnly`): it lowers under `forSession`, so no plan is licensed by
+// an ambient BLADE_PRINT the session then overrides. Lowering alone reads that
+// demand (`mayPrint`): a table that nothing reads, nor the session asks for, is
+// not lowered, so it costs no cell an evaluation.
 module Blade.PrintSelection
 
-let private suppressed = System.Threading.AsyncLocal<bool>()
+let private sessionDemand = System.Threading.AsyncLocal<Set<string> option>()
 
-/// Run `f` with the ambient selection hidden from every reader (the caller
-/// supplies its own print demand later). Restores the previous state.
-let withoutSelection (f: unit -> 'a) : 'a =
-    let prior = suppressed.Value
-    suppressed.Value <- true
-    try f () finally suppressed.Value <- prior
+/// Run `f` with the ambient selection hidden from every reader, for a session that
+/// prints `demand` and nothing else. Restores the previous state.
+let forSession (demand: Set<string>) (f: unit -> 'a) : 'a =
+    let prior = sessionDemand.Value
+    sessionDemand.Value <- Some demand
+    try f () finally sessionDemand.Value <- prior
 
 /// The selected names, as written (None = no selection: every top-level
 /// binding prints). Read per call, like every env gate. Names are separated
 /// by commas, spaces or semicolons.
 let names () : Set<string> option =
-    if suppressed.Value then None else
+    if sessionDemand.Value.IsSome then None else
     match Blade.Knobs.raw Blade.Knobs.printSelection with
     | null -> None
     | v ->
@@ -66,11 +68,13 @@ let isInternal (name: string) : bool =
 
 /// Is the binding `name` PRINTED under the current selection, as far as a
 /// pre-qualification plan can tell? True without a selection (every binding
-/// prints, an internal one excepted) and whenever the selection may name it.
+/// prints, an internal one excepted) and whenever the selection may name it. In a
+/// session: does its demand name it?
 let mayPrint (name: string) : bool =
-    match names () with
-    | None -> not (isInternal name)
-    | Some sel -> mayName sel name
+    match sessionDemand.Value, names () with
+    | Some demand, _ -> mayName demand name
+    | None, None -> not (isInternal name)
+    | None, Some sel -> mayName sel name
 
 /// Does a selection exist AND certainly exclude `name`? The admission test of
 /// every print-licensed plan.

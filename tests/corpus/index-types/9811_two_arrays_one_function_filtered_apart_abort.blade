@@ -1,0 +1,13 @@
+// TEST: arrays that one function filters with two masks do not add (aborts)
+// Gap G1467 (deep review 5). The function has one mask expression, and its arguments make two masks of it. Each keeps two
+// cells, and they were paired by position.
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let b: Array<Float64 like I> = [10.0, 20.0, 30.0, 40.0]
+function part(x: Array<Float64 like I>, lo: Float64, hi: Float64) = compound(x, mask(a, lambda(v) -> v > lo && v < hi))
+let c = part(a, 2.5, 9.0)
+let same = part(b, 2.5, 9.0)
+let fine = reduce(c + same, (+))
+let d = part(b, 0.0, 2.5)
+let out = reduce(c + d, (+))
+// ABORT: BL8011

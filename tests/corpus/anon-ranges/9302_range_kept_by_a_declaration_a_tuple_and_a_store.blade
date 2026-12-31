@@ -1,0 +1,20 @@
+// TEST: A Range Kept By A Declaration, A Tuple, A Struct, An Array And An Assignment
+// Gap G1150: the other places that keep a value. Each was BL3001 (a type against itself) or BL7001.
+struct S { v: Array<Int64 like Idx<3>>, k: Int64 }
+type I = Idx<3>
+let r: Array<Int64 like Idx<3>> = 0..3
+let q: Array<Int64 like I> = range<I>
+function made(k: Int64) -> Array<Int64 like Idx<3>> = 4..7
+let m = made(1)
+let t = (0..3, 1)
+let s = S { v = 2..5, k = 1 }
+let rows = [0..3, 1..4]
+let mut a: Array<Int64 like Idx<3>> = [1, 2, 3]
+a = 5..8
+// EXPECT: r = [0, 1, 2]
+// EXPECT: q = [0, 1, 2]
+// EXPECT: m = [4, 5, 6]
+// EXPECT: t = ([0, 1, 2], 1)
+// EXPECT: s = S { v = [2, 3, 4], k = 1 }
+// EXPECT: rows = [[0, 1, 2], [1, 2, 3]]
+// EXPECT: a = [5, 6, 7]

@@ -21,7 +21,8 @@
 ///   m.cholesky(A)                  -- symmetric positive definite -> lower L, A = L L^T (else BL8008)
 ///   m.qr(A)                        -- thin QR -> (Q, R), Q m x r, R r x n, r = min(m, n), R's diagonal >= 0
 ///   m.svd(A) | m.svd(A, SWEEPS)    -- thin SVD, m >= n -> (U, S, V), S descending
-///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending
+///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending; S's size may be known only at run time
+///   m.expm(A)                      -- matrix exponential, A n x n (scaled Taylor-18 + squarings)
 ///   m.unfold(X, MODE)              -- Kolda-Bader mode-n matricization
 ///   m.mode_product(X, U, MODE)     -- tensor x matrix along MODE
 ///   m.hosvd(X) | m.hosvd(X, R1..RN)-- Tucker/HOSVD -> (G, U1, ..., UN)
@@ -108,9 +109,20 @@ let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int
         | SVInt n -> Ok (int n)
         | _ -> Error $"{what}: expected a static int")
 
+/// `ensure` for a routine that can REFUSE its operand (singular, not positive definite, not converged): one copy for
+/// each source line that calls it, because the refusal names that line and a copy has only one line to name (gap
+/// G1206). `m.solve` and `m.lu` are the model: they have no routine at all, their whole code stands at each call. The
+/// copy is made with the call's span, which is where its checks and Lowering.placeRoutines find the line.
+let private ensureAtCall (st: GenState) (op: string) (parts: objnull) (make: string -> FunctionDecl) : string =
+    let decl = synthSpan ()
+    let at = if st.Site.StartLine > 0 then st.Site else decl
+    ensureT st $"{fingerprint op parts} called at line {at.StartLine} of {defaultArg at.File System.String.Empty}" op (fun nm ->
+        setSynthSpan at
+        try make nm finally setSynthSpan decl)
+
 // Op elaboration
 
-let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, unfold, mode_product, hosvd"
+let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, expm, unfold, mode_product, hosvd"
 
 /// The width part of a generated routine's fingerprint: one routine per (op, shape, config, width).
 let private widthKey (p: Prec) = widthName p.Width
@@ -208,15 +220,30 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         Ok (syn (ExprApp (v marker, [luE; pivE; bE])))
     | ("lu_solve" | "lu_solve_t"), _ ->
         Error $"{op}: expected {op}(f, b) with f = lu(A), or {op}(LU, piv, b) -- b a length-n vector, returning x"
+    | "expm", [aE] ->
+        // Synthesized like svd/eigh (a plain Blade body: scaled Taylor-18 Horner plus squarings), so the interpreter
+        // runs it unchanged and a later grad rule can inline it; the shape is the fingerprint.
+        dimsOf env scope "expm" aE |> Result.bind (fun dims ->
+            match dims with
+            | [n; n2] when n = n2 ->
+                ensure st (fingerprint "expm" (box (n, widthKey p))) "expm" (fun nm -> Ok (expmDecl p nm n))
+                |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+            | [n; n2] -> Error $"expm: the argument must be square (got {n}x{n2})"
+            | _ -> Error "expm: the argument must be rank-2 (Array<Float64 like Idx<n>, Idx<n>>)")
+    | "expm", _ -> Error "expm: expected expm(A) with A a square matrix"
     | ("det" | "inv" | "cholesky"), [ aE ] ->
         // (inv's body factors with the `__math_lu` marker and is generated all the same: its operand is the routine's
         // own parameter, so an inline literal argument needs no refusal here.)
         dimsOf env scope op aE |> Result.bind (fun dims ->
             match dims with
             | [ n; n2 ] when n = n2 ->
-                let decl = match op with "det" -> detDecl | "inv" -> invDecl | _ -> choleskyDecl
-                ensure st (fingerprint op (box (n, widthKey p))) op (fun nm -> Ok (decl p nm n))
-                |> Result.map (fun nm -> syn (ExprApp (v nm, [ aE ])))
+                let parts : objnull = box (n, widthKey p)
+                let nm =
+                    match op with
+                    | "det" -> ensureT st (fingerprint op parts) op (fun nm -> detDecl p nm n)
+                    | "inv" -> ensureAtCall st op parts (fun nm -> invDecl p nm n)
+                    | _ -> ensureAtCall st op parts (fun nm -> choleskyDecl p nm n)
+                Ok (syn (ExprApp (v nm, [ aE ])))
             | [ n; n2 ] -> Error $"{op}: the argument must be square (got {n}x{n2})"
             | _ -> Error $"{op}: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
     | "det", _ -> Error "det: expected det(A) -- A an n x n matrix, returning its determinant"
@@ -235,8 +262,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         dimsOf env scope "svd" aE |> Result.bind (fun dims ->
             match dims with
             | [m; n] when m >= n ->
-                ensure st (fingerprint "svd" (box (m, n, sweeps, widthKey p))) "svd" (fun nm -> Ok (svdDecl p nm m n sweeps))
-                |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+                let nm = ensureAtCall st "svd" (box (m, n, sweeps, widthKey p)) (fun nm -> svdDecl p nm m n sweeps)
+                Ok (syn (ExprApp (v nm, [aE])))
             | [m; n] ->
                 Error $"svd: m < n unsupported ({m}x{n}); svd the transpose (transpose(A, [0, 1])) and swap U/V"
             | _ -> Error "svd: the argument must be rank-2 (Array<Float64 like Idx<m>, Idx<n>>)"))
@@ -244,6 +271,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
     | "eigh", (aE :: rest) ->
         let markerRoute = List.isEmpty rest && Blade.LinAlgPatterns.lapackAvailable ()
         sweepsArg statics "eigh" rest |> Result.bind (fun sweeps ->
+        match shapeOf env scope aE with
+        // Rank 2 with a length the program knows only when it runs: one routine for every size. It is the Jacobi
+        // routine with the LAPACK gate on too.
+        | Ok (VArray ({ Extents = [ r; c ] } as s)) when r.IsNone || c.IsNone ->
+            elemWidth env "eigh" (labelOf env aE) s |> Result.bind (fun _ ->
+                ensure st (fingerprint "eigh" (box ("runtime", sweeps, widthKey p))) "eigh" (fun nm -> Ok (eighRuntimeDecl p nm sweeps)))
+            |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+        | _ ->
         (if markerRoute then dimsOfMarker else dimsOf) env scope "eigh" aE |> Result.bind (fun dims ->
             match dims with
             | [n; n2] when n = n2 ->
@@ -262,8 +297,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                 if markerRoute then
                     refuseLiteralOperands env scope "eigh" (List.truncate 1 written) |> Result.map (fun () -> syn (ExprApp (v "__math_eigh", [aE])))
                 else
-                    ensure st (fingerprint "eigh" (eighKey p n sweeps)) "eigh" (fun nm -> Ok (eighDecl p nm n sweeps))
-                    |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+                    let nm = ensureAtCall st "eigh" (eighKey p n sweeps) (fun nm -> eighDecl p nm n sweeps)
+                    Ok (syn (ExprApp (v nm, [aE])))
             | [n; n2] -> Error $"eigh: the argument must be square (got {n}x{n2}); symmetry is assumed, not checked"
             | _ -> Error "eigh: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>, symmetric)"))
     | "eigh", _ -> Error "eigh: expected eigh(S) or eigh(S, SWEEPS)"
@@ -279,8 +314,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                             if mi >= 1 then Ok mi else Error "eig: MAXITER must be >= 1")
                     | _ -> Error "eig: at most one MAXITER argument"
                 maxIterRes |> Result.bind (fun maxIter ->
-                    ensure st (fingerprint "eig" (box (n, maxIter, widthKey p))) "eig" (fun nm -> Ok (eigDecl p nm n maxIter))
-                    |> Result.map (fun nm -> syn (ExprApp (v nm, [aE]))))
+                    let nm = ensureAtCall st "eig" (box (n, maxIter, widthKey p)) (fun nm -> eigDecl p nm n maxIter)
+                    Ok (syn (ExprApp (v nm, [aE]))))
             | [n; n2] -> Error $"eig: the argument must be square (got {n}x{n2})"
             | _ -> Error "eig: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
     | "eig", _ -> Error "eig: expected eig(A) or eig(A, MAXITER) -- returns (LRE, LIM) by descending modulus"
@@ -334,14 +369,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                     if List.exists2 (fun rk ik -> rk < 1 || rk > ik) ranks dims then
                         Error $"""hosvd: each truncation rank must be in 1..I_k (dims [{(dims |> List.map string |> String.concat ", ")}], ranks [{(ranks |> List.map string |> String.concat ", ")}])"""
                     else
-                        // Per-mode helpers. The eigh fingerprint matches the m.eigh arm exactly, so hosvd and user eigh
-                        // calls of the same shape share one generated function.
+                        // Per-mode helpers. The eigh key matches the m.eigh arm exactly, so hosvd and user eigh
+                        // calls of the same shape on one line share one generated function.
                         let gramNames =
                             [ for mode in 0 .. r - 1 ->
                                 ensureT st (fingerprint "gram" (box (dims, mode, widthKey p))) "hosvd" (fun nm -> gramDecl p nm dims mode) ]
                         let eighNames =
                             [ for mode in 0 .. r - 1 ->
-                                ensureT st (fingerprint "eigh" (eighKey p dims[mode] defaultSweeps)) "eigh" (fun nm -> eighDecl p nm dims[mode] defaultSweeps) ]
+                                ensureAtCall st "eigh" (eighKey p dims[mode] defaultSweeps) (fun nm -> eighDecl p nm dims[mode] defaultSweeps) ]
                         // Successive core shapes: mode n contracts against dims-with-earlier-modes-already-truncated.
                         let mutable curDims = dims
                         let mptNames =
@@ -351,9 +386,8 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                                             (fun nm -> modeProdTDecl p nm dcur mode ranks[mode])
                                 curDims <- dcur |> List.mapi (fun k d -> if k = mode then ranks[mode] else d)
                                 nm ]
-                        ensure st (fingerprint "hosvd" (box (dims, ranks, widthKey p))) "hosvd"
-                            (fun nm -> Ok (hosvdDecl p nm dims ranks gramNames eighNames mptNames))
-                        |> Result.map (fun nm -> syn (ExprApp (v nm, [xE])))))
+                        let nm = ensureAtCall st "hosvd" (box (dims, ranks, widthKey p)) (fun nm -> hosvdDecl p nm dims ranks gramNames eighNames mptNames)
+                        Ok (syn (ExprApp (v nm, [xE])))))
     | "hosvd", _ -> Error "hosvd: expected hosvd(X) or hosvd(X, R1, ..., RN) with static ranks"
     | _ -> Error $"math: unknown op '{op}' (available: {opList})"
 

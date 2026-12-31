@@ -1056,6 +1056,18 @@ let private ompMinLengthCases : (string * string * string * string list * string
       ("min_length_long_checked_loop_is_threaded", "1000",
        vec 1003 + "let y = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> (if i > 0 then x(i - 1) else 0.0) |> compute\n",
        [ team ], [ "[omp] requested" ])
+      // the native contractions open a team for no licence; one whose sizes only the run knows asks there
+      ("min_length_gram_of_run_time_size", "500000",
+       "function g(A: T^2) = gram(A, A)\nlet A = Float64([[1.0, 2.0], [3.0, 4.0]])\nlet u = unique([1.0, 2.0, 2.0])\n"
+       + "let G = g(A)\nlet B = Float64(method_for(range<Idx<2>>, u) <@> lambda(i, v) -> v) |> compute\nlet H = g(B)\n",
+       [ "if (0.625 * (double)("; ">= 500000.0) {"; "BLADE_OMP_PARALLEL_FOR_DYNAMIC"; "} else {" ], [])
+      ("min_length_gram_pair_of_run_time_size", "500000",
+       "function g(A: T^2, B: T^2) = gram(A, B)\nlet u = unique([1.0, 2.0, 2.0])\n"
+       + "let A = method_for(range<Idx<2>>, u) <@> lambda(i, v) -> v |> compute\nlet B = method_for(range<Idx<3>>, u) <@> lambda(i, v) -> v |> compute\nlet H = g(A, B)\n",
+       [ "if (1.25 * (double)("; ">= 500000.0) {"; "BLADE_OMP_PARALLEL_FOR"; "} else {" ], [])
+      ("min_length_gram_of_known_size_is_serial", "500000",
+       "let A = Float64([[1.0, 2.0], [3.0, 4.0]])\nlet G = gram(A, A)\n",
+       [ "the loop is 5 plain cells long, under the 500,000" ], [ team ])
       // a short outer loop over long inner folds is long
       ("min_length_counts_inner_folds", "100000",
        "type I = Idx<7>\ntype J = Idx<30011>\nlet a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
@@ -2042,12 +2054,15 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
     let lit = IRLit (IRLitFloat 1.5)
     let irCases : (string * IRExpr * string option) list =
         // (name, expression, Some refusal needle | None = admitted)
-        [ ("row_slots_ir_unknown_unary_name", IRUnaryOp (IRMath "erf", lit), Some "`erf` outside the row-slot whitelist")
-          ("row_slots_ir_unknown_binary_name", IRBinOp (IRElementwise, IRMath2 "hypot", lit, lit, SrcLoc.Nowhere), Some "`hypot` outside the row-slot whitelist")
+        [ ("row_slots_ir_unknown_unary_name", IRUnaryOp (IRMath "cbrt", lit), Some "`cbrt` outside the row-slot whitelist")
+          ("row_slots_ir_unknown_binary_name", IRBinOp (IRElementwise, IRMath2 "fdim", lit, lit, SrcLoc.Nowhere), Some "`fdim` outside the row-slot whitelist")
           ("row_slots_ir_complex_accessor", IRUnaryOp (IRReal, lit), Some "`real` outside the row-slot whitelist")
           ("row_slots_ir_lgamma", IRUnaryOp (IRMath "lgamma", lit), Some "body may panic (lgamma)")
           ("row_slots_ir_integer_division", IRBinOp (IRElementwise, IRDiv, IRLit (IRLitInt 7L), IRLit (IRLitInt 2L), SrcLoc.Nowhere), Some "body may panic (integer /)")
           ("row_slots_ir_total_unary_admitted", IRUnaryOp (IRMath "sqrt", lit), None)
+          ("row_slots_ir_erf_admitted", IRUnaryOp (IRMath "erf", lit), None)
+          ("row_slots_ir_hypot_admitted", IRBinOp (IRElementwise, IRMath2 "hypot", lit, lit, SrcLoc.Nowhere), None)
+          ("row_slots_ir_max_admitted", IRBinOp (IRElementwise, IRMath2 "max", lit, lit, SrcLoc.Nowhere), None)
           ("row_slots_ir_atan2_admitted", IRBinOp (IRElementwise, IRMath2 "atan2", lit, lit, SrcLoc.Nowhere), None)
           ("row_slots_ir_float_division_admitted", IRBinOp (IRElementwise, IRDiv, lit, lit, SrcLoc.Nowhere), None) ]
     for (name, e, expect) in irCases do

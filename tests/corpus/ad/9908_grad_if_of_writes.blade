@@ -1,0 +1,51 @@
+// TEST: An If Whose Arms Write, And Values An Arm Overwrites
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+// s = x^2; where x > 1, s <- 3 s x and t <- t + s; the result is s t, t = 2x at first.
+// x > 1: s = 3x^3, t = 2x + 3x^3, value 6x^4 + 9x^6, slope 24x^3 + 54x^5. Else 2x^3, slope 6x^2.
+function f(x: Float64) -> Float64 = {
+    let mut s = x * x
+    let mut t = 2.0 * x
+    if x > 1.0 then {
+        s = 3.0 * s * x
+        t += s
+    } else { }
+    s * t
+}
+let (v1, d1) = ad.grad(f)(Float64(2.0))
+let (v2, d2) = ad.grad(f)(Float64(0.5))
+// a value the arm reads is overwritten after the choice: y = x^2 * x or x^2, then s = y s
+function g(x: Float64) -> Float64 = {
+    let mut s = x * x
+    let y = if x > 0.0 then s * x else s
+    s = 5.0 * x
+    y * s
+}
+// 5x^4, 20x^3 and 5x^3, 15x^2
+let (v3, d3) = ad.grad(g)(Float64(2.0))
+let (v4, d4) = ad.grad(g)(Float64(-1.0))
+// a cell written in one arm
+function h(x: S) -> Float64 = {
+    let mut a = 2.0 * x |> compute
+    if x(0) > 0.0 then { a(1) = a(0) * a(1) } else { a(2) = 0.0 }
+    a(1) + a(2)
+}
+let p: S = [1.0, 2.0, 3.0]
+let m: S = [-1.0, 2.0, 3.0]
+let mut dp: S = [0.0, 0.0, 0.0]
+let h1 = ad.grad(h)(p, dp)
+let mut dm: S = [0.0, 0.0, 0.0]
+let h2 = ad.grad(h)(m, dm)
+// EXPECT: v1 = 672.0
+// EXPECT: d1 = 1920.0
+// EXPECT: v2 = 0.25
+// EXPECT: d2 = 1.5
+// EXPECT: v3 = 80.0
+// EXPECT: d3 = 160.0
+// EXPECT: v4 = -5.0
+// EXPECT: d4 = 15.0
+// EXPECT: h1 = 14.0
+// EXPECT: dp = [8.0, 4.0, 2.0]
+// EXPECT: h2 = 4.0
+// EXPECT: dm = [0.0, 2.0, 0.0]

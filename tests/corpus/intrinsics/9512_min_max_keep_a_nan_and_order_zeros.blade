@@ -1,0 +1,28 @@
+// TEST: min and max of a NaN are NaN, and -0.0 is below 0.0, whichever side each stands on
+// `if a > b then a else b` answers the number beside a NaN on one side and the NaN on the other.
+let nil: Float64 = 0.0
+let xs: Array<Float64 like Idx<3>> = [1.0, 0.0, 2.0]
+let ones: Array<Float64 like Idx<3>> = [1.0, 0.0, 1.0]
+let holed = xs / ones
+let hidden = reduce(holed, lambda(a, b) -> if a > b then a else b)
+let largest = reduce(holed, max)
+let smallest = reduce(holed, min)
+let kept = largest != largest && smallest != smallest
+let n = nil / nil
+let either_side = max(n, nil) != max(n, nil) && max(nil, n) != max(nil, n) && min(n, nil) != min(n, nil) && min(nil, n) != min(nil, n)
+let low1 = 1.0 / min(nil, -nil)
+let low2 = 1.0 / min(-nil, nil)
+let high1 = 1.0 / max(nil, -nil)
+let high2 = 1.0 / max(-nil, nil)
+let f32: Float32 = 0.0
+let narrow = 1.0 / min(f32, -f32)
+let ends = (min(nil, 1.0 / nil), max(nil, -1.0 / nil))
+// EXPECT: hidden = 2.0
+// EXPECT: kept = true
+// EXPECT: either_side = true
+// EXPECT: low1 = -inf
+// EXPECT: low2 = -inf
+// EXPECT: high1 = inf
+// EXPECT: high2 = inf
+// EXPECT: narrow = -inf
+// EXPECT: ends = (0.0, 0.0)

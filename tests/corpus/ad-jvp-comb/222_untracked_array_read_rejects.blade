@@ -1,11 +1,13 @@
 // TEST: A read of an array the forward sweep does not follow is refused (rejects)
 // ERROR: BL5501
 // ERROR-CONTAINS: 'y' carries differentiable data and is read by element
+// `fma` lifts over an array, and the sweep does not follow the array it gives. (An
+// `if` between arrays, which stood here, is followed: ad-jvp-comb/9916.)
 import ad as ad
 type I = Idx<3>
 type S = Array<Float64 like I>
 function f(x: S, a: Float64) -> Float64 = {
-    let y = if a > 0.0 then 2.0 * x else x
+    let y = fma(x, a, a)
     y(0) * y(1)
 }
 let x0: S = [1.0, 2.0, 3.0]

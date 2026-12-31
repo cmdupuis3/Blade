@@ -1,0 +1,5 @@
+// TEST: a compile-time comparison of a NaN is refused (rejects)
+let static b = 0.0 / 0.0 > 1.0
+let y = b
+// ERROR: BL4002
+// ERROR-CONTAINS: a NaN would decide a comparison

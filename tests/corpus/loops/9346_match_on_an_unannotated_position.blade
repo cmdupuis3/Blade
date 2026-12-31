@@ -1,0 +1,26 @@
+// TEST: a kernel over range<I> matches on its position without an annotation
+// Gap G1361: BL3001 "expected 'a, got Nat<I>". The literal of a pattern may be a position, as with `lambda(i: I)`.
+type I = Idx<4>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let parity = method_for(range<I>) <@> lambda(i) -> { match i % 2 with
+    | 0 -> 1.0
+    | _ -> 2.0 } |> compute
+let first = method_for(range<I>) <@> lambda(i) -> { match i with
+    | 0 -> 0.0
+    | _ -> xs(i) } |> compute
+let pairs = method_for(range<I, I>) <@> lambda(i, j) -> { match (i % 2, j) with
+    | (0, 0) -> 1.0
+    | (1, k) -> xs(k)
+    | _ -> 0.0 } |> compute
+function odd(k) = match k % 2 with
+    | 0 -> 10
+    | _ -> 11
+let over_positions = method_for(range<I>) <@> odd |> compute
+let over_numbers = method_for([1, 2, 3]) <@> odd |> compute
+let one = odd(3)
+// EXPECT: parity = [1.0, 2.0, 1.0, 2.0]
+// EXPECT: first = [0.0, 2.0, 3.0, 4.0]
+// EXPECT: pairs = [[1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0], [1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0]]
+// EXPECT: over_positions = [10, 11, 10, 11]
+// EXPECT: over_numbers = [11, 10, 11]
+// EXPECT: one = 11

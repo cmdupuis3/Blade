@@ -1,0 +1,40 @@
+// TEST: memfree/9402 in the forms the LLVM lane compiles itself
+// Gaps G964, G1107. That lane tracks every array of a call. The owned-move test counts the blocks in both lanes.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let a0: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function twice(a: A) -> A = a * 2.0 |> compute
+function descend(n: Int64, x: A) -> A = if n <= 0 then x else descend(n - 1, x * 2.0 |> compute)
+function products(k: Float64) = {
+    let v = method_for(range<C>, range<Idx<1>>) <@> lambda(i, j) -> k + Float64(i) |> compute
+    gram(v, v) |> compute
+}
+let p0 = products(1.0)
+function packed(k: Float64, x: Array<Float64 like SymIdx<2, 3>>) = {
+    let r = if k > 9.0 then x else products(k)
+    (r, Float64(1.0))
+}
+function counts(k: Float64) -> Float64 = {
+    let mut n: Float64 = 0.0
+    let w = if k > 2.0 then { n = n + 1.0; twice(a0) } else a0
+    w(1) + n
+}
+function last_choice(k: Float64, a: A) -> A = {
+    let mut w = make(k)
+    w = if k > 2.0 then twice(w) else a
+    w
+}
+function use(k: Float64) -> Float64 = {
+    let y = make(k)
+    let d = descend(2, y)
+    let p = packed(k, p0)
+    let l = last_choice(k, a0)
+    let q = products(k)
+    d(1) + p[0](1, 0) + counts(k) + l(1) + q(2, 1)
+}
+let each = [use(1.0), use(4.0), use(12.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [20.0, 85.0, 267.0]
+// EXPECT: total = 28455.0

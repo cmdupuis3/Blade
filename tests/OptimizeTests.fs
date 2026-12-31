@@ -1571,9 +1571,10 @@ let private foldStateEmission () : bool list =
         + "let g0 = method_for(range<R, C>) <@> lambda(r, c) -> Float64(r) * 1.5 + Float64(c) |> compute\n"
         + "let s1 = col_sums(g0)\n"
     let bodyOf (cpp: string) =
-        let head = "Array<double, 1> col_sums(Array<double, 2> g) {"
-        let i = cpp.IndexOf head
-        if i < 0 then "" else
+        // (with the gate off the caller is told by its holder whose the result is, gap G964: one more parameter)
+        let head = System.Text.RegularExpressions.Regex.Match(cpp, @"Array<double, 1> col_sums\(Array<double, 2> g(?:, nested_array_utilities::frame_pools\* __fr_caller)?\) \{")
+        if not head.Success then "" else
+        let i = head.Index
         let j = cpp.IndexOf("\n}\n", i)
         if j < 0 then cpp.Substring i else cpp.Substring(i, j - i)
     // the move is a plain pointer move, or (gap G92) the owned move`r
@@ -1609,6 +1610,100 @@ let private foldStateEmission () : bool list =
         | Ok _, other -> resultLine Fail name $"gate-off lane result was not the rebinding refusal: {other.IsOk}"; false
         | Error e, _ -> resultLine Fail name $"llvm refused the in-place fold: {e}"; false
     [ on; off; llvm ]
+
+/// Pin the allocation decision in both emitters, independently of the
+/// numeric oracle. An explicit count query alone must never make a table.
+let private orbitCardinalityCases () =
+    let input =
+        "type N = Idx<4>\n"
+        + "let S: Array<Int64 like SymIdx<4, N>> = method_for(range<SymIdx<4, N>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(k) |> compute\n"
+    let folded = input + "let row = reduce(S,(+),axes = 3)\n"
+    let check label src (mode: string option) table =
+        let name = "orbit_column_" + label
+        let llvm = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+        match cppOfSource name src, llvm with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let form (s: string) =
+                match mode with
+                | Some m -> s.Contains("orbit cardinality: " + m)
+                | None -> not (s.Contains "orbit cardinality:")
+            let copies (s: string) (marker: string) = s.Split(marker, System.StringSplitOptions.None).Length - 1
+            let c = copies cpp "static constexpr unsigned char __orbit_counts[]"
+            let l =
+                ll.Split('\n') |> Array.filter (fun line ->
+                    line.StartsWith("@.blade.orbit_counts.") && line.Contains("private unnamed_addr constant [20 x i8]"))
+                |> Array.length
+            let column = if table then 1 else 0
+            if form cpp && form ll && c = column && l = column &&
+               (table || not (cpp.Contains "__orbit_counts" || ll.Contains "@.blade.orbit_counts.")) then
+                resultLine Pass name $"count columns per emitter = {column}"; true
+            else
+                resultLine Fail name $"C++ form={form cpp} copies={c}, LLVM form={form ll} copies={l}"; false
+    let mixed =
+        let name = "orbit_column_packed_product"
+        let src =
+            "type N = Idx<4>\ntype M = Idx<3>\n"
+            + "let T: Array<Int64 like SymIdx<2,N>, AntisymIdx<2,M>> = method_for(range<SymIdx<2,N>>, range<AntisymIdx<2,M>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(l) |> compute\n"
+            + "let total = reduce(T,(+),axes = 4)\n"
+        match cppOfSource name src with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            if cpp.Contains("T_symm[4] = {1, 1, 2, 2}") && cpp.Contains("T_extents_strict[4] = {0, 0, 1, 1}") &&
+               cpp.Contains("__opool[__opos++]") && not (cpp.Contains "__orbit_counts") then
+                resultLine Pass name "contiguous product with two independent group masks"; true
+            else resultLine Fail name "packed walk or aligned masks missing"; false
+    [ mixed
+      check "unused" input None false
+      check "query" (input + "let q = orbit_count(S,0,1,2,3)\n") None false
+      check "reused" folded (Some "static suffix column (20 bytes)") true
+      check "limit" (folded.Replace("Idx<4>", "Idx<40>")) (Some "factorized runs") false
+      check "floating" (folded.Replace("Int64","Float64")) (Some "factorized runs") false
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "off" folded None false)
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" folded None false) ]
+
+/// These are emission tests. Integer-valued inputs in symmetry/812 exercise
+/// the numerical result separately, including signed reads and a nonzero seed.
+let private orbitFmaCases () =
+    let a = "type N = Idx<2>\nlet A: Array<Float64 like SymIdx<2,N>> = [[1.0,2.0],[3.0]]\n"
+    let product = a + "let s = reduce(method_for(range<N,N>) <@> lambda(i,j) -> A(i,j)*A(i,j), (+), axes = 2)\n"
+    let nested = a + "let s = reduce(method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> A(i,j)*A(i,j), (+)), (+))\n"
+    let classes =
+        "type M = Idx<2>\nlet S: Array<Float64 like SymIdx<3,M>> = [[[1.0,2.0],[3.0]],[[4.0]]]\n"
+        + "let s = reduce(S,(+),axes = 3)\n"
+    let column =
+        "type N = Idx<4>\n"
+        + "let S: Array<Float64 like SymIdx<4,N>> = method_for(range<SymIdx<4,N>>) <@> lambda(i,j,k,l) -> Float64(i) + Float64(l) |> compute\n"
+        + "let r = reduce(S,(+),axes = 3)\n"
+    let repro =
+        a + "function ordered(B: Array<Float64 like SymIdx<2,N>>) where repro -> Float64 = reduce(B,(+),axes = 2)\nlet r = ordered(A)\n"
+    let check label src reassoc contract wantFma wantColumn =
+        let name = "orbit_fma_" + label
+        let emit () =
+            let ll = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+            cppOfSource name src, ll
+        match withGate "BLADE_FP_REASSOC" reassoc (fun () -> withGate "BLADE_FP_CONTRACT" contract emit) with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let c = cpp.Contains "std::fma("
+            let l = ll.Contains "call double @llvm.fma.f64("
+            let cw = cpp.Contains "__orbit_counts[]"
+            let lw = ll.Contains "@.blade.orbit_counts."
+            if c = wantFma && l = wantFma && cw = wantColumn && lw = wantColumn &&
+               (not wantColumn || (cpp.Contains "std::fma(double(__orbit_counts[" && ll.Contains "uitofp i8")) then
+                resultLine Pass name $"both emitters FMA={c} column={cw}"; true
+            else resultLine Fail name $"C++ FMA={c} column={cw}, LLVM FMA={l} column={lw}"; false
+    [ check "auto_product" product null null true false
+      check "nested_product" nested null null true false
+      check "product_off" product null "off" false false
+      check "class_default" classes null null false false
+      check "class_weight" classes "1" "fast" true false
+      check "class_off" classes "1" "off" false false
+      check "suffix" column "1" "fast" true true
+      check "suffix_off" column "1" "0" false false
+      check "function_repro" repro "1" "fast" false false
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" column "1" "fast" false false)
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "fold_disabled" classes "1" "fast" false false) ]
 
 /// The rank-2 orbit-class PASS itself, for the pins that read it: compact
 /// row classes (BLADE_COMPACT_ROW_CLASSES) would otherwise replace it behind
@@ -4061,7 +4156,7 @@ let private t4cOneBuildChecks (cpp: string) =
         && not (cpp.Contains "deallocate_compound_index_only(keep__sel);") && not (cpp.Contains "deallocate_compound_shared_index(y")
       "the lifetime line, once, at the last companion (no executed free at main's top level)",
         countOf "// T4c lifetime: `keep__sel` is owned by the plan, never by a companion" cpp = 1
-        && cpp.Contains "with the last companion `y3` -- at main's top level (compound() is top-level only, BL6002) there is no scope, so no registration and no free is executed: program lifetime" ]
+        && cpp.Contains "with the last companion `y3` -- the plan covers top-level compounds only, and main's top level has no scope, so no registration and no free is executed: program lifetime" ]
 let private t4cDefaultEmission () =
     let name = "compaction_t4c_one_index_one_joint_pass"
     match cppOfSource name t4cSrc with
@@ -7411,6 +7506,14 @@ let private planFoldLanesThreadedSrc =
 
 /// Folds of a known short length (rule `short-fold`, ledger G678): 7 cells of
 /// Float64 are admitted, 8 are not; Float32's limit is 16.
+let private planShortFuseSrc =
+    "type A = Idx<3>\n"
+    + "let x: Array<Float64 like A> = [0.1, 0.7, 1.3]\n"
+    + "let y: Array<Float64 like A> = [0.3, 1.1, 0.2]\n"
+    + "function strict(u: Array<Float64 like A>, v: Array<Float64 like A>) where repro -> Float64 = prodsum(u, v)\n"
+    + "let p = prodsum(x, y)\n"
+    + "let s = reduce(method_for(x) <@> lambda(a) -> a, (+))\n"
+    + "let r = strict(x, y)\n"
 let private planShortFoldSrc =
     "type S7 = Idx<7>\ntype S8 = Idx<8>\n"
     + "let a = method_for(range<S7>) <@> lambda(i) -> Float64(Int64(i) % 5 - 2) |> compute\n"
@@ -8205,6 +8308,24 @@ let private planCases () =
           planCase "plan_short_fold_declined_knob" planShortFoldSrc "short-fold"
               (fun d -> d.Subject = "short7" && declinedMentioning "disabled by BLADE_SHORT_FOLDS" d)
               "BLADE_SHORT_FOLDS=0 keeps the lane routine")))
+      // ... with its products unrounded (decision G1156): asked for, licensed, and never in a reproducible build
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_LANES" null (fun () ->
+        withGate "BLADE_SHORT_FUSE" "1" (fun () ->
+          let name = "short_fuse: BLADE_SHORT_FUSE=1 leaves out the rounding of a licensed short fold's products, and of no other"
+          let strict = withGate "BLADE_FP_REPRO" "1" (fun () -> cppOfSource name planShortFuseSrc)
+          match cppOfSource name planShortFuseSrc, withGate "BLADE_SHORT_FUSE" null (fun () -> cppOfSource name planShortFuseSrc), strict with
+          | Ok on, Ok off, Ok strict ->
+              let ok =
+                  on.Contains "blade_fold::chain<double, 3, false>::dot(" && on.Contains "blade_fold::chain<double, 3>::sum("
+                  && countOf ", false>::" on = 1
+                  && countOf ", false>::" off = 0 && countOf ", false>::" strict = 0
+              let unrounded = countOf ", false>::" on
+              resultLine (if ok then Pass else Fail) name $"{unrounded} fold(s) unrounded"; ok
+          | Error e, _, _ | _, Error e, _ | _, _, Error e -> resultLine Fail name e; false)
+        && planCase "plan_short_fuse" planShortFuseSrc "short-fold"
+              (fun d -> applied d && d.Subject = "p" && evidenceMentioning "the same bits as the lane routine" d)
+              "without the switch every product is rounded"))
       // The orbit-class fold (src/OrbitFold.fs; bench M4): the logical sum
       // over a compact pool, regrouped by orbit class under the licence.
       // (the rank-2 orbit pass itself: compact row classes, which would
@@ -8227,6 +8348,19 @@ let private planCases () =
       planCase "plan_orbit_fold_sym3_applied" planOrbitSym3Src "fold-form"
           (fun d -> applied d && evidenceMentioning "fold form: orbit-class fold (rank 3, 3 classes)" d && evidenceMentioning "weights 1/3/6" d)
           "orbit-class fold, rank 3, weights 1/3/6"
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_sym_permuted" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (fun d -> applied d && evidenceMentioning "orbit-class fold (rank 2, 2 classes)" d)
+              "two permutations of one symmetric cell share its class")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_repeated_axis" (planOrbitSrc (planOrbitNest "g(i, j) * g(i, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "a repeated axis changes the cell")
+      withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_orbit_fold_declined_permuted_repro" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "the ordered mirror walk stays serial")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_antisym_permutation" (planOrbitAntisymSrc.Replace("l(i, j) * l(i, j)", "l(i, j) * l(j, i)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "swapping an antisymmetric pair changes the sign")
       orbitPass (fun () ->
       planCase "plan_orbit_fold_antisym_even" planOrbitAntisymSrc "fold-form"
           (fun d -> applied d && evidenceMentioning "even kernel" d && evidenceMentioning "strict orbits weight 2" d)
@@ -13811,7 +13945,9 @@ let private joinAggCases () : bool list =
         | (Ok d24, Ok c24), (Ok d25, Ok c25), (Ok d26, _), (Ok dbl, _), Ok dOff ->
             let cardOnly (c: string) = c.Contains "compound_index_t<2>::cardinality_only" && not (c.Contains "matched_idx_maskvec")
             [ if not (hj d24 |> List.exists (fun d -> applied d && evidenceHas "a mask over the compact buffer" d)) || not (cardOnly c24) then yield "024: the selection census did not apply"
-              if not (c24.Contains "nested_array_utilities::Compound<bool, 2> keep { new bool[matched.size()], matched.idx, matched.trailing_stride };") then yield "024: the mask is not a Compound<bool, 2> over J's index"
+              // (the mask holds a share of J's index, the same pointer counted once more: the last holder frees it, decision D2.5)
+              if not (c24.Contains "nested_array_utilities::Compound<bool, 2> keep { new bool[matched.size()], nested_array_utilities::share_compound_index(matched.idx), matched.trailing_stride };") then yield "024: the mask is not a Compound<bool, 2> over J's index"
+              if System.Text.RegularExpressions.Regex.Matches(c24, @"new compound_index_t<2>\(").Count <> 1 then yield "024: J's index is built more than once"
               if not (hj d25 |> List.exists applied) || not (cardOnly c25) then yield "025: the inline selection census did not apply"
               if not (hj d26 |> List.exists (declinedMentioning "the mask `keep` over `matched` as an operand")) then yield "026: the keyed read through the mask is not declined"
               if hj dbl |> List.exists applied then yield "a block-local mask over J was certified"
@@ -13830,8 +13966,11 @@ let private joinAggCases () : bool list =
         match cppOfSource "specialized_copy_private" src with
         | Error e -> [ e ]
         | Ok cpp ->
-            let n = System.Text.RegularExpressions.Regex.Matches(cpp, @"\? total\(__bfa\d+_g\(\)\) :").Count
-            [ if n <> 2 then yield $"{n} of the 2 copies force g through a private helper in the arm" ])
+            // (the helper's copy of g belongs to the arm, which holds it and frees it there, gap G964)
+            let arm = @"\? \(\[&\]\(\) \{ nested_array_utilities::frame_pools __fr_held; [^{}]*return total\(__bfa(\d+)_g\(__fr_pools->here\(\)\)\); \}\(\)\) :"
+            let helpers = [ for m in System.Text.RegularExpressions.Regex.Matches(cpp, arm) -> m.Groups[1].Value ]
+            [ if helpers.Length <> 2 then yield $"{helpers.Length} of the 2 copies force g through a private helper in the arm"
+              elif (List.distinct helpers).Length <> 2 then yield "the two copies share one helper" ])
       // a mask over ANOTHER array, and the compounds built with it, are no use of J
       check "hash_join_ignores_a_mask_over_another_array" (fun () ->
         let src = joinAggSrc + "let big = mask(right_amount, lambda(v) -> v > 10)\nlet bigs = compound(right_amount, big)\n"
@@ -13978,21 +14117,25 @@ let private wholeProgramCases () : bool list =
       // G1261 / G1262: a guarded recursion's ring, and its stacked row
       judge "recursive-arrays" solver None
         [ "guard-ring", "solve", None; "guard-ring", "halve", None; "guard-ring", "pair", None; "row-dest", "solve", None ]
+      // G1532: a kernel or a nested function reads the trajectory in its own body, so the ring is declined
+      judge "recursive-arrays" "9364_guard_ring_declines_a_callable_read.blade" None
+        [ "guard-ring", "later_kernel", Some "in a body of its own"; "guard-ring", "step_kernel", Some "in a body of its own"
+          "guard-ring", "nested", Some "in a body of its own"; "guard-ring", "plain", None ]
       // G1264: a factor with a running sum of its own
       judge "functions" "7703_scalar_factor_with_local_sum.blade" None
         [ "invariant-hoist", "(*) in called", None; "invariant-hoist", "(*) in in_place", None; "invariant-hoist", "(*) in recursion", None ]
       // G1263: a struct's field is a plain load
       judge "functions" "7704_fold_over_a_named_map_that_reads_a_struct.blade" None [ ("compute-elision", "pull.pair", None) ] ]
 
-/// Small storage (stack-cells v1, BLADE_STACK_CELLS, G685 / G686): what the plan
-/// says of memfree/686, and what is left on the heap of memfree/687.
+/// Small storage (stack-cells v2, BLADE_STACK_CELLS, G685 / G686 / G1314): what the plan
+/// says of memfree/686, 9600 and 9601, and what is left on the heap of memfree/687.
 let private stackCellsCases () : bool list =
     let read (file: string) = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "memfree", file))
     let shapes = read "686_small_arrays_live_in_the_frame.blade"
     let kalman = read "687_kalman_steps_over_small_matrices.blade"
     let count (pattern: string) (text: string) = System.Text.RegularExpressions.Regex.Matches(text, pattern).Count
-    let judge (name: string) (off: bool) (want: (string * string option) list) =
-        match withGate "BLADE_STACK_CELLS" (if off then "0" else "") (fun () -> codegenDecisionsOf shapes) with
+    let judgeOf (program: string) (name: string) (off: bool) (want: (string * string option) list) =
+        match withGate "BLADE_STACK_CELLS" (if off then "0" else "") (fun () -> codegenDecisionsOf program) with
         | Error e -> resultLine Fail name e; false
         | Ok ds ->
             let mine = ds |> List.filter (fun d -> d.Rule = "stack-cells")
@@ -14003,9 +14146,126 @@ let private stackCellsCases () : bool list =
                         && (match d.Outcome, declined with
                             | Blade.Effects.Applied, None -> true
                             | Blade.Effects.Declined why, Some w -> why.Contains w
+                            // (some arrays of the function stay, others go)
+                            | Blade.Effects.Applied, Some w -> d.Evidence |> List.exists (fun e -> e.Contains "left on the heap" && e.Contains w)
                             | _ -> false)))
             if ok then resultLine Pass name $"{mine.Length} stack-cells decision(s)"; true
             else resultLine Fail name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+    let judge = judgeOf shapes
+    // the IR's reasons, for each way something keeps an array (memfree/9601)
+    let kept =
+        judgeOf (read "9601_small_arrays_something_keeps.blade") "stack_cells_kept: memfree/9601 says why each array stays" false
+            [ "moved", Some "the name is given another array"
+              "chased", Some "another name is given it"
+              "stored", Some "another name is given it"
+              "row", Some "it may be what its block ends in"
+              "closure", Some "it may be what its block ends in"; "waits", None ]
+        // `pair` and `held` hand their first array to the caller: nothing frees those in the function, so the plan does
+        // not speak of them. One array of each lives in the frame, no more.
+        && (match codegenDecisionsOf (read "9601_small_arrays_something_keeps.blade") with
+            | Error e -> resultLine Fail "stack_cells_one" e; false
+            | Ok ds ->
+                let ones =
+                    [ "pair"; "held" ] |> List.filter (fun f ->
+                        ds |> List.exists (fun d -> d.Rule = "stack-cells" && d.Subject = f && d.Evidence |> List.exists (fun e -> e.StartsWith "1 array(s) of fixed shape live in the frame")))
+                resultLine (if ones.Length = 2 then Pass else Fail) "stack_cells_one: memfree/9601 keeps one array of `pair` and of `held` in the frame" (String.concat ", " ones)
+                ones.Length = 2)
+    // what a call returns is new, but its closures read the array the call was given (memfree/9604)
+    let closures =
+        judgeOf (read "9604_what_a_call_returns_reads_its_argument.blade") "stack_cells_closures: an array that a returned closure reads stays on the heap" false
+            [ "one", Some "it may be what its block ends in"
+              "two", Some "it may be what its block ends in" ]
+    // the IR's half alone, without the emitter's marks: an array that a function returns, whose node has the type of
+    // one cell (guard-combinators/463)
+    let verdicts =
+        let name = "stack_cells_ir: a returned `<$>`, guard or range is an array to the IR's answer, not a number"
+        let src =
+            "type A = Array<Float64 like Idx<3>>\n"
+            + "function up(x: A, by: Float64) -> A = x + by |> compute\n"
+            + "function mapped(x: A, w: Bool) -> A = (lambda(v) -> v * 3.0) <$> guard(w, up(x, 1.0)) |> compute\n"
+            + "function named(x: A, w: Bool) -> A = { let r = (lambda(v) -> v * 3.0) <$> guard(w, up(x, 1.0)) |> compute; r }\n"
+            + "function plain(x: A) -> A = (lambda(v) -> v * 3.0) <$> up(x, 1.0) |> compute\n"
+            + "function count() = { let r = 0..3 |> compute; r }\n"
+            // a kernel that stores the rows it is given (memfree/078, 085)
+            + "let mut saved: A = [0.0, 0.0, 0.0]\nfunction keep(a: A) -> Int64 = {\n    saved = a\n    3\n}\n"
+            + "function rows(x: Array<Float64 like Idx<2>, Idx<3>>) -> Int64 = {\n    let y = x * 2.0 |> compute\n    let ns = method_for(y) <@> keep |> compute\n    reduce(ns, (+))\n}\n"
+            + "function through(x: Array<Float64 like Idx<2>, Idx<3>>) -> Int64 = {\n    let y = x * 2.0 |> compute\n    let ns = method_for(y) <@> lambda(r) -> keep(r) + 1 |> compute\n    reduce(ns, (+))\n}\n"
+            + "let z: A = [1.0, 2.0, 3.0]\nlet r1 = mapped(z, true)\nlet r2 = named(z, true)\nlet r3 = plain(z)\nlet r4 = count()\n"
+        match lower src with
+        | Error e -> resultLine Fail name e; false
+        | Ok ir ->
+            let modul = ir.Modules |> List.last
+            let small = Blade.OptimizeSmallStorage.decideSmallStorage (fun _ -> true) (fun _ _ -> false) modul
+            let allowed =
+                [ for f in modul.Functions do
+                    if List.contains f.Name [ "mapped"; "named"; "plain"; "count" ] then
+                        let (lets, _) = Blade.IRLift.peelLetChain f.Body
+                        if Blade.OptimizeSmallStorage.allows (small.OfTemporaries f.Id) then yield f.Name
+                        for (id, _, _) in lets do if Blade.OptimizeSmallStorage.allows (small.OfLet id) then yield $"{f.Name}: a let" ]
+            let allowed =
+                allowed
+                @ [ for f in modul.Functions do
+                      if f.Name = "rows" || f.Name = "through" then
+                          match Blade.IRLift.peelLetChain f.Body with
+                          | ((y, _, _) :: _, _) when not (Blade.OptimizeSmallStorage.allows (small.OfLet y)) -> ()
+                          | _ -> yield $"{f.Name}: the array its kernel stores" ]
+            let seen = modul.Functions |> List.filter (fun f -> List.contains f.Name [ "mapped"; "named"; "plain"; "count"; "rows"; "through" ])
+            if seen.Length = 6 && allowed.IsEmpty then resultLine Pass name ""; true
+            else resultLine Fail name $"""{seen.Length} functions; allowed: {String.concat ", " allowed}"""; false
+    // ... and a second name, `let b = a`: what becomes of b becomes of a, unless the program could tell that b is no copy
+    let secondNames =
+        let name = "stack_cells_ir_second_name: an array that leaves under a second name is refused, one that was copied is not"
+        let src =
+            "type A = Array<Float64 like Idx<3>>\n"
+            + "function make(k: Float64) -> A = method_for(0..3) <@> lambda(i) -> k + Float64(i) |> compute\n"
+            + "function leaves(k: Float64) -> A = {\n    let a = make(k)\n    let b = a\n    b\n}\n"
+            + "function leaves_later(k: Float64) -> A = {\n    let a = make(k)\n    let mut b = a\n    let n = a(0)\n    b(1) = n\n    b\n}\n"
+            + "function copied(k: Float64) -> A = {\n    let mut a = make(k)\n    let b = a\n    a(0) = 100.0\n    b\n}\n"
+            + "function written(k: Float64) -> Float64 = {\n    let a = make(k)\n    let mut b = a\n    b(0) = 100.0\n    a(0) + b(0)\n}\n"
+            // (names that are given each other in a circle: neither is let in, and the question ends)
+            + "function circle(k: Float64) -> A = {\n    let mut a = make(k)\n    let mut b = make(k + 1.0)\n    let t = a\n    a = b\n    b = t\n    b\n}\n"
+            + "let r1 = leaves(1.0)\nlet r2 = leaves_later(1.0)\nlet r3 = copied(1.0)\nlet r4 = written(1.0)\nlet r5 = circle(1.0)\n"
+        match lower src with
+        | Error e -> resultLine Fail name e; false
+        | Ok ir ->
+            let modul = ir.Modules |> List.last
+            let small = Blade.OptimizeSmallStorage.decideSmallStorage (fun _ -> true) (fun _ _ -> false) modul
+            let first (f: string) =
+                modul.Functions |> List.tryFind (fun g -> g.Name = f)
+                |> Option.bind (fun g -> match fst (Blade.IRLift.peelLetChain g.Body) with (a, _, _) :: _ -> Some (Blade.OptimizeSmallStorage.allows (small.OfLet a)) | [] -> None)
+            let got = [ "leaves"; "leaves_later"; "copied"; "written"; "circle" ] |> List.map first
+            if got = [ Some false; Some false; Some true; Some true; Some false ] then resultLine Pass name ""; true
+            else resultLine Fail name (got |> List.map (function Some true -> "allowed" | Some false -> "refused" | None -> "not found") |> String.concat ", "); false
+    // ... and the matrices whose rows a kernel stores (memfree/9605)
+    let stored =
+        let name = "stack_cells_ir_stored: the IR refuses each matrix of memfree/9605"
+        match lower (read "9605_rows_that_a_kernel_stores.blade") with
+        | Error e -> resultLine Fail name e; false
+        | Ok ir ->
+            let modul = ir.Modules |> List.last
+            let small = Blade.OptimizeSmallStorage.decideSmallStorage (fun _ -> true) (fun _ _ -> false) modul
+            let matrices =
+                [ for f in modul.Functions do
+                    if f.Name.StartsWith "by_" then
+                        for (id, _, v) in fst (Blade.IRLift.peelLetChain f.Body) do if v.IsIRAppAt then yield (f.Name, id) ]
+            let allowed = matrices |> List.filter (fun (_, id) -> Blade.OptimizeSmallStorage.allows (small.OfLet id)) |> List.map fst
+            if matrices.Length = 6 && allowed.IsEmpty then resultLine Pass name ""; true
+            else resultLine Fail name $"""{matrices.Length} matrices; allowed: {String.concat ", " allowed}"""; false
+    // an `if` between small results, in both compiled lanes (memfree/9600)
+    let arms =
+        let name = "stack_cells_arms: memfree/9600 writes the result of an `if` where the caller keeps it"
+        let src = read "9600_small_arrays_from_the_arms_of_an_if.blade"
+        let ll = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed "stack_cells_arms" ir
+        match cppOfSource name src, ll with
+        | Ok cpp, Ok ll ->
+            let used (l: string) =
+                let at = l.IndexOf "define internal double @bl_use_"
+                if at < 0 then "" else l.Substring(at, l.IndexOf("\n}", at) - at)
+            let ok =
+                [ "__into_pick("; "__into_pick2("; "__into_either("; "__into_nested(" ] |> List.forall (cpp.Contains: string -> bool)
+                && count @"alloca \[" (used ll) = 5 && not ((used ll).Contains "blade_alloc_cells")
+            resultLine (if ok then Pass else Fail) name (if ok then "five results of `use` in its frame, in both lanes" else used ll); ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
     let cpp =
         let name = "stack_cells_cpp: memfree/687 keeps its small arrays in frames, and a second body writes a result there"
         match cppOfSource name kalman, withGate "BLADE_STACK_CELLS" "0" (fun () -> cppOfSource name kalman) with
@@ -14028,9 +14288,17 @@ let private stackCellsCases () : bool list =
             resultLine (if ok then Pass else Fail) name (String.concat " | " heap); ok
         | Error e -> resultLine Fail name e; false
     [ literals
+      kept
+      closures
+      verdicts
+      secondNames
+      stored
+      arms
       judge "stack_cells: decisions of memfree/686" false
         [ "two_live", None; "named", None; "cube", None; "narrow", None; "lengths", None
-          "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function" ]
+          "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function"
+          // the IR lets `b` go; the emitter gives its storage to another name, and that is what counts
+          "moved", Some "another name is given it" ]
       judge "stack_cells_off: BLADE_STACK_CELLS=0 declines every one" true
         [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
       cpp ]
@@ -15147,6 +15415,8 @@ let runOptimizeTests () =
           // Join to aggregate (round 4 wave 4 D2, BLADE_JOIN_AGG).
           yield! joinAggCases () ]
         @ planCases ()
+        @ orbitCardinalityCases ()
+        @ orbitFmaCases ()
         @ coIterIdentityPins ()
         @ siblingCases ()
         @ [ parallelEmissionIsolated (); foldLanesIncludePerProgram (); planTablesPerCompilation (); declSpanResetIsolated () ]

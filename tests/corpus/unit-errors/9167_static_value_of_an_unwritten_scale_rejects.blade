@@ -1,0 +1,19 @@
+// TEST: A `let static` is judged as the same `let` (rejects)
+// Decision G769 (27 Dec): the value is computed when the program is compiled, and its scale has to be
+// written all the same.
+// ERROR: BL3041 @ 12:27
+// ERROR: BL3041 @ 13:27
+// ERROR: BL3041 @ 14:28
+// ERROR: BL3041 @ 15:16
+Unit meter
+Unit km = 1000 * meter
+let static d: Float64<km> = 2.0
+let static h: Float64<meter> = 500.0
+static function f(x) = x + h
+static function near(x) = x + h > 3.0
+static function past(x) = x + h > 4.0
+static function under(x) = x + h > 5.0
+let static a = f(d)
+let static b = near(d)
+let static (c, e) = (past(d), 1)
+let static g = if under(d) then 1 else 2

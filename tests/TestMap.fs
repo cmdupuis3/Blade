@@ -48,6 +48,9 @@ let rows : Row list =
       left "orbit-scatter" [ "src/OrbitFold.fs"; "src/OptimizeOrbit.fs"; "src/CodeGenFusion.fs"; "src/EmitLlvm.fs"; "src/cpp/blade_orbit_scatter.hpp" ]
       left "rec-step" [ "src/OptimizeSliceWrites.fs"; "src/OptimizeRecFold.fs"; "src/CodeGenBinding.fs"; "src/cpp/blade_band_pipeline.hpp" ]
       left "owned-move" [ "src/CodeGenLoopNest.fs"; "src/CodeGenExprSupport.fs"; "src/CodeGenBinding.fs"; "src/cpp/nested_array_utilities.hpp" ]
+      left "small-storage" (generator @ [ "src/OptimizeEscape.fs"; "src/OptimizeSmallStorage.fs" ])
+      left "flat-rows" (generator @ [ "src/cpp/nested_array_utilities.hpp"; "src/cpp/nested_array_types.hpp" ])
+      left "nan-poison" (generator @ [ "src/NanPoison.fs"; "src/Interp/"; "src/StaticEval.fs"; "src/cpp/blade_runtime.hpp"; "tests/nan-poison/" ])
       left "cli" ([ "src/Cli"; "src/Main.fs"; "src/Build.fs"; "src/ModuleResolve.fs"; "src/PrintSelection.fs"; "src/PrintForm.fs"; "src/Toolchain.fs"; "src/cpp/blade_member.h" ] @ optimizer)
       // ---- opt-in lanes
       left "omp-coverage" (generator @ [ "src/LoopLength.fs"; "src/OptimizeSliceWrites.fs"; "src/cpp/blade_fold_lanes.hpp"; "src/cpp/blade_orbit_scatter.hpp" ])
@@ -109,6 +112,9 @@ let private testFiles : Map<string, string> =
         "orbit-scatter", "tests/OrbitScatterTests.fs"
         "rec-step", "tests/RecStepTests.fs"
         "owned-move", "tests/OwnedMoveTests.fs"
+        "flat-rows", "tests/FlatRowsTests.fs"
+        "nan-poison", "tests/NanPoisonTests.fs"
+        "small-storage", "tests/SmallStorageTests.fs"
         "opt-diff-licensed", "tests/OptDiff.fs"
         "zarr", "tests/ZarrTests.fs"
         "netcdf", "tests/NetcdfTests.fs"

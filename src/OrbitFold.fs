@@ -35,7 +35,7 @@
 /// that (every level's kernel a builtin `+` with `foldReorderLicensed`, and
 /// not under BLADE_FP_REPRO=1).
 ///
-/// WHY ADDITIONS, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
+/// WHY ADDITIONS BY DEFAULT, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
 /// is exact), so without contraction the multiply form is the same number.
 /// But the user default is `-ffp-contract=fast` (and LLVM `contract`): a
 /// product the COMPILER introduced, `S1 + 3.0 * S3`, may be fused into
@@ -44,7 +44,8 @@
 /// rewrite `S + S` to `S * 2.0` (exact), and contract `(S * 2.0) + S` into
 /// `fma(S, 2.0, S)` = round(3S), the same value; its result feeds an ADD, not
 /// a multiply, so nothing further fuses. The combine is also emitted without
-/// `reassoc` in the LLVM lane, so no rewrite to `S * 3.0` is licensed there.
+/// `reassoc` in the LLVM lane. Only the stronger, explicit arithmetic
+/// licence in contractedTotal permits creating the weight product.
 ///
 /// ANTISYMMETRIC. A strict canonical cell `c` (all coordinates distinct) has
 /// r! orbit members: r!/2 even permutations read `+x`, r!/2 odd ones read
@@ -97,7 +98,8 @@ type OrbitLevel =
       Fold: IRCallable
       Seed: IRExpr
       /// The level's MAP kernel asked for threads (`where omp(...)`).
-      MapOmp: bool }
+      MapOmp: bool
+      MapRepro: bool }
 
 /// How the class accumulators combine into the logical total.
 type Combine =
@@ -109,6 +111,8 @@ type Combine =
     /// `rep(e, w)`: e added to itself w times, by an addition-only tree
     | CRep of Combine * int64
     | CAdd of Combine * Combine
+    /// Round once after w*x + tail. Only introduced at emission.
+    | CFma of int64 * Combine * Combine
 
 type OrbitPlan =
     { /// The compact array's binding id (the reads' `IRVar`).
@@ -144,6 +148,50 @@ type OrbitPlan =
       /// orbit class plus the repeated-coordinate zero class (strict).
       ClassCount: int }
 
+/// Contracting a written product into (+) needs only the usual contraction
+/// licence. Replacing a repetition tree by a multiplication changes the
+/// rounded expression itself, so require explicit reassociation as well.
+type Arithmetic = Separate | ProductFma | WeightFma
+
+let arithmetic allowed acc =
+    if not allowed || fpReproEnabled () || not (Blade.Knobs.fpContracting ()) ||
+       (acc <> ETFloat32 && acc <> ETFloat64) then Separate
+    elif fpReassocExplicitOptIn () then WeightFma
+    else ProductFma
+
+let cppArithmetic (p: OrbitPlan) =
+    arithmetic (not (Blade.LinAlgPatterns.reproScopeActive ())) p.AccTy
+
+/// Only a product consumed directly by the sum. Never distribute across
+/// another operation, a rounded let, an explicit FMA or an element cast.
+let productOperands mode (body: IRExpr) =
+    match body with
+    | IRBinOp (_, IRMul, a, b, _) when mode <> Separate -> Some (a,b)
+    | _ -> None
+
+/// Keep the signed pair together. In particular fma(-w, s, round(w*s))
+/// can leave a residual for an odd kernel. A large collision count must
+/// never be rounded to a nearby floating-point integer.
+let contractedTotal mode (p: OrbitPlan) =
+    let exactLimit = if p.AccTy = ETFloat32 then 16777216L else 9007199254740992L
+    let rec fuse = function
+        | CAdd (CRep (CAcc _,_), CRep ((CNeg _ | CAcc _),_)) as pair when p.Strict -> pair
+        | CAdd (x, CRep (y,w)) when w > 1L && w <= exactLimit -> CFma (w,y,fuse x)
+        | CAdd (CRep (x,w), y) when w > 1L && w <= exactLimit -> CFma (w,x,fuse y)
+        | CAdd (x,y) -> CAdd (fuse x, fuse y)
+        | other -> other
+    if mode = WeightFma then fuse p.Total else p.Total
+
+let combineForm mode (p: OrbitPlan) =
+    if contractedTotal mode p <> p.Total then "orbit-weight FMA (explicit reassociation)"
+    else "addition-only combine (licensed regrouping of the logical sum)"
+
+let arithmeticForm mode (p: OrbitPlan) =
+    let combine = combineForm mode p
+    if p.PoolCells > 0L && (productOperands mode p.Body).IsSome then
+        "product FMA in the accumulator; " + combine
+    else combine
+
 type Recognition =
     /// Not a logical walk over a compact array: say nothing.
     | NotOrbit
@@ -152,17 +200,16 @@ type Recognition =
     | Declined of reason: string
     | Orbit of OrbitPlan
 
-let private factorial (k: int) : bigint = List.fold (fun (a: bigint) (b: int) -> a * bigint b) 1I [ 1 .. k ]
+let private factorial = OrbitCardinality.factorial
 
-let private binom (n: int64) (k: int) : bigint =
+let internal binom (n: int64) (k: int) : bigint =
     if k < 0 || int64 k > n then 0I
     else List.fold (fun (a: bigint) (i: int) -> a * bigint (n - int64 i) / bigint (i + 1)) 1I [ 0 .. k - 1 ]
 
 /// The orbit size of a canonical tuple whose equal-coordinate runs have
 /// these multiplicities: r! / prod(m!).
 let orbitWeight (mults: int list) : int64 =
-    let r = List.sum mults
-    int64 (factorial r / (mults |> List.fold (fun a m -> a * factorial m) 1I))
+    int64 (OrbitCardinality.weight mults)
 
 /// Every run-length composition of r (the equality pattern of a canonical
 /// tuple, read left to right) with at most n runs: the leaves of the emitted
@@ -239,7 +286,7 @@ let private collectReads (isLevel: IRExpr -> bool) (e: IRExpr) (acc: ResizeArray
 /// Replace every read of `gid` AT the recognised coordinate tuple (`sameTuple`)
 /// by the read variable. A read of the same array anywhere else (`g(i, 0)`)
 /// stays an IRIndex, which `pureScalarBody` then refuses.
-let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
+let internal substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
     e |> rewriteTopDown (fun n ->
         match n with
         | IndexOfNamed (g, _, idxs, _) when g = gid && sameTuple idxs -> ValueSome (IRVar (readVarId, readTy))
@@ -248,7 +295,7 @@ let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRT
 /// Is the substituted body a pure scalar function of the read (and of
 /// loop-invariant scalars)? Returns the reason it is not.
 // WALKER: whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines
-let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
+let rec internal pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
     let go = pureScalarBody levelIds levelNames bound
     let first (xs: IRExpr list) = xs |> List.tryPick go
     match e with
@@ -263,6 +310,7 @@ let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (
     | IRParam (name, _, _) when levelNames.Contains name -> Some "the kernel uses a level coordinate beyond the read"
     | IRParam _ -> Some "the kernel reads a parameter the fold cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]
@@ -274,7 +322,7 @@ let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (
     | _ -> Some "the kernel body is not a pure scalar function of the read"
 
 /// Parity of `e` in the read variable (see `Parity`).
-let rec private parityOf (e: IRExpr) : Parity =
+let rec internal parityOf (e: IRExpr) : Parity =
     let mentions (x: IRExpr) =
         x |> existsIRExpr (fun n ->
             match n with
@@ -316,13 +364,13 @@ let private levelOf (resolveCl: IRExpr -> IRCallable option) (comp: IRExpr) (ker
                 when info.KernelOutputRank = 0 && not info.IsCoIteration && not info.HasReynolds
                      && cl.Params.Length = 1 && fold.Params.Length = 2 ->
             let p = cl.Params.Head
-            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel }, ix, cl.Body)
+            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel; MapRepro = cl.IsRepro }, ix, cl.Body)
          | _ -> None)
     | _ -> None
 
 /// The logical walk's SHAPE: everything the licensed plan (the orbit-class
 /// fold) and the strict plan (the ordered orbit scatter) share -- the levels,
-/// the ONE compact read at a permutation of the level coordinates, the group,
+/// reads of ONE compact cell at permutations of the level coordinates, the group,
 /// the cell function `f` (Body, the read substituted by `readVarId`), static
 /// extent and accumulator type. Below `recogniseWalk`'s structural checks the
 /// program IS a logical walk over a compact array.
@@ -398,9 +446,19 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
         let ks = tupleKey idxs0
         levelKeys |> List.forall (fun alts -> ks |> List.exists (fun k -> alts |> List.contains k))
         && (ks |> List.distinct |> List.length) = r
+    // A symmetric accessor is constant on permutations (BladeRep.orbit_perm).
+    // Compare the entire multiset, so g(i,i) cannot alias g(i,j). Keep the
+    // strict route's order checks and never discard an antisymmetric sign.
+    let original = tupleKey idxs0
+    let sameCell xs =
+        let keys = tupleKey xs
+        keys = original
+        || (gix.Symmetry = SymSymmetric && not (fpReproEnabled ())
+            && List.sort keys = List.sort original
+            && levels |> List.forall (fun l -> foldKernelBuiltinOp l.Fold = Some IRAdd && foldReorderLicensed l.Fold))
     let decline why = WalkDeclined why
     if not coversEveryLevel then decline "the read does not use every level coordinate exactly once"
-    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || tupleKey xs <> tupleKey idxs0) then
+    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || not (sameCell xs)) then
         decline "the kernel reads the compact array at more than one coordinate order, or reads a second compact array"
     else
     match gix.Symmetry with
@@ -412,7 +470,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact array's elements are not real numbers (complex / non-numeric storage has no real orbit)"
     | Some et ->
     let readTy = IRTScalar et
-    let body' = substReads gid (fun xs -> tupleKey xs = tupleKey idxs0 && xs |> List.forall isLevel) readTy body
+    let body' = substReads gid (fun xs -> List.forall isLevel xs && sameCell xs) readTy body
     match pureScalarBody levelIds (Set.ofList (levels |> List.map _.ParamName)) Set.empty body' with
     | Some why -> decline why
     | None ->
@@ -543,7 +601,9 @@ let planLicensed (shape: WalkShape) : Recognition =
     let gty = shape.SourceType
     let badFold =
         levels |> List.indexed |> List.tryPick (fun (i, l) ->
-            if foldKernelBuiltinOp l.Fold <> Some IRAdd then
+            if l.MapRepro then
+                Some $"level {i + 1}'s map requires separate rounding (`where repro`)"
+            elif foldKernelBuiltinOp l.Fold <> Some IRAdd then
                 Some $"level {i + 1} folds with a kernel that is not the builtin `+` (only a `+` fold's terms regroup)"
             elif not (foldReorderLicensed l.Fold) then
                 Some $"level {i + 1}'s fold carries no reorder licence (`where repro`)"
@@ -731,6 +791,7 @@ let rec private strictWalk (resolveCl: IRExpr -> IRCallable option) (levels: Set
     | IRParam (name, _, _) when boundNames.Contains name -> None
     | IRParam _ -> Some "reads a parameter the scatter cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]
@@ -1138,7 +1199,7 @@ let planEvidence (p: OrbitPlan) : string =
         else
             let ws = p.Weights |> List.map string |> String.concat "/"
             $"weights {ws}"
-    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; addition-only combine (licensed regrouping of the logical sum)"
+    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; {arithmeticForm (cppArithmetic p) p}"
 
 /// Record the decision for `blade plan` (rule `fold-form`; the C++ lane's
 /// form, threaded or not -- and, when threaded, the `omp` construct).

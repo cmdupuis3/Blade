@@ -1,0 +1,6 @@
+// TEST: range<I> as an arm holds positions of I, which are not plain integers (rejects)
+// ERROR: BL3001 @ 5:37
+type I = Idx<3>
+let n: Int64 = 3
+let ys: Array<Int64 like I> = [7, 8, 9]
+let a = if n > 2 then range<I> else ys

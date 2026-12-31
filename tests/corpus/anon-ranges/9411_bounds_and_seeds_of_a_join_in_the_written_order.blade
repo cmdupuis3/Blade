@@ -1,0 +1,60 @@
+// TEST: the bounds and the seeds of a join are evaluated leg by leg, bounds before seed
+// Decision G601, formalism 10.2. `note` records its argument, so the digits of an order are the order. A range that legs
+// share under a name is read once, at its first leg. The one seed of a fused tree follows all bounds.
+let mut order: Int64 = 0
+let mut seen: Int64 = 0
+function note(v: Int64) -> Int64 = { order = order * 10 + v; v }
+// what `order` holds when a seed is evaluated (a seed may not write what a waiting map's bounds read, BL4005)
+function look(v: Int64) -> Int64 = { seen = seen * 100 + order; v }
+function separate() = object_for(<&!>) <@> (reduce(method_for(0..note(3)) <@> lambda(k) -> k, (+), note(1)),
+                                            reduce(method_for(0..note(3)) <@> lambda(k) -> k * k, (+), note(2)))
+function both_ends() = object_for(<&!>) <@> (reduce(method_for(note(1)..note(4)) <@> lambda(k) -> k, (+), note(5)),
+                                             reduce(method_for(note(2)..note(5)) <@> lambda(k) -> k, (+), note(6)))
+function shared() = {
+    let p = method_for(note(1)..note(4)) <@> lambda(k) -> k
+    let (s, t) = object_for(<&!>) <@> (reduce(p, (+), look(2)), reduce(p, (+), look(3)))
+    (s, t)
+}
+function tree() = {
+    let n = note(3)
+    let p = method_for(0..n) <@> lambda(k) -> k
+    let q = method_for(0..n) <@> lambda(k) -> k * 2
+    reduce(p <&!> q, (+), note(1))
+}
+// a seed that changes the length the next leg reads
+function changes(n: Int64) = {
+    let mut m = n
+    let (s, t) = object_for(<&!>) <@> (reduce(method_for(0..m) <@> lambda(k) -> k, (+), { m = m - 1; m }),
+                                       reduce(method_for(0..m + 1) <@> lambda(k) -> k * k, (+), { m = m + 5; m }))
+    (s, t, m)
+}
+let a = separate()
+let order_a = order
+order = 0
+let b = both_ends()
+let order_b = order
+order = 0
+let c = shared()
+let order_c = order
+order = 0
+let d = tree()
+let order_d = order
+let e = changes(3)
+// a map of the module, read by the join alone: its bounds run once, there
+order = 0
+let m = method_for(0..note(3)) <@> lambda(k) -> k * 10
+let (u, v) = object_for(<&!>) <@> (reduce(m, (+)), reduce(m, (+), 1))
+let order_m = order
+// EXPECT: a = (4, 7)
+// EXPECT: order_a = 3132
+// EXPECT: b = (11, 15)
+// EXPECT: order_b = 145256
+// EXPECT: c = (8, 9)
+// EXPECT: order_c = 14
+// EXPECT: seen = 1414
+// EXPECT: d = (4, 7)
+// EXPECT: order_d = 31
+// EXPECT: e = (5, 12, 7)
+// EXPECT: u = 30
+// EXPECT: v = 31
+// EXPECT: order_m = 3

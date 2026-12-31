@@ -1,0 +1,6 @@
+// TEST: An If With A Derivative In The Body Of A Guard (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: an `if` is differentiated as the value of a `let`
+import ad as ad
+function f(x: Float64, n: Int64) -> Float64 = guard(n > 0, if x * x + 0.1 > 1.0 then x else x * x)
+let (v, d) = ad.grad(f)(Float64(2.0), 1)

@@ -10,6 +10,10 @@ cannot build this tower.  CI builds with Rocq 9.0
 (`.github/workflows/proofs.yml`); locally, the Rocq Platform 9.0 supplies
 `coqc` and `coqchk`.
 
+The [representation bases package](representation/README.md) connects Blade's
+symmetric and exterior index layouts to matrix actions and eigenvalues in Lean.
+It builds separately with Mathlib and is outside the Rocq counts below.
+
 ## Build
 
     coq_makefile -f _CoqProject -o Makefile

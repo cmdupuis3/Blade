@@ -12,8 +12,9 @@
 //   mk              -- the closure RETURNED.
 // Each stored closure is invoked AFTER its helper returned. The first W4-2
 // build (b91ff7d6) freed a captured `y` here (ASan heap-use-after-free); `blade
-// test cell-epilogue` pins the emission (no helper frees its `y`) and the ASan
-// run. Values: y = c * [0, 1, 2, 3, 4], so reduce(y, (+)) = 10 c.
+// test cell-epilogue` pins the emission (no helper frees its `y`; the one of
+// `mk` goes with the last copy of its closure, gap G641) and the ASan run.
+// Values: y = c * [0, 1, 2, 3, 4], so reduce(y, (+)) = 10 c.
 type I = Idx<5>
 type One = Idx<1>
 

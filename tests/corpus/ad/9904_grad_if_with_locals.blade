@@ -1,0 +1,54 @@
+// TEST: Arms That Bind Locals, Rebind Names And Call Functions
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function sq(x: Float64) -> Float64 = { let t = x * x
+    t }
+function f(x: Float64, y: Float64) -> Float64 = {
+    let a = x + y
+    let b = if a > 0.0 then {
+            let t = a * x
+            let a = t + 1.0
+            a * a
+        } else {
+            let t = sq(y)
+            t * x
+        }
+    let t = b * 2.0
+    t + a
+}
+// a = x + y. Where a > 0: 2 (a x + 1)^2 + a; dx = 4 (a x + 1)(a + x) + 1, dy = 4 (a x + 1) x + 1.
+let (v1, dx1, dy1) = ad.grad(f)(Float64(1.0), Float64(2.0))
+// else: 2 y^2 x + a; dx = 2 y^2 + 1, dy = 4 y x + 1
+let (v2, dx2, dy2) = ad.grad(f)(Float64(1.0), Float64(-3.0))
+// a fold and a map inside one arm: mean square, or the first cell
+function g(x: S, k: Int64) -> Float64 =
+    if k > 0 then {
+        let z = method_for(x) <@> lambda(c) -> c * c |> compute
+        reduce(z, (+)) / 3.0
+    } else x(0)
+let x0: S = [3.0, 6.0, 9.0]
+let mut d1: S = [0.0, 0.0, 0.0]
+let g1 = ad.grad(g)(x0, 1, d1)
+let mut d2: S = [0.0, 0.0, 0.0]
+let g2 = ad.grad(g)(x0, 0, d2)
+// a function with an if, called twice and in a kernel
+function pos(x: Float64, s: Float64) -> Float64 = if x > s then x * x else s
+function h(x: S) -> Float64 = {
+    let y = method_for(x) <@> lambda(c) -> pos(c, 4.0) |> compute
+    pos(x(0), 5.0) * pos(x(1), 5.0) + reduce(y, (+))
+}
+let mut d3: S = [0.0, 0.0, 0.0]
+let h1 = ad.grad(h)(x0, d3)
+// EXPECT: v1 = 35.0
+// EXPECT: dx1 = 65.0
+// EXPECT: dy1 = 17.0
+// EXPECT: v2 = 16.0
+// EXPECT: dx2 = 19.0
+// EXPECT: dy2 = -11.0
+// EXPECT: g1 = 42.0
+// EXPECT: d1 = [2.0, 4.0, 6.0]
+// EXPECT: g2 = 3.0
+// EXPECT: d2 = [1.0, 0.0, 0.0]
+// EXPECT: h1 = 301.0
+// EXPECT: d3 = [0.0, 72.0, 18.0]

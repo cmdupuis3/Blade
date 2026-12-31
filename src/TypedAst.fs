@@ -129,6 +129,9 @@ and TypedExpr = {
     /// for lowering without preserving the operand's sharing evidence.
     /// Checked identities return their operand intact, including this flag.
     IdentityBoundary: bool
+    /// The written type that stands on this node (IdentityBoundary) has a type LETTER where a unit would stand: the unit
+    /// is the call's, and the program wrote none (decision G769).
+    UnitLeft: bool
     Kind: TypedExprKind
     Type: IRType
     Span: Span
@@ -226,8 +229,8 @@ and TypedExprKind =
     | TExprZip of TypedExpr list
     | TExprStack of TypedExpr list
     | TExprJoin of arrays: TypedExpr list * dim: int
-    /// subset(A, d, lo..hi) with its bounds folded: `length` positions of axis `dim` from `start` on
-    | TExprSubset of array: TypedExpr * dim: int * start: int64 * length: int64
+    /// subset(A, d, lo..hi): the positions lo, ..., hi - 1 of axis `dim`; a bound that folds is its literal
+    | TExprSubset of array: TypedExpr * dim: int * lo: TypedExpr * hi: TypedExpr
     
     // Special forms
     | TExprPure of TypedExpr
@@ -306,7 +309,9 @@ and TypedExprKind =
     /// JSON text (String). `rank` is pinned at typecheck so both back ends
     /// pick the 1-D/2-D serializer without re-resolving the type. Number
     /// formatting is the byte-parity 15-significant-digit print rule.
-    | TExprDisplayJson of rank: int * data: TypedExpr
+    /// `mask` is the second form, `display.json_array(A, m)`: a Bool array of
+    /// A's shape; a cell where it is false is written as `null`.
+    | TExprDisplayJson of rank: int * data: TypedExpr * mask: TypedExpr option
     /// `display.json_num(x)`: render a numeric scalar as JSON text (String),
     /// same formatting rule as TExprDisplayJson.
     | TExprDisplayNum of data: TypedExpr
@@ -645,11 +650,11 @@ let rec literalShaped (e: TypedExpr) : bool =
 
 /// Create a typed expression with a given kind and type
 let mkTyped kind ty : TypedExpr =
-    { IdentityBoundary = false; Kind = kind; Type = ty; Span = noSpan }
+    { IdentityBoundary = false; UnitLeft = false; Kind = kind; Type = ty; Span = noSpan }
 
 /// Create a typed expression with span
 let mkTypedSpan kind ty span : TypedExpr = 
-    { IdentityBoundary = false; Kind = kind; Type = ty; Span = span }
+    { IdentityBoundary = false; UnitLeft = false; Kind = kind; Type = ty; Span = span }
 
 /// Create a typed literal
 let mkLit lit ty = mkTyped (TExprLit lit) ty

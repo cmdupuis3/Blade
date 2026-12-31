@@ -1,0 +1,7 @@
+// TEST: the square root of a negative number is a NaN (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let y = sqrt(z - 1.0)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'y'

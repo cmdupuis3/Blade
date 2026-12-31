@@ -1,0 +1,9 @@
+// TEST: A Mask Over The Axes Of A Packed Group (rejects)
+// Decision G1095, point 2: what such a mask keeps can stay packed only where the mask is symmetric. That
+// is not built, and every such mask is refused; a program that went on was BL9002.
+// ERROR: BL3007
+// ERROR-CONTAINS: the mask covers the axes of a packed symmetric group
+type J = Idx<3>
+let S: Array<Float64 like SymIdx<2, J>> = method_for(range<SymIdx<2, J>>) <@> lambda(b, c) -> Float64(b) + Float64(c) |> compute
+let D: Array<Bool like SymIdx<2, J>> = [[true, false, true], [true, true], [false]]
+let C = compound(S, D)

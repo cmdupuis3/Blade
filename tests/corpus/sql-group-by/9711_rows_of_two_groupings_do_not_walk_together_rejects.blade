@@ -1,0 +1,17 @@
+// TEST: Rows Computed From Another Grouping Do Not Walk Together (rejects)
+// Two `group_keys` calls are two groupings, whatever their keys, and a map over one keeps its grouping (gap G1447); so
+// is a grouping of the same name in an inner block.
+let ks: Array<Int64 like Idx<5>> = [0, 1, 0, 1, 1]
+let xs: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let gk = group_keys(ks)
+let g = group_by(xs, gk)
+let other = group_keys(ks)
+let h = group_by(xs, other) * 2.0 |> compute
+let a = method_for(zip(g, h)) <@> lambda(p, q) -> prodsum(p, q) |> compute
+let b = {
+    let gk = group_keys(ks)
+    let i = group_by(xs, gk)
+    method_for(zip(g, i)) <@> lambda(p, q) -> prodsum(p, q) |> compute
+}
+// ERROR: BL3027 @ 9:27
+// ERROR: BL3027 @ 13:23

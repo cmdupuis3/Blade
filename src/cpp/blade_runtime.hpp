@@ -102,7 +102,8 @@ BLADE_LIBM_DECL1(exp) BLADE_LIBM_DECL1(log) BLADE_LIBM_DECL1(log10)
 BLADE_LIBM_DECL1(sin) BLADE_LIBM_DECL1(cos) BLADE_LIBM_DECL1(tan)
 BLADE_LIBM_DECL1(sinh) BLADE_LIBM_DECL1(cosh) BLADE_LIBM_DECL1(tanh)
 BLADE_LIBM_DECL1(asin) BLADE_LIBM_DECL1(acos) BLADE_LIBM_DECL1(atan)
-BLADE_LIBM_DECL2(atan2) BLADE_LIBM_DECL2(pow)
+BLADE_LIBM_DECL1(erf) BLADE_LIBM_DECL1(log2) BLADE_LIBM_DECL1(log1p) BLADE_LIBM_DECL1(expm1)
+BLADE_LIBM_DECL2(atan2) BLADE_LIBM_DECL2(pow) BLADE_LIBM_DECL2(hypot)
 // The emitted spelling: blade_libm::sin(x). double -> double; float ->
 // float, rounded once; any other arithmetic operand (the integral ones)
 // widens to double. A non-template exact match beats the template, so the
@@ -121,7 +122,8 @@ namespace blade_libm {
   BLADE_LIBM_WRAP1(sin) BLADE_LIBM_WRAP1(cos) BLADE_LIBM_WRAP1(tan)
   BLADE_LIBM_WRAP1(sinh) BLADE_LIBM_WRAP1(cosh) BLADE_LIBM_WRAP1(tanh)
   BLADE_LIBM_WRAP1(asin) BLADE_LIBM_WRAP1(acos) BLADE_LIBM_WRAP1(atan)
-  BLADE_LIBM_WRAP2(atan2)
+  BLADE_LIBM_WRAP1(erf) BLADE_LIBM_WRAP1(log2) BLADE_LIBM_WRAP1(log1p) BLADE_LIBM_WRAP1(expm1)
+  BLADE_LIBM_WRAP2(atan2) BLADE_LIBM_WRAP2(hypot)
 #undef BLADE_LIBM_WRAP1
 #undef BLADE_LIBM_WRAP2
 }
@@ -249,6 +251,33 @@ namespace blade_arith {
 // `blade_arith::` in panicFreeNamespaces, so a kernel that calls only these
 // keeps its shadow frame elided. The faulting forms live in blade_rt below.
 namespace blade_arith {
+  // `min` and `max`: IEEE 754-2019 minimum / maximum on floats. A NaN operand
+  // gives NaN (never the other operand, as fmin and `a < b ? a : b` do), and
+  // -0.0 is below 0.0, so the operands commute exactly and a fold may take them
+  // in any order. Two equal floats have one bit pattern unless they are zeros,
+  // where `|` keeps a sign and `&` drops it. No branch: a loop vectorizes it.
+  // T is written at each call (an integer keeps its width). The interpreter's
+  // twin is Blade.RealFns; the LLVM lane calls llvm.minimum / llvm.maximum.
+  template <typename T, bool Max> inline T pick_(T a, T b) {
+    if constexpr (std::is_floating_point_v<T>) {
+      using U = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+      U x, y; T zero;
+      std::memcpy(&x, &a, sizeof x); std::memcpy(&y, &b, sizeof y);
+      x = Max ? (x & y) : (x | y);
+      std::memcpy(&zero, &x, sizeof zero);
+      const bool first = Max ? a > b : a < b, second = Max ? b > a : b < a;
+      return first ? a : second ? b : a == b ? zero : a + b;
+    } else {
+      return (Max ? b > a : b < a) ? b : a;
+    }
+  }
+  template <typename T> inline T minimum(T a, T b) { return pick_<T, false>(a, b); }
+  template <typename T> inline T maximum(T a, T b) { return pick_<T, true>(a, b); }
+  // `sign`: 1, -1, or the number itself where it is a zero or a NaN.
+  inline double sign(double x) { return x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : x; }
+  inline float sign(float x) { return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : x; }
+  template <typename T> inline double sign(T x) { return sign(static_cast<double>(x)); }
+
   // Float64(x) of an Int64: the correctly rounded conversion, spelled so a
   // vectorizer can widen it. AVX2 has no packed int64 -> double instruction
   // (that is AVX-512DQ's vcvtqq2pd), and g++ will not vectorize a loop that
@@ -999,6 +1028,64 @@ namespace blade_rt {
       panic("BL8014", "float-to-integer conversion of NaN or an out-of-range value", file, line);
     return static_cast<T>(x);
   }
+  // The NaN rule (decision G848, BLADE_NAN_POISON): the value itself, or a stop
+  // where it is a NaN. `what` is the whole sentence. A complex number is a NaN
+  // when either part is. Never compile with -ffinite-math-only: it deletes the test.
+  template <typename T> inline bool is_nan(const T& x) {
+    if constexpr (std::is_arithmetic_v<T>) return x != x;
+    else return x.real() != x.real() || x.imag() != x.imag();
+  }
+  // BLADE_NAN_POISON=trace: the operation that made the last NaN, in words, on this
+  // thread; and how many were made. A program that ends has thrown them all away.
+  inline thread_local char nan_origin[256] = "";
+  inline std::atomic<long long> nans_made{0};
+  inline void nan_farewell() {
+    if (nans_made.load() > 0 && panicking.load() == 0)
+      std::cerr << "nan-poison: " << nans_made.load() << " NaNs were made and thrown away\n";
+  }
+  inline void nan_text(char* to, size_t n, double x) {
+    std::snprintf(to, n, "%g", x);
+    if (!std::strpbrk(to, ".einf") && std::strlen(to) + 3 < n) std::strcat(to, ".0");
+  }
+  template <typename T> inline void nan_text(char* to, size_t n, const std::complex<T>& z) {
+    char re[32], im[32];
+    nan_text(re, sizeof re, static_cast<double>(z.real())); nan_text(im, sizeof im, static_cast<double>(z.imag()));
+    std::snprintf(to, n, "(%s, %s)", re, im);
+  }
+  template <typename T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0> inline void nan_text(char* to, size_t n, T x) { nan_text(to, n, static_cast<double>(x)); }
+  inline void nan_was_made(const char* text, const char* file, int line) {
+    if (nans_made.fetch_add(1) == 0) std::atexit(nan_farewell);
+    if (file && line > 0) std::snprintf(nan_origin, sizeof nan_origin, "%s at %s:%d", text, file, line);
+    else std::snprintf(nan_origin, sizeof nan_origin, "%s", text);
+  }
+  // the results of `a op b` and `f(a)`: a NaN out of operands that are none was made here
+  template <typename R, typename A, typename B> inline R nan_traced(R r, const A& a, const B& b, const char* op, bool infix, const char* file, int line) {
+    if (is_nan(r) && !is_nan(a) && !is_nan(b)) {
+      char x[80], y[80], text[200];
+      nan_text(x, sizeof x, a); nan_text(y, sizeof y, b);
+      std::snprintf(text, sizeof text, infix ? "%s %s %s" : "%s(%s, %s)", infix ? x : op, infix ? op : x, y);
+      nan_was_made(text, file, line);
+    }
+    return r;
+  }
+  template <typename R, typename A> inline R nan_traced(R r, const A& a, const char* f) {
+    if (is_nan(r) && !is_nan(a)) {
+      char x[80], text[200];
+      nan_text(x, sizeof x, a);
+      std::snprintf(text, sizeof text, "%s(%s)", f, x);
+      nan_was_made(text, nullptr, 0);
+    }
+    return r;
+  }
+  [[noreturn]] inline void nan_stop(const char* what, const char* file, int line) {
+    char full[640]; // (two threads may stop at once; `panic` does not return)
+    if (nan_origin[0]) { std::snprintf(full, sizeof full, "%s (made by %s)", what, nan_origin); panic("BL8018", full, file, line); }
+    panic("BL8018", what, file, line);
+  }
+  template <typename T> inline T nan_test(T x, const char* what, const char* file = nullptr, int line = 0) {
+    if (is_nan(x)) nan_stop(what, file, line);
+    return x;
+  }
   inline uint64_t idivn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return idivn<uint64_t>(a, b, file, line); }
   inline uint32_t idivn32(uint32_t a, uint32_t b, const char* file = nullptr, int line = 0) { return idivn<uint32_t>(a, b, file, line); }
   inline uint64_t imodn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return imodn<uint64_t>(a, b, file, line); }
@@ -1184,6 +1271,14 @@ namespace blade_quiet {
     bad |= static_cast<int64_t>(!ok);
     return static_cast<uint32_t>(ok ? x : 0.0);
   }
+  // (where the value behind the loop tells of every NaN)
+  template <typename T> inline T nan_seen_later(T x, const char*, const char* = nullptr, int = 0) { return x; }
+  template <typename T> inline T nan_test(int64_t& bad, T x, const char*, const char* = nullptr, int = 0) {
+    // (a bit of its own: the other twins may also flag a block that then runs clean)
+    if constexpr (std::is_arithmetic_v<T>) bad |= static_cast<int64_t>(x != x) << 1;
+    else bad |= static_cast<int64_t>((x.real() != x.real()) | (x.imag() != x.imag())) << 1;
+    return x;
+  }
   inline int32_t idiv32(int64_t& bad, int32_t a, int32_t b, const char* = nullptr, int = 0) {
     bad |= static_cast<int64_t>(b == 0);
     const double q = static_cast<double>(a) / static_cast<double>(b == 0 ? 1 : b);
@@ -1227,6 +1322,11 @@ namespace blade_quiet {
     found = a[0] | a[1] | a[2] | a[3];
 #endif
     for (; i < n; i++) found |= static_cast<int64_t>(p[i] != p[i]);
+    return found;
+  }
+  template <typename T> inline int64_t holds_nan(const T* p, size_t n) {
+    int64_t found = 0;
+    for (size_t i = 0; i < n; i++) found |= static_cast<int64_t>(blade_rt::is_nan(p[i]));
     return found;
   }
   inline int64_t holds_nan(const std::complex<double>* p, size_t n) { return holds_nan(reinterpret_cast<const double*>(p), 2 * n); }

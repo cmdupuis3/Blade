@@ -16,12 +16,12 @@ let compilerVersion = Blade.RunRecord.bladeVersion
 let internal usageTestBlockKeys =
     [ "access"; "alloc"; "attrs"; "build-lines"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
       "docs"; "doctor"; "emitter-names"; "examples"
-      "flatpath"; "gr-render"; "harness-integrity"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
+      "flat-rows"; "flatpath"; "gr-render"; "harness-integrity"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
       "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "linalg-empty"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "proof-bridge"; "proof-links"; "rec-step"
       "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
-      "setup"; "shape"; "shapespec"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"; "vector-math"
+      "setup"; "shape"; "shapespec"; "small-storage"; "smoke"; "spans"; "strict-pins"; "structidx"; "structidxoracle"; "subst"; "syrk-tile"; "fold-lanes"; "vector-math"
       "surface"; "surfacing"; "sympower"; "timing"; "treerank"; "type-structure"; "unify"
       "validate-arrow"; "validation-codes"; "zarr" ]
 
@@ -543,13 +543,18 @@ let private compileArtifactWithUnguarded mode (options: Blade.CodeGenState.Progr
                             eprintfn "[blade] llvm lane: %s (%s)" (EmitLlvm.ompCensusPhrase ()) (String.concat ", " ks)
                         verifyArtifact mode ir (LlvmArtifact ll)
 
+/// The text of a file for the snippet of a diagnostic raised outside the front end (a
+/// compile unit's BL7006, an exception a code generator raised): None when it cannot be read.
+let internal sourceMapOfFile (filePath: string) : Blade.Diagnostics.SourceMap option =
+    try Some (Blade.Diagnostics.SourceMap.ofSources [ (filePath, File.ReadAllText filePath) ])
+    with ex when not (Blade.Failure.mustSurface ex) -> None
+
 /// The artifact verbs' pipeline (emit, compile, run) as ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit):
 /// a BL7006 raised out of it, or swallowed by a catch-all inside it (front end, validation, either back end), is
 /// the verb's coded failure instead of an artifact.
 let compileArtifactWith mode (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     Blade.StackGuard.compileUnit (fun () -> compileArtifactWithUnguarded mode options filePath verbose strictPins) (fun d ->
-        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (filePath, File.ReadAllText filePath) ]) with _ -> None
-        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics (not Console.IsErrorRedirected) sm [ d ]))
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics (not Console.IsErrorRedirected) (sourceMapOfFile filePath) [ d ]))
 
 /// The default-options spelling: no private-spool grant.
 let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
@@ -945,8 +950,7 @@ let private compileForSession (srcPath: string) : Result<string, Blade.Diagnosti
     try compileToExeWith ProofObligations.Off Blade.CodeGenState.defaultProgramEmissionOptions srcPath None false false
     with ex ->
         let d = Blade.Lowering.funnelDiagnosticIn "code generation" "BL2011" ex
-        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (srcPath, File.ReadAllText srcPath) ]) with _ -> None
-        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false sm [ d ])
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false (sourceMapOfFile srcPath) [ d ])
 
 /// The RENDER lane's two halves (IdeServe's `render` command): build a source
 /// into an executable and hand back its PATH, and run an executable already
@@ -1276,6 +1280,8 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
     // has no such routine (EmitLlvm.emitProdSum, emitReduce).
     | "short-fold" ->
         declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
+    | "flat-rows" ->
+        declined "C++-lane flat-rows: this lane's dense arrays never have a table of row pointers" []
     | "row-dest" when d.Evidence |> List.exists (fun e -> e.Contains Blade.CodeGenSmallStorage.mapRowEvidence) ->
         declined "C++-lane row-dest: this lane copies the row a map's kernel returns" []
     | "vector-math" ->
@@ -1433,7 +1439,7 @@ let planFile mode (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath
                     cppBackendOfIR options ir (Blade.Nullness.fileStem filePath) sm false false timer ignore
                     |> Result.map (fun _ -> ir, inputs, report)
                     |> Result.mapError (fun failure -> failure, None)
-        let diagnostic d = Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false None [ d ], None)
+        let diagnostic d = Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false (sourceMapOfFile filePath) [ d ], None)
         let generated =
             try Blade.StackGuard.compileUnit generate diagnostic
             with ex -> diagnostic (Blade.Lowering.funnelDiagnosticIn "code generation" "BL2011" ex)
@@ -1601,8 +1607,8 @@ let checkFileWith mode (filePath: string) (strictPins: bool) : int =
                     reportFailure rendered
                 | None ->
                     // `check` LOWERS too (no C++): a construct that typechecks
-                    // but sits where lowering has no rule for it -- `compound`
-                    // or `rand.<fam>` inside a function body -- is refused with
+                    // but sits where lowering has no rule for it -- `rand.<fam>`
+                    // inside a function body -- is refused with
                     // its spanned BL6002 HERE, not only once `emit` runs. Same
                     // call and same exception mapping as the compile driver's
                     // lowerCheckedProgram.

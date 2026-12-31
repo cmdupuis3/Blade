@@ -1,0 +1,6 @@
+// TEST: A Filtered Array Beside An Unnamed One Of Another Length (aborts)
+// Decision G1091: until now the kept cells were paired with the first ones of the longer array.
+// ABORT: BL8011
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+let x = c + fs

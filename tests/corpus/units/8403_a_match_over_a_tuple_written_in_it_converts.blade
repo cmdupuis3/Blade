@@ -1,0 +1,24 @@
+// TEST: A `match` over a tuple that is written in it, with a cell of an unwritten parameter, converts
+// Gap G1328: a cell nothing is known of yet was bound as a number without a unit, and these were refused.
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function two(x, y) = (x, y)
+function here(a, c) = match (a(0), c) with | (p, q) -> p + q
+function returned(a, c) = match two(a(0), c) with | (p, q) -> p + q
+function nested(a, c) = match ((a(0), c), 1) with | ((p, q), n) -> p + q
+function named(a, c) = { let t = (a(0), c)
+    match t with | (p, q) -> p + q }
+function in_a_kernel(a, c) = { let m = method_for(a) <@> lambda(v) -> match (v, c) with | (p, q) -> p + q |> compute
+    m(0) }
+let b: Float64<meter> = here(xs, h)
+let c: Float64<meter> = returned(xs, h)
+let d: Float64<meter> = nested(xs, h)
+let e: Float64<meter> = named(xs, h)
+let f: Float64<meter> = in_a_kernel(xs, h)
+// EXPECT: b = 1500.0
+// EXPECT: c = 1500.0
+// EXPECT: d = 1500.0
+// EXPECT: e = 1500.0
+// EXPECT: f = 1500.0

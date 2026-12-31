@@ -1,0 +1,63 @@
+// TEST: A parameter written as a plain number drops the unit of its argument, in a lambda that is called too
+// Gap G1326: for one commit such a parameter kept it, and the annotations below were refused.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let k = lambda(w: Float64) -> w + 1.0
+let b: Float64<second> = k(d)
+let c: Float64<second> = (lambda(w: Float64) -> w + 1.0)(d)
+let e: Float64<second> = ((lambda(w: Float64) -> w + 1.0) >> (lambda(z) -> z))(d)
+let total = lambda(w: Array<Float64 like Idx<2>>) -> reduce(w, (+))
+let f: Float64<second> = total(xs)
+function ap(g, v) = g(v)
+let g: Float64<second> = ap(lambda(w: Float64) -> w + 1.0, d)
+let n: Int64<km> = 2
+let i = lambda(w: Int64) -> w + 1
+let j: Int64<second> = i(n)
+// in a kernel the cell's unit comes through, and is converted
+let l: Float64<meter> = (method_for(xs) <@> lambda(v) -> (lambda(w: Float64) -> w + h)(v) |> compute)(1)
+function in_place(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w: Float64) -> w + c)(v) |> compute
+    m(1) }
+let m: Float64<meter> = in_place(xs, h)
+let o: Float64<km> = in_place(xs, h)
+function members(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w: Float64) -> (w, c))(v) |> compute
+    let p = m(1)
+    p[0] + p[1] }
+let p: Float64<meter> = members(xs, h)
+function longer(a, c) = method_for(a) <@> lambda(v) -> (lambda(w: Float64) -> w > c)(v) |> compute
+let q = longer(xs, h)
+// a function's drops it everywhere; a lambda's lets it through inside a function
+function plain(w: Float64) = w + 1.0
+let r: Float64<second> = plain(d)
+function inside(a) = (lambda(w: Float64) -> w + 1.0)(a(1))
+let t: Float64<meter> = inside(xs)
+// beside a value in the same scale nothing is refused, in a kernel either
+let k2: Float64<km> = 0.5
+function add(w: Float64, z) = w + z
+function same_scale(w: Float64) = w + k2
+function in_a_kernel(a, c) = { let m = method_for(a) <@> lambda(v) -> same_scale(v) + add(v, c) |> compute
+    m(1) }
+let u: Float64<meter> = in_a_kernel(xs, k2)
+let v: Float64<meter> = reduce(xs, lambda(acc: Float64, w: Float64) -> acc + w)
+function drops(a) = { let m = method_for(a) <@> lambda(v) -> plain(v) |> compute
+    m(1) }
+let w: Float64<second> = drops(xs)
+// EXPECT: b = 3.0
+// EXPECT: c = 3.0
+// EXPECT: e = 3.0
+// EXPECT: f = 3.0
+// EXPECT: g = 3.0
+// EXPECT: j = 3
+// EXPECT: l = 2500.0
+// EXPECT: m = 2500.0
+// EXPECT: o = 2.5
+// EXPECT: p = 2500.0
+// EXPECT: q = [true, true]
+// EXPECT: r = 3.0
+// EXPECT: t = 3000.0
+// EXPECT: u = 5000.0
+// EXPECT: v = 3000.0
+// EXPECT: w = 3.0

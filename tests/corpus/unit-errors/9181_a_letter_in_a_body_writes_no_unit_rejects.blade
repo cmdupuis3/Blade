@@ -1,0 +1,22 @@
+// TEST: A type letter in an annotation inside a body writes no unit (rejects)
+// Decision G769 (27 Dec). In the instance of a call `T` is bound to `Float64<km>`, and each of these
+// was silently false, in kilometers that nobody wrote.
+// ERROR: BL3041 @ 12:5
+// ERROR: BL3041 @ 13:27
+// ERROR: BL3041 @ 15:5
+// ERROR: BL3041 @ 21:9
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+function named(x: T) = { let y: T = x + h
+    y > 3.0 }
+function ascribed(x: T) = (x + h : T) > 3.0
+function apart(x: T) = { let (y, n): (T, Int64) = (x + h, 1)
+    y > 3.0 }
+function handed(x: T) = { let y: T = x + h
+    y }
+let a = named(d)
+let b = ascribed(d)
+let c = apart(d)
+let e = handed(d)

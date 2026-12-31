@@ -1,0 +1,7 @@
+// TEST: a position past the end, in an array of positions written as a subscript, stops the program (aborts)
+// Decision L2: `v(ix)` is the read lifted over ix, and each read is checked as `v(i)` is.
+// ABORT: BL8006
+// ABORT: a position outside the array (0 .. 4)
+let v: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let ix: Array<Int64 like Idx<2>> = [1, 7]
+let a = v(ix)

@@ -1,0 +1,7 @@
+// TEST: The Clause's Arithmetic At An Unsigned Parameter (rejects)
+// Decision G827: the clause's fields are signed Int64 there, and Blade converts nothing by itself.
+// ERROR: BL4001
+// ERROR-CONTAINS: The clause of a static struct reads the unsigned fields and variables it names as signed Int64
+let static n: Nat = 1
+function small(x: Nat) -> Bool = x <= 2
+static struct C { a: Nat<min=0, max=9> } where small(a + n)

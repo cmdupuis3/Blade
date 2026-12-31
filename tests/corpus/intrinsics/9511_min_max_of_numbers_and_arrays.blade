@@ -1,0 +1,36 @@
+// TEST: min and max keep the type and the unit of their operands, lift over arrays and fold
+// They are typed as `+` is: integers stay integers, a literal takes its partner's width, two units must agree.
+Unit meters
+let i = max(3, 5)
+let wide = min(Int64(9007199254740993), Int64(9007199254740992))
+let unsigned = max(Nat64(18446744073709551615), Nat64(1))
+let half: Float32 = 0.5
+let f = min(half, 0.25)
+let a: Float64<meters> = 2.0
+let b: Float64<meters> = 3.0
+let m: Float64<meters> = max(a, b)
+let xs: Array<Float64 like Idx<4>> = [3.0, -1.0, 4.0, 1.0]
+let ys: Array<Float64 like Idx<4>> = [2.0, 7.0, 4.0, -8.0]
+let pairs = max(xs, ys)
+let clipped = min(max(xs, 0.0), 3.5)
+let largest = reduce(xs, max)
+let smallest = reduce(xs, min)
+let by_kernel = method_for(xs, ys) <@> min |> compute
+let ns: Array<Int64 like Idx<3>> = [4, 9, 2]
+let most = reduce(ns, max)
+function span_of(row: T^1) -> T^0 = reduce(row, max) - reduce(row, min)
+let widths = method_for([[1.0, 5.0], [2.0, 2.5]]) <@> span_of |> compute
+let int_span = span_of(ns)
+// EXPECT: i = 5
+// EXPECT: wide = 9007199254740992
+// EXPECT: unsigned = 18446744073709551615
+// EXPECT: f = 0.25
+// EXPECT: m = 3.0
+// EXPECT: pairs = [3.0, 7.0, 4.0, 1.0]
+// EXPECT: clipped = [3.0, 0.0, 3.5, 1.0]
+// EXPECT: largest = 4.0
+// EXPECT: smallest = -1.0
+// EXPECT: by_kernel = [[2.0, 3.0, 3.0, -8.0], [-1.0, -1.0, -1.0, -8.0], [2.0, 4.0, 4.0, -8.0], [1.0, 1.0, 1.0, -8.0]]
+// EXPECT: most = 9
+// EXPECT: widths = [4.0, 0.5]
+// EXPECT: int_span = 7

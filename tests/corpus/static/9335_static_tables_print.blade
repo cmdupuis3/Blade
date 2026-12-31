@@ -1,0 +1,25 @@
+// TEST: Static Tuples And Arrays Print
+// Decision G865: a top-level binding with a print form prints, `static` or not. A static tuple or array printed only under
+// `--print`, and a static text never (it was typed Void). `table` is read by nothing when the program runs.
+let static n = 4
+let static t = (1, 2.5)
+let static arr = [1, 2, 3]
+let static names = ["a", "b"]
+let static table = [(1, 2.5), (2, 3.5)]
+let static tree = (1, [2, 3])
+let static grid = [[1, 2], [3, 4]]
+let static flags = [true, false]
+let static label = "hey"
+let second = arr(1)
+let shown = label
+// EXPECT: n = 4
+// EXPECT: t = (1, 2.5)
+// EXPECT: arr = [1, 2, 3]
+// EXPECT: names = ["a", "b"]
+// EXPECT: table = [(1, 2.5), (2, 3.5)]
+// EXPECT: tree = (1, [2, 3])
+// EXPECT: grid = [[1, 2], [3, 4]]
+// EXPECT: flags = [true, false]
+// EXPECT: label = "hey"
+// EXPECT: second = 2
+// EXPECT: shown = "hey"

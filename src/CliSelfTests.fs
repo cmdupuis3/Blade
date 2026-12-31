@@ -85,14 +85,14 @@ let internal suiteClearedKnobs =
       "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
       "BLADE_LAPACK_LINK"; "BLADE_LAPACK_INCLUDE"
       "BLADE_PRINT"; "BLADE_PRINT_BITS"; "BLADE_MEMBER_VERBOSE"; "BLADE_JOIN_REPORT"
-      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_MATH"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_VECTOR_WIDTH"; "BLADE_GCC_PERM_GUARD"
+      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_MATH"; "BLADE_FP_CONTRACT"; "BLADE_NAN_POISON"; "BLADE_MARCH"; "BLADE_VECTOR_WIDTH"; "BLADE_GCC_PERM_GUARD"
       "BLADE_OMP_THREADS"
       "BLADE_REC_BAND_ROWS"; "BLADE_REC_BAND_FRONTS"
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
       "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
-      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_NATIVE_BODIES"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
+      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_NATIVE_BODIES"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_SHORT_FUSE"; "BLADE_FLAT_ROWS"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
       "BLADE_POOL_RETAIN"; "BLADE_POOL_HUGE"; "BLADE_POOL_ALIGN"; "BLADE_POOL_MID"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
       "BLADE_SESSION_INTERP_STEPS" ]
@@ -725,17 +725,18 @@ let private cliVerbsUsageLaterCases : CliCase list =
     [ // `check` LOWERS: a construct that typechecks but has no lowering
       // rule where it sits is refused by check itself -- coded BL6002 and
       // spanned at the expression -- not first by `emit`, spanless.
+      // The subject is diagnostics/091's: a sequenced rand draw is a top-level
+      // `let` value by definition (a function uses the addressed family).
       { cliCase with
           Name = "cli: `check` reports a lowering refusal as spanned BL6002"
           Files =
             [ ("cf.blade",
-              "function f(x: Array<Float64 like Idx<5>>) -> Float64 = {\n"
-              + "    let m = mask(x, lambda(q) -> q > 2.0)\n"
-              + "    let c = compound(x, m)\n"
-              + "    reduce(c, (+))\n"
+              "import rand as r\n"
+              + "function f(k: Int64) -> Float64 = {\n"
+              + "    let u = r.uniform(k, 5)\n"
+              + "    reduce(u, (+))\n"
               + "}\n"
-              + "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\n"
-              + "let s = f(a)\n") ]
+              + "let s = f(3)\n") ]
           Args = [ "check"; "cf.blade" ]
           Expect = [ ExitIsNot 0; ErrHas "BL6002"; ErrHas "cf.blade:3:13"; OutLacks "OK" ] }
       // `plan` records the decisions only code generation makes (here the
@@ -4614,16 +4615,16 @@ let private ideServeRenderAndPayloadCases : ServeCase list =
       // it away: the CLI pointed at the expression, the editor at 1:1.
       // This is also the file that TYPECHECKS but will not lower: the fast
       // half of the payload survives intact beside the lowering diagnostic.
+      // The subject is diagnostics/091's, as in the `check` case of the CLI.
       { Name = "tier=full reports a lowering refusal (BL6002) at ITS span, not 1:1, bindings intact"
         Requests =
           [ Check (1, "full", "lower.blade",
-                   "function f(x: Array<Float64 like Idx<5>>) -> Float64 = {\n"
-                   + "    let m = mask(x, lambda(q) -> q > 2.0)\n"
-                   + "    let c = compound(x, m)\n"
-                   + "    reduce(c, (+))\n"
+                   "import rand as r\n"
+                   + "function f(k: Int64) -> Float64 = {\n"
+                   + "    let u = r.uniform(k, 5)\n"
+                   + "    reduce(u, (+))\n"
                    + "}\n"
-                   + "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\n"
-                   + "let s = f(a)\n")
+                   + "let s = f(3)\n")
             Shutdown ]
         Expect =
           [ OneHas "\"tier\":\"full\""; OneHas "\"code\":\"BL6002\""; OneHas "\"line\":3,\"col\":13"
@@ -4965,7 +4966,7 @@ let private ideServeCameraRelations (record: string -> TH.Outcome -> string -> u
 
 /// The camera crosses as text, so it has to cross EXACTLY: a lens moved
 /// by one ulp at a 1e-13 half-span is a different picture.
-let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) : unit =
+let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) (tmpDir: string) : unit =
     let name = "a camera row round-trips its Float64s exactly"
     let camVals = [ -0.743643887037151; 0.131825904205330; 0.004 ]
     let camBack =
@@ -4973,6 +4974,16 @@ let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) :
         |> Array.map float |> List.ofArray
     if camBack = camVals then record name TH.Pass ""
     else record name TH.Fail (sprintf "%A" camBack)
+
+    // (1e20 has a row of its own: it prints with an exponent, which already makes the table a Float64 one)
+    for (name, file, whole) in [ ("a camera row of whole numbers is read back as Float64", "whole_camera.csv", [ 1.0; 0.0; -2.0 ])
+                                 ("a camera row past the integers is read back as Float64", "far_camera.csv", [ 1e20; 3.0 ]) ] do
+        let path = Path.Combine(tmpDir, file)
+        File.WriteAllText(path, Blade.IdeServe.cameraCsvText whole)
+        match Blade.CsvProvider.readVarData path Blade.CsvProvider.DataVarName with
+        | Ok { Payload = Blade.ProviderRegistry.PFloats back } when List.ofArray back = whole -> record name TH.Pass ""
+        | Ok _ -> record name TH.Fail "the table is not one of Float64, or holds other numbers"
+        | Error e -> record name TH.Fail e
 
 /// ---- Session directories of dead processes -------------------------
 /// A killed daemon cannot remove its sessions' temp directories; the
@@ -5045,7 +5056,7 @@ let private runIdeServeTests () : TH.BlockResult =
         runCameraCases record ideServeCameraCases
         ideServeCameraRelations record
         runCameraCases record ideServeCameraRefusalCases
-        ideServeCameraCsv record
+        ideServeCameraCsv record tmpDir
         runFrameCases record ideServeFrameCases
         runServe ideServeRenderAndPayloadCases
         ideServeSessionSweep record tmpDir entryDir
@@ -5160,6 +5171,7 @@ let private runSurfaceTests () : TH.BlockResult =
         [ "exp"; "log"; "log10"; "sqrt"; "sin"; "cos"; "tan"
           "sinh"; "cosh"; "tanh"; "asin"; "acos"; "atan"
           "floor"; "ceil"; "atan2"; "log_base"; "fma"
+          "round"; "trunc"; "sign"; "erf"; "log2"; "log1p"; "expm1"; "hypot"
           "abs"; "min"; "max"; "length"; "prodsum" ]
     let name = "every list is present, ordered from its source of truth, and complete"
     let failures =
@@ -5170,7 +5182,7 @@ let private runSurfaceTests () : TH.BlockResult =
           if not (List.contains "<@>" operators) then yield "operators lacks <@>"
           if operators.Length <> Blade.Lexer.operatorEntries.Length then
             yield $"{operators.Length} operators, {Blade.Lexer.operatorEntries.Length} entries"
-          if mathIntrinsic "binary" <> ["atan2"; "log_base"] then
+          if mathIntrinsic "binary" <> [ "atan2"; "hypot"; "log_base"; "max"; "min" ] then
             yield sprintf "binary intrinsics = %A" (mathIntrinsic "binary")
           if mathIntrinsic "ternary" <> ["fma"] then
             yield sprintf "ternary intrinsics = %A" (mathIntrinsic "ternary")
@@ -5185,9 +5197,9 @@ let private runSurfaceTests () : TH.BlockResult =
           for b in coreBuiltins do
             if not (Set.contains b builtins) then yield $"builtins lacks {b}"
           let staticOnly = strArray "staticOnlyBuiltins" |> Set.ofList
-          for b in [ "min"; "max"; "length" ] do
+          for b in [ "length" ] do
             if not (Set.contains b staticOnly) then yield $"staticOnlyBuiltins lacks {b}"
-          for b in [ "exp"; "abs"; "fma"; "atan2"; "prodsum" ] do
+          for b in [ "exp"; "abs"; "fma"; "atan2"; "min"; "max"; "prodsum" ] do
             if Set.contains b staticOnly then yield $"staticOnlyBuiltins lists run-time {b}"
           if not (Set.isSubset staticOnly builtins) then yield "staticOnlyBuiltins is not a subset of builtins"
           if not (List.contains "hermitian" builtinCalls) then yield "builtinCalls lacks hermitian"
@@ -6056,6 +6068,35 @@ let (a, b) = pair(7.0)
         | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %A"
                                         code adopted evaluated responses)
 
+        // ...and a spec nobody reads costs the cells after it nothing either: both
+        // stored bindings are adopted, and only the new one runs. It prints since
+        // G865, so a program keeps it; a session prints what a cell asks for, and
+        // asked for here it is lowered and has its value.
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "import ml as ml"
+                    evalReq 2 "nb" "let base_a = Float64([1.0, 2.0, 3.0])"
+                    evalReq 3 "nb" mlCell
+                    evalReq 4 "nb" "let later: Int64 = 7"
+                    shutdownReq ]
+        let adopted = Blade.Interp.Run.lastMemoAdopted
+        let evaluated = Blade.Interp.Run.lastMemoEvaluated
+        let name = "a static spec nobody reads costs a later cell no evaluation"
+        match responses with
+        | [_; _; _; later] when code = 0 && later.Contains "\"kept\":true" && adopted = 2 && evaluated = 1 ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %s"
+                                        code adopted evaluated (String.concat " | " responses))
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "let static s2 = [(0, 0, 2)]\nlet static label = \"odd\""
+                    evalReq 2 "nb" "s2"
+                    evalReq 3 "nb" "label"
+                    shutdownReq ]
+        let name = "a cell that asks for a static table gets its value"
+        match responses with
+        | [_; spec; label] when code = 0 && spec.Contains "\"value\":\"[(0, 0, 2)]\"" && label.Contains "\"value\":\"odd\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
         // ...and the value it kept is still the right one. Adoption is only
         // worth anything if the skipped initializer would have produced this.
         let (code, responses, _) =
@@ -6283,9 +6324,10 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             [ "function sq(x: Int64) -> Int64 = { let mut t = x; t = t * x; t }", ""; "sq(3)", "9"; "let it = 5", ""; "sq(4)", "16"; "it", "5" ]
         keeps "session: a subscript that is a call is still an assignment" "interp"
             [ dense + "\nfunction at(i: Int64) -> Int64 = i + 1", ""; "a(at(0)) = 5", ""; "a", "[1, 5, 3]" ]
-        // (the interpreter has no `s * 2` over a sparse array: the compiled lane runs the session)
+        // (the interpreter declines `fill_random(mod)`, whose cells are C's `rand() % mod`: the
+        // compiled lane runs the session. InterpDiff.interpExpectedUnsupported pins the decline.)
         keeps "session, compiled lane: writes stay, an assignment's and a call's" "gpp"
-            [ sparseCell + "\nlet d = s * 2\n" + dense + "\nfunction put(k: Int64) -> Int64 = { s((0, 1)) = k; s((0, 1)) }", ""
+            [ sparseCell + "\nlet d: Array<Int64 like Idx<3>> = fill_random(10)\n" + dense + "\nfunction put(k: Int64) -> Int64 = { s((0, 1)) = k; s((0, 1)) }", ""
               "s((0, 1)) = 5", ""; "s((0, 1))", "5"; "put(50)", "50"; "s((0, 1))", "50"; "a", "[1, 2, 3]" ]
         // An array of more cells than the interpreter holds is refused, so the session
         // runs it compiled: its length was cut to 32 bits instead (gap G736).
@@ -7683,10 +7725,16 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "build-lines" ]; Run = Blocks [ Blade.Tests.BuildLineTests.runBuildLineTests ] }
       // Gap G92: a reassigned array frees its previous pool (owned move).
       { Keys = [ "owned-move"; "ownedmove" ]; Run = Blocks [ Blade.Tests.OwnedMoveTests.runOwnedMoveTests ] }
+      // Decision G1285: the C++ lane's dense arrays without a row table (BLADE_FLAT_ROWS=1).
+      { Keys = [ "flat-rows"; "flatrows" ]; Run = Blocks [ Blade.Tests.FlatRowsTests.runFlatRowsTests ] }
+      // Gap G685: the storage decision of small arrays, the IR's half, the emitter's, and the two over the corpus.
+      { Keys = [ "small-storage"; "smallstorage" ]; Run = Blocks [ Blade.Tests.SmallStorageTests.runSmallStorageTests ] }
       // The private memo v1's plan (decision-6 round, L13): each witness of
       // tests/corpus/private-memo's record, a cuda decline, an escaping use,
       // the gate. Pure lowering. (The corpus directory is `private-memo`.)
       { Keys = [ "private-memo-plan"; "privatememoplan" ]; Run = Blocks [ Blade.Tests.PrivateMemoTests.runPrivateMemoTests ] }
+      // Decision G848: the NaN rule, on (off by default), over tests/nan-poison.
+      { Keys = [ "nan-poison"; "nanpoison" ]; Run = Blocks [ Blade.Tests.NanPoisonTests.runNanPoisonTests ] }
       // Round-2 cell epilogues (B1 / B2r): the licensed and threaded forms
       // by raw bits, NEW vs BLADE_CELL_EPILOGUE=0, both contraction modes,
       // fixed team sizes; the LLVM lane's parity under the identity regime.
@@ -7741,7 +7789,7 @@ let internal testKeyTable : TestKeyRow list =
       // Differential gate: this binary vs the pinned ./oracle build over
       // the dense corpus slice -- identical printed VALUES required.
       { Keys = [ "diff-oracle" ]
-        Run = Blocks [ (fun () -> Blade.Tests.DiffOracle.runDiffOracleTests "./oracle/Blade.exe" Blade.Tests.DiffOracle.denseSlice) ] }
+        Run = Blocks [ (fun () -> Blade.Tests.DiffOracle.runDiffOracleTests true Blade.Tests.DiffOracle.denseSlice) ] }
       // Optimizer differential: every corpus program (single-file
       // categories + multifile) with every Blade.Optimize gate OFF vs ON.
       // Emission-only for programs the optimizer leaves untouched; the
@@ -8160,7 +8208,7 @@ and internal dispatchTestClean (rest: string list) : int =
         match lane with
         | "diff-oracle" ->
             // Single corpus category against the pinned oracle.
-            let failed = (Blade.Tests.DiffOracle.runDiffOracleTests "./oracle/Blade.exe" [cat]).Failed
+            let failed = (Blade.Tests.DiffOracle.runDiffOracleTests true [cat]).Failed
             if failed = 0 then 0 else 1
         | "opt-diff" | "optdiff" ->
             // One corpus category (the LITERAL tests/corpus/<dir> name).

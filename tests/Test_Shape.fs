@@ -40,7 +40,7 @@ let private battery : (string * IRExpr) list = [
     "zip", IRZip [vX; vY]
     "stack", IRStack [vX; vY]
     "join", IRJoin ([vX; vY], 0)
-    "subset", IRSubset (vX, 0, 0L, 1L)
+    "subset", IRSubset (vX, 0, lit 0, vY)
     "shift pad", IRShift (vX, 0, vY, BndPad vZ)
     "shift shrink", IRShift (vX, 0, vY, BndShrink)
     "align pad", IRAlign ([vX; vY], { Offsets = [(0, 1)]; Boundary = BndPad vZ })
@@ -127,7 +127,17 @@ let runShapeTests () : BlockResult =
         (match typeOf (IRMask (vA, vX)) with
          | ArrayElem a -> a.ElemType = IRTScalar ETBool && a.IndexTypes = [idx1]
          | _ -> false) ""
-    check "typeOf: sort preserves type (was lift-only rule)" (typeOf (IRSort (vA, vX)) = arrTy) ""
+    // A sort keeps the cells and the length of its operand, and not its axis: the type checker gives
+    // the result an axis with no name (inferSortExpr, formalism 3.10), and the IR's answer for a sort
+    // written in place is the same (gatheredArrayType, gap G1460). A set operation has a length of its own.
+    let vNamed = IRVar (111, mkArrayArrow [ { idx1 with Tag = Some "I" } ] f64 None)
+    let ownAxis (form: IRExpr) (keepsLength: bool) =
+        match typeOf form with
+        | ArrayElem { ElemType = elem; IndexTypes = [ ix ] } ->
+            elem = f64 && ix.Id <> idx1.Id && ix.Tag = None && ix.IxKind = IxKPlain && (ix.Extent = lit 3) = keepsLength
+        | _ -> false
+    check "typeOf: sort keeps the length, over an axis of its own" (ownAxis (IRSort (vNamed, vX)) true) ""
+    check "typeOf: unique has a length and an axis of its own" (ownAxis (IRUnique vNamed) false) ""
     check "typeOf: contains is Bool" (typeOf (IRContains (vA, vX)) = IRTScalar ETBool) ""
     // exprTypeIfKnown answers only where the node's type is a fixed function
     // of operand types that are THEMSELVES known (the HM call-site argument

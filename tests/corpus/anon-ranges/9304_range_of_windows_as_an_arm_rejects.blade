@@ -1,0 +1,6 @@
+// TEST: a range of windows as an arm is refused: a window is not a stored position (rejects)
+// ERROR: BL4004 @ 5:23
+// ERROR-CONTAINS: is a range of windows, which has no stored cells
+type I = Idx<3>
+let n: Int64 = 3
+let a = if n > 2 then halo<I, [-1, 0, 1]> else halo<I, [-1, 0, 1]>

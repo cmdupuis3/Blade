@@ -1,0 +1,9 @@
+// TEST: Uses That Are Not Built For A Compound Of Packed Blocks (rejects)
+// Decision G1095: any use without a rule of its own is refused, so none reads a packed block as a dense one.
+// ERROR: BL6002 @ 8:1
+// ERROR-CONTAINS: a write of one cell is not built for a `compound` array whose kept cells are packed symmetric blocks
+type I = Idx<3>
+let g: Array<Bool like I> = [true, false, true]
+let q: Array<Float64 like I, SymIdx<2, 2>> = [[[0.0, 1.0], [2.0]], [[4.0, 5.0], [6.0]], [[8.0, 9.0], [10.0]]]
+let mut B = compound(q, g)
+B(2, 0, 0) = 5.0

@@ -1,6 +1,6 @@
 // TEST: Math svd: dedup across same-shape calls, distinct shapes coexist
-// Two svd calls on the SAME shape share one generated function (ensure
-// fingerprint dedup); a different shape gets its own. All results correct.
+// Two svd calls on the same shape in two declarations run two copies of one routine,
+// so that a refusal can name its own line; a different shape gets its own. All correct.
 import math as m
 let A: Array<Float64 like Idx<3>, Idx<2>> = [[2.0, 0.0], [0.0, 3.0], [0.0, 0.0]]
 let B: Array<Float64 like Idx<3>, Idx<2>> = [[4.0, 0.0], [0.0, 1.0], [0.0, 0.0]]

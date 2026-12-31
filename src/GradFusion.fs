@@ -207,12 +207,14 @@ let rec internal loopKey (ops: Expr list) : string option =
 /// array is the trivial map `method_for(A) <@> f`, while `f <$> c` over a
 /// computation is a post-map on c's kernel. Getting this wrong in the safe
 /// direction costs a fusion; getting it wrong in the other direction builds
-/// a loop over a loop, so anything unrecognized declines.
+/// a loop over a loop, so anything unrecognized declines. A `zip` is no array
+/// here: as a value it is the map of its tuples (decision G1084), and `f <$> z`
+/// hands f the tuple, where a loop over z hands it the members one by one.
 let internal isArrayish (known: Set<string>) (resolved: Expr) (original: Expr) : bool =
     let rec go (x: Expr) =
         match x.Kind with
         | ExprKind.ExprArrayLit _ | ExprKind.ExprStack _ | ExprKind.ExprSequence _
-        | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprZip _ | ExprKind.ExprReplicate _
+        | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprReplicate _
         | ExprKind.ExprRange _ | ExprKind.ExprCompute _ | ExprKind.ExprRead _ -> true
         | ExprKind.ExprTyped (i, _) -> go i
         | _ -> false

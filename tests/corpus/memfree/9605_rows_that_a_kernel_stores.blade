@@ -1,0 +1,85 @@
+// TEST: a small array whose rows a kernel stores stays off the frame
+// Gap G685 (the review's program). The kernel of a map or a fold gets the rows of a matrix that its function made, and
+// stores the last one in an array of the program: through a lambda, in a fold, from two matrices at once, through a
+// second function, and in a field. Each is read after later calls have used the frame.
+type R = Idx<2>
+type I = Idx<3>
+type Row = Array<Float64 like I>
+type G = Array<Float64 like R, I>
+struct Box { a: Row, n: Float64 }
+let mut saved: Row = [0.0, 0.0, 0.0]
+let mut other: Row = [0.0, 0.0, 0.0]
+let mut box = Box { a = [0.0, 0.0, 0.0], n = 0.0 }
+function grid(c: Float64) -> G = (range<R, I> <@> lambda(i, j) -> c + Float64(Int64(i)) * 10.0 + Float64(Int64(j))) |> compute
+function keep(a: Row) -> Int64 = {
+    saved = a
+    3
+}
+function keep_other(a: Row) -> Int64 = {
+    other = a
+    4
+}
+function keep_box(a: Row) -> Int64 = {
+    box.a = a
+    5
+}
+function deeper(a: Row) -> Int64 = keep(a) + 1
+// the kernel is a lambda that calls the storing function
+function by_lambda(k: Float64) -> Float64 = {
+    let y = grid(k)
+    let ns = method_for(y) <@> lambda(r: T^1) -> keep(r) |> compute
+    Float64(reduce(ns, (+)))
+}
+// a fold over the map, never stored
+function by_fold(k: Float64) -> Float64 = {
+    let y = grid(k)
+    Float64(reduce(method_for(y) <@> keep_other, (+)))
+}
+// two arrays walked together, each row stored somewhere
+function by_zip(k: Float64) -> Float64 = {
+    let y = grid(k)
+    let z = grid(k + 100.0)
+    let ns = method_for(zip(y, z)) <@> lambda(a: T^1, b: T^1) -> keep(a) + keep_other(b) |> compute
+    Float64(reduce(ns, (+)))
+}
+// through a second function, and into a field of a struct of the program
+function by_depth(k: Float64) -> Float64 = {
+    let y = grid(k)
+    let ns = method_for(y) <@> deeper |> compute
+    Float64(reduce(ns, (+)))
+}
+function by_field(k: Float64) -> Float64 = {
+    let y = grid(k)
+    let ns = method_for(y) <@> keep_box |> compute
+    Float64(reduce(ns, (+)))
+}
+function filler(k: Float64) -> Float64 = {
+    let a = grid(k)
+    let b = grid(k + 1.0)
+    a(1, 1) + b(0, 2)
+}
+let r1 = by_lambda(1.0)
+let f1 = filler(500.0)
+let s1 = saved(1)
+let r2 = by_fold(2.0)
+let f2 = filler(600.0)
+let s2 = other(1)
+let r3 = by_zip(3.0)
+let f3 = filler(700.0)
+let s3 = saved(2) + other(2)
+let r4 = by_depth(4.0)
+let f4 = filler(800.0)
+let s4 = saved(0)
+let r5 = by_field(5.0)
+let f5 = filler(900.0)
+let s5 = box.a(1)
+// EXPECT: r1 = 6.0
+// EXPECT: s1 = 12.0
+// EXPECT: r2 = 8.0
+// EXPECT: s2 = 13.0
+// EXPECT: r3 = 14.0
+// EXPECT: s3 = 130.0
+// EXPECT: r4 = 8.0
+// EXPECT: s4 = 14.0
+// EXPECT: r5 = 10.0
+// EXPECT: s5 = 16.0

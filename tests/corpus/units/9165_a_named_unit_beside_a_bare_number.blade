@@ -1,0 +1,87 @@
+// TEST: A bare number beside a value whose unit is written
+// Decision G769 (27 Dec): what unit-errors/9164 refuses, with the unit written; and zero, which is
+// the same number in every scale.
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function near(x) = { let y: Float64<meter> = x + h
+    y > 3.0 }
+let a = near(d)
+let b = f(d) > 0.0
+let c: Float64<km> = 0.0 - f(d)
+function more(x) -> Float64<meter> = { let y: Float64<meter> = x + h
+    y + 1.0 }
+let e = more(d)
+let g = mask(xs, lambda(x: Float64<km>) -> x + h > 2.0)
+let i = f(d) > d
+// a second parameter that is handed a plain number
+function scaled(a, t) = a + h * t
+let half: Float64 = 0.5
+let j: Float64<km> = scaled(d, half)
+let k: Float64<km> = scaled(d, 0.5)
+let l: Float64<meter> = (lambda(a, t) -> a + h * t)(d, half)
+let near_k = lambda(a, t) -> a + h * t
+let m: Float64<km> = near_k(d, half)
+// a field that writes the unit takes the value in it
+struct Q { v: Float64<meter>, n: Int64 }
+let o = Q { v = f(d), n = 1 }
+let p = o.v
+// a name bound by a pattern has the unit of what it was matched with: this was 502.0
+function through(x) = match x with | v -> v + h
+let q: Float64<km> = through(d)
+function first(x) = match (x, 1) with | (v, n) -> v + h
+let r: Float64<meter> = first(d)
+// the arms of a `match` convert as the branches of an `if` do
+function larger(x) = match x with | v if v > h -> v | v -> h
+let s: Float64<meter> = larger(d)
+let t: Float64<km> = larger(d / 10.0)
+// a variant's payload that writes the unit, in the value's scale and in another
+type Len = Short : Float64<meter> | Long : Float64<km>
+let u = match Long(f(d)) with | Long(v) -> v | Short(v) -> d
+let v = match Short(f(d)) with | Short(v) -> v | Long(v) -> h
+// a tuple writes a unit for each member that needs one
+let w: (Float64<km>, Float64<meter>) = (f(d), f(d))
+let y: (Float64<km>, Int64) = (f(d), 1)
+function pair(x) = (x, x + h)
+let z: (Float64<km>, Float64<km>) = pair(d)
+function told(x) -> (Float64<km>, Int64) = (x + h, 1)
+let aa = told(d)
+function second(a: (Float64<km>, Float64<km>)) = a[1]
+let bb = second((d, f(d)))
+// a type letter writes no unit; the result's annotation does
+function lettered(x: T) -> T = x + h
+let cc: Float64<km> = lettered(d)
+let dd: Float64<meter> = lettered(d)
+function letter_to_meters(x: T) -> Float64<meter> = x + h
+let ee = letter_to_meters(d)
+function with_unit(x: T<km>) = x + h > 3.0
+let ff = with_unit(d)
+// EXPECT: a = true
+// EXPECT: b = true
+// EXPECT: c = -2.5
+// EXPECT: e = 2501.0
+// EXPECT: g = [false, true]
+// EXPECT: i = true
+// EXPECT: j = 2.25
+// EXPECT: k = 2.25
+// EXPECT: l = 2250.0
+// EXPECT: m = 2.25
+// EXPECT: p = 2500.0
+// EXPECT: q = 2.5
+// EXPECT: r = 2500.0
+// EXPECT: s = 2000.0
+// EXPECT: t = 0.5
+// EXPECT: u = 2.5
+// EXPECT: v = 2500.0
+// EXPECT: w = (2.5, 2500.0)
+// EXPECT: y = (2.5, 1)
+// EXPECT: z = (2.0, 2.5)
+// EXPECT: aa = (2.5, 1)
+// EXPECT: bb = 2.5
+// EXPECT: cc = 2.5
+// EXPECT: dd = 2500.0
+// EXPECT: ee = 2500.0
+// EXPECT: ff = false

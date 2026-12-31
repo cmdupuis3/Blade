@@ -1,0 +1,12 @@
+// TEST: stats: a covariance has the product of the units, a correlation none, a median the row's
+from stats import covariance, correlation, median
+Unit meters
+Unit seconds
+let x: Array<Float64<meters> like Idx<3>> = [1.0, 2.0, 6.0]
+let t: Array<Float64<seconds> like Idx<3>> = [1.0, 2.0, 3.0]
+let c: Float64<meters * seconds> = covariance(x, t) * 3.0
+let r: Float64 = correlation(x, x)
+let m: Float64<meters> = median(x)
+// EXPECT: c = 5.0
+// EXPECT: r = 1.0
+// EXPECT: m = 2.0

@@ -1,0 +1,7 @@
+// TEST: An Unsigned Function Result In The Clause (rejects)
+// Decision G827: the clause's fields are signed Int64 there, and Blade converts nothing by itself.
+// ERROR: BL4001
+// ERROR-CONTAINS: The clause of a static struct reads the unsigned fields and variables it names as signed Int64
+let static n: Nat = 1
+function cap(x: Nat) -> Nat = x + 1
+static struct C { a: Nat<min=0, max=9> } where a <= cap(n)

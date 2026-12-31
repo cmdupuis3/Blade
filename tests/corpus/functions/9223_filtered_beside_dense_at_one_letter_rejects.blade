@@ -1,0 +1,8 @@
+// TEST: A Filtered Array Beside A Dense One At One Letter (rejects)
+// Decision G1053: one letter at one rank is one type.
+// ERROR: BL3001
+// ERROR-CONTAINS: declare the two parameters with different letters
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+function both(r: T^1, s: T^1) = reduce(r, (+)) + reduce(s, (+))
+let x = both(c, fs)

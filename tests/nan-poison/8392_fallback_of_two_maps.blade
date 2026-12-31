@@ -1,0 +1,10 @@
+// TEST: a cell that a fallback takes from its first map is tested there (aborts)
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 4.0, -1.0, 9.0]
+let b: Array<Float64 like I> = [9.0, 8.0, 7.0, 6.0]
+function f(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let c = (method_for(x) <@> lambda(v) -> sqrt(v)) <|:> y |> compute
+    c(0)
+}
+let s = f(a, b)
+// ABORT: BL8018

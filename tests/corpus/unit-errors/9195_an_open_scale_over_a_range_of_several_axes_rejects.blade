@@ -1,0 +1,14 @@
+// TEST: A scale left open in a map over a range of several axes is refused (rejects)
+// Gap G1324: the body of such a kernel was read by no unit walk; each of these was 502.0.
+// ERROR: BL3041 @ 12:9
+// ERROR: BL3041 @ 13:9
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function open_scale(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) + h |> compute
+    m(0, 1) }
+function beside(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) |> compute
+    m(0, 1) + h }
+let b = open_scale(kk)
+let c = beside(kk)

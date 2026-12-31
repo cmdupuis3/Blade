@@ -1,0 +1,4 @@
+// TEST: An axis longer than 32 bits reach has no `Nat32` positions (rejects)
+// ERROR: BL4003
+type Long = Idx<3000000000>
+function f(i: Nat32<Long>) -> Int64 = Int64(i)

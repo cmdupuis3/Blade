@@ -80,7 +80,8 @@ def complete_arm(a: dict, expected: int) -> bool:
     return (isinstance(expected, int) and expected > 0 and median is not None and math.isfinite(median)
             and median > 0 and len(rounds) == expected and {r.get("round") for r in rounds} == set(range(expected))
             and all(r.get("ok") and r.get("time_s") and math.isfinite(r["time_s"]) and r["time_s"] > 0 for r in rounds)
-            and len(kept) == st.get("n") and len(kept) >= max(1, expected - 1))
+            # set aside as stalls (run.py `_set_stalls_aside`): at most half of an arm's rounds can be
+            and len(kept) == st.get("n") and 2 * len(kept) >= expected)
 
 
 def rows_of(session_path: Path) -> list[dict]:
@@ -165,6 +166,9 @@ def rows_of(session_path: Path) -> list[dict]:
                 "checksum": checksum, "note": a.get("note", ""),
                 "peak_commit_mb": round(max(pcs) / 1048576, 2) if (pcs := [s.get("peak_commit_bytes") for s in samples if isinstance(s.get("peak_commit_bytes"), (int, float))]) else "",
             })
+            aside = sum(1 for s in samples if s.get("excursion_dropped"))
+            if aside:
+                row["note"] = " | ".join(filter(None, [row["note"], f"{aside} slow run(s) set aside"]))
             if d.get("aborted"):
                 row["note"] = " | ".join(filter(None, [row["note"], f"session aborted: {d['aborted']}"]))
             if arm in incomplete:

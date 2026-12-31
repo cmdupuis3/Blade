@@ -1,0 +1,11 @@
+// TEST: a result sorted by a key parameter, under a second name and on a line of its own
+type I = Idx<4>
+let a: Array<Float64 like I> = [3.0, 0.0, 1.0, 4.0]
+function order(xs: Array<Float64 like I>, key: Float64 -> Float64) = sort(xs, key)
+let out = order(a, lambda(v) -> -v)
+let second = out
+let third = second(0) + out(1)
+out
+// EXPECT: out = [4.0, 3.0, 1.0, 0.0]
+// EXPECT: second = [4.0, 3.0, 1.0, 0.0]
+// EXPECT: third = 7.0

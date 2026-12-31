@@ -1,4 +1,5 @@
 // TEST: complex(re, im) Carries The Unit Of Its Parts (G774)
+// (`in_kernel` writes its unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 Unit meter
 Unit second
 Unit km = 1000 * meter
@@ -12,7 +13,7 @@ let into: Complex128<meter> = complex(d, h)
 let bare_part = complex(d, 1.0)
 let size: Float64<meter> = abs(complex(h, h * 0.0))
 let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
-let in_kernel = method_for(xs) <@> lambda(x) -> imag(complex(x, h)) |> compute
+let in_kernel: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> imag(complex(x, h)) |> compute
 let ys: Array<Float64<meter> like Idx<2>> = [500.0, 100.0]
 let both = complex(xs, ys)
 let one: Array<Complex128<km> like Idx<2>> = complex(xs, h)

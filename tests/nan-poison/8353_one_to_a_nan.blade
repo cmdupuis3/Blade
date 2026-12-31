@@ -1,0 +1,8 @@
+// TEST: one to the power of a NaN decides (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function p(x: Float64) -> Float64 = 1.0 ^ (x / x)
+let y = p(z)
+// ABORT: BL8018
+// ABORT: a NaN would decide `^` while computing 'p'

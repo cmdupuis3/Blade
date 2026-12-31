@@ -1,0 +1,24 @@
+// TEST: A Static Mask Before A Packed Group Keeps Its Packed Blocks
+// Decision G1095, on the reading the owner approved for building on 28 Dec: a mask over the plain
+// axes in front of a packed group keeps the group's blocks as they are stored. With a `let static`
+// mask over an EnumIdx the result is an array over the kept values (G1008).
+type P = EnumIdx<["a", "b", "c"]>
+type J = Idx<3>
+let static keep: Array<Bool like P> = [true, false, true]
+let q: Array<Float64 like P, SymIdx<2, J>> = [[[1.0, 2.0, 3.0], [4.0, 5.0], [6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0], [12.0]], [[13.0, 14.0, 15.0], [16.0, 17.0], [18.0]]]
+let Q = compound(q, keep)
+// EXPECT: Q = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0]
+let cells = (Q("c", 0, 2), Q("c", 2, 0), Q("a", 1, 1))
+// EXPECT: cells = (15.0, 15.0, 4.0)
+let block: Array<Float64 like SymIdx<2, J>> = Q("c")
+let rows = reduce(block, (+))
+// EXPECT: rows = [42.0, 47.0, 50.0]
+let kept: Array<Float64 like CompoundIdx<keep>, SymIdx<2, J>> = Q * 2.0
+let twice = kept("a", 2, 1)
+// EXPECT: twice = 10.0
+let of_a_map = compound(q * 2.0, keep)("c", 1, 0)
+// EXPECT: of_a_map = 28.0
+let u: Array<Float64 like P, AntisymIdx<2, 3>> = method_for(range<P>, range<AntisymIdx<2, 3>>) <@> lambda(p, i, j) -> q(p, i, j) |> compute
+let U = compound(u, keep)
+let signs = (U("c", 0, 2), U("c", 2, 0), U("c", 1, 1))
+// EXPECT: signs = (15.0, -15.0, 0.0)

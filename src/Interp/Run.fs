@@ -473,9 +473,7 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
 // agrees. ReadVarData is called with the path verbatim (no rewriting).
 //
 // SCOPE: dense whole-variable reads, packed (SymIdx/AntisymIdx) reads and
-// their windows, and OrbIdx pools are mirrored. The compound (load_compound
-// mask) arm produces a Compound<T,rank> and raises InterpUnsupported, so the
-// whole program SKIP-classifies rather than risk wrong bytes.
+// their windows, OrbIdx pools and compound (load_compound) reads are mirrored.
 //
 // STREAMS AND WRITES are interpreted only for a caller that asks for them
 // (`runProgramWithStores`, the provider tests' second lane). A `.stream` holds
@@ -503,6 +501,8 @@ let private payloadStore (what: string) (elemTy: IRType) (payload: Blade.Provide
     | Some ETFloat32, Blade.ProviderRegistry.PFloats xs -> SFloat32 (xs |> Array.map float32)
     | Some ETFloat32, Blade.ProviderRegistry.PInts xs -> SFloat32 (xs |> Array.map float32)
     | Some ETInt32, Blade.ProviderRegistry.PInts xs -> SInt32 (xs |> Array.map int32)
+    | Some ETNat32, Blade.ProviderRegistry.PNats (xs, _) -> SNat32 (xs |> Array.map uint32)
+    | Some ETNat64, Blade.ProviderRegistry.PNats (xs, _) -> SNat64 xs
     | _ -> raise (Core.InterpUnsupported $"{what} into a non-numeric element type")
 
 /// The packed (SymIdx/AntisymIdx) read: the canonical pool, or of a window
@@ -547,6 +547,7 @@ let private materializePackedRead (state: Core.InterpState) (spec: ProviderReadS
             match data.Payload with
             | Blade.ProviderRegistry.PFloats xs -> Blade.ProviderRegistry.PFloats (picked |> Seq.map (fun (_, i) -> xs[i]) |> Array.ofSeq)
             | Blade.ProviderRegistry.PInts xs -> Blade.ProviderRegistry.PInts (picked |> Seq.map (fun (_, i) -> xs[i]) |> Array.ofSeq)
+            | Blade.ProviderRegistry.PNats (xs, elem) -> Blade.ProviderRegistry.PNats (picked |> Seq.map (fun (_, i) -> xs[i]) |> Array.ofSeq, elem)
         // the boundary rule over the cells this read hands on (BL8015)
         (match Blade.ProviderRegistry.checkPayload (pspec.MissingRuleOf spec.FilePath spec.VarName) spec.VarName spec.FilePath [ picked.Count ] payload with
          | Some refusal -> raise (InterpPanic ("BL8015", refusal, None, 0))
@@ -580,6 +581,7 @@ let private capturedWrite (state: Core.InterpState) (root: Env) (spec: ProviderW
         match ArrayOps.elemThrough spec.SourceType.ElemType with
         | Some (ETFloat64 | ETFloat32) -> Blade.ProviderRegistry.PFloats (cells |> Seq.map ArrayOps.toF64v |> Array.ofSeq)
         | Some (ETInt64 | ETInt32) -> Blade.ProviderRegistry.PInts (cells |> Seq.map ArrayOps.toI64v |> Array.ofSeq)
+        | Some (ETNat32 | ETNat64 as elem) -> Blade.ProviderRegistry.PNats (cells |> Seq.map (ArrayOps.toI64v >> uint64) |> Array.ofSeq, elem)
         | _ -> raise (Core.InterpUnsupported $"{what}: a non-numeric element type")
     // blade_rt::refuse_nonfinite_write, before any file effect
     (match payload with
@@ -591,8 +593,67 @@ let private capturedWrite (state: Core.InterpState) (root: Env) (spec: ProviderW
               raise (InterpPanic ("BL8015",
                                   $"{what} to '{spec.FilePath}': {n} cell(s) are NaN or infinite (first at flat cell {first}) -- a read of the store would refuse them; mask or replace them before writing",
                                   None, 0)))
-     | Blade.ProviderRegistry.PInts _ -> ())
+     | Blade.ProviderRegistry.PInts _ | Blade.ProviderRegistry.PNats _ -> ())
     { Spec = spec; Cells = payload }
+
+/// BL8012, the twin of CppNetcdf.ncShapeGuard: a variable's rank and dimension
+/// lengths at run time are the ones the program was compiled against (literal
+/// extents only -- a non-literal extent has nothing to compare, and the
+/// compiled side emits no check for it either).
+let private requireBakedShape (spec: ProviderReadSpec) (varName: string) (idxTys: IRIndexType list) (observed: int64 list) : unit =
+    let refuse (why: string) =
+        raise (InterpPanic ("BL8012", $"NetCDF variable '{varName}' in '{spec.FilePath}' has {why}", None, 0))
+    if idxTys.Length <> observed.Length then
+        refuse $"rank {observed.Length} at run time; the program was compiled against rank {idxTys.Length}"
+    List.zip idxTys observed
+    |> List.iteri (fun d (ix, o) ->
+        match ix.Extent with
+        | IRLit (IRLitInt n) when n <> o -> refuse $"dimension {d} of length {o} at run time; the program was compiled against {n}"
+        | _ -> ())
+
+/// A `load_compound(var, mask)` read, as CppNetcdf.genReadCompoundVar does it:
+/// both variables whole, each against its baked shape (BL8012), the mask under
+/// its own missing rule and the variable's under its own over the PRESENT cells
+/// only (BL8015), then the kept cells in a compact store. A provider whose
+/// compiled reader has no compound form has none here either. `spec.VarType` is
+/// the variable as the file holds it; the compound type is the binding's.
+let private materializeCompoundRead (state: Core.InterpState) (binding: IRBinding) (spec: ProviderReadSpec) (maskName: string) (maskType: IRArrayType) : Value =
+    let what (v: string) = $"provider read of '{v}'"
+    match Blade.ProviderRegistry.tryFind spec.Provider with
+    | Some pspec when pspec.GenReadCompoundVar.IsSome ->
+        let read (varName: string) =
+            match pspec.ReadVarData spec.FilePath varName with
+            | Ok data -> data
+            | Error e -> raise (Core.InterpUnsupported $"{what varName} from '{spec.FilePath}': {e}")
+        let checkRule (varName: string) (data: Blade.ProviderRegistry.ProviderVarData) (inScope: int -> bool) =
+            match Blade.ProviderRegistry.checkCells (pspec.MissingRuleOf spec.FilePath varName) varName spec.FilePath data.DimLengths inScope data.Payload with
+            | Some refusal -> raise (InterpPanic ("BL8015", refusal, None, 0))
+            | None -> ()
+        let dense, mask = read spec.VarName, read maskName
+        let extentsOf (data: Blade.ProviderRegistry.ProviderVarData) = data.DimLengths |> List.map int64
+        requireBakedShape spec spec.VarName spec.VarType.IndexTypes (extentsOf dense)
+        requireBakedShape spec maskName maskType.IndexTypes (extentsOf mask)
+        checkRule maskName mask (fun _ -> true)
+        let present =
+            match mask.Payload with
+            | Blade.ProviderRegistry.PInts xs -> xs |> Array.map (fun n -> n <> 0L)
+            | Blade.ProviderRegistry.PNats (xs, _) -> xs |> Array.map (fun n -> n <> 0UL)
+            | Blade.ProviderRegistry.PFloats _ -> raise (Core.InterpUnsupported $"{what maskName}: a floating mask")
+        let trail = dense.DimLengths |> List.skip mask.DimLengths.Length |> List.fold (*) 1
+        checkRule spec.VarName dense (fun i -> present[i / trail])
+        let arrayOf (elemTy: IRType) (data: Blade.ProviderRegistry.ProviderVarData) (store: Store) =
+            ArrayOps.mkDenseArray elemTy [] (extentsOf data |> Array.ofList) store
+        let compoundType =
+            match binding.Type with
+            | ArrayElem at -> at
+            | _ -> Blade.Failure.internalError "Interp.Run.materializeCompoundRead" $"{what spec.VarName}: the binding is not an array"
+        let cv =
+            ArrayOps.buildCompound compoundType
+                (arrayOf spec.VarType.ElemType dense (payloadStore (what spec.VarName) spec.VarType.ElemType dense.Payload))
+                (arrayOf (IRTScalar ETBool) mask (SBool present))
+        state.Cells <- state.Cells + cv.Cardinality * cv.TrailingStride
+        VCompound cv
+    | _ -> raise (Core.InterpUnsupported $"provider '{spec.Provider}' does not support load_compound (variable '{spec.VarName}')")
 
 /// Materialize a deferred provider read as CodeGen.genProviderReadBinding's DENSE
 /// arm does, but in-process (see the section header for the cwd asymmetry and
@@ -600,11 +661,11 @@ let private capturedWrite (state: Core.InterpState) (root: Env) (spec: ProviderW
 /// element/index types come from the spec's VarType. Narrow element types
 /// widen into the wide store (Float32 -> SFloat, Int32 -> SInt); Print
 /// narrows back at format time, matching `cout << (float)` / `(int32_t)`.
-let private materializeProviderRead (streams: bool) (state: Core.InterpState) (_binding: IRBinding) (spec: ProviderReadSpec) : Value =
+let private materializeProviderRead (streams: bool) (state: Core.InterpState) (binding: IRBinding) (spec: ProviderReadSpec) : Value =
     if spec.Streamed && not streams then
         raise (Core.InterpUnsupported "streamed provider read (.stream -- per-fiber reads not interpreted)")
-    elif spec.MaskName.IsSome then
-        raise (Core.InterpUnsupported "compound (load_compound) provider read (M2.7 compound family)")
+    elif spec.MaskName.IsSome && spec.MaskType.IsSome then
+        materializeCompoundRead state binding spec spec.MaskName.Value spec.MaskType.Value
     // Ahead of the packed gate (which a wreath group also trips) so the wreath
     // arm owns it: a wreath array is a flat pool, not an Array-with-a-skeleton,
     // and `mkDenseArray` below would shape it as a dense prod(ri)-axis tensor.
@@ -658,6 +719,8 @@ let private materializeProviderRead (streams: bool) (state: Core.InterpState) (_
                  | Some (ETFloat64 | ETFloat32), Blade.ProviderRegistry.PInts xs -> xs |> Array.iteri (fun i x -> put i (VFloat (float x)))
                  | Some (ETInt64 | ETInt32), Blade.ProviderRegistry.PInts xs -> xs |> Array.iteri (fun i x -> put i (VInt x))
                  | Some (ETInt64 | ETInt32), Blade.ProviderRegistry.PFloats xs -> xs |> Array.iteri (fun i x -> put i (VInt (int64 x)))
+                 | Some ETNat32, Blade.ProviderRegistry.PNats (xs, _) -> xs |> Array.iteri (fun i x -> put i (VNat32 (uint32 x)))
+                 | Some ETNat64, Blade.ProviderRegistry.PNats (xs, _) -> xs |> Array.iteri (fun i x -> put i (VNat64 x))
                  | _ ->
                      raise (Core.InterpUnsupported
                              $"provider read of '{spec.VarName}' into a non-numeric element type"))
@@ -679,31 +742,11 @@ let private materializeProviderRead (streams: bool) (state: Core.InterpState) (_
                 raise (Core.InterpUnsupported $"provider read of '{spec.VarName}' from '{spec.FilePath}': {e}")
             | Ok data ->
                 let arrTy = spec.VarType
-                // BL8012 twin of CppNetcdf.ncShapeGuard: the file's rank and
-                // dimension lengths at RUN time must match the extents lowering
-                // baked from the compile-time file. Literal extents only -- a
-                // non-literal extent has nothing to compare, and the compiled
-                // side emits no check for it either. Before this guard the
-                // array below took its extents from the file while its TYPE
-                // kept the baked ones, so a changed file read silently.
-                let baked =
-                    arrTy.IndexTypes |> List.map (fun ix ->
-                        match ix.Extent with
-                        | IRLit (IRLitInt n) -> Some n
-                        | _ -> None)
+                // Before this guard the array below took its extents from the
+                // file while its TYPE kept the baked ones, so a changed file
+                // read silently.
                 let observed = data.DimLengths |> List.map int64
-                if baked.Length <> observed.Length then
-                    raise (InterpPanic ("BL8012",
-                                        $"NetCDF variable '{spec.VarName}' in '{spec.FilePath}' has rank {observed.Length} at run time; the program was compiled against rank {baked.Length}",
-                                        None, 0))
-                List.zip baked observed
-                |> List.iteri (fun d (b, o) ->
-                    match b with
-                    | Some n when n <> o ->
-                        raise (InterpPanic ("BL8012",
-                                            $"NetCDF variable '{spec.VarName}' in '{spec.FilePath}' has dimension {d} of length {o} at run time; the program was compiled against {n}",
-                                            None, 0))
-                    | _ -> ())
+                requireBakedShape spec spec.VarName arrTy.IndexTypes observed
                 // The provider boundary rule (BL8015), the compiled readers'
                 // twin: the same rule record, the same sentence. The masked
                 // read's raw half (AllowMissing) is exempt -- its mask is
@@ -967,6 +1010,8 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
             | _ -> acc) Map.empty
 
     // state.Err collects any non-fatal interpreter diagnostics -> stderr.
+    // BLADE_NAN_POISON=trace: a run that ends has thrown its NaNs away (blade_rt::nan_farewell)
+    if state.NansMade > 0L then state.Err.Append($"nan-poison: {state.NansMade} NaNs were made and thrown away\n") |> ignore
     ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan; StepBudgetExceeded = false },
      { Values = outValues
        Ran = program.Modules |> List.collect _.Bindings |> List.map _.Name |> Set.ofList

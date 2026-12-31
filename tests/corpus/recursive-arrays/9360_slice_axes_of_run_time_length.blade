@@ -1,0 +1,36 @@
+// TEST: A Recursive Array With Slice Axes Of Run-Time Length
+// Decision G1079: the number of steps is static, the length of a step may be known only when the program runs. It was BL3030.
+type Step = Idx<4>
+let xs = Float64([1.0, 2.0, 3.0])
+let n = extents(xs)
+let rec u: Array<Float64 like Step, Idx<n>> =
+    match u with
+    | zero -> zero
+    | zero :: s -> zero :: xs
+    | prefix :: k -> prefix :: prefix(k - 1) * 2.0
+function last(v: Float64^1) -> Float64^1 = {
+    let len = extents(v)
+    let rec w: Array<Float64 like Step, Idx<len>> =
+        match w with
+        | zero -> zero
+        | zero :: s -> zero :: v
+        | prefix :: k -> prefix :: prefix(k - 1) + prefix(k - 2)
+    w(3)
+}
+let a = last(Float64([1.0, 2.0]))
+let b = last(xs)
+function settle(m: Int64) -> Array<Float64 like Step, Idx<m>, Idx<2>> = {
+    let rec q: Array<Float64 like Step, Idx<m>, Idx<2>> =
+        match q with
+        | zero -> zero
+        | zero :: s -> zero :: method_for(0..m, 0..2) <@> lambda(i, j) -> Float64(i * 10 + j) |> compute
+        | prefix :: k while prefix(k - 1, 0, 1) > 0.3 -> prefix :: prefix(k - 1) * 0.5
+    q
+}
+let c = settle(2)
+let total = reduce(reduce(u, (+)), (+))
+// EXPECT: u = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [4.0, 8.0, 12.0], [8.0, 16.0, 24.0]]
+// EXPECT: a = [3.0, 6.0]
+// EXPECT: b = [3.0, 6.0, 9.0]
+// EXPECT: c = [0.0, 1.0, 10.0, 11.0, 0.0, 0.5, 5.0, 5.5, 0.0, 0.25, 2.5, 2.75, 0.0, 0.25, 2.5, 2.75]
+// EXPECT: total = 90.0

@@ -1,0 +1,6 @@
+// TEST: an `@>>` stage over one loop, given Bool values where its parameter states Float64, is refused (rejects)
+// ERROR: BL3001 @ 5:47
+// ERROR-CONTAINS: expected Float64, got Bool
+let xs = Float64([1.0, 2.0])
+let keep = lambda(x: Float64) -> x
+let r = ((method_for(xs) <@> lambda(x) -> x > 1.5) @>> (method_for(xs) <@> keep)) |> compute

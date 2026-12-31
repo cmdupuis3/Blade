@@ -1,0 +1,9 @@
+// TEST: A Guard On The Left Of Apply-Then-Compose (rejects)
+// Decision G336: `@>>` takes two applications of one method loop (formalism 10.3). Every lane applied the right side's
+// kernel and ignored its loop.
+// ERROR: BL3045 @ 8:10
+// ERROR-CONTAINS: the left side is a guard
+// ERROR-CONTAINS: write `g <$> c`
+let xs = Float64([1.5, 0.0, -2.0])
+let L = method_for(xs)
+let r = (guard(true, L <@> lambda(x) -> x) @>> (L <@> lambda(z) -> z + 1.0)) |> compute

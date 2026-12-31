@@ -21,13 +21,15 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Folds a map without storing it, a halo map too | `fold-form` | |
 | Drops range checks that index sets, loop bounds and conditions prove | `range-proof` | `BLADE_RANGE_PROOF` |
 | Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
+| Stores a dense array without a table of row pointers (C++ back end, off unless you set the switch to `1`) | `flat-rows` | `BLADE_FLAT_ROWS` |
 | Reads the rows a kernel takes straight from the array's cells, without the row table | `direct-rows` | `BLADE_DIRECT_ROWS` |
 | Makes `let b = a` in a function a second name, where nobody writes either and nothing keeps b (off unless you set the switch to `1`) | `copy-elision` | `BLADE_COPY_ELIDE` |
 | Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |
 | Keeps two or three rows of a guarded recursion that is read at its end | `guard-ring` | `BLADE_REC_WINDOW` |
 
 Set a switch to `0` to compare. None of these changes which values a program computes, apart from
-rounding: joined steps let `a * b + c` be rounded once ([fast-folds.md](fast-folds.md)).
+rounding: joined steps let `a * b + c` be rounded once ([fast-folds.md](fast-folds.md)), and so may folds over an
+array without a row table.
 
 ## Small arrays
 
@@ -48,9 +50,14 @@ let t = trace(m)
 // EXPECT: t = 15.0
 ```
 
-The small arrays of a tuple or a struct that a call returns go to the caller's frame too, each on its own
-(C++ back end). Larger arrays stay on the heap, and so do the arrays of a function that calls itself and of the functions
+The small arrays of a tuple or a struct that a call returns go to the caller's frame too, each on its own, and so
+does the array that the arms of an `if` return. Both compiled back ends do it (the LLVM one takes no struct
+parameters). Larger arrays stay on the heap, and so do the arrays of a function that calls itself and of the functions
 it calls: their frames stay small, so the recursion can go as deep as before.
+
+An array that something may still name when its block is over stays on the heap: a returned one, one that a closure,
+a tuple, a struct or a waiting map keeps, one whose name is given another array. `blade plan` gives the reason under
+`stack-cells`.
 
 ## When it does not
 

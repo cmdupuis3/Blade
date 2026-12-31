@@ -1,0 +1,49 @@
+// TEST: A Static Mask Over An EnumIdx Gives The EnumIdx Of The Kept Values
+// Decision G1008, step 2: the result is an array over `EnumIdx<["a", "c"]>`, read by those values.
+type P = EnumIdx<["a", "b", "c"]>
+type R = EnumIdx<[100, -200, 1]>
+type J = Idx<2>
+let static keep: Array<Bool like P> = [true, false, true]
+let static keep_r: Array<Bool like R> = [false, true, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let v: Array<Float64 like R> = [1.0, 2.0, 3.0]
+let g: Array<Int64 like P, J> = [[1, 2], [3, 4], [5, 6]]
+let C = compound(w, keep)
+// EXPECT: C = [10, 40]
+let D = compound(v, keep_r)
+// EXPECT: D = [2.0, 3.0]
+let read = (C("a"), C("c"), extents(C))
+// EXPECT: read = (10, 40, 2)
+let read_r = (D(-200), D(1))
+// EXPECT: read_r = (2.0, 3.0)
+let k: Int64 = 1
+let label = "c"
+let looked_up = (D(k), C(label))
+// EXPECT: looked_up = (3.0, 40)
+let G = compound(g, keep)
+// EXPECT: G = [[1, 2], [5, 6]]
+let row = G("c")
+// EXPECT: row = [5, 6]
+let of_a_map = compound(w * 2, keep)("c")
+// EXPECT: of_a_map = 80
+// A parameter that names the mask is over the same EnumIdx, and so is another array it filters.
+function first(x: Array<Int64 like CompoundIdx<keep>>) = x("a")
+let one = first(C)
+// EXPECT: one = 10
+let sum = C + compound(w * 3, keep)
+// EXPECT: sum = [40, 160]
+// A value of P is looked up among the kept ones.
+let back = method_for(range<P>) <@> lambda(p) -> if p == "b" then Int64(0) else C(p) |> compute
+// EXPECT: back = [10, 0, 40]
+let labels = method_for(range<CompoundIdx<keep>>) <@> lambda(p) -> w(p) + C(p) |> compute
+// EXPECT: labels = [20, 80]
+function in_a_body(x: Array<Int64 like P>) = {
+    let c = compound(x, keep)
+    reduce(c, (+)) + c("a")
+}
+let body = in_a_body(w)
+// EXPECT: body = 60
+let mut m = compound(w, keep)
+m("c") = 7
+let written = (m("c"), w("c"))
+// EXPECT: written = (7, 40)

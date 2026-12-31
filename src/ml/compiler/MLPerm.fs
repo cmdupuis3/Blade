@@ -374,7 +374,8 @@ let private rangeCells (ctx: Ctx) (idxTypes: TypeExpr list) : int64 option =
 /// below, the lines corpus ml-equiv/039 pins as accepted and which are
 /// BL4008 verbatim under `ml.equiv(O3)`.
 let private isPointwiseBuiltin (n: string) =
-    List.contains n [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "tanh"; "abs"; "floor"; "ceil"; "min"; "max"; "pow" ]
+    List.contains n [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "tanh"; "abs"; "floor"; "ceil"; "round"; "trunc"; "sign";
+                      "erf"; "log2"; "log1p"; "expm1"; "hypot"; "min"; "max"; "pow" ]
 
 /// The result rank of a pointwise application: every non-invariant argument
 /// must agree on its rank (a pointwise map of an N-vector and an N^2-matrix is

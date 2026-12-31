@@ -1,0 +1,31 @@
+// TEST: Reverse Mode Through A Match On A Tuple Written In Place
+import ad as ad
+function f(x: Float64, y: Float64, n: Int64) -> Float64 = match (n, x, y * y) with
+    | (0, a, _) -> a * a
+    | (1, a, b) if b > 1.0 -> a * b
+    | (_, _, b) -> 3.0 * b
+let (v0, dx0, dy0) = ad.grad(f)(Float64(3.0), Float64(2.0), 0)
+let (v1, dx1, dy1) = ad.grad(f)(Float64(3.0), Float64(2.0), 1)
+let (v2, dx2, dy2) = ad.grad(f)(Float64(3.0), Float64(0.5), 1)
+function g(x: Float64, a: Bool, b: Bool) -> Float64 = match (a, b) with
+    | (true, true) -> x
+    | (true, false) -> x * x
+    | (false, _) -> 5.0 * x
+let (g1, d1) = ad.grad(g)(Float64(3.0), true, true)
+let (g2, d2) = ad.grad(g)(Float64(3.0), true, false)
+let (g3, d3) = ad.grad(g)(Float64(3.0), false, false)
+// EXPECT: v0 = 9.0
+// EXPECT: dx0 = 6.0
+// EXPECT: dy0 = 0.0
+// EXPECT: v1 = 12.0
+// EXPECT: dx1 = 4.0
+// EXPECT: dy1 = 12.0
+// EXPECT: v2 = 0.75
+// EXPECT: dx2 = 0.0
+// EXPECT: dy2 = 3.0
+// EXPECT: g1 = 3.0
+// EXPECT: d1 = 1.0
+// EXPECT: g2 = 9.0
+// EXPECT: d2 = 6.0
+// EXPECT: g3 = 15.0
+// EXPECT: d3 = 5.0

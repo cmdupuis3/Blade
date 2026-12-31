@@ -56,6 +56,29 @@ compiler failures and an incorrect cross-module pin.
 Printed floats have 15 digits, so a change in the last bits needs a test that prints the bits
 (`BLADE_PRINT_BITS`).
 
+## Before a landing
+
+`blade test diff-oracle [folder]` compares this build with an older one: it compiles every program of five
+folders with both and requires the same printed values. The older build is the pin, a copy of
+`bin/Release/net10.0` in the folder `oracle/` of the checkout, which git ignores. Without one the key fails
+(as part of a larger run, `blade test --diff-oracle`, it skips). The program in it has the name that the build
+gives it, `Blade.exe` on Windows and `Blade` on Linux, so make the pin on the system that compares with it.
+
+The pin follows master. For every landing on master:
+
+1. Before it, run `blade test diff-oracle` against the pin of the landing before. Read each divergence: whoever
+   lands must be able to name the change that made it. One that nobody can name is a bug.
+2. After it, copy the build that landed over the pin:
+   `rm -rf oracle && cp -r bin/Release/net10.0 oracle`.
+
+The five folders take about an hour and a half (estimated on 27 Dec 2026 from three of them, on 4 cores). Name
+a folder to run it alone. CI does not run it. Only the one who lands can: the pin is on his machine.
+
+The five projects under `oracles/` are another thing. They compute expected values without the compiler, and
+corpus pins were taken from their output. The nightly CI has a job that builds them, runs the self-tests of `ml`
+and `ppl` and the dumps of `math`, `spectra` and `sgs` (row G1401). Nothing compares a dump with the pins that were
+taken from it.
+
 ## What `test integration` misses
 
 It is a first filter, not a replacement for the long lanes. Measured in December 2026 by putting errors
@@ -87,9 +110,16 @@ Each successful lane must print every modeled binding exactly once and no extra 
 declines a program, it counts as skipped. The generator cuts a failing program down to a few lines, prints
 it and saves it with its `// EXPECT:` pins, ready to move into `tests/corpus/`.
 
-- Without arguments it runs 25 programs in a minute or two: five of each class. The classes are `guards`, `choices`,
-  `structs`, `functions` (functions as values) and `everyday` (means, anomalies, masks, running totals, matrix
-  products, groups, units). Name one to run it alone.
+- Without arguments it runs five programs of each class, 45 in all (how long that takes was not measured). The classes are `guards`, `choices`, `structs`, `functions`
+  (functions as values), `everyday` (means, anomalies, masks, running totals, matrix products, groups, units) and four
+  of arrays with a storage of their own or made step by step:
+  - `symmetric`: symmetric and antisymmetric arrays, read, combined, mapped, folded, passed and made dense;
+  - `filtered`: masks, and the cells they keep (`compound`), over one axis, over two, and whole rows;
+  - `ragged`: groups and uneven rows (`RaggedIdx`), mapped by cell and by row;
+  - `recurrences`: `let rec` one to three steps back, over rows and neighbours, with conditions and a `while`.
+
+  Name one to run it alone. Without a class, program k takes the classes in turn, so a program number from before
+  28 Dec 2026, when there were five classes, names another program now.
 - `--seed N --count K` runs other programs. `--only P` repeats one. A new seed is a new search, so use one after a
   change to the type checker, the lowering or a generator.
 - `--lanes interp,cpp,llvm,repro,nogates` picks the lanes. The first three are the default; `repro` is the
@@ -100,8 +130,8 @@ it and saves it with its `// EXPECT:` pins, ready to move into `tests/corpus/`.
 
 `blade test borrow-gen` does the same for one class: writes around uncomputed values.
 
-Not generated yet: compact, compound and ragged arrays as values, `let rec` apart from running totals, and generic
-functions other than a few fixed ones.
+Not generated yet: symmetric arrays of three axes and more apart from one fixed form, `SparseIdx`, nested symmetries,
+sorted groups, writes to such arrays, a `let rec` over tuples, and generic functions other than a few fixed ones.
 
 ## The proofs
 
@@ -165,6 +195,9 @@ One program per file, in the folder of its subject. The files are found, not lis
   `// ABORT: BL8006 || BL8013`. Both lanes must abort and the output before the failure must agree.
 - For an emitted C++ `#error`, pin the compiler diagnostic with `// ERROR-CONTAINS:`. A matching
   emitter warning alone cannot prove that the compiler rejected the guard.
+- A test of the NaN rule (`BLADE_NAN_POISON`, off by default) goes into `tests/nan-poison/`, not into the
+  corpus: `blade test nan-poison` runs that folder with the rule on, in the interpreter and in C++. The pins are the
+  corpus's.
 - Corpus and example files are compared byte for byte. Do not let an editor reformat them.
 - The examples in `docs/` and `CLAUDE.md` are tests too: `blade test docs [<page>]`. The flags after
   ```` ```blade ```` are explained at the top of `tests/DocTests.fs`.

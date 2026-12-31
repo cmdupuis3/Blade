@@ -1,0 +1,9 @@
+// TEST: a name a pattern gives a computed position is checked where it is read (aborts)
+// Gap G1361: accepted now, and i + 1 may be past the end, whatever type the match gives it.
+// ABORT: BL8006
+// ABORT: a position outside I (0 .. 3)
+type I = Idx<4>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let r = method_for(range<I>) <@> lambda(i) -> { match i + 1 with
+    | 0 -> 0.0
+    | k -> xs(k) } |> compute

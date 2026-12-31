@@ -1,6 +1,7 @@
 // TEST: A Parameter's Cells In Kilometers Added To A Captured Length In Meters (rejects)
-// ERROR: BL3006
-// Gap G949: a scaled unit is not converted silently.
+// ERROR: BL3041
+// Gap G949: a scaled unit is not converted silently. (BL3006 until decision G769 of 27 Dec: the
+// sum converts where its unit is written, and nothing writes it here.)
 Unit meter
 Unit second
 Unit km = 1000 * meter

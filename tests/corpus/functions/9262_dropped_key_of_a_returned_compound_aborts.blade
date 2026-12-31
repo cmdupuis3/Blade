@@ -1,0 +1,7 @@
+// TEST: A Dropped Key Of A Compound A Function Returned (aborts)
+// Decision D2.5: the index goes with the array.
+// ABORT: BL8006
+let x: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function keep(a: Float64^1) = compound(a, mask(a, lambda(q) -> q > 3.0))
+let k = keep(x)
+let y = k(1)

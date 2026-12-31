@@ -1,0 +1,15 @@
+// TEST: math: m.expm works at the width of its operand (Float32)
+// A Float32 generator gives a Float32 group element: `f` is declared Float32, so
+// a Float64 result would be refused. Values: a rotation by pi/3, whose entries
+// are 0.5 and sqrt(3)/2, read as distances so the pins do not depend on the last
+// Float32 digit, and a nilpotent matrix whose exponential is exact.
+import math as m
+let A: Array<Float32 like Idx<2>, Idx<2>> = [[0.0, -1.0471976], [1.0471976, 0.0]]
+let f: Array<Float32 like Idx<2>, Idx<2>> = m.expm(A)
+let cos_ok = abs(f(0, 0) - 0.5) < 0.000001
+let sin_ok = abs(f(1, 0) - 0.8660254) < 0.000001
+let N: Array<Float32 like Idx<2>, Idx<2>> = [[0.0, 0.5], [0.0, 0.0]]
+let g: Array<Float32 like Idx<2>, Idx<2>> = m.expm(N)
+// EXPECT: cos_ok = true
+// EXPECT: sin_ok = true
+// EXPECT: g = [[1.0, 0.5], [0.0, 1.0]]

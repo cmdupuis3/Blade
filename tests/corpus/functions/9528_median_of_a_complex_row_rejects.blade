@@ -1,0 +1,4 @@
+// TEST: stats: complex cells have no order, so their median is refused (rejects)
+from stats import median
+let m = median([complex(1.0, 2.0), complex(0.0, 1.0)])
+// ERROR: BL3033

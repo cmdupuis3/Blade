@@ -1,0 +1,13 @@
+// TEST: Math eigh: a run-time sized operand that is not square panics BL8001 (aborts)
+import math as m
+function spectrum(s: T^2) = {
+    let r = extents(s)[0]
+    let c = extents(s)[1]
+    let S: Array<Float64 like Idx<r>, Idx<c>> = s
+    let (Q, l) = m.eigh(S)
+    l
+}
+let S: Array<Float64 like Idx<2>, Idx<3>> = [[2.0, 1.0, 0.0], [1.0, 2.0, 1.0]]
+let l = spectrum(S)
+// ABORT: error[BL8001]
+// ABORT: the argument must be square

@@ -1,0 +1,62 @@
+// TEST: arithmetic on arrays whose kept cells have keys of several coordinates
+// Gap G1466 (deep review 5). An array of kept cells is one axis, walked cell by cell, whatever the number of coordinates in a
+// key. Two such arrays walked together got a loop for each coordinate, and g++ refused the text (BL9002).
+type I = Idx<2>
+type J = Idx<3>
+type Pairs = Array<(Int64, Int64) like Idx<4>>
+let ks: Pairs = [(0, 1), (1, 2), (3, 4), (5, 0)]
+let vs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let sp = sparse(vs, ks)
+let d = sp * 2.0
+let e = sp - d
+let s = reduce(e, (+))
+let at = e((3, 4))
+let w = method_for(zip(sp, d, e)) <@> lambda(x, y, z) -> x + 10.0 * y + 100.0 * z |> compute
+let last = w((5, 0))
+// an array built apart over the same key list, and over a second name of it
+let again = sparse(vs, ks)
+let ks2 = ks
+let named = sparse(vs, ks2)
+let both = sp * again + named
+let t = reduce(both, (+))
+// EXPECT: s = -10.0
+// EXPECT: at = -3.0
+// EXPECT: last = -316.0
+// EXPECT: t = 40.0
+// keys known when compiling, of three coordinates
+let static triples = [(0, 1, 2), (4, 4, 4)]
+let x3: Array<Float64 like Idx<2>> = [1.5, 2.5]
+let sq = sparse(x3, triples)
+let sr = sq + sq * sq
+let deep = sr((4, 4, 4))
+// EXPECT: deep = 8.75
+// a mask over two axes
+let a: Array<Float64 like I, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let keep = mask(a, lambda(x) -> x > 2.0)
+let c = compound(a, keep)
+let c2 = c * 2.0
+let c3 = c - c2
+let cell = c3(1, 0)
+// EXPECT: c3 = [-3.0, -4.0, -5.0, -6.0]
+// EXPECT: cell = -4.0
+// a domain
+let static n: Int64 = 5
+static struct Band {
+    i: Int64<min=0, max=n-1>,
+    j: Int64<min=0, max=n-1>
+} where abs(i - j) <= 1
+let r = method_for(range<Band>) <@> lambda(i, j) -> Float64(i * 10 + j) |> compute
+let q = r * 2.0
+let b = q - r
+let bs = reduce(b, (+))
+let bat = b((3, 4))
+// EXPECT: bs = 286.0
+// EXPECT: bat = 34.0
+// in a function
+function total(k: Float64) -> Float64 = {
+    let z = sparse(vs, ks) * k + again |> compute
+    let y = c2 - c * k |> compute
+    reduce(z, (+)) + 1000.0 * reduce(y, (+))
+}
+let f = total(3.0)
+// EXPECT: f = -17960.0

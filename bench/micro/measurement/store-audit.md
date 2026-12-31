@@ -60,9 +60,39 @@ rows. The spec does not ask for them, so they are a cost of the baseline.
 **hashjoin.** `matched` is 0.04 MB. Fortran (gfortran and ifx) writes it; Blade's default does not, in either build. With `BLADE_JOIN_AGG=0`
 both builds write it. The LLVM lane falls back to C++ here, so it has no number. The timed region is only about 0.1 ms.
 
+## The 24 other kernels, by reading (28 Dec 2026)
+
+These were not run under pagewatch. `blade plan` and `blade emit` of each kernel's program at its default size were read (`BLADE_BLAS=0`, the C++
+lane, the compiler of that day). The question was: does the emitted code allocate every array the spec names, and write each cell? This says
+nothing about what g++ removes afterwards, nor about the LLVM lane. **No kernel of these leaves out an array that its spec names.**
+
+| kernel | what the spec names as stored | what the emitted C++ does |
+|---|---|---|
+| band | the input; the output is a number | stores it; the domain is folded without an array, as the spec says |
+| dot, fusedchain, onepass | the inputs; the outputs are numbers | stores them, in one sweep with the folds, 512 cells at a time |
+| comoment3 | T | stores the input and the packed T |
+| maskagg | y, the kept cells | stores x, the mask and y; the squares of y are folded without an array, and the spec does not ask for them |
+| pairaction | pts, v0 to v2, w, z, u, y | stores all twelve, w packed |
+| pairkernel | K | stores it packed |
+| saxpy | y2 | stores x, y and y2; the checksum follows its stores in blocks of 256 cells |
+| stencil | lap | stores it; the sum of each row follows the row |
+| tensorop | X, A, B, C and Y | stores them, and the two arrays between, which the spec leaves free |
+| twofir | y1 and y2 | stores both, written in one walk |
+| pm08_churn | no spec file; the program's text: two fresh arrays a pass, freed | allocates, fills and frees both every pass |
+| pm49 (four kernels), pm53_triad_omp | no spec file; the text: every row is stored, in a ring of two | does that, each row written in place |
+| pm51_gather | no spec file; the text: y and the index array | stores both |
+| pm56 (three kernels) | no spec file; the text: the kept cells | stores the inputs, the mask and the kept cells |
+| st05_cheap, st05_costly | no spec file; the text leaves the storage of p to the compiler | stores the inputs; p is folded without an array |
+
+Two texts do not say what they should:
+
+- `pm53_triad_omp.blade` says that its step is copied, five streams a step. It no longer is: the plan has `rec-step-parallel` and
+  `slice-write-fusion` as applied, so a step reads two streams and writes one. A bandwidth computed from five streams would be too high.
+- The twelve kernels without a `spec.md` name their arrays only in the head of the program.
+
 ## Not checked
 
-- **The 24 other kernels** show `not audited`. The memory hint did not flag them, which is no proof: it misses a missing array that is under a
-  quarter of the peak, and it does not judge band, comoment3, pm08_churn and pm56_member_small at all (under 16 MB).
+- **The machine code of the 24 kernels above**, and their LLVM lane. The memory hint did not flag them, which is no proof: it misses a missing
+  array that is under a quarter of the peak, and it does not judge band, comoment3, pm08_churn and pm56_member_small at all (under 16 MB).
 - **Threaded runs** were not run under pagewatch. For haloadjoint and recur, peak memory with 1, 2 and 4 threads agrees with the serial finding.
 - The 512-bit Fortran arms were not run under pagewatch. They are the same sources as the plain ones.

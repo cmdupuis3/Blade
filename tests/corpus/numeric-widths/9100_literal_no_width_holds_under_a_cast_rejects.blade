@@ -1,0 +1,12 @@
+// TEST: A literal that fits no width, under a cast (rejects)
+// Decision D15: `Float64(1e400)` was an infinity and `Float64(1e-400)` was 0.0.
+// ERROR: BL3020 @ 7:17
+// ERROR: BL3020 @ 8:18
+// ERROR: BL3020 @ 9:17
+// ERROR: BL3020 @ 10:20
+// ERROR: BL3020 @ 11:9
+let a = Float64(1e400)
+let b = Float64(-1e400)
+let c = Float64(1e-400)
+let d = Complex128(1e400)
+let e = 1e400 |> Float64

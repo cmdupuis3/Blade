@@ -1,0 +1,9 @@
+// TEST: A Dropped Key Read Through An Open Parameter Stops The Program (aborts)
+// Decision G1053: a subscript in the body is a key lookup, as outside a function. Read as a
+// position, 1 is the cell of 3.0.
+// ABORT: BL8006
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+function at(s: Float64^1, i: Int64) = s(i)
+let kept = at(c, 2)
+let x = at(c, 1)

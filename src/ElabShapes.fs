@@ -412,7 +412,9 @@ let rec private isMapForm (e: Expr) =
 
 let private castNames = set [ "Float64"; "Float32"; "Int64"; "Int32"; "Nat"; "Nat32"; "Nat64"; "Complex128"; "Complex64" ]
 
-let private domainOfGenerated (name: string) =
+/// The domain whose elaborator made a function of this name, "" for none. A name alone does not
+/// decide it: a generated function also has no source span.
+let domainOfGenerated (name: string) =
     if name.StartsWith "__math_" then "math"
     elif name.StartsWith "__spectra_" then "spectra"
     elif name.StartsWith "__sgs_" then "sgs"
@@ -659,7 +661,8 @@ let widthName (w: FloatWidth) = match w with W32 -> "Float32" | W64 -> "Float64"
 let complexWidthName (w: FloatWidth) = match w with W32 -> "Complex64" | W64 -> "Complex128"
 
 let private scalarIntrinsics =
-    set [ "exp"; "log"; "sqrt"; "abs"; "sin"; "cos"; "tan"; "tanh"; "floor"; "ceil"; "lgamma"; "pow"; "min"; "max" ]
+    set [ "exp"; "log"; "sqrt"; "abs"; "sin"; "cos"; "tan"; "tanh"; "floor"; "ceil"; "round"; "trunc"; "sign"; "erf"; "log2"; "log1p"; "expm1"
+          "lgamma"; "pow"; "hypot"; "min"; "max" ]
 
 /// The float width of a SCALAR expression as far as an elaborator can read it before type checking (D4): a width cast
 /// `Float32(e)` / `Float64(e)`, an ascription, a name `lookup` answers (a module scalar, an array whose element it
@@ -1006,10 +1009,12 @@ type GenState = {
     /// generated decls in creation order
     mutable Decls: FunctionDecl list
     mutable Labels: Map<string, string>
+    /// The span of the call being elaborated (`rewriteOps` sets it); `noSpan` in a scratch elaboration.
+    mutable Site: Span
 }
 
 let newGenState (prefix: string) : GenState =
-    { Prefix = prefix; Counter = 0; Made = Map.empty; Decls = []; Labels = Map.empty }
+    { Prefix = prefix; Counter = 0; Made = Map.empty; Decls = []; Labels = Map.empty; Site = noSpan }
 
 /// The generated-function cache key of op over parts: injective on the values the elaborators key on
 /// (Blade.StableKey.text, which replaced a percent-A print).
@@ -1083,7 +1088,9 @@ let rec rewriteOps (st: GenState) (env: Env) (aliases: Set<string>) (elab: ElabO
     // `sp.fft(x)` is then a field call on that value, never the domain op.
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, op) }, args)
             when Set.contains alias aliases && not (Map.containsKey alias scope) ->
-        rList args |> Result.bind (fun args' -> elab st env scope op args')
+        rList args |> Result.bind (fun args' ->
+            st.Site <- e.Span
+            elab st env scope op args')
     | ExprKind.ExprLit _ | ExprKind.ExprVar _ -> Ok e
     | ExprKind.ExprApp (f, args) ->
         r f |> Result.bind (fun f' -> rList args |> Result.map (fun args' -> inheritSpan e (ExprApp (f', args'))))

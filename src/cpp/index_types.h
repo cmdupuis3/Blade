@@ -96,6 +96,9 @@ struct abstract_simple_idx_t : abstract_idx_t<ARITY> {
  */
 template<size_t RANK>
 struct compound_index_t : abstract_idx_t<RANK> {
+	// Wrappers that own a share of this index (nested_array_types.hpp, share_compound_index /
+	// deallocate_compound): the last one frees it.
+	std::atomic<size_t> holders{1};
 	using base = abstract_idx_t<RANK>;
 	using IDX = typename base::IDX;
 
@@ -148,6 +151,14 @@ struct compound_index_t : abstract_idx_t<RANK> {
 	// rank -> tuple.
 	IDX unhash(size_t index) final {
 		return (tuples_ ? tuples_ : late_tuples())[index];
+	}
+
+	// Does another index keep the same cells? (An index without its mask answers by the
+	// number of cells alone.)
+	bool same_cells(const compound_index_t& o) const {
+		if (this == &o) return true;
+		if (this->cardinality != o.cardinality || extents != o.extents) return false;
+		return tuples_elided_ || o.tuples_elided_ || bits_ == o.bits_;
 	}
 
 	// tuple -> rank. A key outside the set, or outside the extents, is an
@@ -308,6 +319,9 @@ private:
  */
 template<>
 struct compound_index_t<1> : abstract_idx_t<1> {
+	// Wrappers that own a share of this index (nested_array_types.hpp, share_compound_index /
+	// deallocate_compound): the last one frees it.
+	std::atomic<size_t> holders{1};
 	using IDX = std::array<size_t, 1>;
 
 	/* A lookup through an ELIDED table (compaction fusion v2, T4b: the
@@ -440,6 +454,17 @@ struct compound_index_t<1> : abstract_idx_t<1> {
 		return r;
 	}
 
+	// Does another index keep the same cells, in the same order? (An index without its
+	// positions answers by the number of cells alone.)
+	bool same_cells(const compound_index_t& o) const {
+		if (this == &o) return true;
+		if (this->cardinality != o.cardinality || extents != o.extents) return false;
+		if (positions_elided_ || o.positions_elided_) return true;
+		for (size_t r = 0; r < rank_to_tuple.n; r++)
+			if (rank_to_tuple.p[r][0] != o.rank_to_tuple.p[r][0]) return false;
+		return true;
+	}
+
 	// Presence query for the <|:> allocated-fallback read.
 	bool present(const IDX& t) const {
 		size_t r = lower_bound(t[0]);
@@ -529,6 +554,15 @@ struct sparse_index_t : abstract_idx_t<RANK> {
 
 	bool present(const IDX& tuple) const {
 		return (runs_mode_ ? run_rank(tuple) : keys_.find(tuple)) < this->cardinality;
+	}
+
+	// Does another table hold the same keys, in the same order?
+	bool same_cells(sparse_index_t& o) {
+		if (this == &o) return true;
+		if (this->cardinality != o.cardinality) return false;
+		for (size_t r = 0; r < this->cardinality; r++)
+			if (unhash(r) != o.unhash(r)) return false;
+		return true;
 	}
 
 	// What to add to the last coordinate of a key of this row to get its rank.

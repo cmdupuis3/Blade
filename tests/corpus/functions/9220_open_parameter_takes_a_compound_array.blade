@@ -1,0 +1,40 @@
+// TEST: A Parameter Of Open Length Takes A Compound Array
+// Decision G1053: the function is checked at the array's own type. The C++ lane refused the call
+// (BL7001). A fold and a map walk the kept cells; a subscript is a key lookup.
+type I = Idx<4>
+let fs: Array<Float64 like I> = [4.0, 1.0, 3.0, 2.0]
+let m = mask(fs, lambda(x) -> x > 2.5)
+let c = compound(fs, m)
+function fixed(s: Float64^1) -> Float64 = reduce(s, (+))
+function generic(s: T^1) = reduce(s, (+))
+function bare(s) = reduce(s, (+))
+function letter(s: T) = reduce(s, (+))
+function scaled(s: T^1) -> T^1 = s * 2.0
+function scaled_fixed(s: Float64^1) -> Float64^1 = method_for(s) <@> lambda(v) -> v * 2.0 |> compute
+function at(s: Float64^1, i: Int64) = s(i)
+function count(s: T^1) = extents(s)
+function mean(s: T^1) = reduce(s, (+)) / Float64(extents(s))
+function anomalies(s: T^1) = s - mean(s)
+function same(s: T^1) = s
+static function total(s: Float64^1) -> Float64 = reduce(s, (+))
+// EXPECT: c = [4.0, 3.0]
+let a1 = (fixed(c), generic(c), bare(c), letter(c), total(c))
+// EXPECT: a1 = (7.0, 7.0, 7.0, 7.0, 7.0)
+let doubled = scaled(c)
+// EXPECT: doubled = [8.0, 6.0]
+let doubled_fixed = scaled_fixed(c)
+// EXPECT: doubled_fixed = [8.0, 6.0]
+let read = at(c, 2) + doubled(2) * 10.0 + doubled_fixed(0) * 100.0
+// EXPECT: read = 863.0
+let n = count(c)
+// EXPECT: n = 2
+let anom = anomalies(c)
+// EXPECT: anom = [0.5, -0.5]
+let back = same(c)(0)
+// EXPECT: back = 4.0
+// The same functions at a dense array, and at another mask.
+let dense = (fixed(fs), generic(fs), count(fs), total(fs))
+// EXPECT: dense = (10.0, 10.0, 4, 10.0)
+let low = compound(fs, mask(fs, lambda(x) -> x < 2.5))
+let other = generic(low)
+// EXPECT: other = 3.0

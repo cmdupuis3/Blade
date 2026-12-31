@@ -1680,7 +1680,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         | IRBinOp (_, IRCaret, l, r, _) -> tot l && tot r && (not (irNodeMayAbort e) || isFloatish (typeOf l))
         | IRBinOp (_, _, l, r, _) -> tot l && tot r
         | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x) -> tot x && isIntish (typeOf x)
-        | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) -> false
+        | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) | NanTested _ -> false
         | IRUnaryOp (_, x) -> tot x
         | IRFma (a, b, c) -> tot a && tot b && tot c
         | IRComplex (a, b) -> tot a && tot b

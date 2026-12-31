@@ -1,0 +1,23 @@
+// TEST: Reverse Mode Through An If In A Stencil's Kernel, An Upwind Difference
+import ad as ad
+type H = Idx<5>
+type S = Array<Float64 like H>
+// d(i) = u (a(i) - a(i-1)) where u > 0, else u (a(i+1) - a(i)); the loss is sum d^2
+function f(a: S, u: Float64) -> Float64 = {
+    let d = method_for(halo<H, [-1, 0, 1]>) <@> lambda(w) ->
+        if u > 0.0 then u * (a(w(0)) - a(w(-1))) else u * (a(w(1)) - a(w(0))) |> compute
+    reduce(d * d, (+))
+}
+let a0: S = [0.0, 1.0, 3.0, 4.0, 9.0]
+// u = 1: d = 1, 2, 1 between cells 0..3; each gives 2d to its upper cell and -2d to its lower; du = 2 * 6
+let mut da: S = [0.0, 0.0, 0.0, 0.0, 0.0]
+let (v, du) = ad.grad(f)(a0, Float64(1.0), da)
+// u = -1: d = -2, -1, -5 between cells 1..4; each gives -2d to its upper cell and 2d to its lower; du = -60
+let mut db: S = [0.0, 0.0, 0.0, 0.0, 0.0]
+let (w, dw) = ad.grad(f)(a0, Float64(-1.0), db)
+// EXPECT: v = 6.0
+// EXPECT: du = 12.0
+// EXPECT: da = [-2.0, -2.0, 2.0, 2.0, 0.0]
+// EXPECT: w = 30.0
+// EXPECT: dw = -60.0
+// EXPECT: db = [0.0, -4.0, 2.0, -8.0, 10.0]

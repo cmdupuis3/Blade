@@ -270,6 +270,18 @@ long long blade_f2i64(double x, const char *file, long long line) {
     return (long long)x;
 }
 
+/* Does a pool of n cells hold a NaN (decision G848: a solver's product is searched)? */
+int blade_holds_nan(const double *p, long long n) {
+    int found = 0;
+    for (long long i = 0; i < n; i++) found |= p[i] != p[i];
+    return found;
+}
+int blade_holds_nanf(const float *p, long long n) {
+    int found = 0;
+    for (long long i = 0; i < n; i++) found |= p[i] != p[i];
+    return found;
+}
+
 /* The Int32 twins (blade_rt::idiv32 / imod32 / ipow32 / f2i32): the same
  * contract at 32 bits -- MIN / -1 wraps to MIN, a power is exact modulo 2^32,
  * a float -> Int32 conversion outside [-2^31, 2^31) panics BL8014. A Float32
@@ -514,15 +526,16 @@ void blade_pool_small_stats(long long *out) {
  * this lane. A freed pool is filled with 0xA5 first, so that a read after the
  * free shows in the values instead of finding the old ones. */
 #if defined(BLADE_POOL_CENSUS) && BLADE_POOL_CENSUS
-static long long g_census_allocs, g_census_frees, g_census_bytes;
+static long long g_census_allocs, g_census_frees, g_census_bytes, g_census_peak;
 static void blade_census_report(void) {
     fprintf(stderr,
             "BLADE-MEMCHECK: baseline_bytes=0 final_bytes=%lld outstanding_bytes=%lld "
-            "outstanding_blocks=%lld allocs=%lld frees=%lld asan=0\n",
-            g_census_bytes, g_census_bytes, g_census_allocs - g_census_frees, g_census_allocs, g_census_frees);
+            "outstanding_blocks=%lld allocs=%lld frees=%lld asan=0 peak_blocks=%lld\n",
+            g_census_bytes, g_census_bytes, g_census_allocs - g_census_frees, g_census_allocs, g_census_frees, g_census_peak);
 }
 __attribute__((constructor)) static void blade_census_install(void) { atexit(blade_census_report); }
-#  define BLADE_CENSUS_ALLOC(bytes) (g_census_allocs++, g_census_bytes += (long long)(bytes))
+#  define BLADE_CENSUS_ALLOC(bytes) (g_census_allocs++, g_census_bytes += (long long)(bytes), \
+     g_census_peak = g_census_allocs - g_census_frees > g_census_peak ? g_census_allocs - g_census_frees : g_census_peak)
 #  define BLADE_CENSUS_FREE(raw) \
     (g_census_frees++, g_census_bytes -= (long long)(*(size_t *)(raw)), \
      memset((char *)(raw) + BLADE_POOL_HDR, 0xA5, *(size_t *)(raw)))

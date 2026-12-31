@@ -1,19 +1,20 @@
 // TEST: A Captured Unit Adds To A Parameter With No Annotation (G839)
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // The parameter keeps the cells' unit, and the captured value converts to it.
 Unit meter
 Unit km = 1000 * meter
 let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
 let h: Float64<meter> = 500.0
 let far = true
-let branch = method_for(xs) <@> lambda(x) -> if far then x + h else x |> compute
-let otherwise = method_for(xs) <@> lambda(x) -> if far then x else x + h |> compute
-let both = method_for(xs) <@> lambda(x) -> if far then x + h else x + h |> compute
-let scaled = method_for(xs) <@> lambda(x) -> if far then x + h else 2.0 * x |> compute
-let arm = method_for(xs) <@> lambda(x) -> match far with | true -> x + h | false -> x |> compute
-let written = method_for(xs) <@> lambda(x) -> { let mut s = x
+let branch: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> if far then x + h else x |> compute
+let otherwise: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> if far then x else x + h |> compute
+let both: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> if far then x + h else x + h |> compute
+let scaled: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> if far then x + h else 2.0 * x |> compute
+let arm: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> match far with | true -> x + h | false -> x |> compute
+let written: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> { let mut s = x
     s = s + h
     s } |> compute
-let bound = method_for(xs) <@> lambda(x) -> { let s = if far then x + h else x
+let bound: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> { let s = if far then x + h else x
     s } |> compute
 let metres: Array<Float64<meter> like Idx<2>> = branch <@> lambda(y) -> { let m: Float64<meter> = y
     m } |> compute

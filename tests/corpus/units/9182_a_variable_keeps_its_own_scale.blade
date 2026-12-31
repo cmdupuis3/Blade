@@ -1,0 +1,43 @@
+// TEST: A sum stored in a variable without a unit is in the variable's own scale
+// Decision G769 (27 Dec), units/384 in a function: `s + h` is computed in the scale of `s`, and the
+// result's unit is written. With the letter `s = s + h` was a raw sum, 502.0, under every annotation.
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function plain(x) = { let mut s = x
+    s = s + h
+    s }
+function letter(x: T) = { let mut s: T = x
+    s = s + h
+    s }
+let a: Float64<km> = plain(d)
+let b: Float64<meter> = plain(d)
+let c: Float64<km> = letter(d)
+let e: Float64<meter> = letter(d)
+// another instance of the same function, at meters
+let f: Float64<meter> = letter(h)
+let g: Array<Float64<km> like Idx<2>> = method_for(xs) <@> letter |> compute
+function open_from_the_start(x) = { let mut s = x + h
+    s = s + h
+    s }
+let i: Float64<km> = open_from_the_start(d)
+// a unit spelled on the variable, or on the array, takes any scale
+function spelled(x) = { let mut s: Float64<meter> = h
+    s = s + x
+    s }
+let j = spelled(d)
+function cell(x) = { let mut a: Array<Float64<meter> like Idx<2>> = [100.0, 200.0]
+    a(0) = a(0) + x
+    a(0) }
+let k = cell(d)
+// EXPECT: a = 2.5
+// EXPECT: b = 2500.0
+// EXPECT: c = 2.5
+// EXPECT: e = 2500.0
+// EXPECT: f = 1000.0
+// EXPECT: g = [1.5, 2.5]
+// EXPECT: i = 3.0
+// EXPECT: j = 2500.0
+// EXPECT: k = 2100.0

@@ -1,0 +1,10 @@
+// TEST: A Filtered Array Beside A Dense One Over An Unnamed Axis
+// Decision G1091: a name beside no name pairs by position. The filtered array stands first, and the
+// lengths are compared when the program runs (9246).
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+let ws: Array<Float64 like Idx<2>> = [0.5, 0.25]
+let x = c * ws
+// EXPECT: x = [2.0, 0.75]
+let y = method_for(zip(c, ws, c)) <@> lambda(a, b, d) -> a * b + d |> compute
+// EXPECT: y = [6.0, 3.75]

@@ -18,6 +18,9 @@ module BladeMath.Eig
 
 let private eps = 1.0e-12
 let private tiny = 1.0e-300
+/// Two moduli are a tie when they differ by at most `tieFactor * n * eps`
+/// times the largest one (the generated `MathDecls.eigTieFactor`).
+let tieFactor = 4.0
 
 /// In-place Householder reduction to upper Hessenberg (no balancing);
 /// entries below the first subdiagonal are zeroed exactly.
@@ -120,8 +123,8 @@ let francis (n: int) (maxIter: int) (h: float[,]) : unit =
 
 /// Eigenvalues from the quasi-triangular form: 1x1 blocks are real, 2x2
 /// blocks solve the quadratic (complex pair emitted +im first). Sorted by
-/// DESCENDING modulus, STABLY (`Jacobi.stableDescPerm`: ties keep their
-/// extraction order -- conjugate pairs stay adjacent, +im first).
+/// DESCENDING modulus; moduli that are a tie by the larger real part, then
+/// the larger imaginary part (conjugate pairs stay adjacent, +im first).
 let extract (n: int) (h: float[,]) : float[] * float[] =
     let lre = Array.zeroCreate n
     let lim = Array.zeroCreate n
@@ -154,13 +157,22 @@ let extract (n: int) (h: float[,]) : float[] * float[] =
                     lim[k] <- im
                     lim[k + 1] <- -im
                 skip <- true
-    // stable descending order by modulus^2 (ties keep extraction order, so a
-    // conjugate pair stays adjacent and +im first), one gather per output
-    let perm = Jacobi.stableDescPerm (Array.init n (fun j -> lre[j] * lre[j] + lim[j] * lim[j]))
+    // the moduli over the largest component, in descending order
+    let big = Array.fold (fun acc x -> max acc (abs x)) 0.0 (Array.append lre lim)
+    let unit = if big > 0.0 then big else 1.0
+    let modulus = Array.init n (fun j -> let (x, y) = (lre[j] / unit, lim[j] / unit) in sqrt (x * x + y * y))
+    let perm = Jacobi.stableDescPerm modulus
+    // cut into runs where a modulus is more than the tie tolerance below the one before it; inside a
+    // run the larger real part comes first, then the larger imaginary part
+    let tie = tieFactor * float n * eps * Array.fold max 0.0 modulus
+    let run = Array.zeroCreate n
+    for k in 1 .. n - 1 do
+        run[perm[k]] <- run[perm[k - 1]] + (if modulus[perm[k - 1]] - modulus[perm[k]] > tie then 1 else 0)
+    let perm = perm |> Array.sortWith (fun a b -> compare (run[a], -lre[a], -lim[a]) (run[b], -lre[b], -lim[b]))
     (Array.init n (fun k -> lre[perm[k]]), Array.init n (fun k -> lim[perm[k]]))
 
-/// General real eigenvalues: (LRE, LIM), descending modulus, conjugate
-/// pairs adjacent with +im first. maxIter is the total Francis budget
+/// General real eigenvalues: (LRE, LIM), descending modulus (ties: larger
+/// real part first), conjugate pairs adjacent with +im first. maxIter is the total Francis budget
 /// (the generated default is 30*n).
 let eig (maxIter: int) (a: float[,]) : float[] * float[] =
     let n = Array2D.length1 a

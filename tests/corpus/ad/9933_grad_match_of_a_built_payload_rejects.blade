@@ -1,0 +1,14 @@
+// TEST: A Match On A Constructor That Holds A Differentiated Number (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: takes apart a value that carries differentiable data
+import ad as ad
+type Op =
+    | Scale : Float64
+    | Clear
+function f(x: Float64) -> Float64 = {
+    let o = Scale(x * x)
+    match o with
+    | Scale(s) -> s * x
+    | Clear -> x
+}
+let (v, d) = ad.grad(f)(Float64(2.0))

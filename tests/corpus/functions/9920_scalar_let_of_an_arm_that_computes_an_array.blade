@@ -1,0 +1,28 @@
+// TEST: A Scalar Let Of An If Or Match Whose Arm Computes An Array And Reads It
+type I = Idx<3>
+type S = Array<Float64 like I>
+// BL7004 in the C++ lane before: the arm was rendered as an expression, which has no room for m (gap G1482)
+function f(x: S, k: Int64) -> Float64 = {
+    let b = if k == 0 then x(0) else {
+        let m = 2.0 * x |> compute
+        let n = method_for(m) <@> lambda(a) -> a + 1.0 |> compute
+        m(0) + n(2)
+    }
+    b * b
+}
+function g(x: S, k: Int64) -> Float64 = {
+    let b = 1.0 + (match k with
+        | 0 -> x(0)
+        | _ -> { let m = method_for(x) <@> lambda(a) -> a * a |> compute
+            m(1) - m(0) })
+    b
+}
+let x0: S = [2.0, 3.0, 1.0]
+let v0 = f(x0, 0)
+let v1 = f(x0, 1)
+let w0 = g(x0, 0)
+let w1 = g(x0, 1)
+// EXPECT: v0 = 4.0
+// EXPECT: v1 = 49.0
+// EXPECT: w0 = 3.0
+// EXPECT: w1 = 6.0

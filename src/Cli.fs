@@ -285,7 +285,7 @@ let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) 
     let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
     match file with
     | Some f when d.Span.StartLine > 0 ->
-        (try Some (Blade.Diagnostics.SourceMap.ofSources [ (f, File.ReadAllText f) ]) with _ -> None)
+        (sourceMapOfFile f)
     | _ -> None
 
 /// Top-level error boundary: turns any escaping exception into a rendered

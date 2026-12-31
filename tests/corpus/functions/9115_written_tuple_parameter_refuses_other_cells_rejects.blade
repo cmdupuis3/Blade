@@ -1,0 +1,18 @@
+// TEST: Functions: the operand a written tuple parameter decided takes no other cells (rejects)
+// Decision G635: the declaration's `T` is the tuple for every call.
+// ERROR: BL3001 @ 12:16
+// ERROR: BL3001 @ 13:16
+// ERROR: BL3001 @ 14:16
+// ERROR: BL3001 @ 16:15
+// ERROR: BL3001 @ 17:15
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 0.5, 2.0]
+let qs: Array<(Float64, Float64) like I> = [(1.0, 0.5), (2.0, 1.5), (3.0, 2.5)]
+let ts3: Array<(Int64, Float64, Bool) like I> = [(1, 0.5, true), (2, 1.5, true), (3, 2.5, true)]
+function firsts(ts: T^1) = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0] |> compute
+let a = firsts(xs)
+let b = firsts(qs)
+let c = firsts(ts3)
+function heads(ts: T^1) = method_for(ts) <@> lambda(p: Tuple<2>) -> p[0] |> compute
+let d = heads(xs)
+let e = heads(ts3)

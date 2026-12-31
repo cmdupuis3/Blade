@@ -1,0 +1,7 @@
+// TEST: a running maximum over computed cells decides (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let m = reduce(method_for(a) <@> lambda(x) -> (x - 2.0) / (x - 2.0), lambda(p, q) -> if p > q then p else q, 0.0)
+// ABORT: BL8018
+// ABORT: a NaN would decide `>`

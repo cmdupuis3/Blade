@@ -97,6 +97,9 @@ and InterpState = {
     mutable Depth: int
     mutable Cells: int64
     Callables: Dictionary<IRId, IRCallable>
+    /// The declared fields of each struct of the program, from its own type table (the lookups of IR.fs
+    /// answer only in the flow that lowered it, and a harness interprets in another).
+    StructFields: Dictionary<string, (string * IRType) list>
     Err: System.Text.StringBuilder
     // Shadow call stack (M1): the differential twin of cpp/blade_runtime.hpp's
     // `thread_local Frame stack[64]` + `int depth`. CodeGen emits
@@ -226,6 +229,11 @@ and InterpState = {
     /// Reading A only (BLADE_INTERP_READING=use keeps its own per-write-count
     /// reuse, ReadMemo). Held to the end of the run (L16).
     MemoSlots: Dictionary<IRId, struct (int64 * Value)>
+    /// BLADE_NAN_POISON=trace: is every operation looked at, the last one that made a
+    /// NaN out of operands that are none, in words, and how many did.
+    NanTrace: bool
+    mutable NanOrigin: string
+    mutable NansMade: int64
 }
 
 /// The header's fixed frame-store size (cpp/blade_runtime.hpp: `Frame stack[64]`).
@@ -279,13 +287,20 @@ let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimit
     // Keep synthetic-callable ids minted during forcing disjoint from the
     // module's own ids (same floor CodeGen uses -- see CodeGen.genMainProgram's
     // `builder.EnsureAtLeast(0x40000000)`).
-    builder.EnsureAtLeast(0x40000000)
+    builder.EnsureAtLeast(max 0x40000000 (Blade.IRLift.highestId modul + 1))
     let (memoPlans, ignoredPlan) = memoPlansOf modul
     { Limits = limits
       Steps = 0L
       Depth = 0
       Cells = 0L
       Callables = dict
+      StructFields =
+        (let fields = Dictionary<string, (string * IRType) list>()
+         for t in modul.Types do
+             match t with
+             | IRTDStruct (name, fs) -> fields[name] <- fs
+             | _ -> ()
+         fields)
       Err = System.Text.StringBuilder()
       FrameNames = Array.create FrameCap ""
       FrameDepth = 0
@@ -318,7 +333,10 @@ let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimit
       // the plan answers for every member of an admitted alias class
       MemoPlans = memoPlans
       IgnoredPlan = ignoredPlan
-      MemoSlots = Dictionary<IRId, struct (int64 * Value)>() }
+      MemoSlots = Dictionary<IRId, struct (int64 * Value)>()
+      NanTrace = (Blade.Knobs.nanPoisonMode () = Blade.Knobs.NanTrace)
+      NanOrigin = ""
+      NansMade = 0L }
 
 /// `makeStateWith` under the reading BLADE_INTERP_READING selects now.
 let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
@@ -548,6 +566,7 @@ let internal guardMayWrite (env: Env) (cond: IRExpr) (body: IRExpr) : bool =
               | _ -> None)
           CopiedLet = (fun _ -> false)
           UnknownIsWrite = true
+          KeepsNothing = (fun _ -> false)
           MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     Blade.Optimize.exprMayWriteWith facts cond || Blade.Optimize.exprMayWriteWith facts body
@@ -710,6 +729,24 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
 
 // The evaluator.
 
+/// BLADE_NAN_POISON=trace: note a NaN that `args` did not bring (blade_rt::nan_traced).
+let private noteNan (st: InterpState) (result: Value) (args: Value list) (text: string list -> string) (loc: SrcLoc) : unit =
+    if N.isNanValue result && not (args |> List.exists N.isNanValue) then
+        // (an infinity as C++ and Blade print it, not .NET's "Infinity")
+        let num (x: float) =
+            if System.Double.IsInfinity x then (if x > 0.0 then "inf" else "-inf")
+            else
+                let s = sprintf "%g" x
+                if s.IndexOfAny [| '.'; 'e'; 'i'; 'n'; 'f' |] >= 0 then s else s + ".0"
+        let shown (v: Value) = match v with VComplex _ | VComplex64 _ -> (let re, im = N.asComplex v in $"({num re}, {num im})") | v -> num (toF64 v)
+        st.NansMade <- st.NansMade + 1L
+        let at = match loc.Span.File with Some f when loc.Span.StartLine > 0 -> $" at {f}:{loc.Span.StartLine}" | _ -> ""
+        st.NanOrigin <- text (args |> List.map shown) + at
+
+/// What a guard over a String, a tuple or a struct is where its condition is false (IR.guardZeroWith).
+let internal guardZero (st: InterpState) (ty: IRType) : IRExpr option =
+    guardZeroWith (fun name -> match st.StructFields.TryGetValue name with | true, fields -> Some fields | _ -> None) ty
+
 /// Evaluate an IR expression to a runtime value. One step charged per entry;
 /// exceeding the step budget raises a loud panic (there is no matching C++
 /// output -- a runaway is a diagnostic, not a value).
@@ -838,12 +875,41 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             | _, VNat32 _, IRLit (IRLitInt n), VInt _ when Blade.IR.fitsNat32 n -> lv, VNat32 (uint32 n)
             | _ -> lv, rv
         let res = N.evalBinOpAt loc op lv rv
+        if st.NanTrace then
+            noteNan st res [ lv; rv ] (fun shown ->
+                match op with
+                | IRMath2 name -> $"{mathBaseName name}({shown[0]}, {shown[1]})"
+                | _ -> $"""{shown[0]} {(operatorFunctionName op).Trim('(', ')')} {shown[1]}""") loc
         (match op with
          | IRMath2 _ -> asDeclaredWidth expr res
          | _ -> res)
 
-    | IRUnaryOp ((IRMath _) as op, e) ->
-        asDeclaredWidth expr (N.evalUnaryOp op (asDeclaredWidth e (evalExpr st env e)))
+    | IRUnaryOp ((IRMath name) as op, e) ->
+        let v = asDeclaredWidth e (evalExpr st env e)
+        let res = asDeclaredWidth expr (N.evalUnaryOp op v)
+        if st.NanTrace then noteNan st res [ v ] (fun shown -> $"{mathBaseName name}({shown[0]})") SrcLoc.Nowhere
+        res
+    // (the origin is read behind the operand, which may make the program's first NaN)
+    | NanTested (test, e) when st.NanTrace ->
+        let v = evalExpr st env e
+        (try N.evalUnaryOp test v
+         with InterpPanic ("BL8018", msg, file, line) when st.NanOrigin <> "" -> raise (InterpPanic ("BL8018", $"{msg} (made by {st.NanOrigin})", file, line)))
+    // does an array hold a NaN (NanPoison.scanned): the internal isnan of its cells
+    | IRUnaryOp (IRIsNan, e) when (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) ->
+        let rec holds (store: Store) =
+            match store with
+            | SFloat a -> a |> Array.exists System.Double.IsNaN
+            | SFloat32 a -> a |> Array.exists System.Single.IsNaN
+            | SComplex a -> a |> Array.exists (fun struct (r, i) -> System.Double.IsNaN r || System.Double.IsNaN i)
+            | SComplex64 a -> a |> Array.exists (fun struct (r, i) -> System.Single.IsNaN r || System.Single.IsNaN i)
+            | SObj a -> a |> Array.exists N.isNanValue
+            | SNested rows | SRagged (rows, _, _) -> rows |> Array.exists holds
+            | SInt _ | SInt32 _ | SNat32 _ | SNat64 _ | SBool _ -> false
+        (match forceValue st env (evalExpr st env e) with
+         | VArray a -> VBool (holds a.Data)
+         | VCompound c -> VBool (holds c.Data)
+         | VSparse s -> VBool (holds s.Data)
+         | _ -> raise (InterpUnsupported "a NaN scan of a value that is no array"))
     | IRUnaryOp (op, e) ->
         N.evalUnaryOp op (evalExpr st env e)
 
@@ -965,7 +1031,13 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         evalExpr st env tuple   // decons is a no-op; projection does the work
 
     | IRStructLit (typeName, fields) ->
-        let fs = fields |> List.map (fun (n, e) -> (n, forceLiteralMember st env (evalExpr st env e))) |> Array.ofList
+        // (a field has the width its struct declares, as in C++: a folded static's `1` in a Nat field)
+        let declared = match st.StructFields.TryGetValue typeName with | true, fields -> fields | _ -> []
+        let atField (n: string) (v: Value) =
+            match declared |> List.tryFind (fun (f, _) -> f = n) with
+            | Some (_, ty) -> coerceScalarTo ty v
+            | None -> v
+        let fs = fields |> List.map (fun (n, e) -> (n, atField n (forceLiteralMember st env (evalExpr st env e)))) |> Array.ofList
         VStruct (typeName, fs)
 
     | IRFieldAccess (obj, field) ->
@@ -991,6 +1063,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // A scalar variable keeps its declared width (C++'s assignment
         // conversion into `int32_t` / `float`).
         let v = match target with IRVar (_, ty) -> coerceScalarTo ty v | _ -> v
+        // A range assigned is kept, so it is the array of its positions (G1150); the lift names it bare.
+        let v = match v with VDeferred (IRRange _, _) -> forceValue st env v | _ -> v
         evalAssign st env target v
         // reading B's clock (InterpState.WriteEpoch): counted in every reading,
         // read only by reading B
@@ -1039,6 +1113,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         else
             let fileOpt = match span.File with Some f when f <> "" -> Some f | _ -> None
             let line = if span.StartLine > 0 then span.StartLine else 0
+            let message = if code = "BL8018" && st.NanOrigin <> "" then $"{message} (made by {st.NanOrigin})" else message
             raise (InterpPanic (code, message, fileOpt, line))
 
     | IRRank arr ->
@@ -1125,17 +1200,13 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             let bodyVal = evalExpr st env body
             if (match first with Some p -> p | None -> toBoolV (evalExpr st env cond)) then bodyVal
             else
-                match bodyVal with
-                | VArray ({ Data = SRagged _ } as a) -> VArray { a with Data = zeroedStore a.Data }
-                | VArray a -> VArray (ArrayOps.allocDense a.ElemType a.IndexTypes a.Extents)
-                | VCompound cv -> VCompound { cv with Data = zeroedStore cv.Data }
-                | VSparse sv -> VSparse { sv with Data = zeroedStore sv.Data }
-                | _ -> raise (InterpUnsupported "guard: an array-typed body evaluated to no array")
+                guardZeroCells st env bodyVal
         elif toBoolV (evalExpr st env cond) then evalExpr st env body
         else
             // The false arm: the renderer's type-appropriate zero, derived from
             // the body's STATIC type (the body is not evaluated), CodeGen.fs:1377.
             match typeOf body with
+            | t when (guardZero st t).IsSome -> evalExpr st env (guardZero st t).Value
             | IRTScalar ETBool -> VBool false
             | IRTScalar ETInt64 | IRTScalar ETInt32 -> VInt 0L
             | IRTScalar ETNat32 -> VNat32 0u
@@ -1178,9 +1249,19 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      helpers' shortest round-trip rendering (blade_display::jsonfloat
     //      in Blade.Display.Frame.cppRuntime), so the differential gate pins
     //      the two lanes together exactly as it does for prints.
-    | IRDisplayJson (rank, dataExpr) ->
+    | IRDisplayJson (rank, dataExpr, maskExpr) ->
         (match forceValue st env (evalExpr st env dataExpr) with
          | VArray ba ->
+             // the second form: `null` where the Bool array is false
+             let shown : int64 list -> bool =
+                 match maskExpr |> Option.map (evalExpr st env >> forceValue st env) with
+                 | None -> fun _ -> true
+                 | Some (VArray m) ->
+                     if m.Extents <> ba.Extents then
+                         raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
+                     fun at -> toBoolV (ArrayOps.readCell m at)
+                 | Some _ -> raise (InterpUnsupported "display.json_array: the mask did not evaluate to an array")
+             let cell (at: int64 list) (render: unit -> string) = if shown at then render () else "null"
              // Frame.jsonNumber is the non-finite guard -- NaN/+-Inf go out as
              // `null`, everything else as the shortest round-trip rendering.
              // Its C++ mirror is blade_display::jsonval.
@@ -1214,7 +1295,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                   sb.Append '[' |> ignore
                   for i in 0 .. n - 1 do
                       if i > 0 then sb.Append ',' |> ignore
-                      sb.Append(elemStr store i) |> ignore
+                      sb.Append(cell [ int64 i ] (fun () -> elemStr store i)) |> ignore
                   sb.Append ']' |> ignore
               | 2, SNested rows ->
                   let nr = int (ba.Extents[0])
@@ -1225,7 +1306,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                       sb.Append '[' |> ignore
                       for j in 0 .. nc - 1 do
                           if j > 0 then sb.Append ',' |> ignore
-                          sb.Append(elemStr (rows[i]) j) |> ignore
+                          sb.Append(cell [ int64 i; int64 j ] (fun () -> elemStr (rows[i]) j)) |> ignore
                       sb.Append ']' |> ignore
                   sb.Append ']' |> ignore
               | 2, store ->
@@ -1238,7 +1319,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                       sb.Append '[' |> ignore
                       for j in 0 .. nc - 1 do
                           if j > 0 then sb.Append ',' |> ignore
-                          sb.Append(elemStr store (i * nc + j)) |> ignore
+                          sb.Append(cell [ int64 i; int64 j ] (fun () -> elemStr store (i * nc + j))) |> ignore
                       sb.Append ']' |> ignore
                   sb.Append ']' |> ignore
               | r, _ -> raise (InterpUnsupported $"display.json_array: unsupported rank {r}"))
@@ -1401,7 +1482,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      IRContains. Semantics pinned to CodeGen's materialize*Form emitters:
     //      mask = Bool PRESENCE array (NOT filtering), sort = stable ascending by
     //      key, set-ops = unordered_set first-occurrence, transpose = hard swap.
-    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ | IRTranspose _ ->
+    | IRMask _ | IRFiltered _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ | IRTranspose _ ->
         evalArrayNode st env expr
 
     // ---- Rank-changing assembly (formalism 2.6): stack adds a fresh leading
@@ -1474,6 +1555,28 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // Anything still uninterpreted (compound / group / provider forms, ...):
         // later milestones.
         raise (InterpUnsupported (nodeName other))
+
+/// The array a guard is where its condition is false: the shape of its computed body, every
+/// cell the zero of the cells' type (formalism 10.4).
+and internal guardZeroCells (st: InterpState) (env: Env) (body: Value) : Value =
+    let zeros (elemType: IRType) (cells: Store) : Store =
+        match guardZero st elemType with
+        | None -> zeroedStore cells
+        | Some zero ->
+            let cell = evalExpr st env zero
+            let rec filled (s: Store) =
+                match s with
+                | SObj a -> SObj (Array.create a.Length cell)
+                | SNested rows -> SNested (Array.map filled rows)
+                | SRagged (rows, lens, offsets) -> SRagged (Array.map filled rows, Array.copy lens, offsets)
+                | s -> zeroedStore s
+            filled cells
+    match body with
+    | VArray a when a.Data.IsSRagged || (guardZero st a.ElemType).IsSome -> VArray { a with Data = zeros a.ElemType a.Data }
+    | VArray a -> VArray (ArrayOps.allocDense a.ElemType a.IndexTypes a.Extents)
+    | VCompound cv -> VCompound { cv with Data = zeros cv.ElemType cv.Data }
+    | VSparse sv -> VSparse { sv with Data = zeros sv.ElemType sv.Data }
+    | _ -> raise (InterpUnsupported "guard: an array-typed body evaluated to no array")
 
 /// One member of a tuple VALUE, evaluated (gap G61): a deferred array
 /// member is computed now, through the explicit-compute path (Loops'
@@ -1721,8 +1824,7 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             | r -> r
         with
         | InterpPanic (code, msg, None, 0) when not anonymous ->
-            let s = Blade.IR.declSpanOf callable.Name
-            let s = if s.StartLine > 0 then s else Blade.IR.declSpanOf callable.SourceName
+            let s = Blade.IR.guardSpanOf callable.Name callable.SourceName
             if s.StartLine > 0 && s.File.IsSome then raise (InterpPanic (code, msg, s.File, s.StartLine))
             else raise (InterpPanic (code, msg, None, -1))
     st.FunctionCallDepth <- st.FunctionCallDepth - 1
