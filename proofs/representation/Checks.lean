@@ -47,4 +47,38 @@ def large : Bool :=
 
 #guard large
 
+-- Symmetric values and counts share offsets. At a mixed cell the sign
+-- refers to the parity in the strict block.
+#guard symWeights 3 2 == [1,2,2,1,2,1]
+#guard ((states 2 3).map fun s => sliceWeight s 0) == [1,2,1,0]
+#guard ((states 2 3).map fun s => sliceWeight s 1) == [0,1,2,1]
+#guard (symCensus 3 2).reduceColumn (symmetric 3 2).rank
+  (fun i => (i.val : ℤ)) id == 22
+#guard extCounts 0 == ⟨1,0⟩ && extCounts 1 == ⟨1,0⟩ && extCounts 3 == ⟨3,3⟩
+#guard (mixedRows 3 2 2 3).isEmpty
+#guard (mixedRows 0 0 0 0) == [(([],[]), ⟨1,0⟩)]
+
+def mixedSample := mixedRows 3 2 3 2
+#guard mixedSample.length == 18
+#guard mixedSample[0]? == some (([0,0],[0,1]), ⟨1,1⟩)
+#guard mixedSample[3]? == some (([0,1],[0,1]), ⟨2,2⟩)
+#guard (mixedSample.map fun t => t.2.pos).sum == 27
+#guard (mixedSample.map fun t => t.2.neg).sum == 27
+
+-- Test a kernel with a nonzero value at zero. Generate the 81 logical
+-- inputs independently of the packed counts.
+def fullWalk (f : ℤ → ℤ) :=
+  ((List.range 9).map fun _ =>
+    ((List.range 3).map fun i =>
+      ((List.range 3).map fun j =>
+        f (if i < j then 2 else if j < i then -2 else 0)).sum).sum).sum
+
+def packedWalk (f : ℤ → ℤ) :=
+  (3^2 * (3^2 - Nat.choose 3 2 * Nat.factorial 2) : ℕ) • f 0 +
+  (mixedSample.map fun t => t.2.eval fun b => f (if b then -2 else 2)).sum
+
+#guard packedWalk id == fullWalk id && fullWalk id == 0
+#guard packedWalk (fun x => x*x+1) == fullWalk (fun x => x*x+1)
+#guard packedWalk (fun x => x*x+1) == 297
+
 end BladeRep.Checks
