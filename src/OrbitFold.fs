@@ -152,17 +152,16 @@ type Recognition =
     | Declined of reason: string
     | Orbit of OrbitPlan
 
-let private factorial (k: int) : bigint = List.fold (fun (a: bigint) (b: int) -> a * bigint b) 1I [ 1 .. k ]
+let private factorial = OrbitCardinality.factorial
 
-let private binom (n: int64) (k: int) : bigint =
+let internal binom (n: int64) (k: int) : bigint =
     if k < 0 || int64 k > n then 0I
     else List.fold (fun (a: bigint) (i: int) -> a * bigint (n - int64 i) / bigint (i + 1)) 1I [ 0 .. k - 1 ]
 
 /// The orbit size of a canonical tuple whose equal-coordinate runs have
 /// these multiplicities: r! / prod(m!).
 let orbitWeight (mults: int list) : int64 =
-    let r = List.sum mults
-    int64 (factorial r / (mults |> List.fold (fun a m -> a * factorial m) 1I))
+    int64 (OrbitCardinality.weight mults)
 
 /// Every run-length composition of r (the equality pattern of a canonical
 /// tuple, read left to right) with at most n runs: the leaves of the emitted
@@ -239,7 +238,7 @@ let private collectReads (isLevel: IRExpr -> bool) (e: IRExpr) (acc: ResizeArray
 /// Replace every read of `gid` AT the recognised coordinate tuple (`sameTuple`)
 /// by the read variable. A read of the same array anywhere else (`g(i, 0)`)
 /// stays an IRIndex, which `pureScalarBody` then refuses.
-let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
+let internal substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
     e |> rewriteTopDown (fun n ->
         match n with
         | IndexOfNamed (g, _, idxs, _) when g = gid && sameTuple idxs -> ValueSome (IRVar (readVarId, readTy))
@@ -248,7 +247,7 @@ let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRT
 /// Is the substituted body a pure scalar function of the read (and of
 /// loop-invariant scalars)? Returns the reason it is not.
 // WALKER: whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines
-let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
+let rec internal pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
     let go = pureScalarBody levelIds levelNames bound
     let first (xs: IRExpr list) = xs |> List.tryPick go
     match e with
@@ -275,7 +274,7 @@ let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (
     | _ -> Some "the kernel body is not a pure scalar function of the read"
 
 /// Parity of `e` in the read variable (see `Parity`).
-let rec private parityOf (e: IRExpr) : Parity =
+let rec internal parityOf (e: IRExpr) : Parity =
     let mentions (x: IRExpr) =
         x |> existsIRExpr (fun n ->
             match n with

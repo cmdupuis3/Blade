@@ -9532,6 +9532,61 @@ and genOrbitFoldCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: s
       yield $"{i1}{name} = {name} + {total};"
       yield $"{ind}}}" ]
 
+/// The shared projection nest carries only logical coordinates. Let the
+/// existing index accessor handle the fixed prefix and any sign it induces.
+and private genProjectionCpp (ctx: CodeGenContext) (ind: string) (name: string) (plan: Blade.OrbitProjection.Projection) =
+    let p = plan.Fold
+    let ty = primTypeToCpp p.AccTy
+    let render x =
+        exprToCppCtx { ctx with VarNames = ctx.VarNames.Add(Blade.OrbitFold.readVarId, x) } p.Body
+    let pos = render "__ox"
+    let neg = render "__on"
+    let dual = p.Strict && p.Parity = Blade.OrbitFold.PUnknown
+    let coord d = $"__oc{d}"
+    let rec emit i = function
+        | Blade.OrbitProjection.Loop (depth,prev,gap,n,nodes) ->
+            let lo = match prev with None -> "0" | Some d -> $"{coord d} + {gap}"
+            let v = coord depth
+            [ yield $"{i}for (int64_t {v} = {lo}; {v} < {n}LL; ++{v}) {{"
+              for node in nodes do yield! emit (i+"    ") node
+              yield $"{i}}}" ]
+        | Blade.OrbitProjection.Cell (levels,w) ->
+            let names = List.fold2 (fun (m: Map<IRId,string>) v d -> m.Add(v,coord d)) ctx.VarNames plan.Variables levels
+            let read =
+                if plan.Kept = 0 then "__opool[__opos++]"
+                else exprToCppCtx { ctx with VarNames = names } plan.Read
+            let slot = (List.findIndex ((=) w) p.Weights) * (if dual then 2 else 1)
+            let term = if plan.Column.IsSome then $"int64_t(__orbit_counts[__oi++]) * ({pos})" else $"({pos})"
+            [ yield $"{i}{{"
+              yield $"{i}    const {primTypeToCpp p.ElemTy} __ox = {read};"
+              yield $"{i}    __oa{slot} += {term};"
+              if dual then
+                  yield $"{i}    const {primTypeToCpp p.ElemTy} __on = -__ox;"
+                  yield $"{i}    __oa{slot+1} += ({neg});"
+              yield $"{i}}}" ]
+    let i = ind + "    "
+    let lines,total = genOrbitTotalCpp ctx i p
+    let form = Blade.OrbitProjection.form plan
+    recordFoldForm name form "licensed sum over independent index groups"
+    [ yield $"{ind}{ty} {name} = {exprToCppCtx ctx p.OuterSeed};"
+      yield $"{ind}{{ /* {form} */"
+      if plan.Kept = 0 then
+          // Independent groups are stored in this same nested lexicographic
+          // order. A complete walk needs no per-cell sorting or rank formula.
+          yield $"{i}const auto* __opool = nested_array_utilities::pool_base({ctx.VarNames[p.SourceId]}.data);"
+          yield $"{i}size_t __opos = 0;"
+      match plan.Column with
+      | Some bytes ->
+          let data = bytes |> Array.map string |> String.concat ","
+          yield $"{i}static constexpr unsigned char __orbit_counts[] = {{{data}}};"
+          yield $"{i}size_t __oi = 0;"
+      | None -> ()
+      for k in 0 .. p.AccCount-1 do yield $"{i}{ty} __oa{k} = {ty}(0);"
+      for node in plan.Tree do yield! emit i node
+      yield! lines
+      yield $"{i}{name} += {total};"
+      yield $"{ind}}}" ]
+
 /// The orbit plan's ADDITION-ONLY combine of its class accumulators
 /// `__oa<k>` into the logical total (`rep(S, w)` as doubling / adding
 /// steps, never a multiply a compiler could contract), plus the strict
@@ -9891,6 +9946,23 @@ and genReduceComputeBindingCore (ctx: CodeGenContext) (binding: IRBinding) (buil
              | Some d -> resolveDeferred d
              | None -> e)
         | _ -> e
+    let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
+    let projection =
+        match Blade.OrbitProjection.recognise resolveCallable sourceName (resolveDeferred compExpr) kernelExpr seedExpr with
+        | Some (Ok plan) when ctx.VarNames.ContainsKey plan.Fold.SourceId &&
+                               not (ctx.DeferredComputations.ContainsKey plan.Fold.SourceId) -> Some plan
+        | None -> None
+        | result ->
+            let why =
+                match result with
+                | Some (Error reason) -> reason
+                | _ -> "the array is not stored in scope"
+            recordCodegenDecision "fold-form" name (Blade.Effects.Declined $"orbit cardinality: {why}")
+                [ "fold form: logical range retained" ]
+            None
+    match projection with
+    | Some plan -> genProjectionCpp ctx ind name plan, addVarName binding.Id name ctx
+    | None ->
     // A waiting map the private memo serves HAS a pool: its slot. The orbit-class fold sees the map as stored there and
     // is emitted behind the slot's fill; every other form keeps the context as it was (the ordered scatter over such a
     // source is gap G373).

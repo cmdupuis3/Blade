@@ -652,6 +652,7 @@
          C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
          fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
+    <Compile Include="src/OrbitProjection.fs" />
     <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
          write a result in place: a pass over the finished text of both compiled
          lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->

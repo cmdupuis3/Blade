@@ -43,8 +43,61 @@ These are refused (most as BL3026), with `decompact` as the way through:
 
 - `prodsum` over symmetric arrays;
 - full folds over Hermitian arrays, and every fold over nested symmetries;
-- a partial fold over an axis whose length only the run knows, or one that leaves two axes of a group beside
-  other axes.
+- a partial fold over an axis whose length only the run knows.
+
+## How Blade represents counts
+
+`orbit_count` asks how many logical positions read a particular stored cell.
+`orbit_count_at` asks how many of those positions have a specified first
+coordinate. The array supplies the index type. The compiler can answer
+literal queries at compile time and lower dynamic ones to integer arithmetic.
+
+```blade
+type N = Idx<4>
+let S: Array<Int64 like SymIdx<3,N>> = method_for(range<SymIdx<3,N>>) <@> lambda(i,j,k) -> Int64(i) * 100 + Int64(j) * 10 + Int64(k) |> compute
+let all_words = orbit_count(S,1,1,2)
+let in_one = orbit_count_at(S,1,1,1,2)
+let in_two = orbit_count_at(S,2,1,1,2)
+let rows = reduce(S,(+),axes = 2)
+// EXPECT: all_words = 3
+// EXPECT: in_one = 2
+// EXPECT: in_two = 1
+// EXPECT: rows = [174, 1135, 1619, 1788]
+```
+
+The three reads are `112`, `121` and `211`. The first two contribute to
+row 1, the last to row 2. The fold can visit the ten sorted suffixes per
+row instead of all sixteen ordered pairs. It still uses the original
+array's accessor to combine the fixed prefix with each suffix.
+
+| Consumer | Physical representation |
+| --- | --- |
+| No fold or just a query | No count buffer |
+| Constant multiplicity | Constant in the final sum |
+| Several multiplicities, including mixed products | Separate sums for patterns of equal coordinates, combined by weight |
+| Eligible short symmetric suffix reused across rows | One static byte per sorted suffix, shared by the rows of that fold |
+
+For example, a rank-four `Int64` array of extent four folded over three
+axes can use one 20-byte column. The current heuristic chooses a column
+for a single symmetric suffix of rank 3–5, extent at least four, a fixed
+prefix, an `Int64` accumulator and at most 4,096 suffix cells. Larger
+cases use the pattern sums. There is no new field in a Blade array.
+
+For `SymIdx<2,N>, AntisymIdx<2,M>`, `axes = 4` takes all four coordinates.
+The key `01,02` has weight four, split evenly between positive and negative
+reads. A sum of squares counts all four. The raw sum cancels. A kernel
+like $x^2+1$ must also add one for every strict collision, even though
+there is no corresponding stored cell. Reducing just the last axis
+leaves a symmetric pair followed by a plain axis.
+
+The new C++ and LLVM paths handle licensed builtin sums of `Int64` or
+`Float64` over two through six folded coordinates of independent static
+groups. They require a stored operand, a matching logical suffix and a
+pure scalar expression of the read. Floating-point weights use additions.
+Use `blade plan` to inspect the chosen form and visit counts.
+`BLADE_ORBIT_FOLD=0` disables this optimization. Reproducible mode
+and ineligible folds keep the ordinary reduction order. See
+[the count laws](../formalism.md#orbit-cardinality) for query limits.
 
 ## What the storage is worth
 

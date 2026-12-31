@@ -570,52 +570,8 @@ let hasRealSymmetry (symmVec: int list) : bool =
     |> List.pairwise
     |> List.exists (fun (a, b) -> a = b)
 
-/// Build symmetry vector from output type: consecutive equal values
-/// indicate symmetric dimensions.
-let buildSymmVec (outputType: IRType) : int list =
-    match outputType with
-    | ArrayElem arr ->
-        let mutable symmVec = []
-        let mutable groupNum = 1
-        let mutable prevSymm = None
-        
-        for idx in arr.IndexTypes do
-            // A wreath group has no (SYMM) encoding: the vector says "these
-            // adjacent axes form ONE shrinking simplex", and a wreath's axes
-            // shrink per level, not uniformly. The alternative to refusing is a
-            // symmVec that describes a different array than the one the type
-            // names, so refuse.
-            if idx.Symmetry = SymWreath then
-                Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
-            for compIdx in 0 .. idx.Rank - 1 do
-                // Hermitian shares the symmetric storage layout: the upper
-                // triangle is stored compactly (same {1,1,..} mask as SymIdx),
-                // and the lower triangle is recovered by conjugation at read
-                // time. So Hermitian groups identically to symmetric here; only
-                // the READ path differs (std::conj on lower-triangle access).
-                let isSymmetric =
-                    (idx.Symmetry = SymSymmetric || idx.Symmetry = SymHermitian) && idx.Rank > 1
-                if isSymmetric && compIdx > 0 then
-                    // Continue same group
-                    symmVec <- symmVec @ [groupNum]
-                else
-                    // Start new group
-                    if prevSymm = Some true && compIdx = 0 then
-                        groupNum <- groupNum + 1
-                    symmVec <- symmVec @ [groupNum]
-                    if not isSymmetric then
-                        groupNum <- groupNum + 1
-                prevSymm <- Some isSymmetric
-        symmVec
-    | _ -> []
-
-/// Like buildSymmVec, but groups ALL compact classes (symmetric, Hermitian, AND
-/// antisymmetric) into shared storage groups, and returns a parallel per-group
-/// STRICT mask. buildSymmVec deliberately treats antisym as non-symmetric (one
-/// singleton group per dim) because plain antisym storage uses a SEPARATE
-/// all-spanning allocate_antisym. For the PER-GROUP-STRICT path we instead want
-/// an antisym group to be one compact SYMM group (so storage shrinks) with its
-/// strictness carried in STRICT. Returns (symmVec, strictVec) of equal length:
+/// The storage group and strictness masks must agree on every boundary.
+/// Returns (symmVec, strictVec) of equal length:
 ///   symmVec[d]   = storage group number at dim d (adjacent-equal = same group)
 ///   strictVec[d] = 1 if that group drops its diagonal (antisym), else 0
 /// A dense/freed axis (arity-1 SymNone) is its own group with strict 0.
@@ -656,6 +612,15 @@ let buildSymmVecWithStrict (outputType: IRType) : (int list * int list) =
                 prevCompact <- Some isCompact
         (symmVec, strictVec)
     | _ -> ([], [])
+
+/// A single all-strict block has its own allocator, which supplies the
+/// all-ones group mask itself. In a product, use the very same groups as
+/// allocate_strict. Splitting a strict block into singleton dimensions
+/// allocates dense rows with gaps between the values written by the nest.
+let buildSymmVec (outputType: IRType) : int list =
+    match outputType with
+    | ArrayElem { IndexTypes = [ix] } when ix.Symmetry = SymAntisymmetric -> [1 .. ix.Rank]
+    | _ -> fst (buildSymmVecWithStrict outputType)
 
 // Index-type behavior interface (the storage-class abstraction).
 //

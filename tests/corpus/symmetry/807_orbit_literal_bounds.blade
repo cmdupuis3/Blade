@@ -1,0 +1,5 @@
+// TEST: Orbit count rejects out-of-bounds literals (rejects)
+type N = Idx<3>
+let S: Array<Int64 like SymIdx<2,N>> = [[1,2,3],[4,5],[6]]
+let bad = orbit_count(S, 2, 3)
+// ERROR: BL4003

@@ -781,9 +781,9 @@ and internal rangedAxes (env: TypeEnv) (axes: IRIndexType list) : (string list *
 /// when the fold commutes with the mirror's action, which every fold does with the identity, and an
 /// unseeded `+` or `-` with a negation. Otherwise the result is stored dense.
 ///
-/// None: no axis of a compact group is folded, or every axis is (the full fold has its own form), or
-/// the array is outside this form -- a wreath group, an axis of a length only the run knows,
-/// two or more axes left of a group beside other axes -- and the refusals below stand.
+/// Also handles a full logical fold of a product of independent groups.
+/// A full fold of one compact group has its own form. Dependent, wreath
+/// and runtime-sized groups stay with the ordinary checks below.
 and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr option) (n: int)
                                (tArrCache: Lazy<TypeResult<TypedExpr>>) : TypeResult<TypedExpr> option =
     let span = array.Span
@@ -804,7 +804,13 @@ and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (
     // The logical axes, outermost first, each with the slot it belongs to.
     let logical = at.IndexTypes |> List.indexed |> List.collect (fun (slot, ix) -> List.replicate (max 1 ix.Rank) slot)
     let left = logical.Length - n
-    if n < 1 || left < 1 || not (List.forall simple at.IndexTypes) then None else
+    // A product of compact records has more logical axes than records.
+    // Use the same logical range as a partial fold, with no outer map.
+    let fullProduct =
+        left = 0 && at.IndexTypes.Length > 1 &&
+        at.IndexTypes |> List.forall (fun ix ->
+            ix.OrbitCardinality.IsSome && ix.Symmetry <> SymHermitian && (tryEvalIntIR ix.Extent).IsSome)
+    if n < 1 || (left < 1 && not fullProduct) || not (List.forall simple at.IndexTypes) then None else
     let leftSlots, foldedSlots = List.splitAt left logical
     let compact slot = (mirror at.IndexTypes[slot]).IsSome
     if not (List.exists compact foldedSlots) then None else
@@ -812,7 +818,7 @@ and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (
     | None -> None
     | Some (names, scope) ->
     let axisOf slot = TyNamed (names[slot], [])
-    let cut = leftSlots |> List.filter compact |> List.countBy id
+    let cut = leftSlots |> List.countBy id
     // (a group none of whose axes is folded keeps its own, whatever the kernel)
     let commutes slot =
         not (List.contains slot foldedSlots)
@@ -821,12 +827,17 @@ and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (
             | Some Blade.StructuralTransform.Negate -> init.IsNone && (match kernel.Kind with ExprKind.ExprSection (OpAdd | OpSub) -> true | _ -> false)
             | _ -> false)
     let leftover =
-        match cut |> List.filter (fun (slot, k) -> k >= 2 && commutes slot) with
-        | [] -> Some (leftSlots |> List.map axisOf)
-        | [ (slot, k) ] when k = left ->
-            let over = SymBaseIndex (axisOf slot)
-            Some [ (if at.IndexTypes[slot].Symmetry = SymAntisymmetric then TyAntisymIdx (k, over) else TySymIdx (k, over)) ]
-        | _ -> None
+        // Keep the surviving factors in declaration order. In particular
+        // summing one slot of a strict pair leaves a plain axis beside
+        // the intact symmetric group to its left.
+        if cut |> List.exists (fun (i,k) -> k >= 2 && at.IndexTypes[i].Symmetry = SymHermitian) then None
+        else
+            cut |> List.sortBy fst |> List.collect (fun (slot,k) ->
+                if k < 2 || not (commutes slot) then List.replicate k (axisOf slot)
+                else
+                    let over = SymBaseIndex (axisOf slot)
+                    [ if at.IndexTypes[slot].Symmetry = SymAntisymmetric then TyAntisymIdx (k, over)
+                      else TySymIdx (k, over) ]) |> Some
     match leftover with
     | None -> None
     | Some leftAxes ->
@@ -842,7 +853,7 @@ and private compactPartialFold (ie: InferEntries) (env: TypeEnv) (array: Expr) (
         // (a fold without a start over cells that are computed as it goes has one for `+` and `*` alone)
         let row = match kernel.Kind with _ when init.IsSome -> row | ExprKind.ExprSection (OpAdd | OpMul) -> row | _ -> mk (ExprCompute row)
         let fold = mk (ExprReduce (row, kernel, init, (if n = 1 then None else Some (mk (ExprLit (LitInt (int64 n)))))))
-        let result = mk (ExprCompute (over leftAxes (List.truncate left vars) fold))
+        let result = if fullProduct then fold else mk (ExprCompute (over leftAxes (List.truncate left vars) fold))
         let result =
             if named then result
             else mk (ExprBlock ([ StmtLet { Pattern = mkPat span (PatternKind.PatVar stored); Type = None; Value = mk (ExprCompute array); Mutability = BindLet } ], Some result))
@@ -1261,7 +1272,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
         | Ok (ArrayElem at) when at.IndexTypes.Length >= n ->
             if at.IndexTypes |> List.skip (at.IndexTypes.Length - n)
                              |> List.exists (fun ix -> ix.Symmetry <> SymNone) then
-                Error (CompactStorageErr "reduce: this partial fold takes axes of a compact group in a form that is not built: the fold of the logical (mirrored) cells needs axes of a length known at compile time, no wreath group (OrbIdx), and, where two or more axes of the group are left over, no other axes beside them. decompact(A, d) first and fold the dense array.")
+                Error (CompactStorageErr "reduce: this partial fold takes axes of a compact group in a form that is not built: the fold of the logical (mirrored) cells needs independent static axes without wreath groups (OrbIdx) or surviving compact Hermitian groups. decompact(A, d) first and fold the dense array.")
             else Ok ()
         | _ -> Ok ()
     // EMPTY GROUPS. Same reason as the units gate: the rank-1 form's

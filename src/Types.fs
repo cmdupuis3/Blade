@@ -1492,6 +1492,47 @@ type LoopKind =
     | LKMethod   // MethodLoop - arrays bound, awaiting kernel
     | LKObject   // ObjectLoop - kernel bound, awaiting arrays
 
+/// Per-cell size of the fibre of the storage map. This is a rule over
+/// coordinates, never a buffer attached to an array. A strict collision
+/// has no stored cell. Hermitian reads still need their conjugation law.
+[<RequireQualifiedAccess>]
+type OrbitCardinality =
+    | Singleton
+    | Multinomial of rank: int
+    | Strict of rank: int
+
+module OrbitCardinality =
+    let factorial (k: int) =
+        List.fold (fun a (i: int) -> a * bigint i) 1I [1 .. k]
+
+    let weight (runs: int list) =
+        factorial (List.sum runs) / List.fold (fun a r -> a * factorial r) 1I runs
+
+    let maximum = function
+        | OrbitCardinality.Singleton -> 1I
+        | OrbitCardinality.Multinomial r | OrbitCardinality.Strict r -> factorial r
+
+    /// Zero for a collision, otherwise the number of words with this key.
+    let count law (key: int64 list) =
+        let runs = key |> List.countBy id |> List.map snd
+        match law with
+        | OrbitCardinality.Singleton -> 1I
+        | OrbitCardinality.Strict r -> if runs.Length = r then factorial r else 0I
+        | OrbitCardinality.Multinomial _ -> weight runs
+
+    /// Fix any one slot. Divide in the naturals before entering the value ring.
+    let at law a (key: int64 list) =
+        count law key * bigint (key |> List.filter ((=) a) |> List.length) / bigint key.Length
+
+    /// Independent signed orbits compose by multiplying their signs.
+    let signed law w =
+        match law with
+        | OrbitCardinality.Strict r when r >= 2 -> w / 2I, w / 2I
+        | _ -> w, 0I
+
+    let product (p: bigint, q: bigint) (r: bigint, s: bigint) =
+        p*r + q*s, p*s + q*r
+
 type IRIndexTypeG<'Ext> = {
     Id: IRId
     Rank: int               // Number of index components (1 for Idx, 2 for SymIdx<2>, etc.)
@@ -1502,7 +1543,17 @@ type IRIndexTypeG<'Ext> = {
     Kind: DimensionKind      // S-dimension or T-dimension
     IxKind: IxKind           // Reserved kind discriminator (never a user name)
     Dependencies: IRId list  // Dependencies on outer loop indices (for triangular iteration)
-}
+} with
+    /// Derived afresh when a consumer asks. Record copies that change the
+    /// rank or symmetry cannot carry a stale count column with them.
+    member ix.OrbitCardinality =
+        if ix.IxKind <> IxKPlain || not ix.Dependencies.IsEmpty then None
+        else
+            match ix.Symmetry with
+            | SymNone when ix.Rank = 1 -> Some OrbitCardinality.Singleton
+            | SymSymmetric | SymHermitian -> Some (OrbitCardinality.Multinomial ix.Rank)
+            | SymAntisymmetric -> Some (OrbitCardinality.Strict ix.Rank)
+            | SymNone | SymWreath -> None
 
 /// Array type in IR with identity tracking. ElemType is a full IRTypeG<'Ext>
 /// (IRTScalar/IRTNamed/IRTInfer for primitives/structs-sums/inference vars);

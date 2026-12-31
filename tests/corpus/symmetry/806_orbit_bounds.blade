@@ -1,0 +1,5 @@
+// TEST: A count query still checks a runtime position (aborts)
+let S: Array<Int64 like SymIdx<2,3>> = [[1,2,3],[4,5],[6]]
+function weight_at(i: Int64) = orbit_count(S,0,i)
+let bad = weight_at(3)
+// ABORT: error[BL8006]

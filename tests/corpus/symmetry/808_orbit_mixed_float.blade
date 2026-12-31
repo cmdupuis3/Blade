@@ -1,0 +1,10 @@
+// TEST: Floating mixed sums use both orientations and the zero class
+type N = Idx<3>
+let A: Array<Float64 like AntisymIdx<2,N>, SymIdx<2,N>> = method_for(range<AntisymIdx<2,N>>, range<SymIdx<2,N>>) <@> lambda(i,j,k,l) -> Float64(k) + Float64(l) + 1.0 |> compute
+let score = reduce(method_for(range<N,N,N,N>) <@> lambda(i,j,k,l) -> A(i,j,k,l)*A(i,j,k,l) + 1.0, (+), axes = 4)
+let rows = reduce(A,(+),axes = 3)
+let slices = reduce(A,(+),axes = 2)
+let neg = slices((2:N),(1:N))
+// EXPECT: score = 639.0
+// EXPECT: rows = [54.0, 0.0, -54.0]
+// EXPECT: neg = -27.0

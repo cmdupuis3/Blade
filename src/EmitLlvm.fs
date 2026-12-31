@@ -12480,6 +12480,91 @@ and private emitOrbitFold (c: Ctx) (p: Blade.OrbitFold.OrbitPlan) (a: ArrVal) (a
         emitCountedLoop c n (fun i -> gen 2 i [ 1 ])
     orbitCombineLlvm c p a.Elem accTy (accs |> List.map (fun s -> loadSlot c s accTy))
 
+/// Lower exactly the same canonical suffix and weight classes as the C++ lane.
+/// Scoped slots keep the map parameters out of the enclosing function.
+and private tryOrbitProjection (c: Ctx) comp kernel seed : Val option =
+    let name id = Map.tryFind id c.Mod.ModuleNames |> Option.defaultValue $"__v{id}"
+    match Blade.OrbitProjection.recognise resolveCallable name comp kernel seed with
+    | Some (Ok plan) when not c.Scope.FoldOperandWrites ->
+        let p = plan.Fold
+        match c.Fn.ArrSlots.TryGetValue p.SourceId with
+        | true, ({ Src = APool _ } as pool) ->
+            let ty = if p.AccTy = ETInt64 then ScI64 else ScF64
+            let elem = if p.ElemTy = ETInt64 then ScI64 else ScF64
+            let fold = p.Levels.Head.Fold
+            let zero = if ty = ScI64 then "0" else "0.0"
+            let dual = p.Strict && p.Parity = Blade.OrbitFold.PUnknown
+            ln c ($"; {Blade.OrbitProjection.form plan}")
+            let accs = [for _ in 1 .. p.AccCount -> allocaOf c (llTy ty)]
+            for slot in accs do ln c ($"store {llTy ty} {zero}, ptr {slot}")
+            let cursor () =
+                let slot = allocaOf c "i64"
+                ln c ($"store i64 0, ptr {slot}")
+                slot
+            let advance slot =
+                let i = loadSlot c slot ScI64
+                let next = i64Bin c "add" i.Reg "1"
+                ln c ($"store i64 {next}, ptr {slot}")
+                i
+            let ordinal = if plan.Kept = 0 then Some (cursor ()) else None
+            let column =
+                plan.Column |> Option.map (fun bytes ->
+                    let symbol = $"@.blade.orbit_counts.{nextN c}"
+                    let data = bytes |> Array.map (fun w -> $"i8 {w}") |> String.concat ", "
+                    c.Out.Globals.Add($"{symbol} = private unnamed_addr constant [{bytes.Length} x i8] [{data}]")
+                    symbol, cursor ())
+            let weighted (v: Val) =
+                match column with
+                | None -> v
+                | Some (symbol, cursor) ->
+                    let i = (advance cursor).Reg
+                    let address, b, w = freshReg c, freshReg c, freshReg c
+                    ln c ($"{address} = getelementptr inbounds i8, ptr {symbol}, i64 {i}")
+                    ln c ($"{b} = load i8, ptr {address}")
+                    ln c ($"{w} = zext i8 {b} to i64")
+                    { Reg = i64Bin c "mul" v.Reg w; Ty = ScI64 }
+            let add k value =
+                let cur = loadSlot c accs[k] ty
+                let next = withFoldFmf c false (fun () -> coerce c ty (applyKernel c fold [KScalar cur; KScalar value]))
+                ln c ($"store {llTy ty} {next.Reg}, ptr {accs[k]}")
+            let scoped id (v: Val) work =
+                let old = c.Fn.Slots.TryGetValue id
+                let slot = allocaOf c (llTy v.Ty)
+                ln c ($"store {llTy v.Ty} {v.Reg}, ptr {slot}")
+                c.Fn.Slots[id] <- (slot,v.Ty)
+                try work ()
+                finally
+                    match old with
+                    | true, saved -> c.Fn.Slots[id] <- saved
+                    | _ -> c.Fn.Slots.Remove id |> ignore
+            let rec emit (coords: string list) = function
+                | Blade.OrbitProjection.Loop (_,prev,gap,n,nodes) ->
+                    let lo =
+                        match prev with
+                        | None -> "0"
+                        | Some d -> i64Bin c "add" coords[d] (string gap)
+                    let len = i64Bin c "sub" (string n) lo
+                    emitCountedLoopTo c len (fun k ->
+                        let v = i64Bin c "add" lo k
+                        for node in nodes do emit (coords @ [v]) node)
+                | Blade.OrbitProjection.Cell (levels,w) ->
+                    let update () =
+                        let x =
+                            match ordinal with
+                            | Some slot -> readFlat c pool (advance slot)
+                            | None -> emitExpr c plan.Read
+                        scoped Blade.OrbitFold.readVarId x (fun () ->
+                            let k = List.findIndex ((=) w) p.Weights * (if dual then 2 else 1)
+                            add k (weighted (coerce c ty (emitExpr c p.Body)))
+                            if dual then add (k+1) (coerce c ty (emitExpr c (Blade.OrbitFold.negatedBody p))))
+                    let bind (id,d) next = fun () -> scoped id { Reg = coords[d]; Ty = ScI64 } next
+                    if ordinal.IsSome then update ()
+                    else List.foldBack bind (List.zip plan.Variables levels) update ()
+            for node in plan.Tree do emit [] node
+            Some (orbitCombineLlvm c p elem ty (accs |> List.map (fun s -> loadSlot c s ty)))
+        | _ -> None
+    | _ -> None
+
 /// The orbit plan's ADDITION-ONLY combine of the class totals `accVals` into
 /// `seed + total` (no `reassoc`, so LLVM may not rewrite `rep(S, w)` into a
 /// product it could contract). Shared by the orbit-class pass and the compact
@@ -13542,6 +13627,9 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
             | s -> unmarked s
     match (if guarded then None else tryTupleStateFold c compExpr kernelExpr initExpr) with
     | Some vs -> vs
+    | None ->
+    match (if guarded then None else tryOrbitProjection c compExpr kernelExpr initExpr) with
+    | Some v -> [ v ]
     | None ->
     match (if guarded then None else tryOrbitFold c compExpr kernelExpr initExpr) with
     | Some v -> [ v ]

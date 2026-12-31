@@ -1611,6 +1611,57 @@ let private foldStateEmission () : bool list =
         | Error e, _ -> resultLine Fail name $"llvm refused the in-place fold: {e}"; false
     [ on; off; llvm ]
 
+/// Pin the allocation decision in both emitters, independently of the
+/// numeric oracle. An explicit count query alone must never make a table.
+let private orbitCardinalityCases () =
+    let input =
+        "type N = Idx<4>\n"
+        + "let S: Array<Int64 like SymIdx<4, N>> = method_for(range<SymIdx<4, N>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(k) |> compute\n"
+    let folded = input + "let row = reduce(S,(+),axes = 3)\n"
+    let check label src (mode: string option) table =
+        let name = "orbit_column_" + label
+        let llvm = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+        match cppOfSource name src, llvm with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let form (s: string) =
+                match mode with
+                | Some m -> s.Contains("orbit cardinality: " + m)
+                | None -> not (s.Contains "orbit cardinality:")
+            let copies (s: string) (marker: string) = s.Split(marker, System.StringSplitOptions.None).Length - 1
+            let c = copies cpp "static constexpr unsigned char __orbit_counts[]"
+            let l =
+                ll.Split('\n') |> Array.filter (fun line ->
+                    line.StartsWith("@.blade.orbit_counts.") && line.Contains("private unnamed_addr constant [20 x i8]"))
+                |> Array.length
+            let column = if table then 1 else 0
+            if form cpp && form ll && c = column && l = column &&
+               (table || not (cpp.Contains "__orbit_counts" || ll.Contains "@.blade.orbit_counts.")) then
+                resultLine Pass name $"count columns per emitter = {column}"; true
+            else
+                resultLine Fail name $"C++ form={form cpp} copies={c}, LLVM form={form ll} copies={l}"; false
+    let mixed =
+        let name = "orbit_column_packed_product"
+        let src =
+            "type N = Idx<4>\ntype M = Idx<3>\n"
+            + "let T: Array<Int64 like SymIdx<2,N>, AntisymIdx<2,M>> = method_for(range<SymIdx<2,N>>, range<AntisymIdx<2,M>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(l) |> compute\n"
+            + "let total = reduce(T,(+),axes = 4)\n"
+        match cppOfSource name src with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            if cpp.Contains("T_symm[4] = {1, 1, 2, 2}") && cpp.Contains("T_extents_strict[4] = {0, 0, 1, 1}") &&
+               cpp.Contains("__opool[__opos++]") && not (cpp.Contains "__orbit_counts") then
+                resultLine Pass name "contiguous product with two independent group masks"; true
+            else resultLine Fail name "packed walk or aligned masks missing"; false
+    [ mixed
+      check "unused" input None false
+      check "query" (input + "let q = orbit_count(S,0,1,2,3)\n") None false
+      check "reused" folded (Some "static suffix column (20 bytes)") true
+      check "limit" (folded.Replace("Idx<4>", "Idx<40>")) (Some "factorized runs") false
+      check "floating" (folded.Replace("Int64","Float64")) (Some "factorized runs") false
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "off" folded None false)
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" folded None false) ]
+
 /// The rank-2 orbit-class PASS itself, for the pins that read it: compact
 /// row classes (BLADE_COMPACT_ROW_CLASSES) would otherwise replace it behind
 /// the producer.
@@ -15321,6 +15372,7 @@ let runOptimizeTests () =
           // Join to aggregate (round 4 wave 4 D2, BLADE_JOIN_AGG).
           yield! joinAggCases () ]
         @ planCases ()
+        @ orbitCardinalityCases ()
         @ coIterIdentityPins ()
         @ siblingCases ()
         @ [ parallelEmissionIsolated (); foldLanesIncludePerProgram (); planTablesPerCompilation (); declSpanResetIsolated () ]

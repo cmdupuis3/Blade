@@ -1,0 +1,5 @@
+// TEST: A repeated rank three suffix has one bounded order-aligned column
+type N = Idx<4>
+let S: Array<Int64 like SymIdx<4, N>> = method_for(range<SymIdx<4, N>>) <@> lambda(i, j, k, l) -> Int64(i) * 100 + Int64(j) * 10 + Int64(k) + Int64(l) |> compute
+let row = reduce(S,(+),axes = 3)
+// EXPECT: row = [612, 3592, 4664, 4908]

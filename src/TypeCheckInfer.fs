@@ -577,6 +577,10 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
 // is Some) still makes the form decline where it did. A new intrinsic is one entry.
 and intrinsicForms : (string list * IntrinsicForm) list =
     [
+      [ "orbit_count"; "orbit_count_at" ], (fun env expr name args ->
+          if (lookupVar name env).IsNone then ValueSome (inferOrbitCount inferEntries env expr.Span name args)
+          else ValueNone)
+
       // ---- Scalar math intrinsics: exp(x), sqrt(x), ... ----
       Set.toList Blade.Grad.mathIntrinsics, (fun env _ name args ->
           match args with
