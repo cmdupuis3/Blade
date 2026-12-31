@@ -4,6 +4,11 @@ This independent Lean package connects Blade's packed indices to Mathlib's
 symmetric and exterior bases. It needs Lean and Mathlib 4.37.1. The compiler,
 Rocq build and `gln` are independent of this package.
 
+See [Applications.md](Applications.md) for the compiler opportunities, including
+per-cell cardinality columns, mixed product indices and the limits of ordinary
+exchange signs. [UPSTREAM.md](UPSTREAM.md) credits the specific definitions,
+proof strategies and conventions adapted from `gln`.
+
 ## Run it
 
 From `proofs/representation`, run the following on a fresh checkout.
@@ -113,6 +118,35 @@ For an all-ones matrix with $n=k=8$, the test builds one row with 6,435 keys.
 The distinct-index coefficient is $8!$, the constant-index coefficient is
 one and the row sums to $8^8$. Computing a full square action still requires
 one row per input orbit.
+
+## Multiplicity and product indices
+
+`symWeights 3 2` returns `[1,2,2,1,2,1]` in storage order. A signed count
+has a positive and a negative bin. Structural zeros contribute separately.
+The product of independent blocks multiplies signs and combines the counts.
+The generic proofs can be applied to products recursively.
+
+```lean
+import BladeRep
+open BladeRep
+
+#eval symWeights 3 2
+#eval (states 2 3).map fun s => sliceWeight s 0
+-- [1, 2, 1, 0]
+#eval (mixedRows 3 2 3 2).take 4
+```
+
+| Module | Main results |
+| --- | --- |
+| [Multiplicity](BladeRep/Multiplicity.lean) | `sym_valid`, `Census.Valid.prod`, `cover`, `unsigned` and `dot` |
+| [ExteriorCounts](BladeRep/ExteriorCounts.lean) | `rearrange_bijective`, `sign_sum` and `ext_valid` including collisions |
+| [Slice](BladeRep/Slice.lean) | `sliceWeight_mul`, `sliceWeight_correct` and `slice_sum` for one fixed output coordinate |
+| [Product](BladeRep/Product.lean) | `pairRank_apply`, `column_at`, `Valid.histogram`, `Valid.reduceColumn`, `Valid.factor` and `swap_phase_sq` |
+| [Mixed](BladeRep/Mixed.lean) | `mixed_valid`, `mixed_zeros` and `mixedRows_correct` for a symmetric block times a strict one |
+
+`mixedRows 3 2 3 2` produces 18 entries for 81 logical positions. It
+generates keys and counts directly. The inverse permutation in `extCensus`
+is a noncomputable specification used to prove the counting law.
 
 ## Checking the link to gln
 
