@@ -1,3 +1,8 @@
+/-
+Adapts the row coefficients and representative invariance of gln's
+SymmetricPowerTraces.lean. The pullback argument replaces the multiplication proof.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Basis

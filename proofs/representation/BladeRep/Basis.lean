@@ -1,3 +1,8 @@
+/-
+The orbit map and fibre equivalence adapt gln's cl, cl_perm and eqv in
+SymmetricPowerTraces.lean. Blade supplies the sorted representatives and layout.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import Mathlib.Data.Sym.Card

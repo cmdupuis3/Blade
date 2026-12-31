@@ -1,3 +1,8 @@
+/-
+Adapted from gln's SymmetricExteriorPowers.lean and Minors.lean. Here the support proof
+uses coordinatewise matching and the basis is ranked in Blade order.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Triangular

@@ -1,3 +1,8 @@
+/-
+The diagonal argument adapts sy_diag_of_blockTriangular in gln's SymmetricPowerTraces.lean.
+The characteristic polynomial proof follows the minor strategy of gln's Minors.lean.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Action

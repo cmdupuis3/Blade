@@ -1,3 +1,8 @@
+/-
+The exterior product argument follows gln's SubsetProducts.lean, with a different
+finite-set reindexing proof. The two actions use the same triangularization here.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Spectrum

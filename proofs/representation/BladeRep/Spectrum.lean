@@ -1,3 +1,8 @@
+/-
+The triangularization and root relabeling arguments adapt gln's Triangularization.lean
+and SymmetricPowerTraces.lean. This version uses a fixed dimension and direct roots.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Triangular

@@ -1,3 +1,8 @@
+/-
+Adapted from the unit orbit columns of isFunctor_symmetric in gln's
+SymmetricExteriorPowers.lean. Here we identify the diagonal conjugation explicitly.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Action

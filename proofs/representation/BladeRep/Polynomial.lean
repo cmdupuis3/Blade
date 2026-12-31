@@ -1,3 +1,8 @@
+/-
+The substitution convention follows gln's PowerEigenvalues.lean. We compute all matrix
+coefficients and relate them to the orbit action over a commutative semiring.
+Source credit and changes in UPSTREAM.md. Apache-2.0 text in LICENSE-gln.
+-/
 module
 
 public import BladeRep.Action
