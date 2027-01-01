@@ -6,7 +6,8 @@ reasons and the names. Testing is in [testing.md](../testing.md), settings in [k
 ## Files and order
 
 `Blade.fsproj` lists every file by hand, in dependency order, so a new file needs a `<Compile>` entry in
-the right place. That order is not the order of the compiler's phases: read the group comments first.
+the right place. That order is not the order of the compiler's phases. Comments in the file mark the places
+where the order is not obvious. What a file is for stands at the top of the file itself, never in `Blade.fsproj`.
 
 The phases run: lexer and parser, type checking with deduction of symmetry, lowering, passes over the
 intermediate representation (IR), code generation. Each big phase is a group of files: `Parser*`,
@@ -172,10 +173,55 @@ itself last is still a loop, but calls between functions use stack. So:
 
 Endless recursion in the user's program is BL8017.
 
+## Build settings
+
+- `Tailcalls` is off: see "Deep recursion" above.
+- `TieredPGO` is off. It collects a profile while the program runs, and most runs of the compiler are too short
+  to gain from it: checking takes 4 to 6% less CPU without. If a long run (`blade test`, `ide serve`, the REPL)
+  gets slower, try this switch first.
+- `PublishReadyToRun` compiles to machine code ahead of time. In a measurement, `check` on a small file took
+  32% less time and `emit` 43% less, with the same generated C++. It needs a named platform, so only a published
+  build has it: `dotnet publish Blade.fsproj -c Release -r win-x64 --self-contained false`.
+- The build copies `stdlib/`, the corpus, the test fixtures and `src/cpp/` to the folder of the binary, and the
+  compiler reads them there. In a checkout the library and the corpus are read from the source folders first. A
+  new header in `src/cpp/` needs its own entry in `Blade.fsproj`.
+
 ## Warnings and null
 
-The build has no warnings, and any warning fails it. The optional warnings are listed in `Blade.fsproj`,
-each one on, or off with its reason. No `#nowarn` and no `NoWarn`.
+The build has no warnings, and any warning fails it. Only the NuGet advisories (NU1900 to NU1905) stay
+warnings, because they are published from outside. No `#nowarn` and no `NoWarn`.
+
+F# also has warnings that are off by default. `WarnOn` in `Blade.fsproj` turns these on, and the oracle
+projects repeat the list:
+
+| Code | Warns about | Write instead |
+|---|---|---|
+| 21, 22 | recursive values checked at run time, or evaluated out of order | |
+| 52 | a hidden copy of a struct | bind the struct to a local first; `Result.isOk r` for `.IsOk` on a call's result |
+| 1182 | an unused value | delete it; `_name` for a parameter that a signature needs; `_` in a pattern |
+| 3186 | damaged F# metadata in a reference | |
+| 3366 | `arr.[i]` | `arr[i]`, and `f (arr[i])` as an argument |
+| 3370 | `!` and `:=` on a reference cell | `.Value` |
+| 3388, 3389, 3395 | an implicit conversion | convert by name |
+| 3390, 3520 | a badly formed `///`, or one on no declaration | `//` |
+| 3559 | a type inferred as `obj` | a type annotation |
+| 3570 | `_` as a discard and `_.Member` in one scope | name one of them |
+| 3582 | a function that shadows a union case | another name |
+| 3878 | an attribute not valid on a union case with fields | |
+| 3886 | `[ a, b ]`, a list of one tuple | `[ (a, b) ]` |
+
+These stay off. The counts are from December 2026:
+
+| Code | Warns about | Why it is off |
+|---|---|---|
+| 1178 | a type that silently cannot be compared (94) | comparing such a type is already an error where it is used |
+| 3180 | a captured mutable local becomes a reference cell (687) | every one is meant, and costs one allocation per call |
+| 3517 | an `InlineIfLambda` argument that is no lambda (277) | nearly all are partial applications given to `List.map` and the like |
+| 3560 | `{ p with ... }` that sets every field (30) | the long form would drop a field that is added later |
+| 3579 | an untyped hole in `$"..."` (12701) | these strings are the generated code, and `%f` or `%A` would print differently |
+
+To count one of them again, set the environment variable `WarnOn` to its code and build with
+`-p:TreatWarningsAsErrors=false`.
 
 Null is checked. A value that can be null has `| null` in its type from the .NET call that returns it to
 the one place that decides what null means. `src/Nullness.fs` has the common cases (`NullOrEmpty`,
