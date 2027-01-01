@@ -27,6 +27,7 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | `plan-fortran-killer-2.md` | [intermediate-arrays.md](../features/intermediate-arrays.md), [linear-algebra.md](../features/linear-algebra.md), [random-numbers.md](../features/random-numbers.md), [input-records.md](../features/input-records.md) | in [plan-fortran-killer.md](plan-fortran-killer.md), which is shortened to its open part |
 | `plan-test-tiers.md` | [testing.md](../testing.md) | merged test programs |
 | `plan-subset-split.md` | [subset-split.md](../features/subset-split.md) | the subscript spelling `v(1..3)`, bounds computed at run time, `split` over an axis of unknown length |
+| `plan-paper-1-comoment.md` (text: `git show 83e5e88e~2:docs/plans/plan-paper-1-comoment.md`) | the draft, [paper-1-comoment-draft.md](../research/paper-1-comoment-draft.md) | a re-run of the benchmarks at one commit ([plan-cloud-bench-campaign.md](plan-cloud-bench-campaign.md), 2.4) |
 
 ## The sections cited
 
@@ -183,6 +184,15 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | 2, arc 2 | The `while` guard |
 | 6, arc 6 | Derivatives through recurrences |
 | 7, B1 to B18 | The bug list |
+
+### `plan-paper-1-comoment.md`
+
+| Section | What it says |
+|---|---|
+| 8.1 | The closest earlier work for each claim; the entries are in [blade_literature_survey.md](../blade_literature_survey.md) |
+| 8.2 | What the SySTeC paper states about its own symmetric kernels |
+| 10, E4 | A `comm` claim over whole rows was believed without a check (gap G343) |
+| 12, D9 | `f(A, B, A)` is three separate operands: stored dense, axes in operand order, with the BL4010 advice. Only neighbours share a group (formalism 8.3) |
 
 ### `plan-test-tiers.md`
 

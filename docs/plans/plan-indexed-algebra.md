@@ -94,6 +94,12 @@ is C2, accurate is C3.
   proves a real-polynomial identity, which the float pair law round rejected
   as a proof of a float law. It stays as a witness until the three kinds below
   replace it.
+- **Open: a marked map cannot be differentiated** (measured 2027-01-01).
+  With `w = method_for(v) <@> f |> algebra |> compute` and a fold of `w`,
+  `ad.grad` refuses with BL5500 ("no statically-known extent"). Without the
+  marker it gives the gradient. The derivative pass runs before typing and
+  does not see through `algebra(...)`. The marker may not change what a
+  program means, so the pass has to read it as its argument.
 - **Open from the review:** a declined request says nothing at compile time
   (only `blade plan` does); `BLADE_ALGEBRA=off` leaves marked maps rewritten,
   so `test opt-diff` cannot compare them; `OptimizerPlans.AlgebraRegions` is
