@@ -1137,8 +1137,10 @@
       <Link>cpp/blade_orbit_scatter.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- A test program with a main of its own, so not in cpp/: that folder holds what an emitted
+         program may include, and Diagnostics Core scans it for panics (tests/Test_Diagnostics.fs). -->
     <None Include="tests/runtime/private_spool_tests.cpp">
-      <Link>cpp/private_spool_tests.cpp</Link>
+      <Link>runtime-tests/private_spool_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/blade_math.h">
