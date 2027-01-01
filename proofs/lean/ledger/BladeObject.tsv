@@ -1,0 +1,41 @@
+rocq_name	status	lean_ref	note
+firstn_app_exact	mathlib	List.take_left'	Lean core; firstn is List.take
+skipn_app_exact	mathlib	List.drop_left'	Lean core; skipn is List.drop
+box_spec	ported	Blade.Object.box_spec	dense_tuple states Forall as a bounded quantifier over membership
+box_NoDup	ported	Blade.Object.box_NoDup	
+box_length	ported	Blade.Object.box_length	
+nondecr_tail	ported	Blade.Object.nondecr_tail	
+nondecr_lb	ported	Blade.Object.nondecr_lb	Forall is a bounded quantifier over membership
+canonical_iff_nondecr	ported	Blade.Object.canonical_iff_nondecr	
+dense_perm	ported	Blade.Object.dense_perm	
+isort_canonical_of_dense	ported	Blade.Object.isort_canonical_of_dense	Forall is a bounded quantifier; an instance of the Lean lemma Optimal.isort_canon_gen
+enum_hits_every_orbit	ported	Blade.Object.enum_hits_every_orbit	
+enum_hits_each_orbit_once	ported	Blade.Object.enum_hits_each_orbit_once	
+isort_fibres_are_orbits	ported	Blade.Object.isort_fibres_are_orbits	
+enum_is_quotient	ported	Blade.Object.enum_is_quotient	
+orbit_count	ported	Blade.Object.orbit_count	the same statement as Blade.Binomial.enum_length_binom, as in Rocq
+shape_box_spec	ported	Blade.Object.shape_box_spec	
+sprod_length	ported	Blade.Object.sprod_length	from List.length_flatMap
+shape_box_length	ported	Blade.Object.shape_box_length	fold_right Nat.mul 1 is List.prod
+canonical_dense	ported	Blade.Object.canonical_dense	
+enumShape_shape_dense	ported	Blade.Object.enumShape_shape_dense	
+shape_dense_sdense	ported	Blade.Object.shape_dense_sdense	
+scanon_in_shape	ported	Blade.Object.scanon_in_shape	
+scanon_block_perm	ported	Blade.Object.scanon_block_perm	
+enumShape_hits_each_orbit_once	ported	Blade.Object.enumShape_hits_each_orbit_once	
+scanon_fixes	ported	Blade.Object.scanon_fixes	
+block_perm_sym	ported	Blade.Object.block_perm_sym	
+block_perm_trans	ported	Blade.Object.block_perm_trans	
+block_perm_scanon_eq	ported	Blade.Object.block_perm_scanon_eq	
+scanon_fibres_are_orbits	ported	Blade.Object.scanon_fibres_are_orbits	
+enumShape_is_quotient	ported	Blade.Object.enumShape_is_quotient	
+shapeCard_is_orbit_count	ported	Blade.Object.shapeCard_is_orbit_count	the same statement as Blade.MixedRadix.shapeCard_is_length, as in Rocq
+qread_invariant	ported	Blade.Object.qread_invariant	
+qread_fixes_transversal	ported	Blade.Object.qread_fixes_transversal	
+qread_is_storage	ported	Blade.Object.qread_is_storage	index_of is List.idxOf
+veval_one_per_orbit	ported	Blade.Object.veval_one_per_orbit	
+object_prog_run	ported	Blade.Object.object_prog_run	
+object_prog_trace	ported	Blade.Object.object_prog_trace	
+object_work	ported	Blade.Object.object_work	
+young_prog_is_object_prog	ported	Blade.Object.young_prog_is_object_prog	
+object_is_optimal	ported	Blade.Object.object_is_optimal	cD is Blade.Optimal.cD, with that module's pairing

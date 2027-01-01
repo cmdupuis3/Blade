@@ -1872,13 +1872,10 @@ let nativeBodiesEnabled () : bool =
     fpReassocEnabled () && not (Blade.LinAlgPatterns.reproScopeActive ())
     && Blade.Toolchain.envSwitch Blade.Knobs.nativeBodies <> Blade.Toolchain.SwitchOff
 
-/// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
-/// for the single consumer whose reassociation is NOT a source licence: the
-/// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`
-/// chain the user wrote (`(x + y) + z`) -- arithmetic no `comm` or builtin
-/// fold body covers. The 2026-10-17 default flip honours SOURCE licences; it
-/// does not invent one, so that merger keeps its old opt-in polarity (corpus
-/// reynolds/026 pins the default).
+/// Explicit reassociation permits changes beyond a source fold licence.
+/// The Reynolds merger may flatten a float chain (reynolds/026). An orbit
+/// sum may also introduce a weight product if contraction is enabled.
+/// An unset switch permits neither transformation.
 let fpReassocExplicitOptIn () : bool =
     Blade.Toolchain.envSwitch Blade.Knobs.fpReassoc = Blade.Toolchain.SwitchOn
     && not (fpReproEnabled ())

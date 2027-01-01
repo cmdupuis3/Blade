@@ -590,6 +590,21 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
         (match parses "compile" [ "f.blade"; "--verbose"; "-o"; "out.exe" ] with
          | Ok o -> o.Output = Some "out.exe" && o.Verbose
          | Error _ -> false) ""
+    recordCase "flags: only plan accepts mandatory transpose replay"
+        (match parses "plan" [ "--verify-transposes"; "f.blade"; "--json" ], parses "run" [ "f.blade"; "--verify-transposes" ] with
+         | Ok o, Error _ -> o.VerifyTransposes && o.Json && o.File = Some "f.blade"
+         | _ -> false) ""
+    recordCase "flags: whole-program verbs opt into Lean or explicitly turn it off"
+        ([ "check"; "plan"; "emit"; "compile"; "run" ] |> List.forall (fun verb ->
+            match parses verb [ "--verify-lean"; "f.blade" ], parses verb [ "f.blade"; "--no-verify-lean" ], parses verb [ "f.blade" ] with
+            | Ok on, Ok off, Ok unset -> on.VerifyLean = Some true && off.VerifyLean = Some false && unset.VerifyLean = None
+            | _ -> false)) ""
+    recordCase "flags: conflicting Lean options and IDE verification are refused"
+        ([ "plan", [ "--no-verify-lean"; "--verify-transposes" ]
+           "plan", [ "--verify-transposes"; "--no-verify-lean" ]
+           "compile", [ "--verify-lean"; "--no-verify-lean" ]
+           "ide check", [ "--verify-lean" ] ]
+         |> List.forall (fun (verb, flags) -> Result.isError (parses verb ("f.blade" :: flags)))) ""
     recordCase "flags: ide check takes --json on either side of the file"
         (match parses "ide check" [ "f.blade"; "--json" ], parses "ide check" [ "--json"; "f.blade" ] with
          | Ok a, Ok b -> a.File = Some "f.blade" && b.File = Some "f.blade"
@@ -7611,6 +7626,8 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "emitter-names"; "emitternames" ]; Run = Blocks [ Blade.Tests.EmitterNameTests.runEmitterNameTests ] }
       { Keys = [ "stack-guard"; "stackguard" ]; Run = Blocks [ Blade.Tests.StackGuardTests.runStackGuardTests ] }
       { Keys = [ "ring-prover"; "ringprover" ]; Run = Blocks [ Blade.Tests.RingProverTests.runRingProverTests ] }
+      { Keys = [ "proof-links"; "prooflinks" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksTests ] }
+      { Keys = [ "proof-bridge"; "proofbridge" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksTests; Blade.Tests.ProofBridgeTests.runProofBridgeTests ] }
       // Every tests/corpus directory is consumed by the default suite, the
       // interpreter differential and a `blade test <dir>` key. In-process,
       // no toolchain; also part of the full suite.
@@ -8076,6 +8093,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     | [ key ] when (testKeyRow key).IsSome -> Key (testKeyRow key).Value
     | "knobs" :: kargs -> Knobs kargs
     | [ ("ir-traversal" | "irtraversal"); "--write" ] -> Key { Keys = [ "ir-traversal" ]; Run = Blocks [ Blade.Tests.IRWalkerCensus.runIrWalkerCensusWrite ] }
+    | [ ("proof-bridge" | "proofbridge" | "proof-links" | "prooflinks"); "--write" ] -> Key { Keys = [ "proof-links" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksWrite ] }
     | "program-gen" :: gargs -> Key { Keys = [ "program-gen" ]; Run = Exits (fun () -> Blade.Tests.ProgramGen.dispatchProgramGen gargs) }
     | (("borrow-oracle" | "borrow-gen") as bkey) :: bargs -> Key { Keys = [ bkey ]; Run = Exits (fun () -> if bkey = "borrow-gen" then Blade.Tests.BorrowGen.dispatchBorrowGen bargs else Blade.Tests.BorrowOracle.dispatchBorrowOracle bargs) }
     // Only the pages whose repo-relative path contains `page`.

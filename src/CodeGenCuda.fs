@@ -2359,12 +2359,19 @@ let attachEpilogueLegs (producerId: IRId) (producer: LoopNestCodeGen) (names: Ma
                 ([ $"C++ lane: legs {legNames} fed inside `{lp.ProducerName}`'s producer loop ({where}); the joined pass over the operands is gone" ]
                  @ forms
                  @ [ "the results are bound at the join's own statement; the stored output and the fold's epilogue are unchanged" ])) }
+/// The packed walk and the scalar compact-row epilogue consume the same
+/// written product. The fixed dot tree below has its own rounding contract.
+let orbitProductUpdateCpp mode body (render: IRExpr -> string) (acc: string) =
+    match Blade.OrbitFold.productOperands mode body with
+    | Some (a,b) -> $"std::fma(({render a}), ({render b}), {acc})"
+    | None -> $"{acc} + ({render body})"
+
 /// A row's class partial, from ZERO, in a FIXED per-row scheme: the K-lane
 /// self-dot / sum tree (`blade_fold::sq|sum`, a fixed function of the data and
 /// K) for the dot-class bodies `x * x` and `x` over Float64, else eight
 /// scalar lanes over the row combined by a fixed tree. `target` receives it;
 /// `renderF` renders the cell body with the read bound to a name.
-let compactRowPartialLines (elemCpp: string) (accCpp: string) (body: IRExpr) (renderF: IRExpr -> string -> string)
+let compactRowPartialLines mode (elemCpp: string) (accCpp: string) (body: IRExpr) (renderF: IRExpr -> string -> string)
                            (target: string) (ptr: string) (cnt: string) : string list =
     let rv = Blade.OrbitFold.readVarId
     let isRead (e: IRExpr) = match e with IRVar (id, _) -> id = rv | _ -> false
@@ -2377,7 +2384,7 @@ let compactRowPartialLines (elemCpp: string) (accCpp: string) (body: IRExpr) (re
         (foldLanesUsedCell ()).Value <- true
         [ $"{target} = blade_fold::sum<double, 8>({ptr}, {cnt});" ]
     | _ ->
-        let fx = renderF body "__crx"
+        let update l = orbitProductUpdateCpp mode body (fun e -> renderF e "__crx") $"__crl{l}"
         let lanes = [ 0 .. 7 ]
         [ yield "{"
           yield $"    {accCpp} " + (lanes |> List.map (fun l -> $"__crl{l} = {accCpp}(0)") |> String.concat ", ") + ";"
@@ -2386,9 +2393,9 @@ let compactRowPartialLines (elemCpp: string) (accCpp: string) (body: IRExpr) (re
           yield "    size_t __crk = 0;"
           yield "    for (; __crk + 8 <= __crn; __crk += 8) {"
           for l in lanes do
-              yield $"        {{ const {elemCpp} __crx = __crp[__crk + {l}]; __crl{l} = __crl{l} + ({fx}); }}"
+              yield $"        {{ const {elemCpp} __crx = __crp[__crk + {l}]; __crl{l} = {update l}; }}"
           yield "    }"
-          yield $"    for (; __crk < __crn; __crk++) {{ const {elemCpp} __crx = __crp[__crk]; __crl0 = __crl0 + ({fx}); }}"
+          yield $"    for (; __crk < __crn; __crk++) {{ const {elemCpp} __crx = __crp[__crk]; __crl0 = {update 0}; }}"
           yield $"    {target} = ((__crl0 + __crl1) + (__crl2 + __crl3)) + ((__crl4 + __crl5) + (__crl6 + __crl7));"
           yield "}" ]
 
@@ -2427,17 +2434,18 @@ let buildCompactRowEpilogue (plan: Blade.Optimize.CompactRowPlan) (producer: Loo
         let renderF (body: IRExpr) (xName: string) =
             exprToCpp (Map.add Blade.OrbitFold.readVarId xName names) body
         let negBody = Blade.OrbitFold.negatedBody p
+        let rowPartial = compactRowPartialLines (Blade.OrbitFold.cppArithmetic p) elemCpp accCpp
         let body (row: string) (i: string) : string list =
             if p.Strict then
                 let len = $"(size_t){n} - 1 - {i}"
-                [ yield! compactRowPartialLines elemCpp accCpp p.Body renderF $"{arrName 0}[{i}]" row len
+                [ yield! rowPartial p.Body renderF $"{arrName 0}[{i}]" row len
                   if p.AccCount = 2 then
-                      yield! compactRowPartialLines elemCpp accCpp negBody renderF $"{arrName 1}[{i}]" row len ]
+                      yield! rowPartial negBody renderF $"{arrName 1}[{i}]" row len ]
             else
                 // weights [1; 2]: class 0 the diagonal cell, class 1 the rest
                 let fd = renderF p.Body "__crx"
                 [ yield $"{{ const {elemCpp} __crx = {row}[0]; {arrName 0}[{i}] = ({fd}); }}"
-                  yield! compactRowPartialLines elemCpp accCpp p.Body renderF $"{arrName 1}[{i}]" $"{row} + 1" $"(size_t){n} - 1 - {i}" ]
+                  yield! rowPartial p.Body renderF $"{arrName 1}[{i}]" $"{row} + 1" $"(size_t){n} - 1 - {i}" ]
         let names = [ for k in 0 .. p.AccCount - 1 -> arrName k ]
         Some { Prelude = [ $"// compact row classes (Blade.Optimize.planCompactRowClasses): the orbit fold's {p.AccCount} class partial(s) of each packed row of `{plan.ProducerName}`, computed from zero right after the row is stored" ]
                          @ (names |> List.map (fun a -> $"{accCpp}* {a} = new {accCpp}[{n}];"))

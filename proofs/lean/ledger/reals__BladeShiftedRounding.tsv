@@ -1,0 +1,17 @@
+rocq_name	status	lean_ref	note
+rpow_R	dropped		rpow is already the power of the CommRing (MomentClosure), so both sides are the same Lean term
+ofnat_INR	dropped		ofnat n and INR n are both the cast of n, so both sides are the same Lean term
+mex_is_shifted_sum	ported	Blade.Reals.ShiftedRounding.mex_is_shifted_sum	Smom is ShiftedMoments.smom at the reals
+prun_length	ported	Blade.Reals.ShiftedRounding.prun_length	
+crun_is_mean	ported	Blade.Reals.ShiftedRounding.crun_is_mean	
+pow_ge1	ported	Blade.Reals.ShiftedRounding.pow_ge1	
+Ee_nonneg	ported	Blade.Reals.ShiftedRounding.Ee_nonneg	
+rc_rnd	ported	Blade.Reals.ShiftedRounding.rc_rnd	
+rc_mul	ported	Blade.Reals.ShiftedRounding.rc_mul	
+Ee_mul	ported	Blade.Reals.ShiftedRounding.Ee_mul	
+fpow_rc	ported	Blade.Reals.ShiftedRounding.fpow_rc	
+mfl_rc	ported	Blade.Reals.ShiftedRounding.mfl_rc	
+shifted_moment_float_bound	ported	Blade.Reals.ShiftedRounding.shifted_moment_float_bound	
+central_moment_float_bound	ported	Blade.Reals.ShiftedRounding.central_moment_float_bound	
+pow_le_gamma	ported	Blade.Reals.RoundingBound.pow_le_gamma	the Rocq file repeats the statement of BladeRoundingBound.v; one Lean theorem serves both
+shifted_moment_gamma_bound	ported	Blade.Reals.ShiftedRounding.shifted_moment_gamma_bound	

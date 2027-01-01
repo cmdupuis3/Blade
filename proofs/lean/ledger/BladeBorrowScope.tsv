@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+defined_forgets	ported	Blade.BorrowScope.defined_forgets	
+replay_scoped	ported	Blade.BorrowScope.replay_scoped	
+scoped_pass	ported	Blade.BorrowScope.scoped_pass	
+next_pass	ported	Blade.BorrowScope.next_pass	
+unroll_outer	ported	Blade.BorrowScope.unroll_outer	
+join_covers	ported	Blade.BorrowScope.join_covers	
+range_continuation	ported	Blade.BorrowScope.range_continuation	
+scoped_range_elimination	ported	Blade.BorrowScope.scoped_range_elimination	
+off_unchanged	ported	Blade.BorrowScope.off_unchanged	
+shortcut_test_spec	ported	Blade.BorrowScope.shortcut_test_spec	
+decision_exact	ported	Blade.BorrowScope.decision_exact	

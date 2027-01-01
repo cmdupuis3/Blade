@@ -532,6 +532,9 @@ let internal resolveToolIn (dirs: string list) (tool: string) : string option =
         |> List.tryFind (fun p -> File.Exists p)
         |> Option.map (fun p -> Path.GetFullPath p)
 
+/// `resolveToolIn` over the directories a launch searches.
+let internal resolveTool (tool: string) : string option = resolveToolIn (toolSearchDirs ()) tool
+
 let private msys2Clang = @"C:\msys64\clang64\bin\clang.exe"
 
 /// The place besides PATH `resolveClang` looks, as a message says it.
@@ -548,7 +551,7 @@ let internal clangFallbackNote : string =
 let resolveClang () : string option =
     match Knobs.raw Knobs.llvmClang with
     | null | "" ->
-        if clangPathProbe.Value then Some (resolveToolIn (toolSearchDirs ()) "clang" |> Option.defaultValue "clang")
+        if clangPathProbe.Value then Some (resolveTool "clang" |> Option.defaultValue "clang")
         else
             if Platforms.os = Platforms.Windows && File.Exists msys2Clang then Some msys2Clang else None
     | over -> Some (over.Trim())

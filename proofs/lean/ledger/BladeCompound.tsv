@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+NoDup_filter'	mathlib	List.Nodup.filter	the same statement
+has_completion_witness	ported	Blade.Compound.has_completion_witness	
+compoundk_sound	ported	Blade.Compound.compoundk_sound	the mask M is an explicit first argument; Forall2 is List.Forall₂
+compoundk_complete	ported	Blade.Compound.compoundk_complete	
+compoundk_NoDup	ported	Blade.Compound.compoundk_NoDup	
+compoundk_denotation	ported	Blade.Compound.compoundk_denotation	
+compound_enum_denotation	ported	Blade.Compound.compound_enum_denotation	
+compound_enum_NoDup	ported	Blade.Compound.compound_enum_NoDup	
+compound_enum_pos	ported	Blade.Compound.compound_enum_pos	
+compound_rank_zero_ignores_mask	ported	Blade.Compound.compound_rank_zero_ignores_mask	
+rank2_subsumed	ported	Blade.Compound.rank2_subsumed	

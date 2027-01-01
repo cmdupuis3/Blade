@@ -1,0 +1,52 @@
+rocq_name	status	lean_ref	note
+supp_flat_length	ported	Blade.Boundary.supp_flat_length	flat_map is List.flatMap
+support_lower_bound	ported	Blade.Boundary.support_lower_bound	stronger: Cl_dec (decidable equality on classes) is not needed
+perturbable_is_sperturbable	ported	Blade.Boundary.perturbable_is_sperturbable	
+orbit_bound_from_support	ported	Blade.Boundary.orbit_bound_from_support	stronger: Cl_dec is not needed
+scls2_eq	ported	Blade.Boundary.scls2_eq	
+Ksep_Ksym	ported	Blade.Boundary.Ksep_Ksym	
+Ksep_zero	ported	Blade.Boundary.Ksep_zero	
+half_double	ported	Blade.Boundary.half_double	
+nth_map_seq	ported	Blade.Boundary.nth_map_seq	
+sep_determined	ported	Blade.Boundary.sep_determined	
+sep_read	ported	Blade.Boundary.sep_read	
+sep_prog_correct	ported	Blade.Boundary.sep_prog_correct	
+sep_prog_trace	ported	Blade.Boundary.sep_prog_trace	
+separable_beats_orbit_bound	ported	Blade.Boundary.separable_beats_orbit_bound	
+sep_prog_not_sym_correct	ported	Blade.Boundary.sep_prog_not_sym_correct	
+structured_kernel_beats_bound	ported	Blade.Boundary.structured_kernel_beats_bound	
+sep_lower_bound	ported	Blade.Boundary.sep_lower_bound	
+ask_then_run	ported	Blade.Boundary.ask_then_run	
+ask_then_trace	ported	Blade.Boundary.ask_then_trace	
+cover_spec	ported	Blade.Boundary.cover_spec	n <= 2 * len <= S n is a conjunction
+list_sum_zero_in	mathlib	List.sum_eq_zero_iff_forall_eq_nat	list_sum is List.sum; an iff, the Rocq lemma is its forward direction
+list_sum_map_zero	ported	Blade.Boundary.list_sum_map_zero	list_sum is List.sum
+zero_cover_g	ported	Blade.Boundary.zero_cover_g	
+zero_first_correct	ported	Blade.Boundary.zero_first_correct	
+zero_first_trace_zero	ported	Blade.Boundary.zero_first_trace_zero	
+sep_lower_bound_attained_at_zero	ported	Blade.Boundary.sep_lower_bound_attained_at_zero	n <= 2 * len <= S n is a conjunction
+lval_sub	ported	Blade.Boundary.lval_sub	
+csat_kill	ported	Blade.Boundary.csat_kill	
+remove_NoDup	mathlib	List.Nodup.filter	remove Nat.eq_dec x l is l.filter (y ≠ x); stated for every predicate
+remove_length_NoDup	ported	Blade.Boundary.remove_length_NoDup	remove Nat.eq_dec x l is l.filter (y ≠ x)
+shift_exists	ported	Blade.Boundary.shift_exists	Forall is a bounded quantifier over membership; remove is List.filter
+to_nat_shift_pair	ported	Blade.Boundary.to_nat_shift_pair	Z.to_nat is Int.toNat; the bound on u is kept as in Rocq, the Lean proof does not use it
+Ksep_two	ported	Blade.Boundary.Ksep_two	
+sep_positive_lower_bound	ported	Blade.Boundary.sep_positive_lower_bound	
+sep_worst_case_lower_bound	ported	Blade.Boundary.sep_worst_case_lower_bound	
+sep_query_complexity	ported	Blade.Boundary.sep_query_complexity	
+canonical2_inv	ported	Blade.Boundary.canonical2_inv	i <= j < n is a conjunction
+sep_canonical_separate	ported	Blade.Boundary.sep_canonical_separate	
+sep_storage_bound	ported	Blade.Boundary.sep_storage_bound	
+Ksym_free	ported	Blade.Boundary.Ksym_free	
+indicator_closed_free	ported	Blade.Boundary.indicator_closed_free	
+Ksym_indicator_closed	ported	Blade.Boundary.Ksym_indicator_closed	
+canonical_task_attained	ported	Blade.Boundary.canonical_task_attained	
+free_class_bound	ported	Blade.Boundary.free_class_bound	
+separable_nowhere_free	ported	Blade.Boundary.separable_nowhere_free	
+separable_not_free	ported	Blade.Boundary.separable_not_free	
+Ksep_not_indicator_closed	ported	Blade.Boundary.Ksep_not_indicator_closed	
+orbit_bound_boundary	ported	Blade.Boundary.orbit_bound_boundary	
+genericity_two_sides	ported	Blade.Boundary.genericity_two_sides	the failure of NoDup by decide
+pin_n3	ported	Blade.Boundary.pin_n3	by decide
+pin_n5	ported	Blade.Boundary.pin_n5	by decide

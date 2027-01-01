@@ -1,0 +1,4 @@
+rocq_name	status	lean_ref	note
+canonical_length	ported	Blade.Shape.canonical_length	
+app_split_length	mathlib	List.append_inj_left	the same statement
+enumShape_NoDup	ported	Blade.Shape.enumShape_NoDup	

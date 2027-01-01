@@ -1,0 +1,8 @@
+rocq_name	status	lean_ref	note
+blocked	ported	Blade.TypedProvenance.blocked	
+check_project	ported	Blade.TypedProvenance.check_project	
+splice_direct	ported	Blade.TypedProvenance.splice_direct	
+same_partition	ported	Blade.TypedProvenance.same_partition	
+unknown_later	ported	Blade.TypedProvenance.unknown_later	
+distinct_unknowns	ported	Blade.TypedProvenance.distinct_unknowns	
+call_loop_agreement	ported	Blade.TypedProvenance.call_loop_agreement	

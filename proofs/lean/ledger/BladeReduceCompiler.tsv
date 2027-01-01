@@ -1,0 +1,64 @@
+rocq_name	status	lean_ref	note
+phi_morph	mathlib	Int.castRingHom	phi is the cast from ℤ; this is the ring homomorphism
+phi_0	mathlib	Int.cast_zero	phi is the cast from ℤ
+phi_1	mathlib	Int.cast_one	phi is the cast from ℤ
+phi_add	mathlib	Int.cast_add	phi is the cast from ℤ
+phi_mul	mathlib	Int.cast_mul	phi is the cast from ℤ
+phi_of_nat	mathlib	Int.cast_natCast	phi and ofnat are the casts from ℤ and ℕ
+zev_phi	ported	Blade.ReduceCompiler.zev_phi	
+zmap_pdeg	ported	Blade.ReduceCompiler.zmap_pdeg	
+zmap_pbelow	ported	Blade.ReduceCompiler.zmap_pbelow	
+pev_below	ported	Blade.ReduceCompiler.pev_below	
+zev_below	ported	Blade.ReduceCompiler.zev_below	
+uni_rep	ported	Blade.ReduceCompiler.uni_rep	
+setv_same	ported	Blade.ReduceCompiler.setv_same	
+ofnat_plus	mathlib	Nat.cast_add	ofnat is the cast from ℕ
+ofnat_inj	mathlib	Nat.cast_injective	ofnat is the cast from ℕ; K_char0 is CharZero
+gridK_NoDup	ported	Blade.ReduceCompiler.gridK_NoDup	K_char0 is CharZero
+gridK_length	ported	Blade.ReduceCompiler.gridK_length	
+Forall_zero_peval	ported	Blade.ReduceCompiler.Forall_zero_peval	
+grid_complete	ported	Blade.ReduceCompiler.grid_complete	K_integral is NoZeroDivisors, K_char0 is CharZero
+phi_inj_zero	subsumed	Int.cast_eq_zero	the equivalence, for CharZero (K_char0); phi is the cast from ℤ
+tuples_length	ported	Blade.ReduceCompiler.tuples_length	
+tuples_complete	ported	Blade.ReduceCompiler.tuples_complete	
+nonroot_some	ported	Blade.ReduceCompiler.nonroot_some	
+nonroot_none	ported	Blade.ReduceCompiler.nonroot_none	K_integral is NoZeroDivisors, K_char0 is CharZero
+nonroot_some_K	ported	Blade.ReduceCompiler.nonroot_some_K	K_char0 is CharZero
+strip_split	ported	Blade.ReduceCompiler.strip_split	
+strip_last	ported	Blade.ReduceCompiler.strip_last	
+iszero_const0	ported	Blade.ReduceCompiler.iszero_const0	
+last_as_nth	ported	Blade.ReduceCompiler.last_as_nth	
+classify_total	ported	Blade.ReduceCompiler.classify_total	
+classify_refused	ported	Blade.ReduceCompiler.classify_refused	
+zev_const	ported	Blade.ReduceCompiler.zev_const	
+zev_add	ported	Blade.ReduceCompiler.zev_add	
+zev_mul	ported	Blade.ReduceCompiler.zev_mul	
+zev_psumE	ported	Blade.ReduceCompiler.zev_psumE	
+zev_ppow	ported	Blade.ReduceCompiler.zev_ppow	
+env_agree	ported	Blade.ReduceCompiler.env_agree	
+zev_Gk	ported	Blade.ReduceCompiler.zev_Gk	
+rstep_Gm	ported	Blade.ReduceCompiler.rstep_Gm	
+peval_app_zero	ported	Blade.ReduceCompiler.peval_app_zero	
+map_nth_seq	ported	Blade.ReduceCompiler.map_nth_seq	
+sstep_stripped	ported	Blade.ReduceCompiler.sstep_stripped	
+reduced_below	ported	Blade.ReduceCompiler.reduced_below	
+sstep_affine	ported	Blade.ReduceCompiler.sstep_affine	
+compile_certificate	ported	Blade.ReduceCompiler.compile_certificate	
+compile_sound_gen	ported	Blade.ReduceCompiler.compile_sound_gen	
+compile_sound_unstripped	ported	Blade.ReduceCompiler.compile_sound_unstripped	
+tailzero_domain	ported	Blade.ReduceCompiler.tailzero_domain	K_integral is NoZeroDivisors, K_char0 is CharZero
+compile_sound	ported	Blade.ReduceCompiler.compile_sound	K_integral is NoZeroDivisors, K_char0 is CharZero
+compile_checked_some	ported	Blade.ReduceCompiler.compile_checked_some	
+compile_checked_wf	ported	Blade.ReduceCompiler.compile_checked_wf	
+compile_checked_malformed	ported	Blade.ReduceCompiler.compile_checked_malformed	
+compile_checked_certificate	ported	Blade.ReduceCompiler.compile_checked_certificate	
+compile_checked_sound	ported	Blade.ReduceCompiler.compile_checked_sound	K_integral is NoZeroDivisors, K_char0 is CharZero
+nth_firstn_lt	ported	Blade.ReduceCompiler.nth_firstn_lt	
+cenv_witness	ported	Blade.ReduceCompiler.cenv_witness	
+sstep_truncated	ported	Blade.ReduceCompiler.sstep_truncated	
+compiler_runs	ported	Blade.ReduceCompiler.compiler_runs	
+compiled_affine_runs	ported	Blade.ReduceCompiler.compiled_affine_runs	
+compile_does_not_validate_wf	ported	Blade.ReduceCompiler.compile_does_not_validate_wf	
+compile_checked_refuses_escaped	ported	Blade.ReduceCompiler.compile_checked_refuses_escaped	
+compile_checked_refuses_rank_zero	ported	Blade.ReduceCompiler.compile_checked_refuses_rank_zero	
+compile_checked_runs	ported	Blade.ReduceCompiler.compile_checked_runs	

@@ -1,0 +1,10 @@
+// TEST: A strict odd orbit cancels without a residual from fusing only one sign
+// Each sign occurs three times. Rounding 3*hi before subtracting exact
+// 3*hi would leave one ulp of hi, magnified here into a unit error.
+type N = Idx<3>
+let hi: Float64 = 1.0000000000000002
+let K: Array<Float64 like AntisymIdx<3,N>> = method_for(range<AntisymIdx<3,N>>) <@> lambda(i,j,k) -> hi |> compute
+let total = reduce(K,(+),axes = 3)
+let residual = total * 4503599627370496.0
+// EXPECT: total = 0.0
+// EXPECT: residual = 0.0

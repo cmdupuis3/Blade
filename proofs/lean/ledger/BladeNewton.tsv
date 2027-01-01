@@ -1,0 +1,23 @@
+rocq_name	status	lean_ref	note
+cf_cons	ported	Blade.Newton.cf_cons	
+cf_zero	ported	Blade.Newton.cf_zero	
+elist_length	ported	Blade.Newton.elist_length	
+peval_elist_cons	ported	Blade.Newton.peval_elist_cons	
+peval_elist_zero	ported	Blade.Newton.peval_elist_zero	
+peval_elist_root	ported	Blade.Newton.peval_elist_root	
+shift_sum	ported	Blade.Newton.shift_sum	
+newton_cons	ported	Blade.Newton.newton_cons	
+newton_ext	ported	Blade.Newton.newton_ext	
+newton_identities	ported	Blade.Newton.newton_identities	by the Rocq induction on the list; cf_eq_esymm ties the coefficients to Mathlib's Multiset.esymm
+newton_difference	ported	Blade.Newton.newton_difference	
+kquot_length	subsumed	Blade.RankBound.quot_length	kquot is quot, stated there over any commutative ring
+kquot_identity	subsumed	Blade.RankBound.quot_identity	kquot is quot, stated there over any commutative ring
+kquot_zero	subsumed	Blade.RankBound.quot_zero	kquot is quot, stated there over any commutative ring
+many_roots_dom	subsumed	Blade.RankBound.many_roots	stated there over any commutative ring without zero divisors
+coefficients_from_values	ported	Blade.Newton.coefficients_from_values	R_integral is NoZeroDivisors
+peval_spike	ported	Blade.Newton.peval_spike	
+nth_spike	ported	Blade.Newton.nth_spike	
+peval_bump	ported	Blade.Newton.peval_bump	
+nth_bump	ported	Blade.Newton.nth_bump	
+bump_length	ported	Blade.Newton.bump_length	
+ideal_pair_from_bump	ported	Blade.Newton.ideal_pair_from_bump	R_integral is NoZeroDivisors; R_char0 is CharZero

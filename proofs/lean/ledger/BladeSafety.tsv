@@ -1,0 +1,10 @@
+rocq_name	status	lean_ref	note
+nth_error_seq'	subsumed	List.getElem?_range'	stated for any step; at step 1 the value is some (a + 1 * k)
+enum1_length	ported	Blade.Safety.enum1_length	
+roff_closed	ported	Blade.Safety.roff_closed	
+triangle_gen	ported	Blade.Safety.triangle_gen	
+typed_access_safe	ported	Blade.Safety.typed_access_safe	nth_error l k is l[k]?
+offset_in_range	ported	Blade.Safety.offset_in_range	
+offset_injective	ported	Blade.Safety.offset_injective	
+bidx_access_safe	ported	Blade.Safety.bidx_access_safe	the sigma types BIdx and RIdx are subtypes
+fusion_eliminates_buffer	ported	Blade.Safety.fusion_eliminates_buffer	

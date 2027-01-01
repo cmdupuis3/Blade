@@ -1,0 +1,48 @@
+rocq_name	status	lean_ref	note
+lsum_cons	mathlib	List.sum_cons	lsum is List.sum
+lsum_app	mathlib	List.sum_append	lsum is List.sum
+lsum_map_add	mathlib	List.sum_map_add	lsum is List.sum
+lsum_map_scale	mathlib	List.sum_map_mul_left	lsum is List.sum
+lsum_flat_map	ported	Blade.SymPower.lsum_flat_map	
+lsum_seq_shift	ported	Blade.SymPower.lsum_seq_shift	
+sflip_involutive	ported	Blade.SymPower.sflip_involutive	
+tri_le_closed	ported	Blade.SymPower.tri_le_closed	
+tri_lt_closed	ported	Blade.SymPower.tri_lt_closed	
+tri_lt_closed_sub	ported	Blade.SymPower.tri_lt_closed_sub	
+tri_partition	ported	Blade.SymPower.tri_partition	
+tri_sign_partition	ported	Blade.SymPower.tri_sign_partition	
+s2_halves_partition	ported	Blade.SymPower.s2_halves_partition	
+s2_halves_well_defined	ported	Blade.SymPower.s2_halves_well_defined	
+s2_cells_aux_spec	ported	Blade.SymPower.s2_cells_aux_spec	the match on the sign is kept in the statement
+s2_cells_spec	ported	Blade.SymPower.s2_cells_spec	
+s2_cells_aux_length	ported	Blade.SymPower.s2_cells_aux_length	
+s2_cells_length	ported	Blade.SymPower.s2_cells_length	
+s2_cells_partition	ported	Blade.SymPower.s2_cells_partition	
+s2_path_partition	ported	Blade.SymPower.s2_path_partition	
+s2_split_is_partition	ported	Blade.SymPower.s2_split_is_partition	
+s2_worked_count_1	ported	Blade.SymPower.s2_worked_count_1	the let is kept in the statement
+s2_worked_count_2	ported	Blade.SymPower.s2_worked_count_2	
+conv_deg0	ported	Blade.SymPower.conv_deg0	
+conv_cons	ported	Blade.SymPower.conv_cons	
+conv_ext_l	ported	Blade.SymPower.conv_ext_l	
+conv_ext_r	ported	Blade.SymPower.conv_ext_r	
+conv_add_l	ported	Blade.SymPower.conv_add_l	
+conv_zero_l	ported	Blade.SymPower.conv_zero_l	
+conv_delta	ported	Blade.SymPower.conv_delta	
+C_pascal	mathlib	Nat.choose_succ_succ'	C is Nat.choose
+C_zero_pos	mathlib	Nat.choose_zero_succ	C is Nat.choose
+vandermonde	ported	Blade.SymPower.vandermonde	the statement is the Rocq one over conv; the proof is Mathlib Nat.add_choose_eq through the bridge conv_eq_antidiagonal
+MC_deg0	ported	Blade.SymPower.MC_deg0	
+MC_0	ported	Blade.SymPower.MC_0	
+MC_pascal	ported	Blade.SymPower.MC_pascal	
+multiset_vandermonde	ported	Blade.SymPower.multiset_vandermonde	MC is Nat.multichoose (MC_eq_multichoose); Mathlib has no Vandermonde identity for it, so proved as in Rocq
+sector_sum_ext	ported	Blade.SymPower.sector_sum_ext	
+sym_sector_count	ported	Blade.SymPower.sym_sector_count	
+alt_sector_count	ported	Blade.SymPower.alt_sector_count	
+sector_sum_expand	ported	Blade.SymPower.sector_sum_expand	
+sym_copy_splitting	ported	Blade.SymPower.sym_copy_splitting	
+alt_copy_splitting	ported	Blade.SymPower.alt_copy_splitting	
+sym_sector_enum	ported	Blade.SymPower.sym_sector_enum	
+sector_list_2_3	ported	Blade.SymPower.sector_list_2_3	
+sym_sector_2_3	ported	Blade.SymPower.sym_sector_2_3	
+alt_sector_2_3	ported	Blade.SymPower.alt_sector_2_3	

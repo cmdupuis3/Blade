@@ -406,6 +406,20 @@ let private checkTool (key: string) (exe: string) (purpose: string) : CheckResul
     else
         { Key = key; Title = exe; Status = StatusMissing; Detail = $"optional -- {purpose}"; Origin = "" }
 
+/// The Lean proof layer (docs/proofs.md "The Lean layer"): `lake`, the pinned
+/// `lean`, Mathlib's prebuilt objects and the built library, in one row. It is
+/// there as a whole or it is missing: only `blade test proof-bridge` uses it.
+let private checkLean () : CheckResult =
+    let row status detail = { Key = "lean"; Title = "lean"; Status = status; Detail = detail; Origin = "" }
+    match LeanLayer.find () with
+    | Ok layer -> row StatusOk $"{layer.Version}; Mathlib's objects present; {layer.Modules} modules of proofs/lean built"
+    | Error why ->
+        let replay =
+            match Blade.LeanLayer.replayRunner () with
+            | Ok _ -> "Lake and the transpose replay project found"
+            | Error _ -> "transpose replay unavailable"
+        row StatusMissing $"optional full proof library ({replay}): {why}"
+
 /// WHICH stdlib the compiler will actually read, and whether any other root on
 /// its search path disagrees with that one.
 ///
@@ -483,7 +497,8 @@ let collectChecks () : CheckResult list =
       checkTool "make" "make" "needed for `blade setup --blas=source`"
       checkTool "gfortran" "gfortran" "needed for OpenBLAS's LAPACK half under --blas=source"
       checkTool "git" "git" "needed for `blade setup --blas=source` (clone)"
-      checkTool "coq" "coqc" "needed only to re-verify proofs/" ]
+      checkTool "coq" "coqc" "needed only to re-verify proofs/"
+      checkLean () ]
 
 /// Healthy = the required core (g++ compiles and runs) is up. Everything
 /// else is optional and reports without failing the exit code.

@@ -8222,7 +8222,7 @@ let aliasRootOf (env: TypeEnv) (name: string) (vid: IRId) : (string * IRId) opti
 ///
 /// This is the identity of the NAME. `loopOperandIdentity` below, which every
 /// former calls, first reads a named structural view through to the array it
-/// holds.
+/// holds. The guards are modelled (proof link name-identity).
 let private nameOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentity =
     if env.DenseAscription then AIDAlias (AIDLiteral (env.Shared.Builder.FreshId()), name) else
     match env.Shared.SharingParamIdentities.TryGetValue vid with
@@ -8237,7 +8237,7 @@ let private nameOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : Arra
 // ---------------------------------------------------------------------------
 // STRUCTURAL OPERAND IDENTITY (docs/plans/plan-identity-transpose-compute.md,
 // "What to implement in Blade" step 1; formalism 8.3 "Structural views";
-// proofs/BladeStructuralAB.v, change A; rule `structural-identity v1`)
+// proof link structural-identity; rule `structural-identity v1`)
 //
 // An operand that is a CHAIN of transposes, whole-array negations and
 // conjugations over a bare variable reads ONE array through a coordinate
@@ -8303,7 +8303,8 @@ type internal StructuralChain =
       /// The operand as written (the record's spelling).
       Text: string
       /// `C = <its view>` when the written base is a named view.
-      Through: string option }
+      Through: string option
+      ThroughId: IRId option }
 
 /// The (root, summary) key of StructuralViewNames.
 let internal structuralViewKey (rootId: IRId) (p: int[]) (a: Blade.StructuralTransform.Action) : struct (IRId * string) =
@@ -8366,7 +8367,7 @@ and private structuralViewOf (env: TypeEnv) (allowBare: bool) (te: TypedExpr) : 
                  match aliasRootOf env root rootId with
                  | Some (_, classVid) -> classVid
                  | None -> rootId
-             if inRange then Some { Root = root; RootId = rootId; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through } else None
+             if inRange then Some { Root = root; RootId = rootId; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through; ThroughId = Option.map (fun _ -> vid) through } else None
          | _ -> None)
     | _ -> None
 
@@ -8470,6 +8471,24 @@ let loopOperandIdentity (env: TypeEnv) (name: string) (vid: IRId) : ArrayIdentit
          | _ -> own ())
     | _ -> own ()
 
+let private selectedView (env: TypeEnv) id =
+    let _, _, _, steps = env.Shared.StructuralViewBinders[id]
+    Blade.StructuralReplay.Named (id, steps)
+
+// Retain the chosen identity independently of the optional diagnostic log.
+let private captureIdentity (env: TypeEnv) (chain: StructuralChain) resultType subject binding p a selected =
+    let resolve t =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem at -> mkArrayLike { at with ElemType = env.Shared.Subst.Resolve at.ElemType }
+        | t -> t
+    let rootType =
+        match env.Variables.TryFind chain.Root with
+        | Some vi when vi.VarId = chain.RootId -> resolve vi.Type
+        | _ -> IRTUnit
+    env.Shared.StructuralIdentities.Add (
+        Blade.StructuralReplay.propose subject chain.ClassId chain.RootId rootType (resolve resultType)
+            chain.Ops p a binding chain.ThroughId selected)
+
 /// THE identity of a CHAIN operand (structuralChainOf), or None when the
 /// operand is no chain or its root is not proved stable (the caller then
 /// mints the fresh identity it always has). Records the decision either way.
@@ -8477,7 +8496,7 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
     if env.DenseAscription then None else
     match structuralChainOf env te with
     | None -> None
-    | Some { Root = name; RootId = vid; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through } ->
+    | Some ({ Root = name; RootId = vid; ClassId = classId; Rank = rank; Ops = ops; Text = text; Through = through } as chain) ->
         let through = through |> Option.map (fun t -> $"read through the named view {t}") |> Option.toList
         let record (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
             if Blade.Effects.Decisions.active () then
@@ -8485,6 +8504,8 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
                 Blade.Effects.Decisions.record
                     { Rule = structuralIdentityRule; Version = 1; Span = span; Subject = text
                       Outcome = outcome; Evidence = evidence }
+        let applied (stable: string) (what: string) =
+            record Blade.Effects.Applied (what :: through @ [ stable; Blade.ProofLinks.evidence "structural-identity" ])
         match structuralRootStability env name vid with
         | Error why ->
             record (Blade.Effects.Declined why) [ "the operand is its own array for the identity groups and the sharing partition" ]
@@ -8493,10 +8514,11 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
             let p, a = Blade.StructuralTransform.summarize rank ops
             let rootId = loopOperandIdentity env name vid
             let neutral = p = Array.init rank id && not a.Negated && not a.Conjugated
+            let capture = captureIdentity env chain te.Type text None p a
             if neutral then
-                record Blade.Effects.Applied
-                    ([ $"the chain is neutral (identity permutation, no residual action): the operand IS `{name}` for the identity groups and the sharing partition" ]
-                     @ through @ [ stable ])
+                capture Blade.StructuralReplay.Root
+                applied stable
+                    $"the chain is neutral (identity permutation, no residual action): the operand IS `{name}` for the identity groups and the sharing partition"
                 Some (AIDAlias (rootId, text))
             else
                 let mapped = AIDMapped (rootId, List.ofArray p, a.Negated, a.Conjugated)
@@ -8511,14 +8533,14 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
                     | _ -> None
                 match named with
                 | Some (viewName, viewVid) ->
-                    record Blade.Effects.Applied
-                        ([ $"a view of `{name}`: {identityText mapped}; the module binding `{viewName}` holds this view and is never written, so the operand IS `{viewName}`" ]
-                         @ through @ [ stable ])
+                    capture (selectedView env viewVid)
+                    applied stable
+                        $"a view of `{name}`: {identityText mapped}; the module binding `{viewName}` holds this view and is never written, so the operand IS `{viewName}`"
                     Some (AIDAlias (loopOperandIdentity env viewName viewVid, text))
                 | None ->
-                    record Blade.Effects.Applied
-                        ([ $"a view of `{name}`: {identityText mapped}; one array with every operand of the same root, permutation and action" ]
-                         @ through @ [ stable ])
+                    capture Blade.StructuralReplay.Mapped
+                    applied stable
+                        $"a view of `{name}`: {identityText mapped}; one array with every operand of the same root, permutation and action"
                     Some (AIDAlias (mapped, text))
 
 /// NAMED STRUCTURAL VIEWS, the checker's half (the header above). Called by
@@ -8531,7 +8553,7 @@ let internal structuralChainIdentity (env: TypeEnv) (te: TypedExpr) : ArrayIdent
 /// the view, equal to it for as long as neither is written. The first view
 /// with a given summary over a root names that view (StructuralViewNames); a
 /// later binding joins that first name, including a plain alias of the view.
-/// A plain alias adds no operations (BladeViewAlias.resolve_key). A NEUTRAL chain
+/// A plain alias adds no operations (proof link view-alias). A NEUTRAL chain
 /// names nothing (its summary is the root's own). Records the verdict as
 /// `[structural-identity v1]`.
 let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscription: bool)
@@ -8581,6 +8603,10 @@ let recordStructuralViewMember (env: TypeEnv) (mutability: BindingMut) (hasAscri
                     else
                         env.Shared.StructuralViewNames[key] <- (name, varId)
                         $"`{name}` names the view {identityText (AIDMapped (AIDVariable chain.Root, List.ofArray p, a.Negated, a.Conjugated))}: every operand with that summary is `{name}`"
+                let selected =
+                    if neutral then Blade.StructuralReplay.Root
+                    else selectedView env (snd env.Shared.StructuralViewNames[key])
+                captureIdentity env chain tValue.Type name (Some varId) p a selected
                 record Blade.Effects.Applied ([ $"`{name}` = {chain.Text}"; naming ] @ evidence)
 
 /// THE identity of an OPERAND EXPRESSION whenever it has one: a bare variable
@@ -8787,6 +8813,7 @@ let internal noteSharingRelevance (env: TypeEnv) (srcEnv: TypeEnv) (funcVarId: I
 /// (sharingVariantHook) -- or, the callee being ineligible or the call under a
 /// dense ascription, None with the decline on `blade plan`. None also for the
 /// all-distinct partition (the generic declaration IS that elaboration).
+/// (The classes: proof link sharing-partition.)
 let internal sharingInstanceHead (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) : TypeResult<TypedExpr> option =
     // The head must NAME the declaration itself: a `let k = f` alias can be
     // reassigned in its scope (`k = g`), and calleeDeclId follows the alias's

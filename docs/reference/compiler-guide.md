@@ -228,6 +228,24 @@ free of a dense array itself: `denseType`, `denseRowsType`, `denseAlloc`, `dense
 needs no care: `a[i][j]`, `a.data[i]` and `a.extents[d]` are the same in both. A routine that takes a `T**` gets
 `row_table(a.data, rows)`.
 
+## Citing a theorem
+
+A source comment does not name a file or a result of the proof tower. It cites a link: `proof link <id>`, an
+entry of `src/ProofLinks.fs`. An entry has the files and functions that cite it, one sentence on what the
+theorems say there, and the theorems.
+
+- To cite: add the entry, or add your file and function to an existing one, and write `proof link <id>` in the
+  comment. Then run `blade test proof-links --write`, which rewrites `proofs/lean/compiler-links.tsv`.
+- Cite only a result that says what the comment needs. The sentence says what the theorem says about its model,
+  not that the F# was verified.
+- `lean` names a result Lean has checked, `rocq` one that only Rocq has. The ledger in `proofs/lean/ledger/`
+  decides, and `blade test proof-links` fails until the entry agrees with it.
+- A decision that `blade plan` reports and that rests on a link prints `ProofLinks.evidence "<id>"` last.
+- A function a theorem is about should have a row group in `tests/ProofBridgeTests.fs`. The group calls the
+  function itself (make it `internal`, not `private`) and compares it with a definition of
+  `proofs/lean/BladeProofs/`, never with a copy of the model in the test. When you change such a function, run
+  `blade test proof-bridge`.
+
 ## Names in generated C++
 
 All names come from one table per program, `CodeGenState.installCppNameTable`. A user's name that C++ or

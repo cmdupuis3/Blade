@@ -1,0 +1,17 @@
+rocq_name	status	lean_ref	note
+diagonal_swap_is_symmetry	ported	Blade.Core.diagonal_swap_is_symmetry	
+per_dim_swap_not_symmetry	ported	Blade.Core.ProductCounterexample.per_dim_swap_not_symmetry	
+counting_lemma_r2	ported	Blade.Core.counting_lemma_r2	
+counting_3_3	ported	Blade.Core.counting_3_3	
+reynolds_lat_swap	ported	Blade.Core.reynolds_lat_swap	
+reynolds_lon_swap	ported	Blade.Core.reynolds_lon_swap	
+reynolds_full_product_symmetry	ported	Blade.Core.reynolds_full_product_symmetry	
+reynolds_canonical_access	ported	Blade.Core.reynolds_canonical_access	the destructuring lets are written with the projections .1 and .2; le_dec is a decidable if
+lj2_forward	ported	Blade.Core.lj2_forward	the destructuring let is written with projections
+lj2_backward	ported	Blade.Core.lj2_backward	the destructuring let is written with projections
+lj3_forward	ported	Blade.Core.lj3_forward	the destructuring let is written with projections
+lj3_backward	ported	Blade.Core.lj3_backward	the destructuring let is written with projections
+access_exact	ported	Blade.Core.access_exact	the destructuring let is written with projections
+canon_identifies_orbit	ported	Blade.Core.canon_identifies_orbit	
+indexing_total	ported	Blade.Core.indexing_total	vacuous by construction, as the Rocq file itself says
+versioning_explosion	ported	Blade.Core.versioning_explosion	an instance of Nat.pow_le_pow_left

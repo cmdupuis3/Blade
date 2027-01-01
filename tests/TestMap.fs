@@ -72,6 +72,19 @@ let rows : Row list =
       // ---- whole-corpus forms of blocks whose fast part runs
       left "emitter-names" [ "src/CodeGenEmitterNames.fs"; "src/CodeGenState.fs" ]
       left "ir-traversal" [ "src/IR.fs" ]
+      left "proof-bridge"
+          [ "src/ProofLinks.fs"; "src/LeanLayer.fs"; "src/StructuralTransform.fs"; "src/IRStorage.fs"
+            "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"
+            "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/"; "src/TypeCheckInferArith.fs"
+            "src/CodeGen.fs"; "src/CodeGenBinding.fs"; "src/CodeGenExpr.fs"; "src/CodeGenLoopNest.fs"; "src/CodeGenState.fs"
+            "src/StructuralReplay.fs"; "src/BackendProjection.fs"; "src/KernelReplay.fs"; "src/BackendReplay.fs"; "src/TypedAst.fs"; "src/TypeEnv.fs"; "src/TypeCheckInfer.fs"; "tests/corpus/structural-identity/"
+            "src/TransposeReplay.fs"; "src/ProofObligations.fs"; "src/ComputationReplay.fs"; "src/OptimizeTranspose.fs"; "src/OptimizePlans.fs"; "src/Types.fs"
+            "src/IR.fs"; "src/Cli.fs"; "src/CliCommands.fs"; "Blade.fsproj"
+            "tests/corpus/index-types/546_"; "tests/corpus/index-types/547_"; "tests/corpus/index-types/553_"
+            "tests/corpus/index-types/554_"; "tests/corpus/index-types/555_"; "tests/corpus/index-types/556_"
+            "tests/corpus/index-types/551_"; "tests/corpus/index-types/558_"; "tests/corpus/index-types/559_"
+            "tests/corpus/index-types/560_"; "tests/corpus/index-types/561_"; "tests/corpus/index-types/562_"
+            "tests/corpus/index-types/568_" ]
       // ---- other instruments, never called for by a change
       left "--llvm-backend" []
       left "--llvm" []
@@ -79,7 +92,7 @@ let rows : Row list =
       left "diff-oracle" []
       left "timing" [] ]
     @ whole
-        [ "smoke"; "harness-integrity"; "strict-pins"; "validation-codes"; "ring-prover"; "corpus-wiring"; "surfacing"; "surface"
+        [ "smoke"; "harness-integrity"; "strict-pins"; "validation-codes"; "ring-prover"; "proof-links"; "corpus-wiring"; "surfacing"; "surface"
           "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"; "vector-math"
           "doctor"; "closure-capture"; "setup"; "multifile"; "module-resolve"; "shapespec"; "flatpath"
           "instance-guards"; "access"; "private-memo-plan"; "zarr-sample"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"
@@ -118,6 +131,7 @@ let private testFiles : Map<string, string> =
         "program-gen", "tests/ProgramGen.fs"
         "emitter-names", "tests/EmitterNameTests.fs"
         "ir-traversal", "tests/IRWalkerCensus.fs"
+        "proof-bridge", "tests/ProofBridgeTests.fs"
         "omp-coverage", "tests/OmpTests.fs"
         "omp-reduce", "tests/OmpTests.fs"
         "cuda", "tests/CudaTests.fs" ]

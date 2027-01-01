@@ -57,7 +57,10 @@ timed): the last digits may then differ, also between two places that spell the 
 
 A maximum or a minimum of fewer than 32 cells of known length stays first to last, cell by cell.
 
-Separately, `a * b + c` may be rounded once instead of twice.
+Separately, `a * b + c` may be rounded once instead of twice. For
+[orbit sums](symmetric-arrays.md#automatic-fused-multiply-add), this applies
+to written products by default. Fusing a compiler-derived count as a
+weight also requires explicit `BLADE_FP_REASSOC=1`.
 
 ## Asking for reproducible results
 

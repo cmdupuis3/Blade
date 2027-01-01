@@ -1,0 +1,50 @@
+rocq_name	status	lean_ref	note
+zsumf_ext	mathlib	Finset.sum_congr	zsumf f n is ∑ i ∈ Finset.range n, f i
+zsumf_zero	mathlib	Finset.sum_eq_zero	zsumf f n is ∑ i ∈ Finset.range n, f i
+zsumf_add	mathlib	Finset.sum_add_distrib	zsumf f n is ∑ i ∈ Finset.range n, f i
+zsumf_scale	mathlib	Finset.mul_sum	zsumf f n is ∑ i ∈ Finset.range n, f i; the equation is read from right to left
+zsumf_swap	mathlib	Finset.sum_comm	zsumf f n is ∑ i ∈ Finset.range n, f i
+zsumf_single	mathlib	Finset.sum_eq_single_of_mem	zsumf f n is ∑ i ∈ Finset.range n, f i
+zrsum_zsumf	subsumed	Blade.MomentClosure.sum_map_range'	the instance at ℤ
+skip_neq	ported	Blade.RankBound.skip_neq	
+unskip_skip	ported	Blade.RankBound.unskip_skip	
+skip_lt	ported	Blade.RankBound.skip_lt	
+zsumf_skip	ported	Blade.RankBound.zsumf_skip	stronger: over any commutative additive monoid
+zfind_nonzero	ported	Blade.RankBound.zfind_nonzero	stronger: over any type with a zero, no decidable equality
+elimination_identity	ported	Blade.RankBound.elimination_identity	stronger: over any commutative ring
+homogeneous_has_solution	ported	Blade.RankBound.homogeneous_has_solution	stronger: over any nontrivial commutative ring; from Mathlib's le_of_fin_injective, not by elimination
+zD_factor	ported	Blade.RankBound.zD_factor	
+poly_rank_bound_rows	ported	Blade.RankBound.poly_rank_bound_rows	
+poly_rank_bound_cols	ported	Blade.RankBound.poly_rank_bound_cols	
+poly_rank_certificate	ported	Blade.RankBound.poly_rank_certificate	
+quot_length	ported	Blade.RankBound.quot_length	stronger: over any commutative ring
+quot_identity	ported	Blade.RankBound.quot_identity	stronger: over any commutative ring
+quot_zero	ported	Blade.RankBound.quot_zero	stronger: over any commutative ring
+many_roots	ported	Blade.RankBound.many_roots	stronger: over any commutative ring without zero divisors
+zsumf_head	subsumed	Finset.sum_range_succ'	the same equation with the two summands swapped
+zsumf_peval	ported	Blade.RankBound.zsumf_peval	stronger: over any commutative ring
+NoDup_map_in	mathlib	List.Nodup.map_on	
+many_roots_fn	ported	Blade.RankBound.many_roots_fn	stronger: over any commutative ring without zero divisors
+ofnat_Z	dropped		a conversion between two readings of a nat in Z; in Lean ofnat is already the cast to ℤ, so both sides are the same term
+pevDZ_ppow_var	ported	Blade.RankBound.pevDZ_ppow_var	
+zD_ppow_var	ported	Blade.RankBound.zD_ppow_var	
+zD_pPn	ported	Blade.RankBound.zD_pPn	
+zD_pPn_unit	ported	Blade.RankBound.zD_pPn_unit	
+moment_summary_needs_r_coordinates	ported	Blade.RankBound.moment_summary_needs_r_coordinates	
+zpow_add	mathlib	pow_add	zpow is the power on ℤ with a natural exponent
+zpow_mul	mathlib	pow_mul	zpow is the power on ℤ with a natural exponent; read from right to left
+zpow_two_nat	mathlib	Nat.cast_pow	at 2, cast to ℤ; read from right to left
+squaring_needs_min_N_H_coordinates	ported	Blade.RankBound.squaring_needs_min_N_H_coordinates	
+pevDZ_agree	ported	Blade.RankBound.pevDZ_agree	
+pevDZ_subst	ported	Blade.RankBound.pevDZ_subst	
+maxvar_subst	ported	Blade.RankBound.maxvar_subst	
+maxvar_nth	ported	Blade.RankBound.maxvar_nth	
+p10_not_finitely_generated	ported	Blade.RankBound.p10_not_finitely_generated	
+zpow_dominance	ported	Blade.RankBound.zpow_dominance	
+zq2_pow3	ported	Blade.RankBound.zq2_pow3	
+power_not_closed_SQ	ported	Blade.RankBound.power_not_closed_SQ	
+pevDZ_ppow	ported	Blade.RankBound.pevDZ_ppow	
+pevDZ_pPnF	ported	Blade.RankBound.pevDZ_pPnF	
+zsumf_trunc	ported	Blade.RankBound.zsumf_trunc	
+zsumf_S	mathlib	Finset.sum_range_succ	zsumf f n is ∑ i ∈ Finset.range n, f i
+power_not_poly_closed	ported	Blade.RankBound.power_not_poly_closed	

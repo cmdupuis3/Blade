@@ -1353,6 +1353,10 @@ and SharedTables() =
     /// after its own write check. Chains compose over the root. Populated by
     /// checkDecl only. Shared by reference.
     member val StructuralViewBinders : System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list> = System.Collections.Generic.Dictionary<IRId, string * IRId * string option * Blade.StructuralTransform.TnfOp list>() with get
+    member val StructuralIdentities = ResizeArray<Blade.StructuralReplay.Pending>() with get
+    member this.RestoreIdentities() =
+        let n = this.StructuralIdentities.Count
+        fun () -> this.StructuralIdentities.RemoveRange(n, this.StructuralIdentities.Count - n)
     /// THE NAME OF A VIEW: (root binder id, summary) -> the FIRST named view
     /// with that summary (name, binder id). A chain operand whose summary has
     /// a name takes that binder's identity, so `C` keeps the identity it

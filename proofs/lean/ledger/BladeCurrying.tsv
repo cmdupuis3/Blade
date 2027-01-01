@@ -1,0 +1,9 @@
+rocq_name	status	lean_ref	note
+enumShape_single	ported	Blade.Currying.enumShape_single	
+rect_arrow_redundant	ported	Blade.Currying.rect_arrow_redundant	
+sym_arrow_not_factorable	ported	Blade.Currying.sym_arrow_not_factorable	
+identity_needs_every_position	ported	Blade.Currying.identity_needs_every_position	
+comm_needs_kernel	ported	Blade.Currying.comm_needs_kernel	
+two_maximal_curryings	ported	Blade.Currying.two_maximal_curryings	the section variable r is an explicit argument; the unused section hypothesis 1 <= r is not an argument
+method_spec_ok	ported	Blade.Currying.method_spec_ok	
+object_spec_ok	ported	Blade.Currying.object_spec_ok	the section hypothesis 1 <= r is an explicit argument

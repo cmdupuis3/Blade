@@ -1,0 +1,8 @@
+rocq_name	status	lean_ref	note
+fold_mul_app	mathlib	List.prod_append	fold_right Nat.mul 1 is List.prod
+enumShape_app	ported	Blade.Trinity.enumShape_app	
+enumShape_app_length	ported	Blade.Trinity.enumShape_app_length	
+trinity_fold_closure	ported	Blade.Trinity.trinity_fold_closure	concat is List.flatten, Forall2 is List.Forall₂
+rew_rt	ported	Blade.Trinity.rew_rt	eq_rect at the identity family is cast; Set is Type
+nat_not_arrow	ported	Blade.Trinity.nat_not_arrow	Set is Type
+output_family_not_constant	ported	Blade.Trinity.output_family_not_constant	

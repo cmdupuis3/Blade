@@ -1,0 +1,40 @@
+rocq_name	status	lean_ref	note
+canon_mod	ported	Blade.NumericContract.canon_mod	Z.modulo is Int.fmod; the section hypothesis 0 < m is not needed
+val_wrap	ported	Blade.NumericContract.val_wrap	
+val_canon	ported	Blade.NumericContract.val_canon	
+Zm_eq	ported	Blade.NumericContract.Zm_eq	
+wrap_val	ported	Blade.NumericContract.wrap_val	
+wrap_eq	ported	Blade.NumericContract.wrap_eq	
+wrap_add	ported	Blade.NumericContract.wrap_add	holds for every m; the section hypothesis 0 < m is not needed
+wrap_mul	ported	Blade.NumericContract.wrap_mul	holds for every m; the section hypothesis 0 < m is not needed
+wrap_sub	ported	Blade.NumericContract.wrap_sub	
+wrap_opp	ported	Blade.NumericContract.wrap_opp	holds for every m; the section hypothesis 0 < m is not needed
+Zm_ring_theory	ported	Blade.NumericContract.Zm_ring_theory	the nine laws of ring_theory as a conjunction in Rocq's order, for every m; the CommRing instance Zm.instCommRing is built from it
+wrap_rsum	ported	Blade.NumericContract.wrap_rsum	by map_list_sum for the ring homomorphism wrapHom; 0 < m is not needed
+wrap_rpow	ported	Blade.NumericContract.wrap_rpow	by map_pow for wrapHom; 0 < m is not needed
+wrap_ofnat	ported	Blade.NumericContract.wrap_ofnat	by map_natCast for wrapHom; 0 < m is not needed
+wrap_psum	ported	Blade.NumericContract.wrap_psum	0 < m is not needed
+wrapped_moment_reduction_sound	ported	Blade.NumericContract.wrapped_moment_reduction_sound	the ring of Zm_ring_theory is the CommRing instance Zm.instCommRing; 0 < m is not needed
+wrap_qr	ported	Blade.NumericContract.wrap_qr	0 < m is not needed
+wrap_mom	ported	Blade.NumericContract.wrap_mom	0 < m is not needed
+wrap_Gm	ported	Blade.NumericContract.wrap_Gm	0 < m is not needed
+wrapped_reduced_run_is_residue	ported	Blade.NumericContract.wrapped_reduced_run_is_residue	0 < m is not needed
+sread_wrap	ported	Blade.NumericContract.sread_wrap	m / 2 and m mod 2 are Int division by 2, equal to Rocq's floor division for this divisor
+wrapped_observation_exact	ported	Blade.NumericContract.wrapped_observation_exact	
+int64_modulus_pos	ported	Blade.NumericContract.int64_modulus_pos	
+int64_observation_exact	ported	Blade.NumericContract.int64_observation_exact	
+rational_moment_reduction_sound	ported	Blade.NumericContract.rational_moment_reduction_sound	Qc (canonical rationals with Leibniz equality) is Mathlib's Rat
+rne_opp	ported	Blade.NumericContract.rne_opp	
+rne_exact	ported	Blade.NumericContract.rne_exact	the precision p is an Int and 2 ^ p is 2 ^ p.toNat, equal to Rocq's Z.pow for p >= 0; Z.log2 is zlog2
+binade_log2	ported	Blade.NumericContract.binade_log2	2 ^ p is 2 ^ p.toNat (p >= 1); Z.log2 is zlog2
+rne_binade_even	ported	Blade.NumericContract.rne_binade_even	2 ^ p is 2 ^ p.toNat (p >= 1)
+rne_binade_odd	ported	Blade.NumericContract.rne_binade_odd	2 ^ p is 2 ^ p.toNat (p >= 1); Z.even t is t % 2 = 0
+pow2_split	ported	Blade.NumericContract.pow2_split	2 ^ p is 2 ^ p.toNat (p >= 1)
+rne_pow2	ported	Blade.NumericContract.rne_pow2	2 ^ p is 2 ^ p.toNat (p >= 1)
+rne_tie	ported	Blade.NumericContract.rne_tie	2 ^ p is 2 ^ p.toNat (p >= 2)
+pow2_gt	ported	Blade.NumericContract.pow2_gt	2 ^ p is 2 ^ p.toNat (p >= 2)
+rounding_breaks_update_original_inexact	ported	Blade.NumericContract.rounding_breaks_update_original_inexact	2 ^ p is 2 ^ p.toNat (p >= 2)
+rounding_breaks_update_reduced_inexact	ported	Blade.NumericContract.rounding_breaks_update_reduced_inexact	2 ^ p is 2 ^ p.toNat (p >= 2)
+rounded_update_not_closed	ported	Blade.NumericContract.rounded_update_not_closed	
+disjointb_sound	ported	Blade.NumericContract.disjointb_sound	
+no_ordering_recovers_the_reduced_value	ported	Blade.NumericContract.no_ordering_recovers_the_reduced_value	decide +kernel; the triples of orders3 associate to the right, the lists are the same

@@ -1611,6 +1611,100 @@ let private foldStateEmission () : bool list =
         | Error e, _ -> resultLine Fail name $"llvm refused the in-place fold: {e}"; false
     [ on; off; llvm ]
 
+/// Pin the allocation decision in both emitters, independently of the
+/// numeric oracle. An explicit count query alone must never make a table.
+let private orbitCardinalityCases () =
+    let input =
+        "type N = Idx<4>\n"
+        + "let S: Array<Int64 like SymIdx<4, N>> = method_for(range<SymIdx<4, N>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(k) |> compute\n"
+    let folded = input + "let row = reduce(S,(+),axes = 3)\n"
+    let check label src (mode: string option) table =
+        let name = "orbit_column_" + label
+        let llvm = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+        match cppOfSource name src, llvm with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let form (s: string) =
+                match mode with
+                | Some m -> s.Contains("orbit cardinality: " + m)
+                | None -> not (s.Contains "orbit cardinality:")
+            let copies (s: string) (marker: string) = s.Split(marker, System.StringSplitOptions.None).Length - 1
+            let c = copies cpp "static constexpr unsigned char __orbit_counts[]"
+            let l =
+                ll.Split('\n') |> Array.filter (fun line ->
+                    line.StartsWith("@.blade.orbit_counts.") && line.Contains("private unnamed_addr constant [20 x i8]"))
+                |> Array.length
+            let column = if table then 1 else 0
+            if form cpp && form ll && c = column && l = column &&
+               (table || not (cpp.Contains "__orbit_counts" || ll.Contains "@.blade.orbit_counts.")) then
+                resultLine Pass name $"count columns per emitter = {column}"; true
+            else
+                resultLine Fail name $"C++ form={form cpp} copies={c}, LLVM form={form ll} copies={l}"; false
+    let mixed =
+        let name = "orbit_column_packed_product"
+        let src =
+            "type N = Idx<4>\ntype M = Idx<3>\n"
+            + "let T: Array<Int64 like SymIdx<2,N>, AntisymIdx<2,M>> = method_for(range<SymIdx<2,N>>, range<AntisymIdx<2,M>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(l) |> compute\n"
+            + "let total = reduce(T,(+),axes = 4)\n"
+        match cppOfSource name src with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            if cpp.Contains("T_symm[4] = {1, 1, 2, 2}") && cpp.Contains("T_extents_strict[4] = {0, 0, 1, 1}") &&
+               cpp.Contains("__opool[__opos++]") && not (cpp.Contains "__orbit_counts") then
+                resultLine Pass name "contiguous product with two independent group masks"; true
+            else resultLine Fail name "packed walk or aligned masks missing"; false
+    [ mixed
+      check "unused" input None false
+      check "query" (input + "let q = orbit_count(S,0,1,2,3)\n") None false
+      check "reused" folded (Some "static suffix column (20 bytes)") true
+      check "limit" (folded.Replace("Idx<4>", "Idx<40>")) (Some "factorized runs") false
+      check "floating" (folded.Replace("Int64","Float64")) (Some "factorized runs") false
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "off" folded None false)
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" folded None false) ]
+
+/// These are emission tests. Integer-valued inputs in symmetry/812 exercise
+/// the numerical result separately, including signed reads and a nonzero seed.
+let private orbitFmaCases () =
+    let a = "type N = Idx<2>\nlet A: Array<Float64 like SymIdx<2,N>> = [[1.0,2.0],[3.0]]\n"
+    let product = a + "let s = reduce(method_for(range<N,N>) <@> lambda(i,j) -> A(i,j)*A(i,j), (+), axes = 2)\n"
+    let nested = a + "let s = reduce(method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> A(i,j)*A(i,j), (+)), (+))\n"
+    let classes =
+        "type M = Idx<2>\nlet S: Array<Float64 like SymIdx<3,M>> = [[[1.0,2.0],[3.0]],[[4.0]]]\n"
+        + "let s = reduce(S,(+),axes = 3)\n"
+    let column =
+        "type N = Idx<4>\n"
+        + "let S: Array<Float64 like SymIdx<4,N>> = method_for(range<SymIdx<4,N>>) <@> lambda(i,j,k,l) -> Float64(i) + Float64(l) |> compute\n"
+        + "let r = reduce(S,(+),axes = 3)\n"
+    let repro =
+        a + "function ordered(B: Array<Float64 like SymIdx<2,N>>) where repro -> Float64 = reduce(B,(+),axes = 2)\nlet r = ordered(A)\n"
+    let check label src reassoc contract wantFma wantColumn =
+        let name = "orbit_fma_" + label
+        let emit () =
+            let ll = match lower src with Error e -> Error e | Ok ir -> EmitLlvm.tryEmitProgramNamed name ir
+            cppOfSource name src, ll
+        match withGate "BLADE_FP_REASSOC" reassoc (fun () -> withGate "BLADE_FP_CONTRACT" contract emit) with
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+        | Ok cpp, Ok ll ->
+            let c = cpp.Contains "std::fma("
+            let l = ll.Contains "call double @llvm.fma.f64("
+            let cw = cpp.Contains "__orbit_counts[]"
+            let lw = ll.Contains "@.blade.orbit_counts."
+            if c = wantFma && l = wantFma && cw = wantColumn && lw = wantColumn &&
+               (not wantColumn || (cpp.Contains "std::fma(double(__orbit_counts[" && ll.Contains "uitofp i8")) then
+                resultLine Pass name $"both emitters FMA={c} column={cw}"; true
+            else resultLine Fail name $"C++ FMA={c} column={cw}, LLVM FMA={l} column={lw}"; false
+    [ check "auto_product" product null null true false
+      check "nested_product" nested null null true false
+      check "product_off" product null "off" false false
+      check "class_default" classes null null false false
+      check "class_weight" classes "1" "fast" true false
+      check "class_off" classes "1" "off" false false
+      check "suffix" column "1" "fast" true true
+      check "suffix_off" column "1" "0" false false
+      check "function_repro" repro "1" "fast" false false
+      withGate "BLADE_FP_REPRO" "1" (fun () -> check "repro" column "1" "fast" false false)
+      withGate "BLADE_ORBIT_FOLD" "0" (fun () -> check "fold_disabled" classes "1" "fast" false false) ]
+
 /// The rank-2 orbit-class PASS itself, for the pins that read it: compact
 /// row classes (BLADE_COMPACT_ROW_CLASSES) would otherwise replace it behind
 /// the producer.
@@ -8254,6 +8348,19 @@ let private planCases () =
       planCase "plan_orbit_fold_sym3_applied" planOrbitSym3Src "fold-form"
           (fun d -> applied d && evidenceMentioning "fold form: orbit-class fold (rank 3, 3 classes)" d && evidenceMentioning "weights 1/3/6" d)
           "orbit-class fold, rank 3, weights 1/3/6"
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_sym_permuted" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (fun d -> applied d && evidenceMentioning "orbit-class fold (rank 2, 2 classes)" d)
+              "two permutations of one symmetric cell share its class")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_repeated_axis" (planOrbitSrc (planOrbitNest "g(i, j) * g(i, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "a repeated axis changes the cell")
+      withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_orbit_fold_declined_permuted_repro" (planOrbitSrc (planOrbitNest "g(i, j) * g(j, i)" "(+)" "(+)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "the ordered mirror walk stays serial")
+      orbitPass (fun () ->
+          planCase "plan_orbit_fold_declined_antisym_permutation" (planOrbitAntisymSrc.Replace("l(i, j) * l(i, j)", "l(i, j) * l(j, i)")) "fold-form"
+              (declinedMentioning "more than one coordinate order") "swapping an antisymmetric pair changes the sign")
       orbitPass (fun () ->
       planCase "plan_orbit_fold_antisym_even" planOrbitAntisymSrc "fold-form"
           (fun d -> applied d && evidenceMentioning "even kernel" d && evidenceMentioning "strict orbits weight 2" d)
@@ -15308,6 +15415,8 @@ let runOptimizeTests () =
           // Join to aggregate (round 4 wave 4 D2, BLADE_JOIN_AGG).
           yield! joinAggCases () ]
         @ planCases ()
+        @ orbitCardinalityCases ()
+        @ orbitFmaCases ()
         @ coIterIdentityPins ()
         @ siblingCases ()
         @ [ parallelEmissionIsolated (); foldLanesIncludePerProgram (); planTablesPerCompilation (); declSpanResetIsolated () ]

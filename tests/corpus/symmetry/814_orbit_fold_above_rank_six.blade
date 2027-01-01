@@ -1,0 +1,25 @@
+// TEST: Orbit-class fold above rank six reads each run's class at run time
+// Up to rank 6 the emitted nest is specialised by equality pattern: every
+// level splits into its equal case and its greater loop, 2^(r-1) leaves, each
+// with a static orbit weight. Above that the lanes emit ONE nest and carry
+// the product of the run-length factorials down it; a cell's weight is r!
+// over that product, which names its class accumulator (src/OrbitFold.fs,
+// runTimeClasses). The logical sum of a product kernel over every ordered
+// tuple factors as (sum of x)^r, which the pins read:
+//   Int64   x = [1, 2, 4]:        7^7 = 823543, and of squares 21^7
+//   Float64 y = [0.5, 1.5, 2.0]:  4^8 = 65536 (every product is exact)
+// The rank-7 pool holds C(9, 7) = 36 cells for 3^7 = 2187 logical ones, in
+// 14 weight classes; the rank-8 pool 45 cells for 6561, in 20.
+let static p: Int64 = 3
+type V = Idx<p>
+let x: Array<Int64 like V> = [1, 2, 4]
+let y: Array<Float64 like V> = [0.5, 1.5, 2.0]
+let t7 = method_for(x, x, x, x, x, x, x) <@> lambda(a, b, c, d, e, f, g) where comm(a, b, c, d, e, f, g) -> a * b * c * d * e * f * g |> compute
+let q7 = method_for(x, x, x, x, x, x, x) <@> lambda(a, b, c, d, e, f, g) where comm(a, b, c, d, e, f, g) -> (a * a) * (b * b) * (c * c) * (d * d) * (e * e) * (f * f) * (g * g) |> compute
+let t8 = method_for(y, y, y, y, y, y, y, y) <@> lambda(a, b, c, d, e, f, g, h) where comm(a, b, c, d, e, f, g, h) -> a * b * c * d * e * f * g * h |> compute
+let total7 = reduce(t7, (+), axes = 7)
+let squares7 = reduce(q7, (+), axes = 7)
+let total8 = reduce(t8, (+), axes = 8)
+// EXPECT: total7 = 823543
+// EXPECT: squares7 = 1801088541
+// EXPECT: total8 = 65536.0

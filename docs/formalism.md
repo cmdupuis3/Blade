@@ -1549,7 +1549,55 @@ proofs.md §Binomial).
   where the fold commutes with the mirror: every kernel for `SymIdx`; `(+)` and `(-)` without a start for
   `AntisymIdx`. Any other result is stored dense.
 
-**Nested/mixed symmetry** (spec level, **(planned)**): `NestedSymIdx<n>` (symmetric pairs of
+#### Orbit cardinality
+
+An index type determines how many logical coordinates address each stored
+cell. This number is independent of the value type. It is distinct from
+the extent and from the number of stored cells. For a key $I$ with
+multiplicities $m_x$, the laws on independent factors are
+
+| Factor | $w(I)$ |
+| --- | --- |
+| Plain axis | $1$ |
+| Symmetric or Hermitian group of rank $r$ | $r!/\prod_x m_x!$ |
+| Antisymmetric group of rank $r$ | $r!$ for distinct coordinates, otherwise $0$ |
+| Product | Product of the factor counts |
+
+A strict collision has no stored cell and reads as zero. Counts are
+unsigned. Mirroring still determines the sign or conjugation of a read.
+If an expression maps zero to a nonzero value, the reduction must include
+its value on the missing cells.
+
+`orbit_count(A, i, ...)` returns the count as an `Int64`. The coordinates may
+be in any order within each group. `orbit_count_at(A, a, i, ...)` restricts
+the first slot to $a$. Its first factor is $w(I)m_a/r$, with all subsequent
+factors unchanged. This also works for an ordinary first axis, where the
+factor is the indicator of equality. Both forms require a named array, all
+logical coordinates, independent static non-enum axes of the kinds above,
+and a product of factorial bounds that fits `Int64` (rank at most 20 per
+group). Coordinates obey the usual tag and bounds checks. Neither operation
+reads a cell of `A`.
+
+A partial fold fixes its surviving prefix. Within a group cut by the fold
+only the **remaining** coordinates permute. For example, fixing the first
+coordinate of `112` to `1` leaves `12` with weight two. Fixing it to `2`
+leaves `11` with weight one. Different groups never exchange positions.
+[The reduction planner](features/symmetric-arrays.md#how-blade-represents-counts)
+can exploit these laws without changing the array layout.
+
+**Rounding.** For licensed floating-point sums a product consumed directly
+by the sum may contract into its accumulator. Multiplicity normally means
+repeated addition. Explicit `BLADE_FP_REASSOC=1` also permits converting
+a multiplicity to an exactly representable weight and fusing its product
+with a sum. This extra rounding permission applies only with contraction
+enabled, outside reproducible folds. It covers the class sum and the
+fixed-prefix suffix column. See [automatic fused multiply-add](features/symmetric-arrays.md#automatic-fused-multiply-add).
+
+#### Nested and coupled symmetries (planned)
+
+Independent products already allow distinct symmetry laws on separate
+factors. The following proposed types would also exchange whole factors.
+Examples include `NestedSymIdx<n>` (symmetric pairs of
 symmetric pairs; S = n(n+1)/2, cardinality S(S+1)/2; elasticity tensors),
 `RiemannIdx<n>` (antisym pairs, symmetric between them; n=4 → 21). Users
 compose via `Sym<I,I>`, `Antisym<I,I>`, products; the `unsafe indextype`
@@ -4602,14 +4650,22 @@ class fixed by the characters, not by the operands' class names:
 
 | op | operand characters | result |
 |----|--------------------|--------|
-| `*`, `/` | multiply: (−1)(−1) = +1, (−1)(+1) = −1 | `A * A`, `A / A`, `S * S` symmetric; `A * S`, `S * A`, `A / S` antisymmetric |
+| `*` | multiply | `A * A`, `S * S` symmetric and `A * S`, `S * A` antisymmetric |
+| `/` | equal characters | `A / A`, `S / S` symmetric, including the evaluated diagonal |
+| `/` | mixed characters | `S / A` dense. `A / S` antisymmetric only for known floating or complex elements, otherwise dense |
 | `+`, `-` | equal characters keep theirs | `A ± A` antisymmetric, `S ± S` symmetric |
 | `+`, `-` | mixed | `A ± S` has no mirror law: DENSE |
 | `%`, `^`, comparisons, logicals | respect no sign law | DENSE |
 
-One exception keeps the diagonal honest: `S / A` is sign-odd, but its diagonal
+`S / A` is sign-odd, but its diagonal
 is `s / 0` (inf/NaN, BL8013 for integers), which a strict class would store as
 0 — it is DENSE, so the diagonal is computed.
+
+Integer `A / S` also needs every cell. At the minimum signed integer, negating
+before division by two and negating afterwards give opposite answers. For
+unsigned integers the negation wraps before division. And a zero divisor
+on the diagonal must still raise BL8013. An unresolved element type takes
+the dense route because it may later be instantiated with an integer.
 
 Only `A ± A` and `S ∘ S` keep the operands' record, so only they co-iterate
 the stored cells (§6.1's zip). Every class CHANGE is a gather over the

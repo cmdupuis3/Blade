@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-827 hand-written IR walkers in src/: 226 in state 2, 581 in state 3, 20 open findings, 0 unclassified.
+832 hand-written IR walkers in src/: 226 in state 2, 586 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -304,6 +304,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenState.fs | `isUnitValue` | 14 | 3 | spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped |
 | src/CodeGenState.fs | `isUnitValue/statementArm` | 6 | 3 | spine -- the arms of nested ifs and matches to their tails; default isUnitExpr / isUnitCall = the tail's own verdict |
 | src/CodeGenState.fs | `expandStage/go` | 8 | 3 | spine -- expands a <$> stage through compositions and StageCompositions bindings; default [w] = "one callable stage", safe because the kernel slot then resolves it as a callable (an unresolvable one is refused there) |
+| src/ComputationReplay.fs | `pointReads/compareBody` | 13 | 3 | whitelist -- compare the two arithmetic kernels in lockstep. |
 | src/CostModel.fs | `extentPoly` | 22 | 3 | whitelist -- spells an extent over literals, scalar names, size vars, extent reads and + - *; default Error = "not spellable", safe because cellsOf/mapCells fail and recompute/streaming then decline, elision lines say `cost: not priced` |
 | src/CostModel.fs | `exprOps` | 53 | 3 | whitelist -- prices real scalar ops (lit/var/binop/unop/fma/if/let/resolved call); default Error = "not priced", safe because kernelOps/mapPerCell fail and OptimizeRecompute.processSpine / OptimizeStreaming.planStreamMaskReplay then decline |
 | src/CostModel.fs | `mapPerCell` | 21 | 3 | whitelist -- prices map operands: stored name, range, nested (computed) apply; default Error = "operand not priced", safe because OptimizeRecompute.processSpine declines and the elision cost lines print `cost: not priced` (legality is separate) |
@@ -322,7 +323,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `setSpine/registerValue` | 7 | 3 | spine -- follows nested let chains among a block's let values; default register = "a statement value", safe because every non-chain value is registered whole, as before |
 | src/EmitLlvm.fs | `callArgsNeedOrder/isWrapper` | 8 | finding | K10b-F7 |
 | src/EmitLlvm.fs | `boundAdmitted` | 27 | 3 | whitelist -- admits the nodes of a bound that may be evaluated once at the range's place; default false = "not admitted", safe because rangeBoundOp then refuses by name and the C++ lane takes the program |
-| src/EmitLlvm.fs | `emitRaw` | 537 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
+| src/EmitLlvm.fs | `emitRaw` | 532 | 3 | evaluator -- emits the scalar value of each listed IR node; final default refuses "the IR node <case> in value position -- no arm in the llvm lane" (the program falls back to the C++ lane); inner defaults are per-arm refusals or the non-member-table path |
 | src/EmitLlvm.fs | `emitForRange/lastStmt` | 5 | 3 | spine -- follows a cell loop body's let chain to its last unit-valued statement; default None = "not the planned store", safe because emitForRange then declines the cell-epilogue chain (records the decline) |
 | src/EmitLlvm.fs | `emitProdSum` | 79 | 3 | whitelist -- marks the deferred module inputs of an inline-map operand (or the lift's let of one); default () = "not an inline map, nothing to mark", safe because every operand is then consumed by consumeArrOperandAllTotal as before |
 | src/EmitLlvm.fs | `emitBinOp` | 209 | 2 | exhaustive (no default arm) |
@@ -501,7 +502,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRValidate.fs | `validateModule/spine` | 37 | 2 | exhaustive (no default arm) |
 | src/Interp/Core.fs | `shouldDeferBindingIn/leafIsDeferred` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because shouldDeferBindingIn then mirrors CodeGen computeDeferredIds' guard arm |
 | src/Interp/Core.fs | `groupKeysTypeInScope/scan` | 4 | 2 | generic descent |
-| src/Interp/Core.fs | `evalExpr` | 803 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
+| src/Interp/Core.fs | `evalExpr` | 804 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
 | src/Interp/Core.fs | `evalExpr/leafIsComp` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because evalExpr's IRGuard arm then mirrors genGuardBinding.leafIsComputation (same list) |
 | src/Interp/Core.fs | `evalArrayLitNamed/literal` | 16 | 3 | evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default = "a cell or a computed row", safe because evalExpr evaluates it and a row's lengths are compared below |
 | src/Interp/Core.fs | `evalApp` | 43 | 2 | exhaustive (no default arm) |
@@ -536,6 +537,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Print.fs | `checkAmbientSelection/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because checkAmbientSelection then type-dispatches and raises PrintUnsupported on what it cannot print |
 | src/Interp/Print.fs | `printBindingsOnly/unwrapMaterialization` | 4 | 3 | spine -- peels `\|> compute`; default e = "the materialization node", safe because the ragged-peel test at printArrayBinding then just answers false and keeps the dense print route |
 | src/Interp/Print.fs | `printBindingsOnly/printableValue` | 6 | 3 | spine -- peels `\|> compute` to decide printability (CodeGen.printableValue twin, identical text); default true = "prints", safe because printBindings then type-dispatches and raises PrintUnsupported on what it cannot print |
+| src/KernelReplay.fs | `projectModule/expr` | 43 | 3 | whitelist -- serialize only side-effect-free, first-order arithmetic. |
 | src/LinAlgPatterns.fs | `componentPeel/lit` | 5 | 3 | whitelist -- admits an int literal through casts as a component index; default None = "not a literal component", safe because componentPeel then answers None and the row-contraction pattern declines |
 | src/LinAlgPatterns.fs | `classifyContraction/read` | 22 | 3 | evaluator -- the subscripts of an array read, through partial applications and `let` rows; default None = "not a bare read", and the contraction declines |
 | src/LinAlgPatterns.fs | `classifyContraction/zeroSeed` | 5 | 3 | evaluator -- is a fold's seed a zero literal, through casts; default false = "not zero", safe because the contraction then declines |
@@ -849,12 +851,12 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeStreaming.fs | `planKeyedCellProjection/root` | 5 | 3 | spine -- follows an assignment target to its named root; default false = "root is not the read", safe because planKeyedCellProjection's census still counts that target's IRVar as a non-keyed use and kpKeyedOnly declines |
 | src/OptimizeTranspose.fs | `freshRootForm` | 13 | 3 | whitelist -- admits array literals and fresh-pool forms (isFreshPoolFormWith) through a let prelude; default None = "not proved fresh", safe because freshStoredChain then declines and aliasPlanChain tries callRoot or declines |
 | src/OptimizeTranspose.fs | `freshStoredChain/go` | 24 | 3 | whitelist -- follows earlier top-level aliases to a fresh root or provider read; defaults Error = "not proved fresh", safe because aliasPlanChain then tries callRoot, else declines (the copy stays) |
-| src/OptimizeTranspose.fs | `aliasWriteClosure/resolveId` | 8 | 2 | exhaustive (no default arm) |
-| src/OptimizeTranspose.fs | `aliasWriteClosure/codeIsNamed` | 13 | 2 | generic descent |
+| src/OptimizeTranspose.fs | `aliasAnalysis/resolveId` | 8 | 2 | exhaustive (no default arm) |
+| src/OptimizeTranspose.fs | `aliasAnalysis/codeIsNamed` | 13 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `tnfPeel/go` | 6 | 3 | spine -- peels transpose / negate / conjugate nodes off a chain; default (ops, b) = "the chain's base", safe because tnfRebuild puts the normal form back over that same base untouched |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/visit` | 14 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/scan` | 7 | 2 | generic descent |
-| src/OptimizeTranspose.fs | `normalizeTransposesModule/go` | 154 | 2 | generic descent |
+| src/OptimizeTranspose.fs | `normalizeTransposesModule/go` | 155 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `aliasPlanChain/callRoot` | 40 | 3 | whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays) |
 | src/OptimizeTranspose.fs | `aliasPlanChain/preludeBody` | 4 | 3 | spine -- follows let preludes to the value's own form; any other node is that form, which the match below admits only as a named call or a compute |
 | src/OptimizeTranspose.fs | `planAliasElision/chainLets` | 4 | 3 | spine -- collects a binding's top-level let chain; default [] = "end of the chain", safe because planAliasElision plans only lets it lists, and an unlisted let keeps its copy-on-bind |
@@ -871,7 +873,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/PackedBlocks.fs | `rewrite` | 29 | 2 | generic descent |
 | src/SameCellReturn.fs | `certify/spine` | 6 | 3 | spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false` |
 | src/SameCellReturn.fs | `certify/scalar` | 6 | 3 | whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate |
+| src/StructuralReplay.fs | `peel/loop` | 6 | 3 | spine -- stop at the first non-transform and check the leaf independently. |
 | src/TileKey.fs | `expr` | 72 | 2 | exhaustive (no default arm) |
+| src/TransposeReplay.fs | `project/walk` | 26 | 3 | spine -- reject anything other than transposes ending at a dense variable. |
+| src/TransposeReplay.fs | `payloadSide/walk` | 15 | 3 | spine -- recognize just the stored payload actions for this representation. |
 
 <!-- END GENERATED -->
 

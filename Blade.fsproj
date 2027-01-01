@@ -158,6 +158,11 @@
          environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
          recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
     <Compile Include="src/Failure.fs" />
+    <!-- The links from the compiler to the theorems behind what it does: a
+         table of data, cited by `proof link <id>` in source comments and
+         printed by `blade plan`; must precede every file that prints a link
+         (TypeCheckSupport.fs is the first). -->
+    <Compile Include="src/ProofLinks.fs" />
     <!-- Nullness (K15): the repeated places where a .NET null meets the compiler's own types (the
          null-or-empty patterns, Process.Start, the Path name helpers, a JSON string's text, `boxed`);
          after Failure.fs, so a cannot-be-null arm raises through the failure channel. -->
@@ -287,6 +292,10 @@
     <Compile Include="src/NanPoison.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
+    <Compile Include="src/TransposeReplay.fs" />
+    <Compile Include="src/StructuralReplay.fs" />
+    <Compile Include="src/ProofObligations.fs" />
+    <Compile Include="src/ComputationReplay.fs" />
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
     <!-- Integer ranges of IR expressions: the query (`intervalOf`, `kernelEnvs`) the generators may call,
@@ -652,6 +661,7 @@
          C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
          fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
+    <Compile Include="src/OrbitProjection.fs" />
     <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
          write a result in place: a pass over the finished text of both compiled
          lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->
@@ -716,6 +726,14 @@
          dispatches the verb and owns the serve regression block. -->
     <Compile Include="src/IdeServe.fs" />
     <Compile Include="src/Build.fs" />
+    <!-- Where the Lean proof layer is on this machine (lake, the project
+         proofs/lean, Mathlib's objects, the built library). Uses Build.fs's
+         tool probe; must precede Doctor.fs, which reports it, and the
+         proof-bridge test, which runs Lean through it. -->
+    <Compile Include="src/LeanLayer.fs" />
+    <Compile Include="src/BackendProjection.fs" />
+    <Compile Include="src/KernelReplay.fs" />
+    <Compile Include="src/BackendReplay.fs" />
     <!-- `blade doctor`: the native-toolchain health report. Real compile+run
          probes (the only reliable catch for the Windows PATH-shadow trap)
          over Build.fs's helpers and LinAlgPatterns' tier expansion; must
@@ -926,6 +944,13 @@
     <Compile Include="tests/NanPoisonTests.fs" />
     <Compile Include="tests/ExamplesTests.fs" />
     <Compile Include="tests/TestMap.fs" />
+    <!-- The bridge to the Lean proof layer: the table of src/ProofLinks.fs
+         against the sources, the ledgers and compiler-links.tsv ("Proof
+         Links", no Lean needed), and compiler decisions checked by Lean
+         against the models of proofs/lean ("Proof Bridge", skipped without
+         Lean). Uses TestMap.repoRoot; must precede CliSelfTests.fs and
+         RunAll.fs, which run its blocks. -->
+    <Compile Include="tests/ProofBridgeTests.fs" />
     <Compile Include="tests/CheckoutGuard.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/

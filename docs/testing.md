@@ -43,6 +43,7 @@ run one after another.
 | `test opt-diff-licensed` | the same in the default build, to 1e-9 | differences smaller than that |
 | `test llvm <dir>` | the LLVM back end with the C++ one | programs LLVM declines, which are skipped |
 | `test zarr`, `csv`, `netcdf`, `icechunk` | each program they run, in C++, with the interpreter: the printed values and every store written | programs the interpreter does not run, which each key lists at its end |
+| `test proof-bridge` | decisions of the type checker and the borrow walk with the models the theorems are about, in Lean | generated code, and inputs it does not try (see below) |
 | `test program-gen` | generated programs whose values the generator knows: the interpreter, the C++ lane and the LLVM lane, each with the known value | errors in what the generator does not write (see below) |
 
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
@@ -131,6 +132,52 @@ it and saves it with its `// EXPECT:` pins, ready to move into `tests/corpus/`.
 
 Not generated yet: symmetric arrays of three axes and more apart from one fixed form, `SparseIdx`, nested symmetries,
 sorted groups, writes to such arrays, a `let rec` over tuples, and generic functions other than a few fixed ones.
+
+## The proofs
+
+`blade test proof-links` checks the compiler's citations of theorems: the table `src/ProofLinks.fs`, the
+comments that cite it, and the ledgers of `proofs/lean`. It takes a second, needs no Lean and is part of
+`blade test`. After a change of the table, or when a theorem was ported, `blade test proof-links --write`
+rewrites `proofs/lean/compiler-links.tsv`.
+
+`blade test proof-bridge` also compares about 3,300 observations with the Lean models and
+runs the proof audit. Lean and Lake alone can check eight groups covering structural transforms,
+arithmetic routes, transpose replay and storage stability. The remaining groups and the audit require the full
+Mathlib build. Read the skipped count to see which checks ran.
+It is not part of `blade test`. What it compares, and what it does not, is in
+[proofs.md](proofs.md#the-lean-layer).
+
+The proofs workflow also runs
+`blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade`.
+It requires three [kernel-checked rewrites](proofs.md#transpose-replay) in order, including the
+two identical swap chains at separate sites. This command fails if Lean is unavailable.
+The workflow also compares verified and ordinary emission, checks coverage for
+named splices, payload cancellations, strict and reordered folds, pointwise
+gathers and independent mutable copies. Case 560 distinguishes the exact
+Int64 sum from four licensed Float64 folds and tests the reproducible build.
+Structural identity cases 012, 018 and 052 check typed-only coverage, shared
+premises for named reads and the separate alias proof for an integer copy.
+Case 057 in the bridge protects a writable copy. Case 066 composes complex
+negation, conjugation and swaps through one or two named intermediates.
+The workflow also drops a
+typed premise from an otherwise complete batch and checks that neither stage
+earns credit. It simulates a checker that returns only one result.
+All five compiler commands must refuse that incomplete batch before publishing
+output or running a program. Use `--verify-lean` for routine builds where a program
+with no eligible sites should succeed.
+
+The bridge also validates the emitted C++ for cases 547, 067 and 068. It changes
+a copy count, a write destination, a transpose coordinate and a stride, and inserts an
+extra write. Cases 069 through 072 exercise symbolic loops, fused siblings,
+a 257-row transpose and integer arithmetic. The bridge shortens loop bounds,
+changes operators and operands, redirects a store, changes a capture and
+shifts reads. Each changed body must reach Lean and be rejected.
+`proofs/lean/scripts/ReplayChecks.lean` also tests a million-element domain,
+uninitialized and out-of-bounds reads, duplicate outputs and mismatched
+shapes. The proofs
+workflow compares verified and ordinary source and exercises failed backend
+verification on `emit`, `compile` and `run`. See
+[backend translation validation](proofs.md#backend-translation-validation).
 
 ## Writing a test
 

@@ -1,0 +1,29 @@
+// TEST: Mixed and partial orbit sums over seven folded coordinates
+// Up to six folded coordinates the nest is specialised by equality pattern.
+// Above that there is one loop per coordinate and each cell's class is read
+// from the running product of run-length factorials over all the groups
+// (src/OrbitProjection.fs, runTimeNest). Every pin is the plain sum over
+// the logical cells, computed apart from Blade.
+//   T: SymIdx<4, 3> x AntisymIdx<3, 4>, 15 x 4 = 60 stored cells for
+//      3^4 * 4^3 = 5184 logical ones; 3240 of those repeat a strict
+//      coordinate and read 0. An even kernel, a kernel with no parity, and
+//      the raw sum, which cancels.
+//   S: SymIdx<8, 3> folded over its last seven coordinates, one fixed.
+//   U: SymIdx<5, 3> x AntisymIdx<3, 4> with its first coordinate fixed.
+type N = Idx<3>
+type M = Idx<4>
+let T: Array<Int64 like SymIdx<4, N>, AntisymIdx<3, M>> = method_for(range<SymIdx<4, N>>, range<AntisymIdx<3, M>>) <@> lambda(i, j, k, l, a, b, c) -> Int64(i)*1000000 + Int64(j)*100000 + Int64(k)*10000 + Int64(l)*1000 + Int64(a)*100 + Int64(b)*10 + Int64(c) |> compute
+let power = reduce(method_for(range<N,N,N,N,M,M,M>) <@> lambda(i, j, k, l, a, b, c) -> T(i,j,k,l,a,b,c) * T(i,j,k,l,a,b,c) + 1, (+), axes = 7)
+let skew = reduce(method_for(range<N,N,N,N,M,M,M>) <@> lambda(i, j, k, l, a, b, c) -> if T(i,j,k,l,a,b,c) > 0 then T(i,j,k,l,a,b,c) else 1, (+), axes = 7)
+let total = reduce(T, (+), axes = 7)
+let S: Array<Int64 like SymIdx<8, N>> = method_for(range<SymIdx<8, N>>) <@> lambda(a, b, c, d, e, f, g, h) -> Int64(a) + 2*Int64(b) + 3*Int64(c) + 4*Int64(d) + 5*Int64(e) + 6*Int64(f) + 7*Int64(g) + 8*Int64(h) + 1 |> compute
+let rows = reduce(S, (+), axes = 7)
+let U: Array<Int64 like SymIdx<5, N>, AntisymIdx<3, M>> = method_for(range<SymIdx<5, N>>, range<AntisymIdx<3, M>>) <@> lambda(i, j, k, l, m, a, b, c) -> Int64(i)*7 + Int64(j)*5 + Int64(k)*3 + Int64(l)*2 + Int64(m) + Int64(a)*11 + Int64(b)*13 + Int64(c)*17 + 1 |> compute
+let squares = method_for(range<N>) <@> lambda(p) -> reduce(method_for(range<N,N,N,N,M,M,M>) <@> lambda(j, k, l, m, a, b, c) -> U(p,j,k,l,m,a,b,c) * U(p,j,k,l,m,a,b,c) + 1, (+), axes = 7) |> compute
+let general = method_for(range<N>) <@> lambda(p) -> reduce(method_for(range<N,N,N,N,M,M,M>) <@> lambda(j, k, l, m, a, b, c) -> if U(p,j,k,l,m,a,b,c) > 0 then U(p,j,k,l,m,a,b,c) else 1, (+), axes = 7) |> compute
+// EXPECT: power = 605452760307090
+// EXPECT: skew = 286785765
+// EXPECT: total = 0
+// EXPECT: rows = [99144, 106434, 118827]
+// EXPECT: squares = [12188268, 13602708, 14421228]
+// EXPECT: general = [79584, 83916, 86304]
