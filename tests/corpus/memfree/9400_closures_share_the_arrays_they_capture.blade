@@ -1,0 +1,108 @@
+// TEST: a returned closure shares the arrays it captured, and its last copy frees them
+// Gap G641 (and what was left of G705). The closure copies the wrapper of an array of its maker and reads the cells after
+// the maker is gone. The maker's arrays are counted: every closure made over them owns them, and the last copy frees them.
+// It lost each captured array of each call. The owned-move test counts the blocks at 40 and at 4 trips.
+type Trips = Idx<40>
+type A = Array<Float64 like Idx<3>>
+struct Op { f: Int64 -> Float64, n: Float64 }
+let ks = Float64(0..100) |> compute
+let nn = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let rt = Float64(0..nn) |> compute
+function make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute
+function scaled(k: Float64) -> Float64^1 = rt * k |> compute
+// one array, a name for the closure, a length only the run knows
+function plain(k: Float64) = {
+    let r = make(k)
+    let h = lambda(j: Int64) -> r(j) * 2.0
+    h
+}
+function run_time(k: Float64) = {
+    let r = scaled(k)
+    let q = r * 2.0 |> compute
+    lambda(j: Int64) -> q(j) + r(0)
+}
+// two closures over one array, and an array of one of them alone
+function two(k: Float64) = {
+    let r = make(k)
+    let s = make(k + 1.0)
+    (lambda(j: Int64) -> r(j) * 2.0, lambda(j: Int64) -> r(j) + s(j))
+}
+// an array returned beside a closure: its own, and the one the closure reads
+function beside(k: Float64) = {
+    let r = make(k)
+    let s = make(k + 1.0)
+    (s, r, lambda(j: Int64) -> r(j) * 2.0)
+}
+// in a struct, copied by its caller
+function in_struct(k: Float64) -> Op = {
+    let r = make(k)
+    Op { f = lambda(j: Int64) -> r(j) * 2.0, n = k }
+}
+// a closure a closure returns
+function curried(k: Float64) = {
+    let r = make(k)
+    lambda(i: Int64) -> lambda(j: Int64) -> r(i) * Float64(j)
+}
+// one of two, a composition, a closure another function wrapped, one that calls a local function
+function chosen(k: Float64) = {
+    let r = make(k)
+    if k > 3.0 then lambda(j: Int64) -> r(j) else lambda(j: Int64) -> r(j) * 2.0
+}
+function composed(k: Float64) = {
+    let r = make(k)
+    let f = lambda(j: Int64) -> r(j) * 2.0
+    let g = lambda(x: Float64) -> x + r(0)
+    f >> g
+}
+function twice(f: Int64 -> Float64) = lambda(j: Int64) -> f(j) * 2.0
+function wrapped(k: Float64) = {
+    let r = make(k)
+    twice(lambda(j: Int64) -> r(j) + 1.0)
+}
+function through_local(k: Float64) = {
+    let r = make(k)
+    function at(j: Int64) -> Float64 = r(j) * 2.0
+    let big = make(k * 2.0)
+    let n = reduce(big, (+))
+    lambda(j: Int64) -> at(j) + n
+}
+// the name is given another array after a second name took the first
+function rebound(k: Float64) = {
+    let mut r = make(k)
+    r = make(k + 1.0)
+    let q = r
+    r = q * 2.0 |> compute
+    lambda(j: Int64) -> q(j)
+}
+// rows of their own lengths
+function ragged(k: Float64) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[k], [k + 1.0, k + 2.0]]
+    lambda(j: Int64) -> r(1, j)
+}
+function use(k: Float64) -> Float64 = {
+    let a = plain(k)
+    let b = run_time(k)
+    let (c, d) = two(k)
+    let (s, r, e) = beside(k)
+    let f = in_struct(k)
+    let g = f
+    a(1) + b(1) + c(1) + d(2) + s(1) + r(1) + e(2) + g.f(1) + g.n
+}
+function use_more(k: Float64) -> Float64 = {
+    let a = curried(k)(1)
+    let b = chosen(k)
+    let c = composed(k)
+    let d = wrapped(k)
+    let e = through_local(k)
+    let f = rebound(k)
+    let g = ragged(k)
+    a(2) + b(1) + c(1) + d(1) + e(1) + f(1) + g(1)
+}
+// a closure of the module outlives every call
+let kept = two(7.0)
+let each = [use(1.0), use(5.0), use_more(1.0), use_more(5.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)) + use_more(Float64(t)), (+))
+let after = kept[0](1) + kept[1](2)
+// EXPECT: each = [33.0, 93.0, 38.0, 108.0]
+// EXPECT: total = 27190.0
+// EXPECT: after = 35.0

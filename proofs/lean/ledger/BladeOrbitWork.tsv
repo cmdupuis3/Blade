@@ -1,0 +1,43 @@
+rocq_name	status	lean_ref	note
+map_eq_in	mathlib	List.map_inj_left	an iff; the Rocq lemma is its forward direction
+cq_shape	ported	Blade.OrbitWork.cq_shape	
+cq_swap	ported	Blade.OrbitWork.cq_swap	
+Kc_cq	ported	Blade.OrbitWork.Kc_cq	
+lookup_some	ported	Blade.OrbitWork.lookup_some	
+lookup_none	ported	Blade.OrbitWork.lookup_none	
+askM_spec	ported	Blade.OrbitWork.askM_spec	
+evalM_spec	ported	Blade.OrbitWork.evalM_spec	
+evalAll_spec	ported	Blade.OrbitWork.evalAll_spec	
+memo_prog_correct	ported	Blade.OrbitWork.memo_prog_correct	
+memo_prog_cost	ported	Blade.OrbitWork.memo_prog_cost	nodup qry_dec is List.dedup
+kfree_Kc	ported	Blade.OrbitWork.kfree_Kc	
+kp_Kc	ported	Blade.OrbitWork.kp_Kc	
+below_same	ported	Blade.OrbitWork.below_same	
+root_fresh	ported	Blade.OrbitWork.root_fresh	
+clean_eval	ported	Blade.OrbitWork.clean_eval	
+taint_up	ported	Blade.OrbitWork.taint_up	
+taint_inv	ported	Blade.OrbitWork.taint_inv	
+cq_Q2_not_Q1	ported	Blade.OrbitWork.cq_Q2_not_Q1	
+cq_Q2_eq	ported	Blade.OrbitWork.cq_Q2_eq	
+clean_not_taint	ported	Blade.OrbitWork.clean_not_taint	
+min_bad	ported	Blade.OrbitWork.min_bad	
+orbit_work_lower_bound	ported	Blade.OrbitWork.orbit_work_lower_bound	nodup qry_dec is List.dedup; the four section hypotheses on hash and fresh are explicit arguments
+orbit_work_attained	ported	Blade.OrbitWork.orbit_work_attained	nodup qry_dec is List.dedup; the four section hypotheses on hash and fresh are explicit arguments
+uniform_optimality_pipeline	ported	Blade.OrbitWork.uniform_optimality_pipeline	
+hval_inj	ported	Blade.OrbitWork.hval_inj	
+classes_cell	ported	Blade.OrbitWork.classes_cell	by rfl, as in Rocq
+canonical2	ported	Blade.OrbitWork.canonical2	
+gnode_NoDup	ported	Blade.OrbitWork.gnode_NoDup	
+nodes_NoDup	ported	Blade.OrbitWork.nodes_NoDup	
+g_class_in	ported	Blade.OrbitWork.g_class_in	
+nodes_are_the_classes	ported	Blade.OrbitWork.nodes_are_the_classes	list_prod is List.product
+two_node_orbit_work	ported	Blade.OrbitWork.two_node_orbit_work	nodup qry_dec is List.dedup; hash_inj, leaf_inj and sg_comm are explicit arguments, the other section hypotheses are not used
+two_node_fused_work	ported	Blade.OrbitWork.two_node_fused_work	list_prod is List.product
+two_node_optimal	ported	Blade.OrbitWork.two_node_optimal	
+chash_inj	ported	Blade.OrbitWork.chash_inj	to_nat is Rocq Stdlib's Cantor pairing, from Blade.Optimal
+chash_cleaf	ported	Blade.OrbitWork.chash_cleaf	
+cfresh_cleaf	ported	Blade.OrbitWork.cfresh_cleaf	
+cfresh_chash	ported	Blade.OrbitWork.cfresh_chash	
+orbit_work_nat	ported	Blade.OrbitWork.orbit_work_nat	
+two_node_orbit_work_nat	ported	Blade.OrbitWork.two_node_orbit_work_nat	
+two_node_computed	ported	Blade.OrbitWork.two_node_computed	by decide

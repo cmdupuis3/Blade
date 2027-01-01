@@ -1,0 +1,11 @@
+type I = Idx<1003>
+type R = Idx<4001>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) * 0.37 |> compute
+let a = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 7919) % 100003 |> compute
+let b = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 31) % 97 + 1 |> compute
+function once(x: Array<Float64 like I>, a: Array<Int64 like I>, b: Array<Int64 like I>, k: Int64) -> Int64 = {
+    let r = method_for(zip(x, x)) <@> lambda(u, v) -> { let y = u * 2.5 + 1.0
+ Int64(floor(y)) + Int64(floor(y * 0.5)) } |> compute
+    reduce(r, (+)) + r(5)
+}
+let total = reduce(method_for(range<R>) <@> lambda(r) -> once(x, a, b, Int64(r)), (+))

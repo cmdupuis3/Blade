@@ -1,0 +1,8 @@
+// TEST: a struct field of a module-level let is a store (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+struct P { u: Float64, v: Float64 }
+let s = P { u = 1.0, v = z / z }
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 's'

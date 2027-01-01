@@ -1,0 +1,70 @@
+// TEST: Memfree Arrays Beside A Parameter In A Tuple That Stay
+// The control of memfree/2260: a member that is the caller's array, one that is stored, returned, put in a struct,
+// read through a view or kept by a closure, and the second of two names for one array outlive the tuple's own let.
+type J = Idx<3>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+type F = Float64 -> Float64
+struct B { v: A, n: Float64 }
+function halved(x: A) -> A = x * 0.5 |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function row(k: Int64, m: mut AA) -> A = if k > 1 then m(1) else halved(m(0))
+function literal(k: Int64, x: mut A) -> (A, Float64) = ((if k > 1 then x else [7.0, 8.0, 9.0]), 1.0)
+function two(k: Int64, x: mut A) -> (A, A) = (pick(k, x), pick(k + 1, x))
+function same_two(x: mut A) -> (A, A) = (pick(2, x), pick(3, x))
+function a_row(k: Int64, m: mut AA) -> (A, Float64) = (row(k, m), 1.0)
+let mut saved: A = [0.0, 0.0, 0.0]
+function local_twice(k: Int64) -> (A, A) = { let mut x: A = [1.0, 2.0, Float64(k)]
+    (pick(k, x), pick(k + 1, x)) }
+function stored(k: Int64, x: mut A) -> Float64 = { let t = literal(k, x); saved = t[0]; t[1] }
+function returned(k: Int64, x: mut A) -> A = { let t = two(k, x); t[0] }
+function second(k: Int64) -> A = { let t = local_twice(k); t[1] }
+function in_a_struct(k: Int64) -> B = { let mut x: A = [1.0, 2.0, 3.0]
+    let t = literal(k, x)
+    B { v = t[0], n = t[1] } }
+function row_kept(k: Int64) -> A = { let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let t = a_row(k, m)
+    t[0] }
+function closure(k: Int64) -> F = { let mut x: A = [1.0, 2.0, 3.0]
+    let t = literal(k, x)
+    let v = t[0]
+    lambda(z: Float64) -> z + v(1) }
+function used_after(k: Int64, x: mut A) -> Float64 = {
+    let t = two(k, x)
+    let s = same_two(x)
+    x(0) = x(0) + 1.0
+    t[0](0) + t[1](0) + s[0](0) + s[1](0) }
+function moved_on(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let t = literal(k, x)
+    x = halved(x)
+    x = halved(x)
+    t[0](2) + x(2) }
+let mut base: A = [1.0, 2.0, 3.0]
+let u = [used_after(0, base), used_after(1, base), used_after(2, base), used_after(3, base)]
+// EXPECT: u = [5.0, 10.0, 16.0, 20.0]
+let after = [base(0), base(1), base(2)]
+// EXPECT: after = [5.0, 2.0, 3.0]
+let s0 = stored(0, base)
+let k0 = [saved(0), saved(1), saved(2)]
+let s2 = stored(2, base)
+base(2) = 30.0
+let k2 = [saved(0), saved(1), saved(2)]
+let r0 = returned(0, base)
+let r2 = returned(2, base)
+let l1 = second(1)
+let l2 = second(2)
+let b0 = in_a_struct(0)
+let b2 = in_a_struct(2)
+let w0 = row_kept(0)
+let w2 = row_kept(2)
+let f0 = closure(0)
+let f2 = closure(2)
+let m = [moved_on(0), moved_on(2)]
+base(0) = 6.0
+let all = [k0, k2, r0, r2, l1, l2, b0.v, b2.v, w0, w2]
+let g = [f0(1.0), f2(1.0)]
+// EXPECT: m = [9.75, 3.75]
+// EXPECT: all = [[7.0, 8.0, 9.0], [5.0, 2.0, 30.0], [2.5, 1.0, 15.0], [6.0, 2.0, 30.0], [1.0, 2.0, 1.0], [1.0, 2.0, 2.0], [7.0, 8.0, 9.0], [1.0, 2.0, 3.0], [0.5, 1.0, 1.5], [4.0, 5.0, 6.0]]
+// EXPECT: g = [9.0, 3.0]

@@ -1,0 +1,44 @@
+// TEST: The kernel over a captured generic array, wherever its map stands
+// Gap G1119: bound, returned uncomputed, folded, in an object loop, in a block,
+// through a generic caller, and beside a further use of the cell.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+function mul(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y |> compute
+function bound(x: T^1, y: U) = {
+    let m = method_for(x) <@> lambda(a) -> a * y |> compute
+    m
+}
+function waits(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y
+function folded(x: T^1, y: U) = reduce(method_for(x) <@> lambda(a) -> a * y, (+))
+function objloop(x: T^1, y: U) = object_for(lambda(a) -> a * y) <@> x |> compute
+function inblock(x: T^1, y: U) = method_for(x) <@> lambda(a) -> { let t = a * y; t + a } |> compute
+function caller(x: T^1, y: U) = mul(x, y)
+function grown(x: T^1, y: U) = method_for(x) <@> lambda(a) -> (a + 1.0) * y |> compute
+function counted(y: U) = method_for(0..2) <@> lambda(i) -> Float64(i) * y |> compute
+function local(x: T^1, y: U) = {
+    let q = y * 2.0
+    method_for(x) <@> lambda(a) -> a * q |> compute
+}
+let r_bound = bound(xs, ys)
+// EXPECT: r_bound = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_waits = waits(xs, ys) |> compute
+// EXPECT: r_waits = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_folded = folded(xs, ys)
+// EXPECT: r_folded = [7.0, 14.0]
+let r_objloop = objloop(xs, ys)
+// EXPECT: r_objloop = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_inblock = inblock(xs, ys)
+// EXPECT: r_inblock = [[2.0, 3.0, 5.0], [4.0, 6.0, 10.0]]
+let r_caller = caller(xs, ys)
+// EXPECT: r_caller = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_grown = grown(xs, ys)
+// EXPECT: r_grown = [[2.0, 4.0, 8.0], [3.0, 6.0, 12.0]]
+let r_counted = counted(ys)
+// EXPECT: r_counted = [[0.0, 0.0, 0.0], [1.0, 2.0, 4.0]]
+let r_local = local(xs, ys)
+// EXPECT: r_local = [[2.0, 4.0, 8.0], [4.0, 8.0, 16.0]]
+function body(k: Float64) -> Float64 = reduce(mul(xs, ys), (+), axes = 2) * k
+let r_body = body(2.0)
+// EXPECT: r_body = 42.0
+let r_kernel = method_for(xs) <@> lambda(z) -> reduce(mul(ys, ys)(1), (+)) * z |> compute
+// EXPECT: r_kernel = [14.0, 28.0]

@@ -1,0 +1,4 @@
+// TEST: max converts nothing: an integer beside a float is refused (rejects)
+let n: Int64 = 3
+let m = max(n, 2.5)
+// ERROR: BL3020

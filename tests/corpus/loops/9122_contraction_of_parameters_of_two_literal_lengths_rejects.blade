@@ -1,0 +1,16 @@
+// TEST: prodsum and gram of a function's parameters at two literal lengths (rejects)
+// Decision G1121 prodsum: the axes a contraction walks together are judged at the call,
+// as `a * b` of the parameters is; it was BL8011 when the program ran.
+// ERROR: BL3016 @ 12:17
+// ERROR: BL3016 @ 14:11
+// ERROR: BL3016 @ 15:21
+function dot(a: T^1, b: T^1) -> Float64 = prodsum(a, b)
+function products(a: T^2, b: T^2) = gram(a, b)
+let x3: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let y2: Array<Float64 like Idx<2>> = [4.0, 5.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let n: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [4.0, 5.0]]
+let a = dot(x3, y2)
+let h = dot(x3)
+let b = h(y2)
+let c = products(m, n)

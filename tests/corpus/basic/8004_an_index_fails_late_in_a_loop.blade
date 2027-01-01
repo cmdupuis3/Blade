@@ -1,0 +1,8 @@
+// TEST: An index leaves its axis late in a long loop (aborts)
+type I = Idx<1003>
+let x = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+let j = method_for(range<I>) <@> lambda(i) -> if Int64(i) == 901 then 1003 else Int64(i) |> compute
+let y = method_for(j) <@> lambda(p) -> x((p : I)) + 1.0 |> compute
+let s = reduce(y, (+))
+// ABORT: error[BL8006]: index cast out of range: the value is outside I (0 .. 1002)
+// ABORT: .blade:4

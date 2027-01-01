@@ -1,0 +1,47 @@
+// TEST: A Function Makes A Compound Array
+// Decision D2.5: `compound` was a top-level value only (BL6002). It is built in the body, folded and
+// read there, returned, handed on and made in a loop; the caller frees what it is given.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function above(a: Float64^1, t: Float64) -> Float64 = {
+    let m = mask(a, lambda(q) -> q > t)
+    let c = compound(a, m)
+    reduce(c, (+))
+}
+let s = above(x, 2.0)
+// EXPECT: s = 12.0
+function keep(a: Float64^1, t: Float64) = {
+    let m = mask(a, lambda(q) -> q > t)
+    compound(a, m)
+}
+let k = keep(x, 3.0)
+// EXPECT: k = [4.0, 5.0]
+let read = k(3) + Float64(extents(k)) * 100.0
+// EXPECT: read = 204.0
+// as the whole body, its result declared by a caret, the mask written in place
+function kept(a: T^1) -> T^1 = compound(a, mask(a, lambda(q) -> q > 3.0))
+let k2 = kept(x)
+// EXPECT: k2 = [4.0, 5.0]
+// a map over it outlives the array it was made from, and so does a copy
+function scaled(a: Float64^1) = {
+    let c = compound(a, mask(a, lambda(q) -> q < 3.0))
+    c * 10.0
+}
+let k3 = scaled(x)
+// EXPECT: k3 = [10.0, 20.0]
+function copied(a: Float64^1) = {
+    let c = compound(a, mask(a, lambda(q) -> q < 3.0))
+    let mut d = c
+    d(0) = 7.0
+    d
+}
+let k4 = copied(x)
+// EXPECT: k4 = [7.0, 2.0]
+// through another function, and over a result of the caller's own
+function outer(a: Float64^1) = scaled(a) + 1.0
+let k5 = outer(x)
+// EXPECT: k5 = [11.0, 21.0]
+let total = reduce(k5, (+)) + above(x, 100.0 - 98.0)
+// EXPECT: total = 44.0
+let many = method_for(0..4) <@> lambda(i) -> above(x, Float64(i)) |> compute
+// EXPECT: many = [15.0, 14.0, 12.0, 9.0]

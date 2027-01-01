@@ -1,0 +1,31 @@
+// TEST: Forward Mode Through A Choice Between Arrays, Read By Element
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+// y0 y1 with y = 2x, x or a constant: along the direction x the product grows twice as fast, or not at all
+function f(x: S, a: Float64) -> Float64 = {
+    let c: S = [5.0, 6.0, 7.0]
+    let y = if a > 0.0 then 2.0 * x else if a < -1.0 then c else x
+    y(0) * y(1)
+}
+let x0: S = [1.0, 2.0, 3.0]
+let (v, t) = ad.jvp(f)(x0, Float64(0.5), x0, Float64(0.0))
+let (w, u) = ad.jvp(f)(x0, Float64(-0.5), x0, Float64(0.0))
+let (c, z) = ad.jvp(f)(x0, Float64(-2.0), x0, Float64(1.0))
+// an array result chosen by a match, one arm without a derivative
+function g(x: S, n: Int64) -> S = match n with
+    | 0 -> x * x
+    | _ -> { let c: S = [5.0, 6.0, 7.0]
+        c }
+let (y0, d0) = ad.jvp(g)(x0, 0, x0)
+let (y1, d1) = ad.jvp(g)(x0, 1, x0)
+// EXPECT: v = 8.0
+// EXPECT: t = 16.0
+// EXPECT: w = 2.0
+// EXPECT: u = 4.0
+// EXPECT: c = 30.0
+// EXPECT: z = 0.0
+// EXPECT: y0 = [1.0, 4.0, 9.0]
+// EXPECT: d0 = [2.0, 8.0, 18.0]
+// EXPECT: y1 = [5.0, 6.0, 7.0]
+// EXPECT: d1 = [0.0, 0.0, 0.0]

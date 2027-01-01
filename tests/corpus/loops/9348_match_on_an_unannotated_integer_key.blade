@@ -1,0 +1,7 @@
+// TEST: a kernel over an integer EnumIdx matches on its key without an annotation
+// Gap G1361, the EnumIdx twin of 9346: a literal of a pattern may be a key of the type.
+type K = EnumIdx<[5, 7]>
+let keys = method_for(range<K>) <@> lambda(k) -> { match k with
+    | 5 -> 1.0
+    | _ -> 2.0 } |> compute
+// EXPECT: keys = [1.0, 2.0]

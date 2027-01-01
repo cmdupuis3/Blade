@@ -1,0 +1,14 @@
+// TEST: a step's row longer than the run-time slice axis its annotation states stops the program (aborts)
+// The first row fits; the second axis is the one that differs.
+// ABORT: BL8011
+// ABORT: a row of recursive array 'u' has another length than its annotation states for slice axis 2
+type Step = Idx<4>
+let xs = Float64([1.0, 2.0, 3.0])
+let n = extents(xs)
+let first = method_for(0..2, 0..n) <@> lambda(i, j) -> Float64(i + j) |> compute
+let next = method_for(0..2, 0..(n + 1)) <@> lambda(i, j) -> Float64(i * j) |> compute
+let rec u: Array<Float64 like Step, Idx<2>, Idx<n>> =
+    match u with
+    | zero -> zero
+    | zero :: s -> zero :: first
+    | prefix :: k -> prefix :: next

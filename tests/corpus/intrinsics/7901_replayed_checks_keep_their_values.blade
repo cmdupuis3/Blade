@@ -1,0 +1,33 @@
+// TEST: Replayed Checks Keep Their Values
+// Maps whose cells hold run-time checks run as vector blocks with quiet twins (check-replay v1). The
+// values are those of the scalar loop: floats cut to integers, divisions of both signs and widths, and
+// operands past 2^52, where the vector pass is not exact and the block runs again.
+type L = Idx<1303>
+
+let raw = method_for(range<L>) <@> lambda(i) -> (Float64(Int64(i)) - 600.0) * 1.7 |> compute
+let cut = method_for(raw) <@> lambda(x) -> Int64(floor(x)) |> compute
+let up: Array<Int32 like L> = method_for(raw) <@> lambda(x) -> Int32(ceil(x)) |> compute
+let den = method_for(range<L>) <@> lambda(i) -> (Int64(i) % 7 - 3) * 2 + 1 |> compute
+let q = method_for(zip(cut, den)) <@> lambda(a, b) -> a * 1001 / b |> compute
+let r = method_for(zip(cut, den)) <@> lambda(a, b) -> a * 1001 % b |> compute
+let big = method_for(range<L>) <@> lambda(i) -> 9007199254740993 + Int64(i) * 4503599627370497 |> compute
+let bigq = method_for(zip(big, den)) <@> lambda(a, b) -> a / b |> compute
+let bigr = method_for(zip(big, den)) <@> lambda(a, b) -> a % b |> compute
+
+let cut_sum = reduce(cut, (+))
+let up_sum = reduce(up, (+))
+let q_sum = reduce(q, (+))
+let r_sum = reduce(r, (+))
+let back = reduce(method_for(zip(q, den, r, cut)) <@> lambda(a, b, c, d) -> abs(a * b + c - d * 1001), (+))
+let bigq_sum = reduce(bigq, (+))
+let bigr_sum = reduce(bigr, (+))
+let bigq_7 = bigq(7)
+
+// EXPECT: cut_sum = 112384
+// EXPECT: up_sum = 113556
+// EXPECT: q_sum = 3116834
+// EXPECT: r_sum = 94
+// EXPECT: back = 0
+// EXPECT: bigq_sum = 5993261709829605984
+// EXPECT: bigr_sum = 1492
+// EXPECT: bigq_7 = -8106479329266894

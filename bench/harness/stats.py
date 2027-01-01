@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sqlite3
 import sys
 from pathlib import Path
@@ -71,6 +72,18 @@ def _evidence(build: dict, key: str) -> str:
     return ""
 
 
+def complete_arm(a: dict, expected: int) -> bool:
+    st = a.get("stats") or {}
+    median = st.get("median")
+    rounds = [r for r in a.get("samples", []) if r.get("kind") == "round"]
+    kept = [r for r in rounds if not r.get("excursion_dropped")]
+    return (isinstance(expected, int) and expected > 0 and median is not None and math.isfinite(median)
+            and median > 0 and len(rounds) == expected and {r.get("round") for r in rounds} == set(range(expected))
+            and all(r.get("ok") and r.get("time_s") and math.isfinite(r["time_s"]) and r["time_s"] > 0 for r in rounds)
+            # set aside as stalls (run.py `_set_stalls_aside`): at most half of an arm's rounds can be
+            and len(kept) == st.get("n") and 2 * len(kept) >= expected)
+
+
 def rows_of(session_path: Path) -> list[dict]:
     d = json.loads(session_path.read_text(encoding="utf-8-sig"))
     bundle = session_path.parent
@@ -86,12 +99,39 @@ def rows_of(session_path: Path) -> list[dict]:
         "size_mode": d.get("size", ""),
     }
     out = []
+    # Replay in checkpoint order. In older sessions drift was only a local flag.
+    baseline = {}
+    breach = None
+    session_flags = [f for f in d.get("flags", []) if ": inference suppressed:" not in f
+                     and not f.startswith("--drop-control-excursions:")]
     for b in d.get("blocks", []) or []:
         flags = b.get("flags") or []
         if isinstance(flags, dict):
             flags = [f"{k}: {v}" for k, v in flags.items()]
-        block_class = "indicative" if (b.get("suppressed") or flags) else "live"
+        flags = list(flags)
         ctl = b.get("controls") or {}
+        for name, control in ctl.items():
+            med = control.get("median")
+            if med and not breach:
+                first = baseline.setdefault(name, med)
+                limit = _get(d, "protocol", "control_limit", default=0.07)
+                if med < first * (1 - limit) or med > first * (1 + limit):
+                    breach = f"session control breach since {b['kernel']}/{b['regime']} ({name})"
+        if breach and breach not in flags:
+            flags.append(breach)
+        flags.extend(session_flags)
+        measured = d.get("mode") == "bench" and not b.get("gate_only")
+        if not measured:
+            flags.append("validation only")
+        expected = _get(b, "rounds", "n")
+        incomplete = {arm for arm, a in (b.get("arms") or {}).items()
+                      if measured and a.get("status") == "ok" and
+                      (not b.get("finished") or not complete_arm(a, expected))}
+        if incomplete:
+            flags.append("incomplete measurements: " + ", ".join(sorted(incomplete)))
+        if not d.get("finished"):
+            flags.append("unfinished session checkpoint")
+        block_class = "incomplete" if incomplete else ("indicative" if (b.get("suppressed") or flags) else "live")
         for arm, a in (b.get("arms") or {}).items():
             st = a.get("stats") or {}
             ratio = a.get("ratio") or {}
@@ -126,6 +166,16 @@ def rows_of(session_path: Path) -> list[dict]:
                 "checksum": checksum, "note": a.get("note", ""),
                 "peak_commit_mb": round(max(pcs) / 1048576, 2) if (pcs := [s.get("peak_commit_bytes") for s in samples if isinstance(s.get("peak_commit_bytes"), (int, float))]) else "",
             })
+            aside = sum(1 for s in samples if s.get("excursion_dropped"))
+            if aside:
+                row["note"] = " | ".join(filter(None, [row["note"], f"{aside} slow run(s) set aside"]))
+            if d.get("aborted"):
+                row["note"] = " | ".join(filter(None, [row["note"], f"session aborted: {d['aborted']}"]))
+            if arm in incomplete:
+                row["status"] = "incomplete"
+                row["reason"] = f"expected {expected} rounds, observed {st.get('n', 0)} usable samples, missing or inconsistent statistics"
+            if block_class != "live" and row["verdict"]:
+                row["verdict"] = "suppressed"
             out.append(row)
     return out
 
@@ -138,7 +188,8 @@ def load() -> list[dict]:
 
 
 def save(rows: list[dict]) -> None:
-    rows.sort(key=lambda r: (r["session"], r["label"], r["kernel"], r["regime"], r["size"], r["arm"]))
+    # Stable sort keeps each new bundle's execution order, including its first control breach.
+    rows.sort(key=lambda r: (r["session"], r["label"]))
     CSV.parent.mkdir(parents=True, exist_ok=True)
     with CSV.open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=COLUMNS, lineterminator="\n")
@@ -149,7 +200,7 @@ def save(rows: list[dict]) -> None:
 
 def ingest(paths: list[Path]) -> int:
     rows = load()
-    have = {tuple(str(r[k]) for k in KEY) for r in rows}
+    have = {tuple(str(r[k]) for k in KEY): r for r in rows}
     added = 0
     for p in paths:
         try:
@@ -160,8 +211,16 @@ def ingest(paths: list[Path]) -> int:
         for r in new:
             k = tuple(str(r[c]) for c in KEY)
             if k in have:
+                old = have[k]
+                # Refresh classifications from the matching raw bundle, preserving
+                # custom labels, numerical fields and any editorial annotations.
+                if all(str(old[f]) == str(r[f]) for f in ("session", "git_sha", "exe_sha", "median_s")):
+                    for field in ("status", "reason", "block_class", "block_flags", "verdict"):
+                        old[field] = r[field]
+                    if "session aborted:" in r["note"] and "session aborted:" not in old["note"]:
+                        old["note"] = " | ".join(filter(None, [old["note"], r["note"].split(" | ")[-1]]))
                 continue
-            have.add(k)
+            have[k] = r
             rows.append(r)
             added += 1
     save(rows)
@@ -201,7 +260,7 @@ def cmd_sql(query: str) -> None:
 
 
 def cmd_summary(kernel: str | None, regime: str | None, label: str | None, size: str | None) -> None:
-    where = ["status = 'ok'"]
+    where = ["status = 'ok'", "block_class = 'live'"]
     if size: where.append(f"size = '{size}'")
     if kernel: where.append(f"kernel = '{kernel}'")
     if regime: where.append(f"regime = '{regime}'")

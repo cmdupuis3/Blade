@@ -1,0 +1,63 @@
+// TEST: gram, stack and join written where an array is wanted: an argument, an operand, a field, a member
+// Each makes an array of its own and has no spelling inside an expression, so it is bound to a let first, as
+// `m.matmul(a, b)` and `subset(..)` are. `g(gram(a, b), b)` was BL7001 and the other two BL7004.
+struct Hold { m: Array<Float64 like Idx<2>, Idx<2>> }
+function g(a: T^2, b: T^2) -> T^2 = gram(a, b)
+function f(a: T^2, b: T^2) = {
+    let out = g(gram(a, b), b)
+    out
+}
+// the cells told apart by their place
+function digits(a: T^2) -> T^0 = a(0, 0) + 10.0 * a(0, 1) + 100.0 * a(1, 0) + 1000.0 * a(1, 1)
+function argument(a: T^2, b: T^2) = digits(gram(a, b))
+function stacked(a: T^2, b: T^2) = digits(stack(a(1), b(1)))
+function joined(a: T^2, b: T^2) = digits(join(b, a, 0))
+function nested(a: T^2, b: T^2) = {
+    let j = join(gram(a, b), stack(a(0), a(1)), 0)
+    [j(1, 0), j(3, 0)]
+}
+function cell(a: T^2, b: T^2) = gram(a, b)(1, 1) + stack(a(0), b(0))(0, 1) + join(a, b, 0)(1, 0)
+function row(a: T^2, b: T^2) = reduce(gram(a, b)(1), (+)) + reduce(stack(a(0), b(0))(1), (+))
+function field(a: T^2, b: T^2) = {
+    let h = Hold { m = gram(a, b) }
+    h.m(1, 0)
+}
+function member(a: T^2, b: T^2) = {
+    let t = (gram(a, b), stack(a(0), b(0)), join(a, b, 0))
+    t[0](1, 1) + t[1](0, 1) + t[2](3, 1)
+}
+function negated(a: T^2, b: T^2) = digits(-gram(a, b))
+// only the arm that is taken makes its product
+function chosen(k: Int64, a: T^2, b: T^2) = digits(if k > 0 then gram(a, b) else a)
+// made only when the left side is true, in a case of a match, with lengths only the run knows, read for its length
+function guarded(k: Int64, a: T^2, b: T^2) -> Bool = k > 0 && digits(gram(a, b)) > 7000.0
+function cased(k: Int64, a: T^2, b: T^2) = digits(match k with | 0 -> gram(a, b) | _ -> stack(a(0), b(0)))
+function run_time(n: Int64, a: T^2) = {
+    let part = method_for(0..n, 0..2) <@> lambda(i, j) -> a(i, j) |> compute
+    digits(gram(part, a)) + digits(join(part, part, 0)) + digits(stack(part(0), part(1)))
+}
+function lengths(a: T^2, b: T^2) = extents(join(a, b, 0))[0] + extents(gram(a, b))[1]
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let B: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 0.0], [1.0, 1.0]]
+let y = f(A, B)
+let each = [argument(A, B), stacked(A, B), joined(A, B), cell(A, B), row(A, B), field(A, B), member(A, B), negated(A, B)]
+let parts = nested(A, B)
+let arms = [chosen(1, A, B), chosen(0, A, B)]
+// at the top level
+let top = digits(gram(A, B)) + digits(stack(A(0), B(0))) + digits(join(A, B, 0))
+// in a kernel
+let kernel = reduce(method_for(0..3) <@> lambda(i) -> digits(gram(A, B)) * Float64(i), (+))
+let guards = [guarded(1, A, B), guarded(0, A, B), guarded(1, B, B)]
+let cases = [cased(0, A, B), cased(1, A, B)]
+let run = run_time(extents(A)[0], A)
+let len = lengths(A, B)
+// EXPECT: guards = [true, false, false]
+// EXPECT: cases = [7331.0, 121.0]
+// EXPECT: run = 34857.0
+// EXPECT: len = 6
+// EXPECT: y = [[1.0, 4.0], [3.0, 10.0]]
+// EXPECT: each = [7331.0, 1143.0, 1101.0, 12.0, 11.0, 3.0, 10.0, -7331.0]
+// EXPECT: parts = [3.0, 3.0]
+// EXPECT: arms = [7331.0, 4321.0]
+// EXPECT: top = 11773.0
+// EXPECT: kernel = 21993.0

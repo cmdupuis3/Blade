@@ -370,7 +370,7 @@ let checkProgram (compiled: bool) (outDir: string) (name: string) (source: strin
                 | Error e when Blade.Tests.Runner.isSkipNote e -> Some (NotJudged e)
                 // a back-end refusal (an emitted `#error`, BL7xxx) is the C++
                 // lane declining the program, not a disagreement
-                | Error _ when r.EmittedErrorGuard -> Some (NotJudged "the C++ lane refuses the program (#error guard)")
+                | Error _ when not r.GuardDiagnostics.IsEmpty -> Some (NotJudged "the C++ lane refuses the program (#error guard)")
                 | Error e ->
                     // g++ rejecting generated code is BL9002: name the first
                     // error line of the compile, not the run step's summary

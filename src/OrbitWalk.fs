@@ -13,7 +13,12 @@ type OrbitLevel =
       Fold: IRCallable
       Seed: IRExpr
       /// The level's MAP kernel asked for threads (`where omp(...)`).
-      MapOmp: bool }
+      MapOmp: bool
+      MapRepro: bool }
+
+/// The largest rank whose orbit weights fit the Int64 the combine counts in
+/// (20! < 2^63 < 21!).
+let maxOrbitRank = 20
 
 /// A zero LITERAL inner seed the licensed orbit-class fold may drop. A `-0.0`
 /// literal is accepted beside `+0.0` (gap G74): it is the seed a STRICT route
@@ -89,6 +94,7 @@ let rec internal pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) 
     | IRParam (name, _, _) when levelNames.Contains name -> Some "the kernel uses a level coordinate beyond the read"
     | IRParam _ -> Some "the kernel reads a parameter the fold cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]
@@ -110,13 +116,13 @@ let internal levelOf (resolveCl: IRExpr -> IRCallable option) (comp: IRExpr) (ke
                 when info.KernelOutputRank = 0 && not info.IsCoIteration && not info.HasReynolds
                      && cl.Params.Length = 1 && fold.Params.Length = 2 ->
             let p = cl.Params.Head
-            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel }, ix, cl.Body)
+            Some ({ VarId = p.VarId; ParamName = p.Name; Fold = fold; Seed = seed; MapOmp = cl.IsOmpParallel; MapRepro = cl.IsRepro }, ix, cl.Body)
          | _ -> None)
     | _ -> None
 
 /// The logical walk's SHAPE: everything the licensed plan (the orbit-class
 /// fold) and the strict plan (the ordered orbit scatter) share -- the levels,
-/// the ONE compact read at a permutation of the level coordinates, the group,
+/// reads of ONE compact cell at permutations of the level coordinates, the group,
 /// the cell function `f` (Body, the read substituted by `readVarId`), static
 /// extent and accumulator type. Below `recogniseWalk`'s structural checks the
 /// program IS a logical walk over a compact array.
@@ -143,7 +149,9 @@ type WalkRecognition =
 /// Recognise the logical walk's shape. `resolve` sees through a lane's
 /// deferred bindings; `resolveCl` resolves a callable reference. Every
 /// refusal here is shared by both plans (and keeps today's order and text).
-let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable option)
+/// `regroups`: may the terms of this fold change places? The licence is judged
+/// in a later file than this one, so the caller passes its answer.
+let recogniseWalk (regroups: IRCallable -> bool) (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable option)
                   (sourceName: IRId -> string) (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) : WalkRecognition =
     // WALKER: spine -- follows nested level folds; default (List.rev acc, body) = "innermost body", which pureScalarBody / strictWalk then audit in full
     let rec collect (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) acc =
@@ -192,9 +200,19 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
         let ks = tupleKey idxs0
         levelKeys |> List.forall (fun alts -> ks |> List.exists (fun k -> alts |> List.contains k))
         && (ks |> List.distinct |> List.length) = r
+    // A symmetric accessor is constant on permutations (BladeRep.orbit_perm).
+    // Compare the entire multiset, so g(i,i) cannot alias g(i,j). Keep the
+    // strict route's order checks and never discard an antisymmetric sign.
+    let original = tupleKey idxs0
+    let sameCell xs =
+        let keys = tupleKey xs
+        keys = original
+        || (gix.Symmetry = SymSymmetric
+            && List.sort keys = List.sort original
+            && levels |> List.forall (fun l -> regroups l.Fold))
     let decline why = WalkDeclined why
     if not coversEveryLevel then decline "the read does not use every level coordinate exactly once"
-    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || tupleKey xs <> tupleKey idxs0) then
+    elif reads |> Seq.exists (fun (g, _, xs) -> g <> gid || not (sameCell xs)) then
         decline "the kernel reads the compact array at more than one coordinate order, or reads a second compact array"
     else
     match gix.Symmetry with
@@ -206,7 +224,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact array's elements are not real numbers (complex / non-numeric storage has no real orbit)"
     | Some et ->
     let readTy = IRTScalar et
-    let body' = substReads gid (fun xs -> tupleKey xs = tupleKey idxs0 && xs |> List.forall isLevel) readTy body
+    let body' = substReads gid (fun xs -> List.forall isLevel xs && sameCell xs) readTy body
     match pureScalarBody levelIds (Set.ofList (levels |> List.map _.ParamName)) Set.empty body' with
     | Some why -> decline why
     | None ->
@@ -222,7 +240,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact group's extent is not static"
     | Some n when not levelExtentsOk -> decline $"the level ranges do not each cover the group's {n} logical positions"
     | Some n when n < 1L -> decline "an empty group (the logical fold's emptiness rules stay with the walk)"
-    | Some _ when r > 6 -> decline $"rank {r} > 6 (the class nest has 2^(r-1) leaves)"
+    | Some _ when r > maxOrbitRank -> decline $"rank {r} > {maxOrbitRank} (an orbit weight of {r}! does not fit Int64)"
     | Some n ->
     let accTys = levels |> List.map (fun l -> scalarElem l.Fold.RetType)
     let accOpt =

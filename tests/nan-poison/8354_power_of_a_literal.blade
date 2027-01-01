@@ -1,0 +1,10 @@
+// TEST: a NaN to a literal power other than zero is carried, and may be thrown away
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function p(x: Float64) -> Float64 = {
+    let r = (x / x) ^ 2
+    if x == 0.0 then 1.5 else r
+}
+let y = p(z)
+// EXPECT: y = 1.5

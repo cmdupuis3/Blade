@@ -115,7 +115,37 @@ let internal isFunctionTyped (t: IRType) : bool =
 /// index arrow. The callback tables key only these parameters.
 let isFunctionValuedType (t: IRType) : bool = isFunctionTyped t
 
-let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
+/// The names a value binds itself: its lets and its loop counters.
+let internal boundInside (e: IRExpr) : System.Collections.Generic.HashSet<IRId> =
+    let own = System.Collections.Generic.HashSet<IRId>()
+    iterIRExpr (function
+        | IRLet (id, _, _) | IRForRange (id, _, _, _) -> own.Add id |> ignore
+        | _ -> ()) e
+    own
+
+/// DO A VALUE'S ASSIGNMENTS STAY INSIDE IT? Each one gives a scalar let of the value a new number, or stores a cell
+/// of an array the value has just made. `reduce(m, (+), axes = 2)` is written that way (a running sum in a nest), and
+/// so is a `let rec`. When the value itself is a number, nothing outside can tell: evaluating it is no write, and a
+/// second evaluation gives the same number.
+let internal writesOnlyInside (e: IRExpr) : bool =
+    let made = System.Collections.Generic.HashSet<IRId>()
+    let numbers = System.Collections.Generic.HashSet<IRId>()
+    let scalar (t: IRType) = match stripUnits t with IRTScalar _ -> true | _ -> false
+    iterIRExpr (function
+        | IRLet (id, (IRUninit _ | IRZero _), _) -> made.Add id |> ignore
+        | IRLet (id, v, _) when isFreshPoolFormWith (fun _ -> false) v -> made.Add id |> ignore
+        | IRLet (id, _, _) -> numbers.Add id |> ignore
+        | _ -> ()) e
+    let mutable ok = true
+    iterIRExpr (function
+        | IRAssign (IRVar (id, t), _) -> if not (scalar t && (numbers.Contains id || made.Contains id)) then ok <- false
+        | IRAssign (IndexOfNamed (id, _, _, _), v) -> if not (made.Contains id && scalar (typeOf v)) then ok <- false
+        | IRAssign _ -> ok <- false
+        | _ -> ()) e
+    ok
+
+/// The judge, and the judge of a value whose own assignments stay inside it (writesOnlyInside).
+let internal cseJudgesOf (funcs: Map<IRId, IRCallable>) : (IRExpr -> CseFacts) * (IRExpr -> CseFacts) =
     let worst = { MayWrite = true; Repeatable = false }
     let memo = System.Collections.Generic.Dictionary<IRId, CseFacts>()
     let rec ofCallable (c: IRCallable) : CseFacts =
@@ -126,17 +156,24 @@ let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
             let r =
                 if not c.Effects.Unknown then
                     { MayWrite = c.Effects.Mutates; Repeatable = Blade.Effects.isRepeatable c.Effects }
-                else ofExpr c.Body
+                else ofExpr false c.Body
+            // a callee that returns a number and stores nowhere else (G1260)
+            let r =
+                if (r.MayWrite || not r.Repeatable)
+                   && (match stripUnits c.RetType with IRTScalar _ -> true | _ -> false)
+                   && writesOnlyInside c.Body then ofExpr true c.Body
+                else r
             // A static function's call is not a runtime value this pass
             // reasons about (the old rule, kept).
             let r = if c.IsStatic then { r with Repeatable = false } else r
             memo[c.Id] <- r
             r
-    and ofExpr (e: IRExpr) : CseFacts =
+    and ofExpr (inside: bool) (e: IRExpr) : CseFacts =
         let mutable mayWrite = false
         let mutable repeatable = true
         iterIRExpr (fun n ->
             match n with
+            | IRAssign _ | IRForRange _ | IRUninit _ when inside -> ()
             | IRAssign _ | IRForRange _ ->
                 mayWrite <- true
                 repeatable <- false
@@ -178,7 +215,9 @@ let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
                 repeatable <- false
             | _ -> ()) e
         { MayWrite = mayWrite; Repeatable = repeatable }
-    ofExpr
+    (ofExpr false, (fun e -> ofExpr (writesOnlyInside e) e))
+
+let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts = fst (cseJudgesOf funcs)
 
 /// Where an array value's STORAGE comes from, as far as a write through it is
 /// concerned: storage made inside the walked body (`Fresh` -- a store into it
@@ -216,6 +255,10 @@ type WriteFacts = {
     /// The whole assignment `T = R` proved to MOVE R's pool into T (the C++ generator's owned move, G92): R -> T. It leaves
     /// no reference to anything the body was handed, so it retains nothing. No entry before that proof exists.
     MovesInto: IRId -> IRId option
+    /// The functions proved to keep no reference to any storage once a call of theirs has
+    /// ended, but in the value they return (CodeGenLoopNest.computeClosedFrames: a closure of
+    /// such a body may store into the body's own lets, which its own walk cannot tell).
+    KeepsNothing: IRId -> bool
 }
 
 /// The summary of one callable: does a call write storage the caller can
@@ -339,7 +382,7 @@ let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
 ///     `let mut` deep copy, or an alias chain / view / field / tuple
 ///     projection of such a local. A view of a captured array (`let t = G(0)`),
 ///     a call's array result (`let t = get_G()`), anything not proved fresh is
-///     external.
+///     external. A store into a FIELD of a struct let changes the let, not storage.
 ///   * ARGUMENT-AWARE calls: a callee's summary says which parameters it
 ///     writes; the write lands on the provenance of the caller's argument, so
 ///     a callee filling the caller's fresh scratch writes nothing observable.
@@ -479,6 +522,8 @@ let private writeAnalyzer (facts: WriteFacts) =
             | IRTupleProj (IRTuple es, i, false) when i >= 0 && i < es.Length -> prov seen (es[i])
             | IRTupleProj (b, _, _) -> prov seen b
             | IRTuple es -> es |> List.map (prov seen) |> List.fold writeJoin writeNone
+            // (a struct holds its fields' storage, as a tuple does its members')
+            | IRStructLit (_, fields) -> fields |> List.map (snd >> prov seen) |> List.fold writeJoin writeNone
             | IRIf (_, a, b) -> writeJoin (prov seen a) (prov seen b)
             | IRMatch (_, cases) -> cases |> List.map (fun c -> prov seen c.Body) |> List.fold writeJoin writeNone
             | IRLet (_, _, b) -> prov seen b
@@ -491,6 +536,15 @@ let private writeAnalyzer (facts: WriteFacts) =
             match t with
             | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> targetBase b
             | other -> other
+        // Does the target name a cell of an array? If not (`h.a = v`, `t[0].x = v`), the
+        // store changes the variable itself: a struct and a tuple are values, and a let of
+        // one is a copy, so nothing outside a let of this body sees it (gap G1465).
+        // WALKER: spine -- the element, field and projection steps of an assignment target; default false = "no step reads an array's cell", safe because the walk ends at the target's root, which visit then judges by itself
+        let rec throughCells (t: IRExpr) =
+            match t with
+            | IRIndex _ -> true
+            | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> throughCells b
+            | _ -> false
         let mutable acc = writeNone
         let mutable firstWrite : IRExpr voption = ValueNone
         let mutable firstExternal : IRExpr voption = ValueNone
@@ -513,6 +567,8 @@ let private writeAnalyzer (facts: WriteFacts) =
                      // (a let or a parameter), an observable write otherwise.
                      | IRVar (id, _) when locals.ContainsKey id || paramIdx.ContainsKey id -> ()
                      | IRVar _ | IRParam _ -> add { writeNone with External = true }
+                     | _ when not (throughCells target)
+                              && (match rootVar target with Some id -> locals.ContainsKey id | None -> false) -> ()
                      | _ -> add (prov Set.empty (targetBase target)))
                     visitChildren target
                     visit value
@@ -892,7 +948,8 @@ let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
 ///   * a WHOLE assignment `t = v` of a storage-bearing value whose target is
 ///     not a let of the walked body nor one of its parameters (a module mut,
 ///     an enclosing `let mut` a nested function captured; m1 m2 m6);
-///   * ANY element / field / projection store of a storage-bearing value --
+///   * ANY element / field / projection store of a storage-bearing value, but into a
+///     member of a tuple or struct that a let of the callable's own body holds (by value) --
 ///     no destination is proved private (Codex design review d71e628b: a fresh
 ///     container's field or element may itself point into caller storage, and
 ///     the generic store emitter assigns the wrapper);
@@ -921,7 +978,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             let rec iterate (current: bool) (round: int) =
                 summaries[c.Id] <- current
                 let before = System.Collections.Generic.HashSet<IRId>(summaries.Keys)
-                let s = current || walk locals0 names0 Set.empty c.Body
+                let s = current || walkIn true locals0 names0 Set.empty c.Body
                 let dropNew () =
                     for k in List.ofSeq summaries.Keys do
                         if k <> c.Id && not (before.Contains k) then summaries.Remove k |> ignore
@@ -937,8 +994,12 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             s
     /// `outer`: ids that count as LOCAL to the walk besides the lets it binds
     /// (a callable's parameters; a scope's own lets when a statement is judged).
-    and walk (outer: Set<IRId>) (outerNames: Set<string>) (outerPrivate: Set<IRId>) (body: IRExpr) : bool =
+    /// `wholeCall`: `body` is a callable's whole body, so its lets die with the evaluation
+    /// and a tuple or a struct one of them holds dies with it: a member of one is no storage
+    /// that outlives it (a returned one is the call's value, as `Hold { a = w }` is).
+    and walkIn (wholeCall: bool) (outer: Set<IRId>) (outerNames: Set<string>) (outerPrivate: Set<IRId>) (body: IRExpr) : bool =
         let locals = System.Collections.Generic.HashSet<IRId>(outer)
+        let own = System.Collections.Generic.HashSet<IRId>()
         let walkedLets = System.Collections.Generic.HashSet<IRId>()
         let roots = body :: embeddedExtentExprs body
         // PRIVATE roots: a let whose initializer is an EAGER fresh pool (a
@@ -955,6 +1016,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                 match n with
                 | IRLet (id, v, _) ->
                     locals.Add id |> ignore
+                    if wholeCall then own.Add id |> ignore
                     if isFreshPoolFormWith (fun _ -> false) v then fresh.Add id |> ignore
                 | IRAssign (IRVar (id, _), _) -> rebound.Add id |> ignore
                 | _ -> ()) r
@@ -962,7 +1024,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
         // WALKER: spine -- a member of a tuple or struct down to the name that holds it; default false = "somebody else's storage", safe because the store then counts as kept
         let rec memberOfFrame (e: IRExpr) =
             match e with
-            | IRVar (id, _) -> frame.Contains id
+            | IRVar (id, _) -> frame.Contains id || own.Contains id
             | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> memberOfFrame b
             | _ -> false
         let mutable found = false
@@ -987,7 +1049,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                     // WALKER: whitelist -- retaining callee / callback candidates / combinator heads; default = found when an unresolved head gets a storage-bearing argument (the documented fail-closed rule), and visit walks the head itself afterwards
                     let rec callAt (seenCb: Set<IRId>) (h: IRExpr) =
                         match facts.Resolve h with
-                        | Some c -> if retainsOf c then found <- true
+                        | Some c -> if not (facts.KeepsNothing c.Id) && retainsOf c then found <- true
                         | None ->
                             match h with
                             | IRVar (cid, _) when (facts.Callbacks cid).IsSome ->
@@ -1009,7 +1071,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                     let rec kernelRef (seenCb: Set<IRId>) (h: IRExpr) : bool =
                         match facts.Resolve h with
                         | Some c ->
-                            if retainsOf c then found <- true
+                            if not (facts.KeepsNothing c.Id) && retainsOf c then found <- true
                             true
                         | None ->
                             match h with
@@ -1032,7 +1094,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             children |> List.iter visit
         for r in roots do visit r
         found
-    (retainsOf, walk)
+    (retainsOf, walkIn false)
 
 /// May a call of `c` retain a reference to storage it was handed (G221)?
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =
@@ -1254,6 +1316,7 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
           OuterLet = (fun id -> match lets.TryGetValue id with | true, v -> Some v | _ -> None)
           CopiedLet = copied
           UnknownIsWrite = true
+          KeepsNothing = (fun _ -> false)
           MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     if not withCallbacks then facts
@@ -1261,6 +1324,7 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
         let table =
             callbackTable resolve (programFuncs @ modul.Functions) (modul.Bindings |> List.map (fun b -> (b.Id, b.Value)))
         { facts with
+            KeepsNothing = (fun _ -> false)
             MovesInto = (fun _ -> None)
             Callbacks = (fun id ->
                 match Map.tryFind id table with

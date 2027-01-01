@@ -1,0 +1,60 @@
+// TEST: Memfree Chosen Arrays Somebody Else Holds Stay
+// Neighbours of G1107: the array an arm only names stays its owner's, through a second choice, a row, a struct's field
+// and a `mut` parameter handed back; one a module variable, a returned tuple or a returned row takes outlives the call;
+// and a write never crosses into a name bound before it.
+type Trips = Idx<40>
+type Four = Idx<4>
+type Two = Idx<2>
+type A = Array<Float64 like Four>
+type M = Array<Float64 like Two, Four>
+struct Box { v: A, s: Float64 }
+let x: A = [1.0, 2.0, 3.0, 4.0]
+let y: M = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+let mut saved: A = [0.0, 0.0, 0.0, 0.0]
+function sc(v: A, c: Float64) -> A = v * c |> compute
+function sm(v: M, c: Float64) -> M = v * c |> compute
+function kept(k: Int64, a: A) -> Float64 = { let w = if k > 1 then sc(a, 2.0) else a
+    saved = w
+    w(0) }
+function row_of(k: Int64, m: M) -> A = { let w = if k > 1 then sm(m, 2.0) else m
+    let s = w(0, 1)
+    w(1) }
+function out(k: Int64, a: A) -> (A, Float64) = { let w = if k > 1 then sc(a, 2.0) else a
+    (w, w(1)) }
+function shares(k: Int64, a: mut A) -> A = { let w = if k > 1 then sc(a, 2.0) else a
+    let s = reduce(w, (+))
+    if s > 0.0 then w else a }
+function same(v: A) -> A = v
+function names(k: Int64, a: A) -> Float64 = {
+    let mut b = sc(a, 2.0)
+    let w = if k > 1 then sc(b, 2.0) else b
+    let v = if k > 2 then w else sc(w, 2.0)
+    let u = if k > 0 then v else w
+    let q = Box { v = b, s = 1.0 }
+    let f = if k > 2 then sc(a, 2.0) else q.v
+    let g = if k > 1 then same(a) else sc(a, 7.0)
+    let fresh = sc(a, 1000.0)
+    let before = w(0) + v(1) + u(2) + f(3) + g(0)
+    b(0) = 50.0
+    before + b(0) + w(0) + a(0) + fresh(3) }
+function writes(k: Int64, a: A) -> Float64 = {
+    let mut b = sc(a, 2.0)
+    let mut c = shares(k, b)
+    c(0) = 77.0
+    let mut w = if k > 1 then sc(b, 2.0) else b
+    w(1) = 60.0
+    c(0) + b(0) * 100.0 + b(1) }
+function step(k: Int64) -> Float64 = {
+    let s = kept(k, x)
+    let r = row_of(k, y)
+    let t = out(k, x)
+    let j = sc(x, 100.0)
+    s + r(3) + t[0](2) + t[1] + j(0) + saved(3) + names(k, x) + writes(k, x) }
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+let after = saved(0) + x(0) + y(1, 3)
+// EXPECT: saved = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: each = [4483.0, 4489.0, 4525.0, 4505.0]
+// EXPECT: total = 180020.0
+// EXPECT: after = 11.0
+// EXPECT: x = [1.0, 2.0, 3.0, 4.0]

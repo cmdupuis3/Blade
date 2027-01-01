@@ -1,0 +1,38 @@
+rocq_name	status	lean_ref	note
+C_diag	mathlib	Nat.choose_self	C is Nat.choose
+C_succ_pred	mathlib	Nat.choose_succ_self_right	C is Nat.choose
+D_zero_eq	ported	Blade.Prouhet.D_zero_eq	the ring is a CommRing; rpow, ofnat, rsum are its power, the Nat cast and List.sum
+rpow_one	mathlib	one_pow	rpow is the power of the CommRing
+rpow_nonzero	mathlib	pow_ne_zero	rpow is the power; R_integral is NoZeroDivisors
+aff_low	ported	Blade.Prouhet.aff_low	
+aff_top	ported	Blade.Prouhet.aff_top	
+D_app	ported	Blade.Prouhet.D_app	
+D_refl	ported	Blade.Prouhet.D_refl	
+D_swap	ported	Blade.Prouhet.D_swap	
+pte_spec	ported	Blade.Prouhet.pte_spec	R_integral, R_nontrivial, R_char0 are NoZeroDivisors, Nontrivial, CharZero
+pte_length	ported	Blade.Prouhet.pte_length	
+peval_pmul	ported	Blade.Prouhet.peval_pmul	
+pmul_length	ported	Blade.Prouhet.pmul_length	
+nth_single_zero	ported	Blade.Prouhet.nth_single_zero	
+pmul_top	ported	Blade.Prouhet.pmul_top	
+peval_plpow	ported	Blade.Prouhet.peval_plpow	
+plpow_length	ported	Blade.Prouhet.plpow_length	
+plpow_top	ported	Blade.Prouhet.plpow_top	
+mdot_diff	ported	Blade.Prouhet.mdot_diff	
+coefs_length	ported	Blade.Prouhet.coefs_length	
+coefs_top	ported	Blade.Prouhet.coefs_top	
+psum_Fgen	ported	Blade.Prouhet.psum_Fgen	
+Fgen_length	ported	Blade.Prouhet.Fgen_length	
+closure_refused_at_collision	ported	Blade.Prouhet.closure_refused_at_collision	R_integral, R_nontrivial are NoZeroDivisors, Nontrivial
+closure_refused_prouhet	ported	Blade.Prouhet.closure_refused_prouhet	R_integral, R_nontrivial, R_char0 are NoZeroDivisors, Nontrivial, CharZero
+closure_refused_nowhere_zero_lead	ported	Blade.Prouhet.closure_refused_nowhere_zero_lead	
+peval_monomial	ported	Blade.Prouhet.peval_monomial	
+Fgen_pure	ported	Blade.Prouhet.Fgen_pure	
+power_never_closes	ported	Blade.Prouhet.power_never_closes	
+power_refused_at_collision	ported	Blade.Prouhet.power_refused_at_collision	
+closure_refused_orthogonal_array	ported	Blade.Prouhet.closure_refused_orthogonal_array	
+Z_integral	mathlib	NoZeroDivisors.eq_zero_or_eq_zero_of_mul_eq_zero	at Int
+ofnat_Z_nonzero	mathlib	Nat.cast_add_one_ne_zero	at Int; ofnat n is the cast of n, so ofnat (S n) is (n : Int) + 1
+power_never_closes_Z	ported	Blade.Prouhet.power_never_closes_Z	rpow is the power
+prouhet_pair_3	ported	Blade.Prouhet.prouhet_pair_3	
+square_vs_sum_at_threshold	ported	Blade.Prouhet.square_vs_sum_at_threshold	

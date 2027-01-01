@@ -1,0 +1,50 @@
+// TEST: A lambda bound to a name reads its unannotated array parameter at named indices
+// It ran as `function k(a)` and was BL9002 as `let k = lambda(a)`: the map's cells were
+// typed as the loop's index, because `a(i, j)` had no type yet, and `lambda(a) -> E |>
+// compute` was one value and not the declaration it abbreviates. A lambda and a function
+// are one thing apart from the name (the owner, 9 Dec 2026).
+type Lat = Idx<2>
+type Lon = Idx<3>
+let m: Array<Float64 like Lat, Lon> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let k = lambda(a) -> method_for(range<Lon, Lat>) <@> lambda(j, i) -> a(i, j) |> compute
+function kf(a) = method_for(range<Lon, Lat>) <@> lambda(j, i) -> a(i, j) |> compute
+let t = k(m)
+let tf = kf(m)
+// over unnamed ranges, without a warning in either spelling
+let u = lambda(a) -> method_for(0..3, 0..2) <@> lambda(j, i) -> a(i, j) |> compute
+function uf(a) = method_for(0..3, 0..2) <@> lambda(j, i) -> a(i, j) |> compute
+let v = u(m)
+let vf = uf(m)
+// a value computed from the cell
+let row: Array<Float64 like Lat> = [1.5, 2.5]
+let shifted = lambda(a) -> method_for(range<Lat>) <@> lambda(i) -> a(i) + 1.0 |> compute
+let w = shifted(row)
+let big = lambda(a) -> method_for(range<Lat>) <@> lambda(i) -> a(i) > 2.0 |> compute
+let x = big(row)
+let whole = lambda(a) -> method_for(range<Lat>) <@> lambda(i) -> Int64(floor(a(i))) |> compute
+let y = whole(row)
+// of labels, integers and narrow floats
+let ints: Array<Int64 like Lat> = [7, 8]
+let twice = lambda(a) -> method_for(range<Lat>) <@> lambda(i) -> a(i) * 2 |> compute
+let z = twice(ints)
+let narrow: Array<Float32 like Lat> = [0.1, 0.2]
+let half = lambda(a) -> method_for(range<Lat>) <@> lambda(i) -> a(i) * 0.5 |> compute
+let q = half(narrow)
+// one name used at two element types, as a function is
+let doubled = lambda(a) -> method_for(a) <@> lambda(c) -> c + c |> compute
+let r = doubled(ints)
+let s = doubled(narrow)
+let in_block = { let kb = lambda(a) -> method_for(range<Lon, Lat>) <@> lambda(j, i) -> a(i, j) |> compute
+    kb(m) }
+// EXPECT: t = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: tf = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: v = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: vf = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: w = [2.5, 3.5]
+// EXPECT: x = [false, true]
+// EXPECT: y = [1, 2]
+// EXPECT: z = [14, 16]
+// EXPECT: q = [0.05, 0.1]
+// EXPECT: r = [14, 16]
+// EXPECT: s = [0.2, 0.4]
+// EXPECT: in_block = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]

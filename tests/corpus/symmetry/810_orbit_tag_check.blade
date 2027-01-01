@@ -1,0 +1,7 @@
+// TEST: Orbit count keeps nominal index tags (rejects)
+type N = Idx<3>
+type M = Idx<3>
+let S: Array<Int64 like SymIdx<2,N>> = [[1,2,3],[4,5],[6]]
+let j = (1 : M)
+let bad = orbit_count(S, j, (1 : N))
+// ERROR: BL4003

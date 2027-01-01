@@ -596,6 +596,9 @@ type RowDestPlan =
       /// The step function is named elsewhere too: it keeps its signature, and this
       /// call goes to its second body `__into_<f>` (CodeGenSmallStorage).
       Second: bool
+      /// The result is a computed map of the loop's own body, no call: its declaration
+      /// takes the row's storage (Callee names nothing then).
+      Inline: bool
       /// `let s = step(..)` and the copy loop's let right behind it.
       SliceLet: IRId
       CopyLet: IRId
@@ -644,6 +647,18 @@ type SiblingMapGroup = {
     Applies: ApplyInfo list
 }
 
+/// OptimizeBlockedSweep.fs: the stored maps whose loops run inside a reduction
+/// join's, a block at a time.
+type BlockedSweepPlan =
+    { /// The join's let / binding id.
+      Consumer: IRId
+      /// The maps' ids, in spine order.
+      Producers: IRId list
+      Names: string list
+      Subject: string
+      Cells: int64
+      Evidence: string list }
+
 // ---- moved from OptimizeSort.fs ------------------------------------------------
 
 type SortFormPlan = {
@@ -682,6 +697,11 @@ type JoinAggPlan = {
     /// The masks over J and the compounds over them that the filtered folds
     /// replace: never emitted (nothing else reads them; not printed).
     Elided: IRId list
+    /// The folds the counting pass at J's site feeds: (id, kernel, seed, type). Their
+    /// kernels are closed, pure and total (the hash join's census) and their
+    /// seeds literals, so running them there is unobservable; each keeps its
+    /// own site for the empty test. The other folds walk the probe again.
+    Shared: (IRId * IRExpr * IRExpr option * IRType) list
 }
 
 // ---- moved from OptimizeStreamGroup.fs -----------------------------------------
@@ -878,6 +898,9 @@ type SinkStreamTableState = { Producers: Map<IRId, SinkStreamPlan>; Writes: Map<
 type AssemblyDestTableState = { Producers: Map<IRId, AssemblyDestPlan>; Inputs: Set<IRId> }
 /// SiblingMapTable's keys and its group counter.
 type SiblingMapTableState = { ByMember: Map<IRId, SiblingMapGroup * int>; Protected: Set<IRId>; Next: int }
+/// BlockedSweepTable's keys: the plans by join, each map's join, and the ids the
+/// moved loops still need.
+type BlockedSweepTableState = { ByConsumer: Map<IRId, BlockedSweepPlan>; ByProducer: Map<IRId, IRId>; Protected: Set<IRId> }
 /// SortTerminalTable's two keys.
 type SortTerminalTableState = { BySort: Map<IRId, SortTerminalPlan>; ByFold: Map<IRId, SortTerminalPlan> }
 /// PoolReuseTable's plan (the body being emitted is EmitterMarks.CurrentReturnDonor).
@@ -959,8 +982,12 @@ type OptimizerPlans =
       FrontTiles: Map<IRId, int64>
       /// Banded front rings: block iterator -> cells in a full band/block tile.
       FrontBands: Map<IRId, int64>
-      /// Scalar point-ring interiors, independent writes to distinct cells.
-      FrontInteriors: Set<IRId>
+      /// Scalar point-ring interiors, independent writes to distinct cells: the loop variable and the mean number of
+      /// cells of a front, for the vector width.
+      FrontInteriors: Map<IRId, int64>
+      /// The cell loops slice-write fusion made, and their cells. Cell k reads cell k of its arrays only and stores
+      /// cell k of the row, so the iterations are independent.
+      SliceCells: Map<IRId, int64>
       HotRow: HotRowFamily
       EpilogueLegs: EpilogueLegsFamily
       /// OptimizeMemberHoist.fs, MemberHoistTable: host id -> its plans, in plan order.
@@ -985,6 +1012,10 @@ type OptimizerPlans =
       CallableLets: Map<IRId, IRId>
       /// OptimizeTranspose.fs, AliasElideTable: the elided `let X = Y` copies.
       AliasElide: Set<IRId>
+      /// Newest first, including decisions outside the replay fragment.
+      IdentityInputs: StructuralReplay.Pending list
+      IdentitySites: ProofObligations.Site list
+      ProofSites: ProofObligations.Site list
       InPlace: InPlaceFamily
       Streaming: StreamingFamily
       /// OptimizeAssemblyDest.fs, AssemblyDestTable.
@@ -993,6 +1024,8 @@ type OptimizerPlans =
       RowDest: Map<IRId, RowDestPlan>
       /// OptimizeSiblingMaps.fs, SiblingMapTable.
       SiblingMaps: SiblingMapTableState
+      /// OptimizeBlockedSweep.fs, BlockedSweepTable.
+      BlockedSweeps: BlockedSweepTableState
       Sort: SortFamily
       /// OptimizeJoinAgg.fs, JoinAggTable: by join id.
       JoinAgg: Map<IRId, JoinAggPlan>
@@ -1007,6 +1040,8 @@ type OptimizerPlans =
       /// None until it publishes (the memo's condition 5 then fails closed).
       BorrowFacts: BorrowJudgmentFacts option
       Probes: PlanProbes
+      /// OptimizeWrapSplit.fs: the program's `let static` integers, by binding id.
+      IntConstants: Map<IRId, int64>
       EmitterMarks: EmitterMarks }
 
 /// THE ONE CONSTRUCTOR: every per-compilation table, empty, with the given probes.
@@ -1014,7 +1049,8 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
     { HoistDecls = []
       FrontTiles = Map.empty
       FrontBands = Map.empty
-      FrontInteriors = Set.empty
+      FrontInteriors = Map.empty
+      SliceCells = Map.empty
       HotRow =
           { HotRow = { ByProducer = Map.empty; ByConsumer = Map.empty }
             CellFold = { ByLoop = Map.empty; ByFoldLet = Map.empty }
@@ -1033,6 +1069,9 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       CallElideRefs = None
       CallableLets = Map.empty
       AliasElide = Set.empty
+      IdentityInputs = []
+      IdentitySites = []
+      ProofSites = []
       InPlace =
           { LuCompanion = { Factors = Set.empty; Solves = Map.empty; Lasts = Set.empty }
             GroupView = { Groups = Map.empty; Ungroups = Map.empty }
@@ -1045,6 +1084,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       AssemblyDest = { Producers = Map.empty; Inputs = Set.empty }
       RowDest = Map.empty
       SiblingMaps = { ByMember = Map.empty; Protected = Set.empty; Next = 0 }
+      BlockedSweeps = { ByConsumer = Map.empty; ByProducer = Map.empty; Protected = Set.empty }
       Sort =
           { SortForm = Map.empty
             SortTerminal = { BySort = Map.empty; ByFold = Map.empty } }
@@ -1054,6 +1094,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       PrivateMemo = Map.empty
       BorrowFacts = None
       Probes = probes
+      IntConstants = Map.empty
       EmitterMarks =
           { GroupViewEmitted = Map.empty
             GroupRowMapEmitted = Map.empty

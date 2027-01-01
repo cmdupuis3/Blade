@@ -1,0 +1,39 @@
+// TEST: A map kernel that computes with a captured generic array answers a row per cell
+// Gap G1119: `a * y` was typed as the cell `a`, so an array handed as `y` ended in BL9002.
+// The non-generic spelling's answer: each cell of x with the whole of y.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let ms: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function add(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a + y |> compute
+function sub(x: T^1, y: T) = method_for(x) <@> lambda(a) -> a - y |> compute
+function mul(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y |> compute
+function quo(x: T^1, y: T) = method_for(x) <@> lambda(a) -> a / y |> compute
+function adds(x: T^1, y: T^1) = method_for(x) <@> lambda(a) -> a + y |> compute
+function bare(x, y) = method_for(x) <@> lambda(a) -> a * y |> compute
+function left(x: T^1, y: U) = method_for(x) <@> lambda(a) -> y - a |> compute
+function leftq(x: T^1, y: T) = method_for(x) <@> lambda(a) -> y / a |> compute
+let r_add = add(xs, ys)
+// EXPECT: r_add = [[2.0, 3.0, 5.0], [3.0, 4.0, 6.0]]
+let r_sub = sub(xs, ys)
+// EXPECT: r_sub = [[0.0, -1.0, -3.0], [1.0, 0.0, -2.0]]
+let r_mul = mul(xs, ys)
+// EXPECT: r_mul = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_quo = quo(xs, ys)
+// EXPECT: r_quo = [[1.0, 0.5, 0.25], [2.0, 1.0, 0.5]]
+let r_adds = adds(xs, ys)
+// EXPECT: r_adds = [[2.0, 3.0, 5.0], [3.0, 4.0, 6.0]]
+let r_bare = bare(xs, ys)
+// EXPECT: r_bare = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0]]
+let r_left = left(xs, ys)
+// EXPECT: r_left = [[0.0, 1.0, 3.0], [-1.0, 0.0, 2.0]]
+let r_leftq = leftq(xs, ys)
+// EXPECT: r_leftq = [[1.0, 2.0, 4.0], [0.5, 1.0, 2.0]]
+// y of rank 2, and a scalar y as before
+let r2 = mul(xs, ms)
+// EXPECT: r2 = [1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0]
+let r2t = sub(xs, ms)
+// EXPECT: r2t = [0.0, -1.0, -2.0, -3.0, 1.0, 0.0, -1.0, -2.0]
+let r0 = mul(xs, ys(1))
+// EXPECT: r0 = [2.0, 4.0]
+let same = mul(xs, xs)
+// EXPECT: same = [[1.0, 2.0], [2.0, 4.0]]

@@ -1,0 +1,11 @@
+// TEST: Reduce Over Symmetric Storage
+// Refused (BL3026) until decision L11: a partial fold over compact storage folds the LOGICAL cells, as the
+// fold of the decompacted array does. `reduce(S, (+))` is the row sums of the full symmetric matrix.
+type N = Idx<3>
+let S: Array<Int64 like SymIdx<2, N>> = method_for(range<SymIdx<2, N>>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) + 1 |> compute
+let rows = reduce(S, (+))
+let dense = reduce(decompact(S, 0), (+))
+// EXPECT: rows = [6, 27, 39]
+// EXPECT: dense = [6, 27, 39]
+let first = rows((0 : N))
+// EXPECT: first = 6

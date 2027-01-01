@@ -1,0 +1,20 @@
+// TEST: An If Keeps The Width And The Units Of The Function
+import ad as ad
+Unit meters
+Unit seconds
+function f(x: Float32) -> Float32 = { let y = if x > 0.0 then x * x else -x
+    y * 0.5 }
+let (v, d) = ad.grad(f)(Float32(3.0))
+let (w, e) = ad.grad(f)(Float32(-3.0))
+function g(x: Float64<meters>, t: Float64<seconds>) -> Float64<meters^2> = {
+    let y = if x > 2.0 * x then x * x else { let a = 3.0 * x
+        a * x }
+    y * (t / t)
+}
+let xm: Float64<meters> = 2.0
+let ts: Float64<seconds> = 1.0
+let (gv, gx, gt) = ad.grad(g)(xm, ts)
+// EXPECT: v = 4.5
+// EXPECT: d = 3.0
+// EXPECT: w = 1.5
+// EXPECT: e = -0.5

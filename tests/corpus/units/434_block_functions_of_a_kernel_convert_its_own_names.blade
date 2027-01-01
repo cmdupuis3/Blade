@@ -1,4 +1,5 @@
 // TEST: a function named in a kernel's block converts what it computes from the kernel's names
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // ============================================================================
 // Gap G1112: the body of a named lambda or function whose own parameter was open
 // was passed over whole, so `w + h` in it added raw numbers of km and meters.
@@ -8,11 +9,11 @@ Unit km = 1000 * meter
 let h: Float64<meter> = 500.0
 let two: Float64 = 2.0
 let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
-let r1 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
+let r1: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
   k(two) } |> compute
-let r2 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
+let r2: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
   k(two) + k(two) } |> compute
-let r3 = method_for(d) <@> lambda(w) -> { function k(y) = y * (w + h)
+let r3: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(w) -> { function k(y) = y * (w + h)
   k(two) } |> compute
 let r4 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> if w > h then y else 0.0 - y
   k(two) } |> compute

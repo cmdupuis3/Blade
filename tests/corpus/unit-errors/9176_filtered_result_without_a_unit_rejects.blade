@@ -1,0 +1,14 @@
+// TEST: A filtered result of an open scale is asked for its unit (rejects)
+// Decision G769: the twin of units/9175 where nothing writes the unit.
+// ERROR: BL3041 @ 12:9
+// ERROR: BL3041 @ 13:9
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let two: Float64<km> = 2.0
+let xs: Array<Float64<km> like Idx<3>> = [1.0, 2.0, 3.0]
+function open_result(xs: Float64<km>^1) = {
+    let ys = method_for(xs) <@> lambda(x) -> x + h |> compute
+    compound(ys, mask(ys, lambda(y) -> y > two)) }
+let a = open_result(xs)
+let b = reduce(open_result(xs), (+)) > 4.0

@@ -1,0 +1,30 @@
+// TEST: folds with max and min over arrays long enough for the vector form keep a NaN and the zero's sign
+type I = Idx<1003>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64((i * 7919) % 1003) - 501.0 |> compute
+let largest = reduce(x, max)
+let smallest = reduce(x, min)
+let of_terms = reduce(method_for(x) <@> lambda(v) -> v * v - 1000.0 * v, min, 0.0)
+let narrow = reduce(Float32(x), max)
+let whole = reduce(Int64(round(x)), min)
+let holed = method_for(range<I>) <@> lambda(i) -> if i == 5 then Float64(0.0) / Float64(0.0) else x(i) |> compute
+let hidden = reduce(holed, lambda(a, b) -> if a > b then a else b)
+let kept = reduce(holed, max)
+let kept_low = reduce(holed, min)
+let nan_kept = kept != kept && kept_low != kept_low
+let minus = method_for(range<I>) <@> lambda(i) -> if i == 700 then Float64(0.0) else -Float64(0.0) |> compute
+let up = 1.0 / reduce(minus, max)
+let down = 1.0 / reduce(-minus, min)
+let all_minus = 1.0 / reduce(-abs(x) * 0.0, max)
+let (more, less) = reduce((method_for(x) <@> lambda(v) -> v + 1.0) <&!> (method_for(x) <@> lambda(v) -> v - 1.0), max, -1000.0)
+// EXPECT: largest = 501.0
+// EXPECT: smallest = -501.0
+// EXPECT: of_terms = -250000.0
+// EXPECT: narrow = 501.0
+// EXPECT: whole = -501
+// EXPECT: hidden = 501.0
+// EXPECT: nan_kept = true
+// EXPECT: up = inf
+// EXPECT: down = -inf
+// EXPECT: all_minus = -inf
+// EXPECT: more = 502.0
+// EXPECT: less = 500.0

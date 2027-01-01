@@ -539,6 +539,7 @@ let fuseSliceWritesModule (modul: IRModule) (builder: IRBuilder) (programFuncs: 
                 fired <- fired + 1
                 let store = IRLet (aId, IRAssign (IRIndex (IRVar (bufId, bufT), idxs, ident), atom), tail)
                 let body = Seq.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude store
+                updatePlans (fun plans -> { plans with SliceCells = Map.add kId ext plans.SliceCells })
                 IRLet (wId, IRForRange (kId, IRLit (IRLitInt 0L), IRLit (IRLitInt ext), body), rw enclosing scope rest)
             | Error why ->
                 // Only a slice that looks fusable (a call or an elementwise

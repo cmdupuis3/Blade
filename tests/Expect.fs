@@ -581,6 +581,18 @@ let abortPinHolds (output: string) (pin: string) : bool =
 let abortPinsHold (output: string) (pins: string list) : bool =
     pins |> List.forall (abortPinHolds output)
 
+/// An abort is mandatory even when both lanes return identical output.
+let expectedAbort (pins: string list) (code: int) (output: string) =
+    code <> 0 && not pins.IsEmpty && abortPinsHold output pins
+
+/// Return the first lane that did not demonstrate the required abort.
+/// Check this before any equality or tolerance shortcut.
+let abortProblem pins (left, ca, oa) (right, cb, ob) =
+    [ left, ca, oa; right, cb, ob ]
+    |> List.tryPick (fun (lane, code, output) ->
+        if expectedAbort pins code output then None
+        else Some $"""{lane} expected an abort matching {String.concat " ; " pins}, got exit {code}: {output}""")
+
 /// Does any pin carry an alternation? Such a test says its failing statement
 /// has more than one admissible failure, and the differentials judge it by
 /// the pins rather than by comparing the two lanes' error lines (lead ruling
@@ -740,17 +752,19 @@ type private NumVerdict =
     | NumValueDiffers
     | NumSpellingDiffers
 
-/// A pinned token matches a printed one only if BOTH agree: the numbers within
-/// the tolerance, AND the spelling class -- both int-spelled or both
-/// float-spelled (isFloatSpelled). The second half is what makes a pin
-/// type-faithful: the decimal point is the float/int differentiator in output
-/// as in source (formalism 3.9), so `// EXPECT: y = 2` against a printed
-/// `y = 2.0` claims an integer the program does not have, and fails. Before,
-/// the comparison was numeric only and a pin could not see the spelling at all.
+/// Keep integer comparisons independent of the floating approximation in Num.
+/// Both signed and unsigned 64-bit endpoints must survive the comparison.
+let internal sameInteger (a: string) (b: string) =
+    let parse (s: string) = Numerics.BigInteger.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture)
+    match parse a, parse b with
+    | (true, x), (true, y) -> x = y
+    | _ -> false
+
 let private numVerdict (tolerance: float) (e: Num) (a: Num) : NumVerdict =
-    if not (floatEquals e.Value a.Value tolerance) then NumValueDiffers
-    elif isFloatSpelled e.Text <> isFloatSpelled a.Text then NumSpellingDiffers
-    else NumSame
+    match isFloatSpelled e.Text, isFloatSpelled a.Text with
+    | false, false -> if sameInteger e.Text a.Text then NumSame else NumValueDiffers
+    | true, true -> if floatEquals e.Value a.Value tolerance then NumSame else NumValueDiffers
+    | _ -> NumSpellingDiffers
 
 /// The self-explaining message for a spelling-only mismatch. `where` is the
 /// pin name plus, for an array, the element's position.
@@ -765,6 +779,7 @@ let private firstNumIssue
         (valueMessage: string -> Num -> Num -> string)
         (items: (string * Num * Num) list) : string option =
     match items |> List.tryFind (fun (_, e, a) -> numVerdict tolerance e a = NumValueDiffers) with
+    | Some (label, e, a) when not (isFloatSpelled e.Text) -> Some $"{label}: expected {e.Text}, got {a.Text}"
     | Some (label, e, a) -> Some (valueMessage label e a)
     | None ->
         items |> List.tryPick (fun (label, e, a) ->
@@ -1044,20 +1059,11 @@ let checkExpectedValues (expected: ExpectedValue list) (output: string) : Result
                                     if actualPairs.Length <> expectedPairs.Length then
                                         Some ($"{name}: expected {expectedPairs.Length} complex elements, got {actualPairs.Length}")
                                     else
-                                        let paired = List.zip expectedPairs actualPairs
-                                        let valueMismatch =
-                                            paired
-                                            |> List.tryFind (fun ((eRe, eIm), (aRe, aIm)) ->
-                                                not (floatEquals eRe.Value aRe.Value tolerance && floatEquals eIm.Value aIm.Value tolerance))
-                                        match valueMismatch with
-                                        | Some ((eRe, eIm), (aRe, aIm)) ->
-                                            Some (sprintf "%s: expected element (%g, %g), got (%g, %g)" name eRe.Value eIm.Value aRe.Value aIm.Value)
-                                        | None ->
-                                            paired
-                                            |> List.mapi (fun i ((eRe, eIm), (aRe, aIm)) ->
-                                                [ ($"{name}: element {i} real part", eRe, aRe); ($"{name}: element {i} imaginary part", eIm, aIm) ])
-                                            |> List.concat
-                                            |> firstNumIssue tolerance (fun label _ _ -> $"{label}: value mismatch")
+                                        List.zip expectedPairs actualPairs
+                                        |> List.mapi (fun i ((eRe, eIm), (aRe, aIm)) ->
+                                            [ ($"{name}: element {i} real part", eRe, aRe); ($"{name}: element {i} imaginary part", eIm, aIm) ])
+                                        |> List.concat
+                                        |> firstNumIssue tolerance (fun label e a -> $"{label}: expected {e.Text}, got {a.Text}")
                                 | None ->
                                     Some ($"{name}: could not parse complex array from '{actualStr}'")
                         else Some ($"{name}: expected complex array but output '{actualStr}' isn't in [(re,im),...] form")

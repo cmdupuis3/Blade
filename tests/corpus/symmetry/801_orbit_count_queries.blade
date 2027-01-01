@@ -1,0 +1,22 @@
+// TEST: Orbit counts respect orientation, collisions and a fixed first coordinate
+type N = Idx<4>
+type M = Idx<3>
+let T: Array<Int64 like SymIdx<2, N>, AntisymIdx<2, M>> = method_for(range<SymIdx<2, N>>, range<AntisymIdx<2, M>>) <@> lambda(i,j,k,l) -> Int64(i)*1000 + Int64(j)*100 + Int64(k)*10 + Int64(l) |> compute
+let sample = T((1 : N),(2 : N),(2 : M),(0 : M))
+let both = orbit_count(T,0,1,0,2)
+let reversed_count = orbit_count(T,1,0,2,0)
+let strict_only = orbit_count(T,1,1,1,2)
+let collision = orbit_count(T,1,2,2,2)
+let at_one = orbit_count_at(T,1,1,2,2,0)
+let at_three = orbit_count_at(T,3,1,2,2,0)
+let counts = method_for(range<N>) <@> lambda(i) -> orbit_count(T,i,(1 : N),(0 : M),(1 : M)) |> compute
+// EXPECT: sample = -1202
+// EXPECT: both = 4
+// EXPECT: reversed_count = 4
+// EXPECT: strict_only = 2
+// EXPECT: collision = 0
+// EXPECT: at_one = 2
+// EXPECT: at_three = 0
+// EXPECT: counts = [4, 2, 4, 4]
+let strict_counts = method_for(range<M>) <@> lambda(j) -> orbit_count(T,0,1,j,(1 : M)) |> compute
+// EXPECT: strict_counts = [4, 0, 4]

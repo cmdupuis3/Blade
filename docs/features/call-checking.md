@@ -13,10 +13,10 @@ An argument must already be what the parameter declares.
 |---|---|
 | Rank: a `T^1` takes one axis, a `T^0` takes a scalar, a bare `T` any rank; one letter is one element type (BL3024) | BL3001. A call neither broadcasts nor reduces a parameter whose rank is declared |
 | Element type | BL3001, or BL3020 where a cast would fix it. Nothing converts, not even Float32 to Float64: write `Float64(x)`. A literal takes the parameter's width |
-| Units | BL3006, BL3010 |
+| Units | BL3006, BL3010; BL3041 where nothing writes the unit of the result |
 | Index type: a `Nat<Lon>` is not a `Nat<Lat>`, even at the same length | BL3001 |
 | Fixed length: `Idx<5>` against `Idx<3>` | BL3016 |
-| Two arguments the body walks together | BL3016 for different lengths, BL3027 for different named axes |
+| Two arguments the body walks together | BL3016 for different lengths, BL3027 for different named axes. Passing two such arrays at one `T^1` is no error by itself |
 | `mut` parameters: writable, and not also passed as another argument | BL4005 |
 
 ```blade rejects
@@ -41,7 +41,8 @@ let r = cov(d, h)
 // ERROR: BL3027
 ```
 
-A kernel is checked the same way, lengths included, as in `method_for(R, H) <@> cov`.
+`prodsum`, `gram` and `gram_apply` in a function's body are such operations too. A kernel is checked the same way,
+lengths included, as in `method_for(R, H) <@> cov`.
 
 ## Generic functions
 
@@ -131,6 +132,9 @@ let mut p = Float64(0..n) |> compute
 p = Float64([1.0, 2.0, 3.0, 4.0])           // four cells now
 ```
 
-A filtered array (`compound`, a sparse one) is not a dense array: under a dense type it is refused (BL3001),
+A filtered array (`compound`, a sparse one) is taken by a parameter of open length (`Float64^1`, `T^1`, or no
+type): the function is checked again at the array's own type, its folds and maps walk the kept cells, and a
+subscript in it is a key lookup (formalism 3.5).
+A filtered array is not a dense array: under a dense type it is refused (BL3001),
 and so is one handed to a parameter that declares a dense array of a fixed length.
 Where nothing fixes a length, nothing is compared: a `let` without a type has the length of its value.

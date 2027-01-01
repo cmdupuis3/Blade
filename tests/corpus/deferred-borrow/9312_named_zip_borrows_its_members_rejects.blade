@@ -1,0 +1,10 @@
+// TEST: A Named Zip Borrows Its Members Until Its Last Loop (rejects)
+// Decision G1084: a zip borrows what it reads, as any waiting map does (formalism 10.2). The loop walks a and b and never
+// names z, and it read the written cell (51.0) where the map written out was refused.
+// ERROR: BL4005 @ 8:1
+// ERROR-CONTAINS: while `z`, an uncomputed value bound over it before the write
+let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let b: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let z = zip(a, b)
+a(0) = 50.0
+let s = method_for(z) <@> lambda(x, y) -> x + y |> compute

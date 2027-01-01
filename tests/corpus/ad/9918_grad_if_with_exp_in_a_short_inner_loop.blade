@@ -1,0 +1,24 @@
+// TEST: A Stored Decision Beside A Call Of Exp In An Inner Loop Of Two Passes
+import ad as ad
+type I = Idx<40>
+type J = Idx<2>
+type M = Array<Float64 like I, J>
+// The shape g++ 14 can stop on with an internal error where the decisions are stored as Bool (gap
+// G1483). It did for ml-e2e/002, not for this program.
+// No cell is nearer than 0.02 to the threshold v = -0.5, so no rounding decides an arm.
+// The derivative is s (1 - s) with s = 1 / (1 + exp(-v)) where v * 0.5 + 0.25 is above 0, else 2 v.
+function f(x: M) -> Float64 = {
+    let y = method_for(x) <@> lambda(v) -> {
+            let shifted = v * 0.5 + 0.25
+            if shifted > 0.0 then 1.0 / (1.0 + exp(-v)) else v * v
+        } |> compute
+    reduce(y, (+), axes = 2)
+}
+let x0: M = method_for(range<I, J>) <@> lambda(i, j) -> Float64(i) * 0.1 - 2.05 + Float64(j) * 0.03 |> compute
+let mut dx: M = 0.0 * x0 |> compute
+let v = ad.grad(f)(x0, dx)
+let want: M = method_for(x0) <@> lambda(v) -> if v > -0.5 then exp(-v) / ((1.0 + exp(-v)) * (1.0 + exp(-v))) else 2.0 * v |> compute
+let agrees = reduce(abs(dx - want), (+), axes = 2) < 1.0e-12
+let first = dx(0, 0)
+// EXPECT: agrees = true
+// EXPECT: first = -4.1

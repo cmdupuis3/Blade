@@ -620,7 +620,8 @@ to `mu + sd * PPND(p)` exactly; both formers refuse univariate-only and
 `r < 2` rather than truncate. `kappa_2 <= 0` (lawful for a quasi-distribution
 tower, §2.6) is not refused at elaboration time: `sd = sqrt(kappa_2)`
 evaluates to `NaN` at runtime and propagates through every read, the honest
-answer for a tower with no Gaussian anchor.
+answer for a tower with no Gaussian anchor. With the NaN rule on
+(`BLADE_NAN_POISON`, off by default) the program stops where it is stored (BL8018).
 
 Example (`tests/corpus/ppl/094_approx_empirical_tower.blade` — the bridge
 applied to a DATA-ESTIMATED tower, not a family constructor, which is its

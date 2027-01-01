@@ -1,0 +1,51 @@
+// TEST: Reverse Mode Through A Fold In A Map's Kernel, A Matrix Times A Vector Written As Loops
+import ad as ad
+type I = Idx<2>
+type J = Idx<3>
+type M = Array<Float64 like I, J>
+type X = Array<Float64 like J>
+type Y = Array<Float64 like I>
+// the loss is |A x|^2: dA(i, j) = 2 y(i) x(j), dx = 2 A^T y
+function f(a: M, x: X) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) ->
+        reduce(method_for(range<J>) <@> lambda(j) -> a(i, j) * x(j), (+)) |> compute
+    reduce(y * y, (+))
+}
+let a0: M = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let x0: X = [1.0, -1.0, 2.0]
+let mut da: M = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let mut dx: X = [0.0, 0.0, 0.0]
+let v = ad.grad(f)(a0, x0, da, dx)
+// the vector-Jacobian product of the product itself: seed A for x, seed x^T for A
+function apply(a: M, x: X) -> Y =
+    method_for(range<I>) <@> lambda(i) -> reduce(method_for(x) <@> lambda(c) -> c * c, (+), 1.0) * a(i, 0) |> compute
+let w: Y = [1.0, 10.0]
+let mut ga: M = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let mut gx: X = [0.0, 0.0, 0.0]
+// |x|^2 + 1 = 7: y = 7 A(:, 0); dx = 2 x (1 * 1 + 10 * 4)
+let y = ad.vjp(apply)(a0, x0, w, ga, gx)
+// two folds, a fold in a fold, a choice in the inner kernel, and arithmetic over arrays
+function g(a: M, x: X) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) -> {
+            let s = reduce(method_for(range<J>) <@> lambda(j) -> if a(i, j) > 2.5 then a(i, j) * x(j) else 0.0, (+))
+            s * reduce(2.0 * x, (+)) + reduce(method_for(range<J>) <@> lambda(j) ->
+                x(j) * reduce(method_for(range<I>) <@> lambda(k) -> a(k, j), (+)), (+))
+        } |> compute
+    reduce(y, (+))
+}
+// s = 3 x2, 4 x0 + 5 x1 + 6 x2, so S = 4 x0 + 5 x1 + 9 x2 = 17, T = 2 (x0 + x1 + x2) = 4;
+// c = the column sums 5, 7, 9; the value is S T + 2 c.x = 68 + 32
+// dx = (4, 5, 9) T + 2 S + 2 c = (60, 68, 88)
+// dA(i, j) = [chosen] x(j) T + 2 x(j)
+let mut ha: M = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let mut hx: X = [0.0, 0.0, 0.0]
+let u = ad.grad(g)(a0, x0, ha, hx)
+// EXPECT: v = 146.0
+// EXPECT: da = [[10.0, -10.0, 20.0], [22.0, -22.0, 44.0]]
+// EXPECT: dx = [98.0, 130.0, 162.0]
+// EXPECT: y = [7.0, 28.0]
+// EXPECT: ga = [[7.0, 0.0, 0.0], [70.0, 0.0, 0.0]]
+// EXPECT: gx = [82.0, -82.0, 164.0]
+// EXPECT: u = 100.0
+// EXPECT: ha = [[2.0, -2.0, 12.0], [6.0, -6.0, 12.0]]
+// EXPECT: hx = [60.0, 68.0, 88.0]

@@ -1,0 +1,19 @@
+// TEST: Folds and comparisons of a cell with a captured generic array read the whole array
+// Gap G1119, the silent half: `reduce(a * y, (+))` answered one number, the sum over x and
+// y together, and `a > y` one `true` per cell, the test of an array's pointer.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+function dots(x: T^1, y: U) = method_for(x) <@> lambda(a) -> reduce(a * y, (+)) |> compute
+function dots1(x: T^1, y: U^1) = method_for(x) <@> lambda(a) -> reduce(a * y, (+)) |> compute
+function above(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a > y |> compute
+function below(x: T^1, y: U) = method_for(x) <@> lambda(a) -> y > a |> compute
+let r_dots = dots(xs, ys)
+// EXPECT: r_dots = [7.0, 14.0]
+let r_same = dots(ys, ys)
+// EXPECT: r_same = [7.0, 14.0, 28.0]
+let r_dots1 = dots1(ys, ys)
+// EXPECT: r_dots1 = [7.0, 14.0, 28.0]
+let r_above = above(xs, ys)
+// EXPECT: r_above = [[false, false, false], [true, false, false]]
+let r_below = below(xs, ys)
+// EXPECT: r_below = [[false, true, true], [false, false, true]]

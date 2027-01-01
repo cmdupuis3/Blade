@@ -1,0 +1,71 @@
+// TEST: matrices kept by a returned closure, or handed to the caller, in the frame or without a row table
+// Gaps G685 and G1285 against G641, G964 and G1107. The holder that frees such an array may outlive the call, so no
+// such array may live in the call's frame. `cell` and `case` showed it: the array of closures a call returns is new,
+// but its closures read the caller's array. The matrices are of rank 2, for `blade test flat-rows`.
+type Trips = Idx<40>
+type M = Array<Float64 like Idx<2>, Idx<3>>
+struct Two { a: M, b: M }
+let m0: M = method_for(range<Idx<2>>, range<Idx<3>>) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+function make(c: Float64) -> M = method_for(range<Idx<2>>, range<Idx<3>>) <@> lambda(i, j) -> c + Float64(3 * i + j) |> compute
+function twice(a: M) -> M = a * 2.0 |> compute
+function total(a: M) -> Float64 = reduce(a, (+), axes = 2)
+// a closure of the call reads the matrix, alone and beside it
+function kept(k: Float64) = {
+    let r = make(k)
+    lambda(j: Int64) -> r(1, j) * 2.0
+}
+function beside(k: Float64) = {
+    let r = make(k)
+    let s = make(k + 1.0)
+    (s, r, lambda(j: Int64) -> r(0, j) + s(1, j))
+}
+// closures of a call that got the matrix: in a cell of an array, and called here
+function several(x: M) = [lambda(j: Int64) -> x(0, j), lambda(j: Int64) -> x(1, j) * 3.0]
+function cell(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    let all = several(t)
+    (lambda(j: Int64) -> u(0, j), all(1))
+}
+function here(k: Float64) -> Float64 = {
+    let t = make(k)
+    let all = several(t)
+    all(0)(1) + all(1)(2)
+}
+// nobody can tell whose the matrix is: the caller's holder takes it
+function descend(n: Int64, x: M) -> M = if n <= 0 then x else descend(n - 1, x * 2.0 |> compute)
+function same_field(k: Float64, x: M) -> Two = {
+    let w = make(k)
+    let mut h = Two { a = x, b = w }
+    h.a = if k > 3.0 then w else x
+    h.b = w
+    h
+}
+function last_choice(k: Float64, a: M) -> M = {
+    let mut w = make(k)
+    w = if k > 2.0 then twice(w) else a
+    w
+}
+// the name is given another matrix after a second name took the first
+function rebound(k: Float64) = {
+    let mut r = make(k)
+    r = make(k + 1.0)
+    let q = r
+    r = q * 2.0 |> compute
+    lambda(j: Int64) -> q(1, j)
+}
+function use(k: Float64) -> Float64 = {
+    let f = kept(k)
+    let (s, r, g) = beside(k)
+    let (own, c) = cell(k)
+    let d = descend(2, make(k))
+    let h = same_field(k, m0)
+    let l = last_choice(k, m0)
+    let q = rebound(k)
+    let clobber = make(77.0)
+    f(1) + total(s) + r(1, 2) + g(1) + own(2) + c(1) + here(k) + d(1, 0) + h.a(1, 1) + h.b(0, 2) + total(l) + q(2) + clobber(0, 0)
+}
+let each = [use(1.0), use(5.0)]
+let sum = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [240.0, 392.0]
+// EXPECT: sum = 37724.0

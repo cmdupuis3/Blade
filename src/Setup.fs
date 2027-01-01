@@ -1,13 +1,10 @@
 // `blade setup` -- non-interactive environment bootstrap
 // (docs/plans/plan-toolchain-packaging.md, Phase "setup").
 //
-// Every mode ends the same way: apply the candidate configuration to THIS
-// process's environment, run the doctor's real compile+run probes against
-// it, and only persist to blade.toolchain.json (Toolchain.activePath: the
-// exact file the reader consults) when the probe verdict says the config
-// works. Setup can therefore never record a configuration the compiler
-// would not actually get -- the same no-two-copies rule the BLAS gate and
-// its expansion follow.
+// Configuring modes probe the proposed settings before saving them.
+// When switching providers, the probe and final file use the same map,
+// including the removal of obsolete overrides. Explicitly disabling BLAS
+// only removes settings and needs no compiler.
 //
 // Modes (BLAS resolution is the configurable half; NetCDF/MPI/CUDA are
 // probed and REPORTED but installed by the user or their package manager):
@@ -159,24 +156,6 @@ let private openblasPin () : Result<(string | null) * (string | null), string> =
 
 // ---- toolchain.json writing ----
 
-let private jsonEscape (s: string) =
-    s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t")
-
-let private readToolchainFile (path: string) : Map<string, string> =
-    try
-        if not (File.Exists path) then Map.empty
-        else
-            use doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText path)
-            if doc.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then Map.empty
-            else
-                doc.RootElement.EnumerateObject()
-                |> Seq.choose (fun p ->
-                    if p.Value.ValueKind = System.Text.Json.JsonValueKind.String
-                    then Some (p.Name, Blade.Nullness.jsonText p.Value)
-                    else None)
-                |> Map.ofSeq
-    with _ -> Map.empty
-
 let private applyUpdates (baseMap: Map<string, string>) (updates: (string * string option) list) : Map<string, string> =
     updates
     |> List.fold (fun (m: Map<string, string>) (k, v) ->
@@ -185,19 +164,24 @@ let private applyUpdates (baseMap: Map<string, string>) (updates: (string * stri
         | None -> Map.remove k m) baseMap
 
 let private writeMapTo (path: string) (m: Map<string, string>) : unit =
-    let body =
-        m
-        |> Map.toList
-        |> List.map (fun (k, v) -> $"  \"{jsonEscape k}\": \"{jsonEscape v}\"")
-        |> String.concat ",\n"
-    File.WriteAllText(path, "{\n" + body + "\n}\n")
+    let temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
+    try
+        do
+            use stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write)
+            use writer = new System.Text.Json.Utf8JsonWriter(stream, System.Text.Json.JsonWriterOptions(Indented = true))
+            writer.WriteStartObject()
+            for KeyValue(k, v) in m do writer.WriteString(k, v)
+            writer.WriteEndObject()
+        File.Move(temp, path, true)
+    finally
+        if File.Exists temp then File.Delete temp
 
 /// Merge `updates` into the toolchain file at Toolchain.activePath and
 /// refresh the reader cache. `None` removes a key. Existing keys not named
 /// in `updates` survive -- setup composes with hand-edits.
 let writeToolchain (updates: (string * string option) list) : string =
     let path = Toolchain.activePath ()
-    writeMapTo path (applyUpdates (readToolchainFile path) updates)
+    writeMapTo path (applyUpdates (Toolchain.readFile path) updates)
     Toolchain.refresh ()
     path
 
@@ -228,41 +212,62 @@ let private printDoctorTable (checks: Doctor.CheckResult list) =
                                    | Doctor.StatusMissing -> "MISS"
                                    | Doctor.StatusError -> "FAIL") c.Title c.Detail
 
-/// Verify-then-persist: the shared tail of every configuring mode. Returns
-/// the exit code. Persists ONLY when the blas row verdict is Ok.
-///
-/// The candidate is probed in ISOLATION: a `None` in `updates` must shadow
-/// a file-supplied key too (a toolchain.json OPENBLAS_DIR would otherwise
-/// leak into a --blas=system probe and the wrong tier would be judged), so
-/// the candidate configuration -- current file contents plus the same
-/// updates -- is materialized as its own temp toolchain file and
-/// BLADE_TOOLCHAIN_FILE points there for the probe's duration. The process
-/// env gets the same updates, so neither source can resurrect a removed key.
-let private verifyAndPersist (updates: (string * string option) list) (persistKeys: (string * string option) list) : int =
-    let priorFileVar = Knobs.raw Knobs.toolchainFile
+/// Check what this invocation is about to save. An unrelated optional
+/// dependency missing from the machine does not invalidate the update.
+let internal verified (updates: (string * string option) list) (checks: Doctor.CheckResult list) =
+    let supplied name = updates |> List.exists (fun (k, v) -> k = name && v.IsSome)
+    let ok key = checks |> List.exists (fun row -> row.Key = key && row.Status = Doctor.StatusOk)
+    let requestsBlas =
+        [ "OPENBLAS_DIR"; "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR" ] |> List.exists supplied
+        || (updates |> List.exists (fun (k, v) -> k = "BLADE_BLAS" && v.IsSome && Toolchain.parseSwitch v <> Toolchain.SwitchOff))
+    Doctor.isHealthy checks
+    && (not requestsBlas || ok "blas")
+    && (not (supplied "BLADE_LAPACK_LINK" || supplied "BLADE_LAPACK_INCLUDE") || ok "lapack")
+    && (not (supplied "NETCDF_DIR") || ok "netcdf")
+    && (not (supplied "MSMPI_BIN") || ok "mpi")
+
+/// Clear provider-specific settings when switching away from explicit links.
+let private nativeProvider updates =
+    updates @ [ "BLADE_BLAS_INCLUDE", None; "BLADE_BLAS_FLAVOR", None
+                "BLADE_LAPACK_LINK", None; "BLADE_LAPACK_INCLUDE", None ]
+
+let internal systemUpdates =
+    nativeProvider [ "BLADE_BLAS", Some "1"; "BLADE_BLAS_LINK", None; "OPENBLAS_DIR", None ]
+
+let private openBlasUpdates dir =
+    nativeProvider [ "OPENBLAS_DIR", Some dir; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
+
+let private verifyAndPersist (updates: (string * string option) list) : int =
     let realPath = Toolchain.activePath ()
-    let candidatePath =
-        Path.Combine(Path.GetTempPath(), $"blade_setup_candidate_{Process.GetCurrentProcess().Id}.json")
-    writeMapTo candidatePath (applyUpdates (readToolchainFile realPath) updates)
-    for (k, v) in updates do
-        Environment.SetEnvironmentVariable(k, (Option.toObj v))
-    Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", candidatePath)
-    Toolchain.refresh ()
-    let checks = Doctor.collectChecks ()
-    let blasRow = checks |> List.find (fun c -> c.Key = "blas")
-    Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", priorFileVar)
-    Toolchain.refresh ()
-    (try File.Delete candidatePath with _ -> ())
+    let original = Toolchain.readFile realPath
+    let candidate = applyUpdates original updates
+    let candidatePath = Path.Combine(Path.GetTempPath(), $"blade_setup_{Guid.NewGuid():N}.json")
+    let priorFile = Knobs.raw Knobs.toolchainFile
+    let prior = updates |> List.map (fun (k, _) -> k, Knobs.rawNamed k)
+    let checks =
+        try
+            writeMapTo candidatePath candidate
+            for k, _ in updates do Environment.SetEnvironmentVariable(k, null)
+            Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", candidatePath)
+            Toolchain.refresh ()
+            Doctor.collectChecks ()
+        finally
+            for k, v in prior do Environment.SetEnvironmentVariable(k, v)
+            Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", priorFile)
+            Toolchain.refresh ()
+            File.Delete candidatePath
     printDoctorTable checks
-    printfn ""
-    match blasRow.Status with
-    | Doctor.StatusOk ->
-        let path = writeToolchain persistKeys
-        printfn "verified; persisted to %s" path
-        0
-    | _ ->
-        printfn "NOT persisted: the BLAS probe did not pass (%s)" blasRow.Detail
+    if not (verified updates checks) then
+        eprintfn "Configuration not saved because a required probe failed."
         1
+    elif Toolchain.readFile realPath <> original then
+        eprintfn "Configuration changed during verification: %s. Nothing saved." realPath
+        1
+    else
+        writeMapTo realPath candidate
+        Toolchain.refresh ()
+        printfn "verified; persisted to %s" realPath
+        0
 
 /// The configuration keys bare `blade setup` persists when the environment
 /// supplies them, in the order it reports them. The knob registry marks the
@@ -289,16 +294,14 @@ let private setupPersistCurrent () : int =
             match Toolchain.getWithOrigin k with
             | Some (v, Toolchain.FromEnv) -> Some (k, Some v)
             | _ -> None)
-    let checks = Doctor.collectChecks ()
-    printDoctorTable checks
-    printfn ""
     if fromEnv.IsEmpty then
+        let checks = Doctor.collectChecks ()
+        printDoctorTable checks
         printfn "no env-supplied toolchain keys to persist (file untouched: %s)" (Toolchain.activePath ())
+        if Doctor.isHealthy checks then 0 else 1
     else
-        let path = writeToolchain fromEnv
-        printfn "persisted %s to %s"
-            (fromEnv |> List.map fst |> String.concat ", ") path
-    if Doctor.isHealthy checks then 0 else 1
+        printfn "verifying %s" (fromEnv |> List.map fst |> String.concat ", ")
+        verifyAndPersist fromEnv
 
 let private setupNone () : int =
     let path =
@@ -311,10 +314,7 @@ let private setupNone () : int =
 
 let private setupSystem () : int =
     printfn "verifying bare -lopenblas on the default search paths..."
-    let code =
-        verifyAndPersist
-            [ "BLADE_BLAS", Some "1"; "BLADE_BLAS_LINK", None; "OPENBLAS_DIR", None ]
-            [ ("BLADE_BLAS", Some "1") ]
+    let code = verifyAndPersist systemUpdates
     if code <> 0 then
         printfn "install it with:  %s" (packageHint "openblas")
     code
@@ -327,9 +327,7 @@ let private setupPrebuilt (opts: SetupOptions) : int =
             eprintfn "Error: --blas-dir %s does not exist" dir
             1
         else
-            verifyAndPersist
-                [ "OPENBLAS_DIR", Some dir; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ ("OPENBLAS_DIR", Some dir) ]
+            verifyAndPersist (openBlasUpdates dir)
     | None, Some link ->
         // Fully explicit: the vendor-neutral tier (MKL, BLIS, ...).
         let sets =
@@ -339,8 +337,7 @@ let private setupPrebuilt (opts: SetupOptions) : int =
               "BLADE_LAPACK_INCLUDE", opts.LapackInclude
               "BLADE_BLAS_FLAVOR", opts.Flavor
               "OPENBLAS_DIR", None; "BLADE_BLAS", None ]
-        let persists = sets |> List.filter (fun (k, _) -> k <> "OPENBLAS_DIR" && k <> "BLADE_BLAS")
-        verifyAndPersist sets persists
+        verifyAndPersist sets
     | None, None ->
         eprintfn "Error: --blas=prebuilt needs --blas-dir DIR (an OpenBLAS prefix) or --blas-link ARGS [--blas-include DIRS --lapack-link ARGS --flavor mkl|generic]"
         1
@@ -355,9 +352,7 @@ let private setupSource (opts: SetupOptions) : int =
         let installed = (Platforms.findSharedLib prefix "openblas").IsSome
         if installed && not opts.Force then
             printfn "OpenBLAS already installed at %s (--force to rebuild); verifying..." prefix
-            verifyAndPersist
-                [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ ("OPENBLAS_DIR", Some prefix) ]
+            verifyAndPersist (openBlasUpdates prefix)
         else
         // Tool preconditions, reported all at once with install hints.
         let missing =
@@ -393,9 +388,7 @@ let private setupSource (opts: SetupOptions) : int =
             eprintfn "Error: OpenBLAS source build failed: %s" e
             1
         | Ok () ->
-            verifyAndPersist
-                [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ ("OPENBLAS_DIR", Some prefix) ]
+            verifyAndPersist (openBlasUpdates prefix)
 
 let printSetupUsage () =
     printfn "Usage: blade setup [--blas=source|prebuilt|system|none] [options]"
@@ -427,9 +420,15 @@ let runSetup (argv: string list) : int =
         printSetupUsage ()
         1
     | Ok opts ->
-        match opts.Blas with
-        | BlasUnspecified -> setupPersistCurrent ()
-        | BlasNoneMode -> setupNone ()
-        | BlasSystem -> setupSystem ()
-        | BlasPrebuilt -> setupPrebuilt opts
-        | BlasSource -> setupSource opts
+        try
+            Toolchain.readFile (Toolchain.activePath ()) |> ignore
+            match opts.Blas with
+            | BlasUnspecified -> setupPersistCurrent ()
+            | BlasNoneMode -> setupNone ()
+            | BlasSystem -> setupSystem ()
+            | BlasPrebuilt -> setupPrebuilt opts
+            | BlasSource -> setupSource opts
+        with
+        | :? System.Text.Json.JsonException | :? InvalidDataException | :? IOException | :? UnauthorizedAccessException as ex ->
+            eprintfn "Setup failed for %s: %s" (Toolchain.activePath ()) ex.Message
+            1

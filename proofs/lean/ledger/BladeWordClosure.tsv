@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+wact_app	ported	Blade.WordClosure.wact_app	
+word_closure	ported	Blade.WordClosure.word_closure	
+generators_suffice_on_word_set	ported	Blade.WordClosure.generators_suffice_on_word_set	Forall is a bounded quantifier over membership
+equivariance_closed_under_product	ported	Blade.WordClosure.equivariance_closed_under_product	
+rot_is_R90	ported	Blade.WordClosure.rot_is_R90	Z is Int; a point is a pair of integers
+mir_is_Sref	ported	Blade.WordClosure.mir_is_Sref	
+wact_triv	ported	Blade.WordClosure.wact_triv	
+shipped_word_counts	ported	Blade.WordClosure.shipped_word_counts	
+J_c4_generator	ported	Blade.WordClosure.J_c4_generator	
+J_equivariant_on_c4_words	ported	Blade.WordClosure.J_equivariant_on_c4_words	
+J_equivariant_at_every_c4_element	ported	Blade.WordClosure.J_equivariant_at_every_c4_element	
+J_not_d4_equivariant	ported	Blade.WordClosure.J_not_d4_equivariant	
+nsq_c4_generator	ported	Blade.WordClosure.nsq_c4_generator	
+nsq_d4_generator	ported	Blade.WordClosure.nsq_d4_generator	
+nsq_invariant_on_c4_words	ported	Blade.WordClosure.nsq_invariant_on_c4_words	
+nsq_invariant_on_d4_words	ported	Blade.WordClosure.nsq_invariant_on_d4_words	
+diffsq_not_c4_invariant	ported	Blade.WordClosure.diffsq_not_c4_invariant	
+diffsq_flips_under_r	ported	Blade.WordClosure.diffsq_flips_under_r	

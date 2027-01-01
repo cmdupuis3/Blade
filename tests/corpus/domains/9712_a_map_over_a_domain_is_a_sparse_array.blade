@@ -1,0 +1,9 @@
+// TEST: A Map Over A Static-Struct Domain Is A Sparse Array
+// Gap G1448. `xs` itself prints no line: a sparse array has no literal to be spelled like (formalism 3.9). Its cells
+// are read by their keys and folded.
+static struct B { i: Int64<min=0, max=3>, j: Int64<min=0, max=3> } where abs(i - j) <= 1
+let xs = method_for(range<B>) <@> lambda(i, j) -> i + j |> compute
+let s = reduce(xs, (+))
+let a = xs((3, 2))
+// EXPECT: s = 30
+// EXPECT: a = 5

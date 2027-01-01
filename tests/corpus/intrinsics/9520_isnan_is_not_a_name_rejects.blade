@@ -1,0 +1,4 @@
+// TEST: isnan is not a name for programs (decision G848, point 5) (rejects)
+let x: Float64 = 1.0
+let b = isnan(x)
+// ERROR: BL2001

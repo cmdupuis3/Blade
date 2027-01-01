@@ -1,0 +1,7 @@
+// TEST: An Empty Domain The Search For A Cell Does Not Decide (rejects)
+// Gap G1341: `a == 2 * e` has the solution e = 0.5, which is no integer, and the first two fields
+// use up the search. The box is under the cap, so its cells are counted.
+// ERROR: BL3040
+static struct G {
+    c: Int64<min=0, max=199>, d: Int64<min=0, max=199>, a: Int64<min=1, max=1>, e: Int64<min=0, max=1>
+} where a == 2 * e

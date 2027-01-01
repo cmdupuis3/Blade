@@ -86,6 +86,20 @@ let runSetupTests () : BlockResult =
     check "trailing valueless flag rejected"
         (Result.isError (Setup.parseArgs ["--blas-link"])) "missing value"
 
+    let row key status : Doctor.CheckResult =
+        { Key = key; Title = key; Status = status; Detail = ""; Origin = "" }
+    let ok = Doctor.StatusOk
+    let broken = Doctor.StatusError
+    let linked = [ "BLADE_BLAS_LINK", Some "-lblas"; "BLADE_LAPACK_LINK", Some "-llapack" ]
+    check "setup refuses an unhealthy core"
+        (not (Setup.verified [] [ row "gpp" broken ])) "no write on failure"
+    check "setup requires a requested LAPACK probe"
+        (not (Setup.verified linked [ row "gpp" ok; row "blas" ok; row "lapack" broken ])) "BLAS alone is insufficient"
+    check "setup requires a requested BLAS probe"
+        (not (Setup.verified Setup.systemUpdates [ row "gpp" ok; row "blas" broken ])) "no write on failure"
+    check "setup ignores unrelated optional probes"
+        (Setup.verified linked [ row "gpp" ok; row "blas" ok; row "lapack" ok; row "netcdf" broken ]) "all requested probes passed"
+
     // ---- writeToolchain roundtrip through the live reader ----
     let tmp = Path.Combine(Path.GetTempPath(), $"blade_setup_rt_{(System.Diagnostics.Process.GetCurrentProcess().Id)}.json")
     do
@@ -106,6 +120,23 @@ let runSetupTests () : BlockResult =
                 check "env still beats the written file"
                     (Toolchain.get "BLADE_TEST_KEY_B" = Some "env-wins")
                     "precedence unchanged by setup"
+            do
+                use _link = pinEnv "BLADE_BLAS_LINK" null
+                use _dir = pinEnv "OPENBLAS_DIR" null
+                use _gate = pinEnv "BLADE_BLAS" null
+                Setup.writeToolchain [ "BLADE_BLAS_LINK", Some "-lstale"; "OPENBLAS_DIR", Some "stale" ] |> ignore
+                Setup.writeToolchain Setup.systemUpdates |> ignore
+                Toolchain.refresh ()
+                check "provider change removes stale overrides"
+                    (LinAlgPatterns.resolveBlasTier () = LinAlgPatterns.TierSystem) "reload selects the verified tier"
+            for bad in [ "{"; "[]"; """{"a":1}"""; """{"a":"1","a":"2"}""" ] do
+                File.WriteAllText(tmp, bad)
+                let refused =
+                    try
+                        Setup.writeToolchain [ ("BLADE_BLAS", Some "1") ] |> ignore
+                        false
+                    with :? InvalidDataException | :? System.Text.Json.JsonException -> true
+                check ("setup preserves invalid input " + bad) (refused && File.ReadAllText(tmp) = bad) "no destructive merge"
         finally
             try File.Delete tmp with _ -> ()
             Toolchain.refresh ()

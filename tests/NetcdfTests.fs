@@ -96,8 +96,10 @@ let runNetcdfTests () =
         (NetcdfProvider.ncTypeToElemType 4 = ETInt64) ""
     check "NC_SHORT (3) -> ETInt64"
         (NetcdfProvider.ncTypeToElemType 3 = ETInt64) ""
-    check "NC_UBYTE (7) -> ETInt64"
-        (NetcdfProvider.ncTypeToElemType 7 = ETInt64) ""
+    check "NC_UBYTE, NC_USHORT and NC_UINT (7, 8, 9) -> ETNat32, NC_UINT64 (11) -> ETNat64"
+        ([ 7; 8; 9; 11 ] |> List.map NetcdfProvider.ncTypeToElemType = [ ETNat32; ETNat32; ETNat32; ETNat64 ]) ""
+    check "NC_BYTE and NC_INT64 (1, 10) stay ETInt64"
+        ([ 1; 10 ] |> List.map NetcdfProvider.ncTypeToElemType = [ ETInt64; ETInt64 ]) ""
     check "NC_CHAR (2) -> ETInt32"
         (NetcdfProvider.ncTypeToElemType 2 = ETInt32) ""
     
@@ -606,7 +608,7 @@ let runNetcdfTests () =
     let mkCompElem (arrRank: int) : ElementBinding =
         { ArrayPosition = 0; ArrayName = "data"; ParamName = "x"; ParamVarId = -1
           DimIndex = 0; RankComponent = 0; ArrayElemType = IRTScalar ETFloat64
-          ArrayRank = arrRank; Virtual = RealArray; SlotTag = None }
+          ArrayRank = arrRank; Virtual = RealArray; SlotTag = None; RowsAreRuns = false }
     let (leafCode, _) = CodeGen.genElementBindingNew compBinding (mkCompElem 1) "data"
     check "compound iteration: all-dims access peels the compact leaf data[r]"
         (leafCode.Contains "= data.data[__i0];") ($"got: {leafCode}")
@@ -1937,27 +1939,102 @@ let b = ps
              Blade.Tests.ProviderBoundaryTests.expectValues check "netcdf: masked read (read_present / present)" r
                  [ "n = 4"; "total = 12.0"; "p = [[true, false, true], [true, true, false]]"; "nw = 5"; "ni = 5" ]
          | Error e -> skipOrFail "netcdf masked read" e)
-        // load_compound (compiled lane only -- the interpreter does not run
-        // compound provider reads): the PRESENT cells are checked, and the
+        // load_compound, both lanes: the PRESENT cells are checked, and the
         // mask variable under its own rule.
         (match run "nc_boundary_compound" "let d = nc.load_compound(m.vars.fill, m.vars.iraw) |> nc.read" with
          | Ok r ->
-             (match r.Compiled with
-              | None -> SkipLines.skipf "  SKIP netcdf load_compound refusal: toolchain unavailable"
-              | Some (Ok (code, out)) ->
-                  check "netcdf: load_compound refuses missing PRESENT cells (BL8015)"
-                      (code <> 0 && out.Contains "error[BL8015]: provider read of 'fill'" && out.Contains "2 cell(s)" && out.Contains "first at [0, 1]") out
-              | Some (Error e) -> check "netcdf: load_compound refusal runs" false e)
+             Blade.Tests.ProviderBoundaryTests.expectRefusal check "netcdf: load_compound refuses missing PRESENT cells" r
+                 [ "provider read of 'fill'"; "2 cell(s)"; "first at [0, 1]" ]
          | Error e -> skipOrFail "netcdf load_compound refusal" e)
         (match run "nc_boundary_compound_mask" "let d = nc.load_compound(m.vars.ok, m.vars.ifill) |> nc.read" with
          | Ok r ->
-             (match r.Compiled with
-              | None -> SkipLines.skipf "  SKIP netcdf load_compound mask refusal: toolchain unavailable"
-              | Some (Ok (code, out)) ->
-                  check "netcdf: load_compound refuses a mask holding its own _FillValue (BL8015)"
-                      (code <> 0 && out.Contains "error[BL8015]: provider read of 'ifill'" && out.Contains "first at [0, 2]") out
-              | Some (Error e) -> check "netcdf: load_compound mask refusal runs" false e)
+             Blade.Tests.ProviderBoundaryTests.expectRefusal check "netcdf: load_compound refuses a mask holding its own _FillValue" r
+                 [ "provider read of 'ifill'"; "first at [0, 2]" ]
          | Error e -> skipOrFail "netcdf load_compound mask refusal" e)
+        // The values, both lanes. masked.nc: v(r, c) = [[1, 9, 3], [4, 5, 9]], 9 its missing_value, held
+        // only where the mask is 0; w(r, c, t) = 100 r + 10 c + t; the mask is unsigned bytes.
+        (match tryNcgen "netcdf masked {\ndimensions:\n r = 2 ; c = 3 ; t = 2 ;\nvariables:\n double v(r, c) ;\n  v:missing_value = 9. ;\n int w(r, c, t) ;\n ubyte m(r, c) ;\n :_Format = \"netCDF-4\" ;\ndata:\n v = 1, 9, 3, 4, 5, 9 ;\n w = 0, 1, 10, 11, 20, 21, 100, 101, 110, 111, 120, 121 ;\n m = 1, 0, 255, 1, 1, 0 ;\n}\n"
+                         (Path.Combine(outDir, "masked.nc")) with
+         | None -> SkipLines.skipf "  SKIP netcdf load_compound values: ncgen not found"
+         | Some (Error e) -> check "netcdf load_compound values: ncgen builds the file" false e
+         | Some (Ok ()) ->
+             let path = Path.GetFullPath(Path.Combine(outDir, "masked.nc")).Replace('\\', '/')
+             let body =
+                 String.concat "\n"
+                     [ "import netcdf as nc"
+                       $"let m = nc.load(\"{path}\")"
+                       "let v = nc.load_compound(m.vars.v, m.vars.m) |> nc.read"
+                       "let n = extents(v)"
+                       "let total = reduce(v, (+))"
+                       "let one = v(1, 1)"
+                       "let twice = method_for(v) <@> lambda(x) -> x + x |> compute"
+                       "let doubled = reduce(twice, (+))"
+                       "let w = nc.load_compound(m.vars.w, m.vars.m) |> nc.read"
+                       "let late = w(1, 0, 1)"; "" ]
+             match Blade.Tests.ProviderBoundaryTests.bothLanes outDir "nc_compound_values" [] body with
+             | Ok r ->
+                 Blade.Tests.ProviderBoundaryTests.expectValues check "netcdf: load_compound's values" r
+                     [ "n = 4"; "total = 13.0"; "one = 5.0"; "doubled = 26.0"; "late = 101" ]
+             | Error e -> skipOrFail "netcdf load_compound values" e)
+        // Unsigned variables (decision G824): Nat32 for 8, 16 and 32 bits, Nat64 for 64, with their fill values and
+        // valid ranges compared as unsigned numbers, also past Int64's range.
+        let unsignedCdl =
+            "netcdf unsigned {\ndimensions:\n n = 4 ; k = 2 ;\nvariables:\n ubyte b(n) ;\n ushort s(n) ;\n  s:_FillValue = 65535US ;\n"
+            + " uint i(n) ;\n uint64 w(n) ;\n uint64 f(n) ;\n  f:_FillValue = 18446744073709551614ULL ;\n uint64 r(n) ;\n  r:valid_max = 9223372036854775810ULL ;\n"
+            + " uint64 g(k, n) ;\n byte signed(n) ;\n :_Format = \"netCDF-4\" ;\ndata:\n b = 0, 1, 200, 255 ;\n s = 1, 2, 65535, 4 ;\n i = 1, 2, 3, 4294967295 ;\n"
+            + " w = 1, 9223372036854775808, 3, 18446744073709551615 ;\n f = 1, 18446744073709551614, 18446744073709551615, 4 ;\n"
+            + " r = 1, 9223372036854775810, 9223372036854775811, 4 ;\n g = 1, 2, 3, 4, 5, 6, 7, 18446744073709551615 ;\n signed = -1, 2, 3, 4 ;\n}\n"
+        (match tryNcgen unsignedCdl (Path.Combine(outDir, "unsigned.nc")) with
+         | None -> SkipLines.skipf "  SKIP netcdf unsigned variables: ncgen not found"
+         | Some (Error e) -> check "netcdf unsigned variables: ncgen builds the file" false e
+         | Some (Ok ()) ->
+             let path = Path.GetFullPath(Path.Combine(outDir, "unsigned.nc")).Replace('\\', '/')
+             let runUnsigned (name: string) (body: string) =
+                 Blade.Tests.ProviderBoundaryTests.bothLanes outDir name [] $"import netcdf as nc\nlet m = nc.load(\"{path}\")\n{body}\n"
+             (match runUnsigned "nc_unsigned_values"
+                        ("let b = m.vars.b |> nc.read\nlet typed: Array<Nat32 like m.index.n> = b\nlet below = b - 1\nlet i = m.vars.i |> nc.read\nlet next = i + 1\n"
+                         + "let w = m.vars.w |> nc.read\nlet wide: Array<Nat64 like m.index.n> = w\nlet half = w / 2\nlet above = w > 5\nlet signed = m.vars.signed |> nc.read\n"
+                         + "let same: Array<Int64 like m.index.n> = signed\nlet static folded = m.vars.w |> nc.read\nlet last: Nat64 = folded(3)\n"
+                         + "let f = m.vars.f |> nc.read_present\nlet nf = extents(f)\nlet r = m.vars.r |> nc.read_present\nlet nr = extents(r)") with
+              | Ok r ->
+                  Blade.Tests.ProviderBoundaryTests.expectValues check "netcdf: unsigned variables are Nat32 and Nat64" r
+                      [ "typed = [0, 1, 200, 255]"; "below = [4294967295, 0, 199, 254]"; "next = [2, 3, 4, 0]"
+                        "wide = [1, 9223372036854775808, 3, 18446744073709551615]"
+                        "half = [0, 4611686018427387904, 1, 9223372036854775807]"; "above = [false, true, false, true]"
+                        "same = [-1, 2, 3, 4]"; "last = 18446744073709551615"; "nf = 3"; "nr = 3" ]
+              | Error e -> skipOrFail "netcdf unsigned variables" e)
+             for (v, first, why) in [ "s", "first at [2]", "_FillValue 65535"
+                                      "f", "first at [1]", "_FillValue 18446744073709551614"
+                                      "r", "first at [2]", "above valid_max 9223372036854775810" ] do
+                 match runUnsigned $"nc_unsigned_{v}" $"let x = m.vars.{v} |> nc.read" with
+                 | Ok r -> Blade.Tests.ProviderBoundaryTests.expectRefusal check $"netcdf: the missing cell of unsigned '{v}' refused" r [ "1 cell(s)"; first; why ]
+                 | Error e -> skipOrFail $"netcdf unsigned '{v}'" e
+             // a coordinate variable has its own type too; a floating one was read as Int64, its fractions cut off
+             (match tryNcgen "netcdf coords {\ndimensions:\n lat = 3 ; k = 2 ;\nvariables:\n double lat(lat) ;\n uint64 k(k) ;\n :_Format = \"netCDF-4\" ;\ndata:\n lat = 0.5, 1.5, 2.5 ;\n k = 1, 18446744073709551615 ;\n}\n"
+                              (Path.Combine(outDir, "coords.nc")) with
+              | None -> SkipLines.skipf "  SKIP netcdf coordinate variables: ncgen not found"
+              | Some (Error e) -> check "netcdf coordinate variables: ncgen builds the file" false e
+              | Some (Ok ()) ->
+                  let coords = Path.GetFullPath(Path.Combine(outDir, "coords.nc")).Replace('\\', '/')
+                  match Blade.Tests.ProviderBoundaryTests.bothLanes outDir "nc_coords" []
+                            $"import netcdf as nc\nlet m = nc.load(\"{coords}\")\nlet lat = m.dims.lat |> nc.read\nlet k = m.dims.k |> nc.read\n" with
+                  | Ok r -> Blade.Tests.ProviderBoundaryTests.expectValues check "netcdf: coordinate variables keep their type" r [ "lat = [0.5, 1.5, 2.5]"; "k = [1, 18446744073709551615]" ]
+                  | Error e -> skipOrFail "netcdf coordinate variables" e)
+             // a stream (compiled lane only) and a write, read back by this process
+             match runUnsigned "nc_unsigned_stream"
+                       ("let g = m.vars.g |> nc.stream\nlet up = method_for(g) <@> lambda(x: Nat64) -> x - Nat64(1) |> compute\n"
+                        + "let i = m.vars.i |> nc.read\nlet stored = nc.write(\"unsigned_out.nc\", i)") with
+             | Ok r ->
+                 (match r.Compiled with
+                  | None -> SkipLines.skipf "  SKIP netcdf unsigned stream and write: toolchain unavailable"
+                  | Some (Error e) -> check "netcdf: a stream and a write of unsigned cells run" false e
+                  | Some (Ok (code, out)) ->
+                      check "netcdf: a stream of Nat64 cells" (code = 0 && out.Contains "up = [[0, 1, 2, 3], [4, 5, 6, 18446744073709551614]]") out
+                      check "netcdf: a Nat32 array is written as NC_UINT"
+                          (match NetcdfProvider.readVarData (Path.Combine(outDir, "unsigned_out.nc")) "i" with
+                           | Ok { Payload = NetcdfProvider.NcNats ([| 1UL; 2UL; 3UL; 4294967295UL |], ETNat32) } -> true
+                           | _ -> false) "")
+             | Error e -> skipOrFail "netcdf unsigned stream and write" e)
         // A STREAMED read checks each fiber as it is read (no pre-scan at
         // open): the refusal comes from inside the nest and names the site.
         (match run "nc_boundary_stream" "type Cols = m.index.c\nlet A = m.vars.nanv |> nc.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like Cols>) -> reduce(x, (+)) |> compute" with

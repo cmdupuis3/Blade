@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+read_pack	ported	Blade.BorrowExecution.read_pack	
+unaffected	ported	Blade.BorrowExecution.unaffected	
+usable_read	ported	Blade.BorrowExecution.usable_read	
+valid_join_l	ported	Blade.BorrowExecution.valid_join_l	
+valid_join_r	ported	Blade.BorrowExecution.valid_join_r	
+valid_bind	ported	Blade.BorrowExecution.valid_bind	
+valid_write	ported	Blade.BorrowExecution.valid_write	
+sim_emit	ported	Blade.BorrowExecution.sim_emit	
+checked_execution	ported	Blade.BorrowExecution.checked_execution	
+borrow_elimination	ported	Blade.BorrowExecution.borrow_elimination	the triple that visible_state returns is right-nested, left-nested in Rocq
+written_slots	ported	Blade.BorrowExecution.written_slots	
+elision_saves_slots	ported	Blade.BorrowExecution.elision_saves_slots	
+cache_survives	ported	Blade.BorrowExecution.cache_survives	
+private_compute_elimination	ported	Blade.BorrowExecution.private_compute_elimination	
+detached_read_after_write	ported	Blade.BorrowExecution.detached_read_after_write	
+dirty_use_witness	ported	Blade.BorrowExecution.dirty_use_witness	
+snapshot_witness	ported	Blade.BorrowExecution.snapshot_witness	
+rebinding_loses_old_version	ported	Blade.BorrowExecution.rebinding_loses_old_version	

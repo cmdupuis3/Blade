@@ -1,0 +1,7 @@
+// TEST: A Static Mask That Keeps Nothing (rejects)
+// Decision G1008, step 2: an axis with no content is never written.
+// ERROR: BL3039
+type P = EnumIdx<["a", "b", "c"]>
+let static none: Array<Bool like P> = [false, false, false]
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, none)

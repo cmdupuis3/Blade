@@ -6,9 +6,13 @@
 # theorem counts quoted in proofs/README.md and docs/proofs.md and that every
 # .v file is in its manifest.
 #
-# Separate from ci.yml because it needs Rocq and nothing else -- no .NET, no
-# native toolchain -- and runs only when the proofs or their counted
-# documentation change.
+# Also builds the Lean port (proofs/lean), runs its audit, and compares the
+# models with the compiler (`blade test proof-bridge`). Replay the actual
+# transpose rewrites from the compiler through the Lean kernel.
+#
+# Separate from ci.yml because it needs Rocq, or Lean and Mathlib, and runs only
+# when the proofs, their counted documentation or the compiler functions the
+# bridge compares change.
 #
 # The three manifests:
 #   proofs/_CoqProject         the axiom-free tower (counted)
@@ -20,9 +24,10 @@
 # version the Rocq Platform supplies locally. Ubuntu's `coq` package is 8.18
 # and cannot build them.
 #
-# Two jobs, because the image has no PowerShell: `manifests` (Ubuntu, pwsh)
+# Two Rocq jobs, because the image has no PowerShell: `manifests` (Ubuntu, pwsh)
 # checks the counts and generates the Print Assumptions probe; `build` (the
-# Rocq image) compiles everything and checks the probe's answers.
+# Rocq image) compiles everything and checks the probe's answers. `lean` needs
+# neither.
 
 name: Proofs
 
@@ -32,11 +37,109 @@ on:
       - 'proofs/**'
       - 'docs/proofs.md'
       - '.github/workflows/proofs.yml'
+      # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
+      - 'src/ProofLinks.fs'
+      - 'src/LeanLayer.fs'
+      - 'src/TransposeReplay.fs'
+      - 'src/ProofObligations.fs'
+      - 'src/ComputationReplay.fs'
+      - 'src/StructuralReplay.fs'
+      - 'src/BackendProjection.fs'
+      - 'src/KernelReplay.fs'
+      - 'src/BackendReplay.fs'
+      - 'src/CodeGen.fs'
+      - 'src/CodeGenBinding.fs'
+      - 'src/CodeGenExpr.fs'
+      - 'src/CodeGenLoopNest.fs'
+      - 'src/CodeGenState.fs'
+      - 'src/TypedAst.fs'
+      - 'src/TypeEnv.fs'
+      - 'src/TypeCheckInfer.fs'
+      - 'tests/corpus/structural-identity/**'
+      - 'src/OptimizeTranspose.fs'
+      - 'src/OptimizePlans.fs'
+      - 'src/Types.fs'
+      - 'src/IR.fs'
+      - 'src/TypeCheckInferArith.fs'
+      - 'src/Cli.fs'
+      - 'src/CliCommands.fs'
+      - 'Blade.fsproj'
+      - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/547_*'
+      - 'tests/corpus/index-types/553_*'
+      - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/555_*'
+      - 'tests/corpus/index-types/556_*'
+      - 'tests/corpus/index-types/551_*'
+      - 'tests/corpus/index-types/558_*'
+      - 'tests/corpus/index-types/559_*'
+      - 'tests/corpus/index-types/560_*'
+      - 'tests/corpus/index-types/561_*'
+      - 'tests/corpus/index-types/562_*'
+      - 'tests/corpus/index-types/568_*'
+      - 'src/StructuralTransform.fs'
+      - 'src/IRStorage.fs'
+      - 'src/Deduce.fs'
+      - 'src/TypeCheck.fs'
+      - 'src/TypeCheckSupport.fs'
+      - 'src/TypeCheckInferApply.fs'
+      - 'src/OptimizePrivateMirror.fs'
+      - 'src/Lowering.fs'
+      - 'tests/ProofBridgeTests.fs'
   pull_request:
     paths:
       - 'proofs/**'
       - 'docs/proofs.md'
       - '.github/workflows/proofs.yml'
+      # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
+      - 'src/ProofLinks.fs'
+      - 'src/LeanLayer.fs'
+      - 'src/TransposeReplay.fs'
+      - 'src/ProofObligations.fs'
+      - 'src/ComputationReplay.fs'
+      - 'src/StructuralReplay.fs'
+      - 'src/BackendProjection.fs'
+      - 'src/KernelReplay.fs'
+      - 'src/BackendReplay.fs'
+      - 'src/CodeGen.fs'
+      - 'src/CodeGenBinding.fs'
+      - 'src/CodeGenExpr.fs'
+      - 'src/CodeGenLoopNest.fs'
+      - 'src/CodeGenState.fs'
+      - 'src/TypedAst.fs'
+      - 'src/TypeEnv.fs'
+      - 'src/TypeCheckInfer.fs'
+      - 'tests/corpus/structural-identity/**'
+      - 'src/OptimizeTranspose.fs'
+      - 'src/OptimizePlans.fs'
+      - 'src/Types.fs'
+      - 'src/IR.fs'
+      - 'src/TypeCheckInferArith.fs'
+      - 'src/Cli.fs'
+      - 'src/CliCommands.fs'
+      - 'Blade.fsproj'
+      - 'tests/corpus/index-types/546_*'
+      - 'tests/corpus/index-types/547_*'
+      - 'tests/corpus/index-types/553_*'
+      - 'tests/corpus/index-types/554_*'
+      - 'tests/corpus/index-types/555_*'
+      - 'tests/corpus/index-types/556_*'
+      - 'tests/corpus/index-types/551_*'
+      - 'tests/corpus/index-types/558_*'
+      - 'tests/corpus/index-types/559_*'
+      - 'tests/corpus/index-types/560_*'
+      - 'tests/corpus/index-types/561_*'
+      - 'tests/corpus/index-types/562_*'
+      - 'tests/corpus/index-types/568_*'
+      - 'src/StructuralTransform.fs'
+      - 'src/IRStorage.fs'
+      - 'src/Deduce.fs'
+      - 'src/TypeCheck.fs'
+      - 'src/TypeCheckSupport.fs'
+      - 'src/TypeCheckInferApply.fs'
+      - 'src/OptimizePrivateMirror.fs'
+      - 'src/Lowering.fs'
+      - 'tests/ProofBridgeTests.fs'
   workflow_dispatch:
 
 jobs:
@@ -148,3 +251,236 @@ jobs:
             echo "rocq c $f"
             rocq c -Q . BladeFloats "$f"
           done
+
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain itself comes with the first `lake` command, at the version
+      # proofs/lean/lean-toolchain pins.
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the compiler
+        run: dotnet build Blade.fsproj -c Release
+
+      - name: Replay the actual transpose rewrites in the Lean kernel
+        shell: bash
+        run: |
+          set -o pipefail
+          blade=./bin/Release/net10.0/Blade
+          program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          (cd proofs/lean && lake -d replay lean "$PWD/scripts/ReplayChecks.lean")
+          "$blade" plan --verify-transposes --json "$program" |
+            jq -e '(.proof_coverage | .applied == 3 and .eligible == 3 and .kernel_checked == 3 and .unsupported == 0 and .rejected == 0) and
+                   (.transpose_replays | map(select(.site != null)) | (map(.site) == [0,1,2]) and (map(.subject) == ["T3","R","t"]) and
+                   all(.schema == 5 and .guarantee == "exact" and .status == "kernel-checked" and .theorem == "Blade.TransposeReplay.accepted_normalization"))'
+          # The IR proof gate runs first. Require the backend theorem on the
+          # exact computation that will be sent to the native compiler.
+          dense=tests/corpus/structural-identity/067_backend_dense_memory.blade
+          "$blade" --verify-backend emit "$dense" -o "$RUNNER_TEMP/dense.cpp" 2> "$RUNNER_TEMP/dense.log"
+          grep -F 'C++ computation: kernel-checked (8 statements' "$RUNNER_TEMP/dense.log"
+          "$blade" emit "$dense" --no-verify-lean -o "$RUNNER_TEMP/normal.cpp"
+          cmp "$RUNNER_TEMP/dense.cpp" "$RUNNER_TEMP/normal.cpp"
+          kernels=tests/corpus/structural-identity/069_backend_symbolic_loops.blade
+          "$blade" emit --verify-backend "$kernels" -o "$RUNNER_TEMP/kernels.cpp" 2> "$RUNNER_TEMP/kernels.log"
+          grep -F 'kernel-checked (7 statements, 1759 logical cells) [symbolic kernels]' "$RUNNER_TEMP/kernels.log"
+          "$blade" emit --no-verify-lean "$kernels" -o "$RUNNER_TEMP/normal.cpp"
+          cmp "$RUNNER_TEMP/kernels.cpp" "$RUNNER_TEMP/normal.cpp"
+          for rows in 0 1; do
+            BLADE_DIRECT_ROWS=$rows "$blade" emit --verify-backend tests/corpus/structural-identity/068_backend_direct_rows.blade -o "$RUNNER_TEMP/rows-$rows.cpp"
+            BLADE_DIRECT_ROWS=$rows "$blade" emit --verify-backend tests/corpus/structural-identity/071_backend_block_tail.blade -o "$RUNNER_TEMP/tail-$rows.cpp"
+          done
+          grep -F '__tdst[__tT_1 * 8 + __tT_0]' "$RUNNER_TEMP/rows-1.cpp"
+          grep -F 'T[__tT_1][__tT_0]' "$RUNNER_TEMP/rows-0.cpp"
+          "$blade" run --verify-backend tests/corpus/index-types/547_transpose_double_copy_independent.blade > "$RUNNER_TEMP/copied"
+          grep -F 'T2 = ' "$RUNNER_TEMP/copied"
+          if "$blade" emit "$program" --verify-backend -o "$RUNNER_TEMP/unsupported.cpp" 2> "$RUNNER_TEMP/unsupported.log"; then
+            echo "Strict mode accepted a partial computation"
+            exit 1
+          fi
+          grep -F 'unsupported backend computation' "$RUNNER_TEMP/unsupported.log"
+          test ! -e "$RUNNER_TEMP/unsupported.cpp"
+          "$blade" --verify-lean check "$program"
+          "$blade" emit "$program" --verify-lean -o "$RUNNER_TEMP/checked.cpp"
+          "$blade" emit "$program" --no-verify-lean -o "$RUNNER_TEMP/ordinary.cpp"
+          cmp "$RUNNER_TEMP/checked.cpp" "$RUNNER_TEMP/ordinary.cpp"
+          "$blade" plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade |
+            tee "$RUNNER_TEMP/splice.json" |
+            jq -e '(.proof_coverage | .applied == 6 and .kernel_checked == 6 and .unsupported == 0) and
+                   (.transpose_replays | ([.[] | select(.site != null)] | length) == 6 and
+                   ([.[] | select(.kind == "named-splice") | .depends_on[0]] | unique | length) == 1 and
+                   ([.[] | select(.theorem == "Blade.TransposeReplay.alias_after_copy")] | length) == 3 and
+                   all(. as $node | all(.depends_on[]; . < $node.node)))'
+          "$blade" plan --verify-lean --json tests/corpus/index-types/547_transpose_double_copy_independent.blade |
+            jq -e '.transpose_replays | map(select(.site != null)) | length == 2 and all(.kind == "binding-copy" and .status == "kernel-checked")'
+          "$blade" plan --verify-lean --json tests/corpus/index-types/554_transpose_identity_nested_view_write.blade |
+            jq -e '.proof_coverage | .status == "no-obligations" and .applied == 0'
+          for spec in 551:2 558:4 559:6 561:3 562:3 568:2; do
+            id=${spec%:*}
+            "$blade" plan --verify-lean --json tests/corpus/index-types/"$id"_transpose_*.blade |
+              jq -e --argjson count "${spec#*:}" '
+                (.proof_coverage | .kernel_exact == $count and .kernel_licensed == 0 and
+                 .kernel_checked == $count and .unsupported == 0 and .rejected == 0) and
+                (.transpose_replays | all(.schema == 5 and .guarantee == "exact") and
+                 all(. as $node | all(.depends_on[]; . < $node.node)))'
+          done
+          folds=tests/corpus/index-types/560_transpose_fold_absorbed_licensed.blade
+          "$blade" plan --verify-lean --json "$folds" |
+            jq -e '(.proof_coverage | .kernel_checked == 5 and .kernel_exact == 1 and .kernel_licensed == 4 and .unsupported == 0) and
+                   (.transpose_replays | ([.[] | select(.kind == "index-domain")] | length) == 5 and
+                    ([.[] | select(.guarantee == "licensed") | .subject] == ["s","s2","p","s3"]) and
+                    any(.subject == "si" and .guarantee == "exact" and .kind == "wrapping-fold") and
+                    all(.[] | select(.site != null); (.depends_on | length) == 1))'
+          BLADE_FP_REPRO=1 "$blade" plan --verify-lean --json "$folds" |
+            jq -e '(.proof_coverage | .kernel_exact == 4 and .kernel_licensed == 0 and .unsupported == 0) and
+                   (.transpose_replays | all(.[] | select(.site != null); .kind == "strict-fold" and .repro))'
+          "$blade" plan --no-verify-lean --json "$folds" |
+            jq -e '.proof_coverage | .status == "off" and .eligible == 5 and .kernel_exact == 0 and .kernel_licensed == 0'
+          # Both reads depend on the type checker's chosen value and a
+          # storage proof covering the named snapshot at the optimizer.
+          named=tests/corpus/structural-identity/018_chain_over_named_view_is_root.blade
+          "$blade" plan --verify-lean --json "$named" |
+            tee "$RUNNER_TEMP/identity.json" |
+            jq -e '(.proof_coverage | .kernel_exact == 2 and .structural_identity.kernel_exact == 5) and
+                   (.transpose_replays as $batch | [$batch[] | select(.site != null)] |
+                    length == 2 and all(.kind == "contextual-read" and .reuses_typed_identity and
+                    .destination_id == null and .path[0].id == $batch[.depends_on[0]].through and
+                    $batch[.depends_on[0]].identity_site != null and
+                    $batch[.depends_on[1]].kind == "storage-stability"))'
+          "$blade" plan --no-verify-lean --json "$named" |
+            jq -e '.proof_coverage | .kernel_checked == 0 and
+                   (.structural_identity | .eligible == 5 and .kernel_checked == 0 and .status == "off")'
+          "$blade" plan --verify-lean --json tests/corpus/structural-identity/012_deferred_root_double_negation.blade |
+            jq -e '.proof_coverage | .status == "no-obligations" and .structural_identity.kernel_exact == 2'
+          "$blade" plan --verify-lean --json tests/corpus/structural-identity/052_named_view_is_keyed_like_its_chain.blade |
+            jq -e '(.proof_coverage | .kernel_exact == 8 and .structural_identity.kernel_exact == 6) and
+                   (.transpose_replays | any(.kind == "structural-copy" and .layout == "I64" and .reuses_typed_identity) and
+                    any(.theorem == "Blade.IdentityReplay.alias_after_materialization"))'
+          "$blade" plan --verify-lean --json tests/corpus/structural-identity/066_mixed_complex_views.blade |
+            jq -e '(.proof_coverage | .kernel_exact == 7 and .structural_identity.kernel_exact == 7) and
+                   (.transpose_replays | ([.[] | select(.kind == "structural-splice" and .layout == "C128" and
+                    .reuses_typed_identity and (.depends_on | length) == 2) | (.path | length)] == [1,2]) and
+                    any(.kind == "structural-copy" and .conjugated and (.normal | length) == 1))'
+          if BLADE_TRANSPOSE_ELIDE=0 "$blade" plan --verify-transposes --json "$program" > "$RUNNER_TEMP/disabled.json"; then
+            echo "Verification succeeded with no eligible rewrites"
+            exit 1
+          fi
+          jq -e '((.transpose_replays // []) | all(.site == null)) and
+                 any(.decisions[]; .rule == "transpose-normal-form" and .reason == "disabled by BLADE_TRANSPOSE_ELIDE")' "$RUNNER_TEMP/disabled.json"
+
+      - name: Refuse backend output and execution on incomplete replay
+        shell: bash
+        run: |
+          blade=./bin/Release/net10.0/Blade
+          program=tests/corpus/index-types/546_transpose_chain_composes.blade
+          # An apparently successful checker with a missing response must fail closed.
+          mkdir -p "$RUNNER_TEMP/incomplete"
+          printf '#!/bin/sh\necho "blade-transpose-v5 0"\n' > "$RUNNER_TEMP/incomplete/lake"
+          chmod +x "$RUNNER_TEMP/incomplete/lake"
+          export PATH="$RUNNER_TEMP/incomplete:$PATH"
+          "$blade" --no-verify-lean check "$program"
+          for verb in check plan emit compile run; do
+            flags=()
+            case "$verb" in
+              emit|compile) flags=(-o "$RUNNER_TEMP/refused.out") ;;
+              plan) flags=(--json) ;;
+            esac
+            if "$blade" --verify-lean "$verb" "$program" "${flags[@]}" > "$RUNNER_TEMP/probe" 2> "$RUNNER_TEMP/reason"; then
+              echo "Incomplete verification accepted by $verb"
+              exit 1
+            fi
+            grep -F 'missing, duplicate or unexpected Lean replay results' "$RUNNER_TEMP/reason"
+            if [[ $verb == plan ]]; then
+              jq -e '.ok == false and .proof_coverage.status == "failed" and .proof_coverage.kernel_checked == 0 and
+                     .proof_coverage.kernel_exact == 0 and .proof_coverage.kernel_licensed == 0 and
+                     .proof_coverage.structural_identity.kernel_checked == 0' "$RUNNER_TEMP/probe"
+            else
+              test ! -s "$RUNNER_TEMP/probe"
+            fi
+            test ! -e "$RUNNER_TEMP/refused.out"
+          done
+
+          # This program has no optimizer or type-checker obligations. A
+          # spurious IR marker must never authorize publication of the C++.
+          printf 'let A: Array<Int64 like Idx<2>> = [1,2]\n' > "$RUNNER_TEMP/body.blade"
+          for verb in emit compile run; do
+            flags=()
+            if [[ "$verb" != run ]]; then flags=(-o "$RUNNER_TEMP/refused.out"); fi
+            if "$blade" --verify-backend "$verb" "$RUNNER_TEMP/body.blade" "${flags[@]}" > "$RUNNER_TEMP/probe" 2> "$RUNNER_TEMP/reason"; then
+              echo "Incomplete backend verification accepted by $verb"
+              exit 1
+            fi
+            grep -F 'missing, duplicate or unexpected Lean backend result' "$RUNNER_TEMP/reason"
+            test ! -s "$RUNNER_TEMP/probe"
+            test ! -e "$RUNNER_TEMP/refused.out"
+          done
+
+          # Report every site, omitting only the shared stability prerequisite.
+          shared=$(jq -r '[.transpose_replays[] | select(.kind == "named-splice")][0].depends_on[0]' "$RUNNER_TEMP/splice.json")
+          jq -r --argjson skip "$shared" '.transpose_replays[] | select(.node != $skip) | "blade-transpose-v5 \(.node)"' \
+            "$RUNNER_TEMP/splice.json" > "$RUNNER_TEMP/partial-results"
+          printf '#!/bin/sh\ncat "$RUNNER_TEMP/partial-results"\n' > "$RUNNER_TEMP/incomplete/lake"
+          if "$blade" --verify-lean plan tests/corpus/index-types/556_transpose_named_chain_composes.blade --json > "$RUNNER_TEMP/probe"; then
+            echo "A missing dependency was accepted"
+            exit 1
+          fi
+          jq -e '.ok == false and .proof_coverage.kernel_checked == 0 and (.error | contains("missing, duplicate or unexpected"))' "$RUNNER_TEMP/probe"
+
+          # Drop just one type-checker premise. Both coverage counters must fail closed.
+          jq -r '.transpose_replays as $batch | ([$batch[] | select(.reuses_typed_identity)][0].depends_on[0]) as $skip |
+                 $batch[] | select(.node != $skip) | "blade-transpose-v5 \(.node)"' \
+            "$RUNNER_TEMP/identity.json" > "$RUNNER_TEMP/partial-results"
+          if "$blade" plan --verify-lean --json tests/corpus/structural-identity/018_chain_over_named_view_is_root.blade > "$RUNNER_TEMP/probe"; then
+            echo "A missing typed identity was accepted"
+            exit 1
+          fi
+          jq -e '.ok == false and (.proof_coverage | .kernel_checked == 0 and
+                 (.structural_identity | .kernel_checked == 0 and .status == "failed"))' "$RUNNER_TEMP/probe"
+
+      # Run the compiler-facing checks before downloading any Mathlib objects.
+      - name: Check structural transforms with Lean alone
+        shell: bash
+        run: |
+          set -o pipefail
+          ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/structural.log"
+          grep -F 'all replay groups are present' "$RUNNER_TEMP/structural.log"
+          grep -F 'Lean accepts the file' "$RUNNER_TEMP/structural.log"
+          grep -E '^Proof Bridge: [0-9]+ passed, 0 failed,' "$RUNNER_TEMP/structural.log"
+
+      # Our own modules only. Lake compares content hashes, so an older copy is
+      # a start and never a wrong answer. Mathlib's objects come from its own
+      # cache in the next step.
+      - uses: actions/cache@v4
+        with:
+          path: proofs/lean/.lake/build
+          key: blade-proofs-lean-${{ hashFiles('proofs/lean/lean-toolchain', 'proofs/lean/lake-manifest.json') }}-${{ hashFiles('proofs/lean/BladeProofs/**') }}
+          restore-keys: |
+            blade-proofs-lean-${{ hashFiles('proofs/lean/lean-toolchain', 'proofs/lean/lake-manifest.json') }}-
+
+      - name: Mathlib's prebuilt objects
+        working-directory: proofs/lean
+        run: lake exe cache get
+
+      - name: Build the library
+        working-directory: proofs/lean
+        run: lake build
+
+      # A skip would mean that the test did not find the library built above, and
+      # skips do not fail a run, so the summary line is read.
+      - name: Compiler decisions against the models and proof audit
+        shell: bash
+        run: |
+          set -o pipefail
+          ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/bridge.log"
+          grep -E '^Proof Bridge: [0-9]+ passed, 0 failed, 0 skipped' "$RUNNER_TEMP/bridge.log"
+          grep -F 'the audit of proofs/lean has no finding' "$RUNNER_TEMP/bridge.log"

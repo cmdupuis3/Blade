@@ -1,0 +1,8 @@
+// TEST: A Struct A Function Returns Is Checked Where It Is Made (aborts)
+// Gap G1340: only a struct bound to a name was checked.
+// ABORT: error[BL8001]: Constraint violation in P
+// ABORT: at make
+struct P { a: Int64, b: Int64 } where a <= b
+let n = extents([1, 2, 3])
+function make(a: Int64) = P { a = a, b = 1 }
+let x = make(n).a

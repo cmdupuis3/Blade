@@ -1,0 +1,6 @@
+// TEST: An Unsigned Static Past Int64 In A Clause (rejects)
+// Decision G827: the clause reads an unsigned static as signed Int64, so it must fit.
+let static most: Nat = 18446744073709551615
+static struct Low { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a + b <= most
+// ERROR: BL3043
+// ERROR-CONTAINS: the static 'most' holds 18446744073709551615

@@ -141,6 +141,26 @@ let private recordTransposeNF (subject: string) (outcome: Blade.Effects.Decision
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
+let private recordEvidence subject evidence =
+    let site : ProofObligations.Site = { Subject = subject; Evidence = evidence }
+    updatePlans (fun plans -> { plans with ProofSites = site :: plans.ProofSites })
+
+// Every applied transpose-normal-form decision accounts for its coverage,
+// including storage and fusion rules outside the dense-swap theorem.
+let private recordApplied subject proof evidence =
+    recordEvidence subject proof
+    recordTransposeNF subject Blade.Effects.Applied evidence
+
+let private acceptComputation subject proof evidence =
+    match proof with
+    | ProofObligations.Rejected why ->
+        recordEvidence subject proof
+        recordTransposeNF subject (Blade.Effects.Declined $"IR replay rejected the replacement: {why}") evidence
+        false
+    | _ ->
+        recordApplied subject proof evidence
+        true
+
 /// A value that OWNS a freshly allocated pool no binding names, and is not
 /// deferred: the shared fresh-pool classification minus the deferred map
 /// forms (a deferred map is not stored; reading it re-runs its kernel on
@@ -277,7 +297,7 @@ let private tnKernelLicensed (licensed: bool) (kname: string) : Result<unit, str
 /// callable, an unresolved call -- a write to local storage included, since
 /// the copy that made it local is the one being elided), and no member
 /// callable's body writes.
-let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : Set<IRId> -> Result<string, string> =
+let private aliasAnalysis (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) =
     let arr = List.toArray modul.Bindings
     let payloadOf = intervalPayloadOf modul
     let pay = arr |> Array.map (fun b -> payloadOf b.Id b.Value)
@@ -503,7 +523,36 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
                         s <- s.Add f.Id
                         changed <- true
             s)
-    fun (seeds: Set<IRId>) ->
+    // Freeze the input facts, never the compiler's computed members or
+    // writingDefs. A local value can carry code without being a module alias.
+    let graph = lazy (
+        let row key refs carries callable es : ProofObligations.Row =
+            { Key = key; Refs = Set.toList refs; Calls = refsOf es |> List.distinct
+              Carries = carries; Callable = callable; Direct = directlyWrites es }
+        let rows =
+            [ for i in 0 .. arr.Length - 1 do
+                  let b = arr[i]
+                  yield row b.Id payRefs[i] (not (try holdsNoStorage b.Type with _ -> false)) false payX[i]
+              for f, refs in calleeRefs do
+                  yield row f.Id refs true true callableX[f.Id]
+              for KeyValue (id, v) in localValues do
+                  yield row id Set.empty false false [ v ] ]
+        // Project actual source/destination pairs independently of the
+        // planner's list of accepted aliases, including assignable block lets.
+        let aliases = ResizeArray<IRId * IRId>()
+        for b in arr do
+            match b.Value with
+            | IRVar (src, _) when b.IsMutable || modul.MutableArrayLets.Contains b.Id ->
+                aliases.Add(src, b.Id)
+            | _ -> ()
+            iterIRExpr (function
+                | IRLet (id, IRVar (src, _), _) when modul.MutableArrayLets.Contains id -> aliases.Add(src, id)
+                | _ -> ()) b.Value
+        let result : ProofObligations.Graph =
+            { Rows = rows; Assigned = Set.toList assigned; Foreign = Set.toList foreignRefs
+              Aliases = List.ofSeq aliases }
+        result)
+    let judge (seeds: Set<IRId>) =
         match unwalkable.Value with
         | Some why -> Error $"the closure cannot judge the module: {why}"
         | None ->
@@ -547,9 +596,14 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
                     Ok ($"never written: no assignment, mutating call or writing function names {named seeds}"
                         + (if derived.IsEmpty then "" else $" or a value that may share their storage ({named derived})"))
 
+    judge, graph
+
+let internal aliasWriteClosure programFuncs foreignRefs modul =
+    aliasAnalysis programFuncs foreignRefs modul |> fst
+
 /// The plain array shape the two copy paths (C++ materializeArrayCopyForm,
 /// the LLVM lane's copyArr) handle: one stored pool, plain or compact.
-let private aliasableArrayType (t: IRType) : bool =
+let internal aliasableArrayType (t: IRType) : bool =
     match stripUnits t with
     | ArrayElem at ->
         not at.IsVirtual
@@ -618,7 +672,7 @@ type private TnfOutcome =
     | TnfKeep                                  // a one-node chain: nothing to compose
     | TnfAlready of shape: string * nfLen: int // its normal form is no shorter
     | TnfDecline of why: string * shape: string
-    | TnfApply of expr: IRExpr * shape: string * why: string
+    | TnfApply of expr: IRExpr * shape: string * why: string * proof: ProofObligations.Evidence
 
 /// The setup of `normalizeTransposesModule` that its three absorptions read, built once per call (cleanup
 /// item 2). Field names are the bindings' own, so the lifted bodies read them unchanged.
@@ -640,7 +694,10 @@ type private TnContext =
       deferredOf: IRId -> IRExpr option
       isDeferredId: IRId -> bool
       foldLicence: string -> IRCallable option -> IRBinOp option -> bool -> Result<string, string>
-      absorbedRecord: string -> string -> string -> string -> IRIndexType -> IRIndexType -> string -> string -> bool }
+      storage: Set<IRId> -> ProofObligations.Stability
+      reproVetoed: IRCallable -> bool
+      absorbedRecord: string -> string -> string -> string -> IRIndexType -> IRIndexType -> string -> string ->
+                      (unit -> IRExpr * ProofObligations.Evidence) -> IRExpr option }
 
 /// The POINTWISE-MAP absorption of a transposed operand (lifted from normalizeTransposesModule, cleanup
 /// item 2): the setup through the context, the minted-kernel list as a parameter.
@@ -763,13 +820,143 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                 recordTransposeNF b.Name (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 v
             else
-                recordTransposeNF b.Name Blade.Effects.Applied ev
-                mintedKernels.Add((c.Id, lam))
-                IRCompute apply
+                let proof = ComputationReplay.point info c lam apply (ctx.storage seeds)
+                if acceptComputation b.Name proof ev then
+                    mintedKernels.Add((c.Id, lam))
+                    IRCompute apply
+                else v
         | IRMethodFor _, None, _ -> decline "the output is not a dense rank-2 array over two plain axes"
         | _, _, None -> decline "the map's kernel does not resolve to a callable"
         | _ -> decline "the map is not a method_for application"
     | _ -> v
+
+/// A FOLD OF EVERY ROW OF A TRANSPOSE (`blade plan` rule `column-fold`): `method_for(transpose(X, [0, 1])) <@>
+/// lambda(col) -> reduce(col, op)`, or `prodsum(col, w)`, in a function body. The transpose is built for one reader, so
+/// the map becomes the one over X's columns, `method_for(range<C>) <@> lambda(j) -> reduce(method_for(range<R>) <@>
+/// lambda(i) -> X(i, j) * w(i), op)`: each column's cells in the same order, so the same bits. The C++ lane then runs it
+/// row by row (CodeGenLoopNest.tryGenColumnFoldNest).
+/// `stored`: the arrays of this body with cells of their own; `writes`: the body writes something (the transposed copy
+/// was a snapshot). The result is computed where the map stood: nothing in it can fail or be seen to run.
+let private tnRowFoldOfTranspose (ctx: TnContext) (mintedKernels: ResizeArray<IRId * IRCallable>) (subject: string) (writes: bool) (stored: Set<IRId>) (info: ApplyInfo) : IRExpr option =
+    let builder = ctx.builder
+    match info.Arrays, info.Loop, ctx.kernelOf info.Kernel with
+    | [ IRTranspose (IRVar (x, xt), d1, d2) ], IRMethodFor _, Some c
+        when min d1 d2 = 0 && max d1 d2 = 1 && c.Params.Length = 1 && info.KernelInputRanks = [ 1 ] && info.KernelOutputRank = 0
+             && not info.HasReynolds && info.KernelTDims.IsEmpty ->
+        let row = c.Params.Head.VarId
+        let elemOf (t: IRType) = match stripUnits t with ArrayElem at -> (match stripUnits at.ElemType with IRTScalar et -> Some et | _ -> None) | _ -> None
+        let literalAxis (ix: IRIndexType) = match ix.Extent with IRLit (IRLitInt n) -> n >= 4L | _ -> false
+        let outIndex = match stripUnits info.OutputType with ArrayElem at when at.IndexTypes.Length = 1 -> Some at.IndexTypes.Head | _ -> None
+        let zero (et: ElemType) (negative: bool) =
+            match et with
+            | ETFloat64 | ETFloat32 -> Some (IRLit (IRLitFloat (if negative then -0.0 else 0.0)))
+            | ETInt64 | ETInt32 -> Some (IRLit (IRLitInt 0L))
+            | _ -> None
+        // the fold: its kernel, its seed, and the cell's term from X's cell and the inner index
+        let vectorOk (e: IRExpr) =
+            match e with
+            | IRVar (w, t) -> stored.Contains w && (match stripUnits t with ArrayElem at -> not at.IsVirtual && at.IndexTypes.Length = 1 && at.IndexTypes.Head.IxKind = IxKPlain && at.IndexTypes.Head.Symmetry = SymNone | _ -> false)
+            | _ -> false
+        let plan =
+            match elemOf xt, c.Body with
+            | Some et, IRReduce (IRVar (r, _), fk, None) when r = row ->
+                (match ctx.kernelOf fk with
+                 | Some f ->
+                     (match f.Params, f.Body with
+                      | [ p0; p1 ], IRBinOp (_, IRAdd, IRVar (a, _), IRVar (b, _), _) when a = p0.VarId && b = p1.VarId ->
+                          zero et true |> Option.map (fun z -> (Choice1Of2 fk, z, (fun (cell: IRExpr) (_: IRExpr) -> cell)))
+                      | _ -> None)
+                 | None -> None)
+            | Some et, IRProdSum ops
+                when ops |> List.exists (function IRVar (r, _) -> r = row | _ -> false)
+                     && ops |> List.forall (function IRVar (r, _) when r = row -> true | e -> vectorOk e && elemOf (typeOf e) = Some et) ->
+                let term (cell: IRExpr) (vi: IRExpr) =
+                    ops |> List.map (function IRVar (r, _) when r = row -> cell | w -> IRIndex (w, [ vi ], None))
+                    |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRMul, l, r, SrcLoc.Nowhere))
+                zero et false |> Option.map (fun z -> (Choice2Of2 (IRTScalar et), z, term))
+            | _ -> None
+        let decline (why: string) =
+            Blade.Effects.Decisions.record
+                { Blade.Effects.Rule = "column-fold"; Version = 1; Span = noSpan; Subject = subject
+                  Outcome = Blade.Effects.Declined why; Evidence = [ "the transpose is built and its rows are folded" ] }
+            None
+        (match ctx.rank2Dense xt, outIndex, plan with
+         | Some (ixR, ixC), Some ixOut, Some (foldKernel, seed, term) ->
+             match admission {
+                       do! require (columnFoldsEnabled ()) "disabled by BLADE_COLUMN_FOLDS"
+                       do! require (stored.Contains x) "the transposed array is not a parameter or a computed local of this function"
+                       do! require (not writes) "the function writes, and the transposed copy is the snapshot that keeps the earlier cells"
+                       do! require (literalAxis ixR && literalAxis ixC) "an axis has no literal length of at least 4"
+                       do! require (not c.IsOmpParallel && not c.IsCudaKernel && not c.IsMpiParallel) "the kernel asks for threads or a device" } with
+             | Error why -> decline why
+             | Ok () ->
+                 let tagTy (ix: IRIndexType) =
+                     match ix.Tag with
+                     | Some t -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed t)
+                     | None -> IRTScalar ETInt64
+                 let pi, pj = builder.FreshId(), builder.FreshId()
+                 let vi, vj = IRVar (pi, tagTy ixR), IRVar (pj, tagTy ixC)
+                 let elemTy = match stripUnits xt with ArrayElem at -> at.ElemType | t -> t
+                 let body = term (IRIndex (IRVar (x, xt), [ vi; vj ], None)) vi
+                 let xCapture : CaptureInfo =
+                     match c.Captures |> List.tryFind (fun k -> k.Id = x) with
+                     | Some k -> k
+                     | None -> { Id = x; Name = $"__v{x}"; Type = xt; IsMutable = false }
+                 let captures = xCapture :: (c.Captures |> List.filter (fun k -> k.Id <> x))
+                 let named (l: IRCallable) = { l with SourceName = anonymousCallableName (Some subject) "lambda"; IsRepro = c.IsRepro }
+                 let index (name: string) (id: IRId) (ix: IRIndexType) : IRParam = { Name = name; Type = tagTy ix; Index = 0; VarId = id; Stated = [] }
+                 let inner =
+                     named (mkLambdaCallable builder [ index "__cfi" pi ixR ] body elemTy
+                                ({ Id = pj; Name = "__cfj"; Type = tagTy ixC; IsMutable = false } :: captures) false [] [] false false 256 false)
+                 let foldExpr =
+                     match foldKernel with
+                     | Choice1Of2 fk -> fk
+                     | Choice2Of2 sc ->
+                         // prodsum's own sum, as a kernel: it carries the body's demand
+                         let a, b = builder.FreshId(), builder.FreshId()
+                         let add =
+                             named (mkLambdaCallable builder
+                                        [ { Name = "a"; Type = sc; Index = 0; VarId = a; Stated = [] }; { Name = "b"; Type = sc; Index = 1; VarId = b; Stated = [] } ]
+                                        (IRBinOp (IRElementwise, IRAdd, IRVar (a, sc), IRVar (b, sc), SrcLoc.Nowhere)) sc [] false [] [] false false 256 false)
+                         mintedKernels.Add((c.Id, add))
+                         IRVar (add.Id, mkFuncArrow [ sc; sc ] sc)
+                 let mapOver (ix: IRIndexType) (kernel: IRCallable) (param: IRType) (out: IRType) (outAt: IRType) =
+                     let ix' = { ix with Id = builder.FreshId() }
+                     let range = IRRange ([ ix' ], None)
+                     let at : IRArrayType = { ElemType = tagTy ix; IndexTypes = [ ix' ]; IsVirtual = true; Identity = None }
+                     let ident = coIterIdentityOf builder range
+                     IRApplyCombinator
+                         { Loop = IRMethodFor { Arrays = [ range ]; Identities = [ ident ]; ArrayTypes = [ at ]; SDimsPerArray = [ 1 ]; TotalSDims = 1; SharedIndexTypes = [] }
+                           Kernel = IRVar (kernel.Id, mkFuncArrow [ param ] out)
+                           Arrays = [ range ]; Identities = [ ident ]; ArrayTypes = [ at ]; SharedIndexTypes = []
+                           SymcomStates = [ SCNeither ]; TriangularLevels = [ false ]
+                           SDimsPerArray = [ 1 ]; KernelInputRanks = [ 0 ]; KernelOutputRank = 0
+                           KernelTDims = []; SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
+                           OutputType = outAt; AlgebraRequest = None; IsCoIteration = false }
+                 let column = mapOver ixR inner (tagTy ixR) elemTy (mkArrayLike { ElemType = elemTy; IndexTypes = [ ixR ]; IsVirtual = false; Identity = None })
+                 let outer =
+                     named (mkLambdaCallable builder [ index "__cfj" pj ixC ] (IRReduceCompute (column, foldExpr, seed)) c.RetType captures false [] [] false false 256 false)
+                 mintedKernels.Add((c.Id, inner))
+                 mintedKernels.Add((c.Id, outer))
+                 Blade.Effects.Decisions.record
+                     { Blade.Effects.Rule = "column-fold"; Version = 1; Span = noSpan; Subject = subject; Outcome = Blade.Effects.Applied
+                       Evidence = [ $"no transpose of the {ctx.extentTxt ixR} x {ctx.extentTxt ixC} array: its columns are folded where they stand, each in the written order (bitwise)" ] }
+                 Some (IRCompute (mapOver { ixOut with Extent = ixC.Extent } outer (tagTy ixC) c.RetType info.OutputType))
+         | _ -> None)
+    | _ -> None
+
+// These are compiler facts at this site. Lean independently checks which
+// facts each theorem needs. Strict replay does not require a total kernel.
+let private foldPolicy (ctx: TnContext) prms x inRepro seed kernel mapKernel refs : ComputationReplay.Policy =
+    let total (c: IRCallable) =
+        IRTotality.auditCallable ctx.resolveExpr ctx.deferredOf ctx.isDeferredId c [] |> Result.isOk
+    let writes (c: IRCallable) = ctx.mayWrite c.Body
+    { Stored = ctx.storedBase prms x |> Result.isOk
+      Writes = ctx.mayWrite seed || Option.exists writes kernel || Option.exists writes mapKernel
+      ForeignRead = ctx.readsForeign (seed :: refs)
+      Repro = inRepro || Blade.Toolchain.fpReproEnabled () || Option.exists ctx.reproVetoed kernel
+      Total = Option.forall total kernel
+      MapTotal = Option.forall total mapKernel }
 
 /// FORM B of the fold absorption, the fused terminal (lifted from normalizeTransposesModule, cleanup
 /// item 2): the setup through the context.
@@ -814,8 +1001,7 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
         | Error why, _ -> keep why
         | Ok baseHow, ArrayElem xat ->
             let traversal = $"the map iterates {nameOfExpr x} itself, so the fused fold reads it forward and contiguously in its ascending SOURCE order (the map kernel `{mk.SourceName}` is total, so moving its evaluations moves no failure)"
-            if not (absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal) then asWritten
-            else
+            absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal (fun () ->
                 let ident = coIterIdentityOf builder x
                 let outElem = match stripUnits mi.OutputType with ArrayElem oat -> oat.ElemType | t -> t
                 let out' =
@@ -823,7 +1009,11 @@ let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: boo
                     | IRTUnitAnnotated (_, u) -> IRTUnitAnnotated (mkArrayArrow xat.IndexTypes outElem None, u)
                     | _ -> mkArrayArrow xat.IndexTypes outElem None
                 let mf' = { mf with Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ] }
-                IRReduceCompute (IRApplyCombinator { mi with Loop = IRMethodFor mf'; Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ]; OutputType = out' }, k, seed)
+                let candidate =
+                    IRReduceCompute (IRApplyCombinator { mi with Loop = IRMethodFor mf'; Arrays = [ x ]; Identities = [ ident ]; ArrayTypes = [ xat ]; OutputType = out' }, k, seed)
+                let facts = foldPolicy ctx prms x inRepro seed kernel (Some mk) [ k; mi.Kernel ]
+                candidate, ComputationReplay.foldCompute facts kernelOf mi k seed candidate)
+            |> Option.defaultValue asWritten
         | Ok _, _ -> keep "the transposed base has no array type"
     | _ -> asWritten
 
@@ -870,6 +1060,13 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
         match rank2Dense (try typeOf x with _ -> IRTUnit) with
         | None -> keep "v1 absorbs a transpose into a fold only over a dense rank-2 operand (two plain axes)"
         | Some (ix0, ix1) ->
+        let project strict candidate =
+            let facts = foldPolicy ctx prms x inRepro seed kernel None (Option.toList kf)
+            let facts =
+                match op with
+                | Some (IRAdd | IRMul | IRAnd | IROr) | None -> facts
+                | _ -> { facts with Total = false }
+            ComputationReplay.foldNest facts strict kernelOf src tv body candidate
         match foldLicence kname kernel (if kf.IsNone then op else None) inRepro with
         | Error why ->
             // PM25 (round 4 wave 3, B2): the STRICT fold's EXACT CHAIN. A
@@ -900,7 +1097,6 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                 recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
                 Some (IRLet (src, tv, body))
             else
-                recordTransposeNF subject Blade.Effects.Applied ($"transpose absorbed into {consumer} (strict exact chain)" :: ev)
                 let xRead = match x with IRVar _ -> x | _ -> IRVar (src, typeOf x)
                 let comb' = rebuildComb (IRIndex (xRead, [ IRVar (b, tb); IRVar (a, ta) ], None))
                 let nest' =
@@ -910,7 +1106,9 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                                                   IRLit IRLitUnit)),
                            res)
                 let inner = IRLet (acc, seed, nest')
-                Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+                if acceptComputation subject (project true inner) ($"transpose absorbed into {consumer} (strict exact chain)" :: ev) then
+                    Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+                else Some (IRLet (src, tv, body))
         | Ok licence ->
         match admission {
                   do! tnFoldKernelResolves (kf.IsSome && kernel.IsNone) strictRule
@@ -922,8 +1120,7 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
         | Error why -> keep why
         | Ok baseHow ->
         let traversal = $"the nest runs over {nameOfExpr x}'s own axes, outer {extentTxt ix0} x inner {extentTxt ix1}, reading it forward and contiguously in its ascending SOURCE order instead of the transposed copy's order"
-        if not (absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal) then Some (IRLet (src, tv, body))
-        else
+        absorbedRecord subject consumer (nameOfExpr x) licence ix0 ix1 baseHow traversal (fun () ->
             let xRead = match x with IRVar _ -> x | _ -> IRVar (src, typeOf x)
             let comb' = rebuildComb (IRIndex (xRead, [ IRVar (b, tb); IRVar (a, ta) ], None))
             let nest' =
@@ -933,7 +1130,8 @@ let private tnAbsorbFoldNest (ctx: TnContext) (subject: string) (inRepro: bool) 
                                               IRLit IRLitUnit)),
                        res)
             let inner = IRLet (acc, seed, nest')
-            Some (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner))
+            (match x with IRVar _ -> inner | _ -> IRLet (src, x, inner)), project false inner)
+        |> Option.orElseWith (fun () -> Some (IRLet (src, tv, body)))
     | _ -> None
 
 /// Rewrite every transpose chain of the module to its normal form (rule 1
@@ -947,7 +1145,30 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     let byId = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let indexOf = modul.Bindings |> List.mapi (fun i b -> (b.Id, i)) |> Map.ofList
     let chainOf = freshStoredChain modul
-    let closure = lazy (aliasWriteClosure programFuncs foreignRefs modul)
+    let analysis = lazy (aliasAnalysis programFuncs foreignRefs modul)
+    let closure = lazy (fst analysis.Value)
+    // Replay the type checker's selected value against the pre-rewrite IR.
+    // This separate channel also runs when the transpose gate is disabled.
+    let incoming, remaining =
+        (plans ()).IdentityInputs |> List.partition (fun item -> item.Scope = modul.Name)
+    let stability seeds : ProofObligations.Stability =
+        { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds }
+    if not incoming.IsEmpty then
+        let capture (item: StructuralReplay.Pending) : ProofObligations.Site =
+            let evidence =
+                match item.Proposal with
+                | Error why -> ProofObligations.Unsupported why
+                | Ok p ->
+                    match StructuralReplay.reconcile byId p with
+                    | None -> ProofObligations.Unsupported "typed view is not a direct lowered structural chain"
+                    | Some ids ->
+                        let seeds = Set.ofList ids
+                        match closure.Force() seeds with
+                        | Error why -> ProofObligations.Unsupported $"unproved IR storage interval: {why}"
+                        | Ok _ -> ProofObligations.Supported (ProofObligations.TypedIdentity (p, stability seeds))
+            { Subject = item.Subject; Evidence = evidence }
+        let proofs = List.map capture incoming
+        updatePlans (fun p -> { p with IdentityInputs = remaining; IdentitySites = List.rev proofs @ p.IdentitySites })
     // the names a cost line spells (P5 step 2): bindings, then parameters
     let tnfNameOf =
         let m =
@@ -962,6 +1183,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     // chain over an EARLIER module binding: id -> (ops over the root, the
     // root expression, the intermediate bindings from the root's side, self
     // last). A later chain over the name may splice the ops in.
+    let declarations = System.Collections.Generic.Dictionary<IRId, IRExpr>()
     let mutable named : Map<IRId, TnfOp list * IRExpr * IRId list> = Map.empty
     // intermediate id -> the subjects whose chain spliced through it
     let mutable splicedThrough : Map<IRId, string list> = Map.empty
@@ -1107,7 +1329,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             | Error why -> Error $"the kernel {kname} is licensed but not proved total ({why}): a reordered fold would change which failure fires first"
             | Ok () -> Ok $"the kernel {kname} is {licenceText c} (no `where repro`, no write, total), which admits any permutation of the fold's operands"
         | None, None -> Error $"the fold kernel does not resolve to a callable, so its licence cannot be read: {strictRule}"
-    let absorbedRecord (subject: string) (consumer: string) (baseTxt: string) (licence: string) (ix0: IRIndexType) (ix1: IRIndexType) (baseHow: string) (traversal: string) =
+    let absorbedRecord (subject: string) (consumer: string) (baseTxt: string) (licence: string) (ix0: IRIndexType) (ix1: IRIndexType) (baseHow: string) (traversal: string) make =
         let ev =
             [ traversal
               $"licence: {licence}, and this build reorders licensed folds (BLADE_FP_REPRO unset)"
@@ -1116,10 +1338,11 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
               "no transpose copy, no pool" ]
         if not enabled then
             recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ev
-            false
+            None
         else
-            recordTransposeNF subject Blade.Effects.Applied ($"transpose absorbed into {consumer}" :: ev)
-            true
+            let candidate, proof = make ()
+            if acceptComputation subject proof ($"transpose absorbed into {consumer}" :: ev) then Some candidate
+            else None
     // FORM A, THE RANK-K DESUGAR (TypeCheckInfer.inferReduceCore's
     // `rankKDesugar`): a full fold of a dense rank-2 array with literal
     // extents is a block `let __rksrc = transpose(X); let mut acc = seed;
@@ -1133,6 +1356,8 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
           kernelOf = kernelOf; mayWrite = mayWrite; readsForeign = readsForeign; rank2Dense = rank2Dense;
           extentTxt = extentTxt; nameOfExpr = nameOfExpr; storedBase = storedBase; strictRule = strictRule;
           resolveExpr = resolveExpr; deferredOf = deferredOf; isDeferredId = isDeferredId;
+          storage = stability
+          reproVetoed = reproVetoed
           foldLicence = foldLicence; absorbedRecord = absorbedRecord }
     let absorbFoldNest = tnAbsorbFoldNest ctx
     // FORM B, THE FUSED TERMINAL: `reduce(transpose(X), k, s, axes = 2)` with
@@ -1160,7 +1385,8 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
     // function's source name; `locals` = its parameters).
     let rewriteIn (subject: string) (site: IRBinding option) (locals: Set<IRId>) (inRepro: bool) (rootCopy: bool) (root: IRExpr) : IRExpr =
         // The normal form of `ops` over `base1` standing for the chain node `e`.
-        let outcome (copyBind: bool) (ops: TnfOp list) (base1: IRExpr) (e: IRExpr) : TnfOutcome =
+        let outcome (splice: (IRId list * Set<IRId>) option) (destination: IRId option) (ops: TnfOp list) (base1: IRExpr) (e: IRExpr) : TnfOutcome =
+            let copyBind = destination.IsSome
             if ops.Length < 2 then TnfKeep
             else
             let chainTxt = tnfChainText ops
@@ -1229,12 +1455,143 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | Some _, _ -> Error "the base is neither a fresh value nor a stored top-level array"
             match evidence with
             | Error why -> TnfDecline (why, shape)
-            | Ok why -> TnfApply (nfExpr, shape, why)
-        let rec go (copyBind: bool) (e: IRExpr) : IRExpr =
+            // Replay only this local rule (proof link transpose-normal-form).
+            // Check actual source and rebuilt IR before committing the rewrite.
+            // A splice changes the root, and an empty chain can change storage.
+            | Ok why ->
+                let outside reason = TnfApply (nfExpr, shape, why, ProofObligations.Unsupported reason)
+                let checkedRewrite result =
+                    match result with
+                    | Error problem ->
+                        recordEvidence subject (ProofObligations.Rejected problem)
+                        TnfDecline ($"IR replay rejected the replacement: {problem}", shape)
+                    | Ok obligation ->
+                        let link = Blade.ProofLinks.evidence "transpose-normal-form"
+                        TnfApply (nfExpr, shape, $"{why}; IR replay checked the base, axes and permutation; {link}",
+                                  ProofObligations.Supported obligation)
+                let copy dst (chain: TransposeReplay.Witness) : ProofObligations.Copy =
+                    { Binding = { Scope = modul.Name; Source = chain.Replacement.Root; Destination = dst }
+                      Chain = chain }
+                let structural () =
+                    let path, watch =
+                        match splice, destination, nf.IsEmpty, base1 with
+                        | Some (ids, seeds), _, _, _ ->
+                            ids |> List.map (fun id -> id, declarations[id]), Some seeds
+                        | None, None, true, IRVar (id, _) when byId.ContainsKey id ->
+                            match chainOf byId[id] with
+                            | Ok (_, chain) -> [], Some (chain |> List.map _.Id |> Set.ofList)
+                            | Error _ -> [], None
+                        | _ -> [], None
+                    if nf.IsEmpty && destination.IsNone && watch.IsNone then
+                        outside "no stable storage for the read site"
+                    elif not path.IsEmpty && not nf.IsEmpty then
+                        outside "named chain with residual materialization"
+                    else
+                        match StructuralReplay.check modul.Name path e nfExpr with
+                        | Error StructuralReplay.OutsideFragment -> outside "unsupported structural operand"
+                        | Error (StructuralReplay.InvalidProjection problem) -> checkedRewrite (Error problem)
+                        | Ok (key, parts, tail) ->
+                            let binding : ProofObligations.Binding option =
+                                destination |> Option.map (fun dst ->
+                                    { Scope = modul.Name; Source = key.Version; Destination = dst })
+                            if binding |> Option.exists (fun b -> b.Destination = b.Source) then
+                                checkedRewrite (Error "the structural copy overwrites its own source")
+                            else
+                                checkedRewrite (Ok (ProofObligations.StructuralUse
+                                    { Key = key; Path = parts; Tail = tail; Storage = Option.map stability watch
+                                      Destination = binding }))
+                if not enabled then outside "disabled"
+                elif nSwaps <> ops.Length then
+                    match TransposeReplay.payloadEncoding base1, splice, destination, nf.IsEmpty with
+                    | Some encoding, None, Some dst, true when nNeg = 0 || encoding = TransposeReplay.Anti64 ->
+                        TransposeReplay.checkPayload subject encoding dst None e nfExpr
+                        |> Result.map (fst >> copy dst >> ProofObligations.BindingCopy)
+                        |> checkedRewrite
+                    | Some TransposeReplay.Anti64, Some ([ mid ], seeds), Some dst, true when ops.Length = 2 ->
+                        TransposeReplay.checkPayload subject TransposeReplay.Anti64 dst (Some (mid, declarations[mid])) e nfExpr
+                        |> Result.bind (function
+                            | chain, Some (inner, outer) ->
+                                Ok (ProofObligations.NamedSplice
+                                        { Copy = copy dst chain; Inner = inner; Outer = outer
+                                          Storage = { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds } })
+                            | _ -> Error "missing payload splice")
+                        |> checkedRewrite
+                    | _ -> structural ()
+                elif not (TransposeReplay.denseRoot base1) then outside "base outside the dense variable fragment"
+                else
+                    match splice, destination, nf.IsEmpty with
+                    | Some ([ mid ], seeds), Some dst, true ->
+                        TransposeReplay.checkSplice subject dst mid declarations[mid] e nfExpr
+                        |> Result.map (fun (chain, inner, outer) ->
+                            ProofObligations.NamedSplice
+                                { Copy = copy dst chain; Inner = inner; Outer = outer
+                                  Storage = { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds } })
+                        |> checkedRewrite
+                    | Some _, _, _ -> structural ()
+                    | None, Some dst, true ->
+                        TransposeReplay.checkCopy subject dst e nfExpr
+                        |> Result.map (copy dst >> ProofObligations.BindingCopy)
+                        |> checkedRewrite
+                    | None, None, true -> structural ()
+                    | None, _, false ->
+                        TransposeReplay.check subject e nfExpr
+                        |> Result.map ProofObligations.TransposeNormalization
+                        |> checkedRewrite
+        // A fold of every row of a transpose, in a function body.
+        let storedHere =
+            lazy (
+                let mutable acc = locals
+                iterIRExpr (fun n -> match n with IRLet (id, (IRCompute _ as v), _) when (try aliasableArrayType (typeOf v) with _ -> false) -> acc <- acc.Add id | _ -> ()) root
+                acc)
+        let bodyWrites = lazy (mayWrite root)
+        let decided = System.Collections.Generic.Dictionary<IRExpr, IRExpr option>(HashIdentity.Reference)
+        let rowFold (info: ApplyInfo) : IRExpr option =
+            if site.IsSome || (match info.Arrays with [ IRTranspose _ ] -> false | _ -> true) then None
+            else
+                match decided.TryGetValue info.Kernel with
+                | true, r -> r
+                | _ ->
+                    let r = tnRowFoldOfTranspose ctx mintedKernels subject bodyWrites.Value storedHere.Value info
+                    decided[info.Kernel] <- r
+                    r
+        let letFolds = System.Collections.Generic.Dictionary<IRId, IRExpr option>()
+        let letFold (id: IRId) (t: IRExpr) (body: IRExpr) : IRExpr option =
+            match letFolds.TryGetValue id with
+            | true, r -> r
+            | _ ->
+                // (a map repeats its operand in its Loop record: a map over t is one reader, any other name is another)
+                let mutable elsewhere = false
+                let mutable maps = 0
+                // counts the readers of one name
+                let rec scan (e: IRExpr) =
+                    match e with
+                    | IRVar (x, _) when x = id -> elsewhere <- true
+                    | IRApplyCombinator { Arrays = [ IRVar (x, _) ]; Kernel = k } when x = id ->
+                        maps <- maps + 1
+                        scan k
+                    | _ -> childrenOf e |> List.iter scan
+                scan body
+                let captured = funcs |> Map.exists (fun _ f -> f.Captures |> List.exists (fun c -> c.Id = id))
+                let mutable taken = false
+                let body' =
+                    if elsewhere || maps <> 1 || captured then body
+                    else
+                        body |> mapIRExpr (fun n ->
+                            match n with
+                            | IRApplyCombinator ({ Arrays = [ IRVar (x, _) ] } as info) when x = id ->
+                                let info' = { info with Arrays = [ t ] }
+                                if (rowFold info').IsSome then taken <- true
+                                IRApplyCombinator info'
+                            | n -> n)
+                let r = if taken then Some body' else None
+                letFolds[id] <- r
+                r
+        let rec go (destination: IRId option) (e: IRExpr) : IRExpr =
+            let copyBind = destination.IsSome
             match e with
             | IRTranspose _ | IRArrayNegate _ | IRArrayConjugate _ ->
                 let (ops0, base0) = tnfPeel e
-                let base1 = go false base0
+                let base1 = go None base0
                 let asWritten () = tnfRebuild ops0 base1
                 // P5 step 2: the cost basis of a rebuilt chain -- every written
                 // node is a pool copy (k), the normal form keeps m of them, plus
@@ -1254,7 +1611,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 // its ops in reads the root instead; sound when nothing can
                 // write the intermediates or the root (the closure), so the
                 // intermediate's cells at this read are its chain of the root's.
-                let spliced : (TnfOp list * IRExpr * string * IRId list) option =
+                let spliced : (TnfOp list * IRExpr * string * IRId list * Set<IRId>) option =
                     match site, base1 with
                     | Some _, IRVar (cid, _) when named.ContainsKey cid ->
                         let (opsC, rootExpr, mids) = named[cid]
@@ -1288,20 +1645,20 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                                 | Error why -> declineSplice why; None
                                 | Ok why ->
                                     Some (combined, rootExpr,
-                                          $"named chain {through}: `{rootName}` is {how}; {why}, so at this read `{cName}` holds exactly its chain of `{rootName}`", mids)
+                                          $"named chain {through}: `{rootName}` is {how}; {why}, so at this read `{cName}` holds exactly its chain of `{rootName}`", mids, seeds)
                         | _ -> declineSplice "its root is not a stored top-level array"; None
                     | _ -> None
                 let viaSplice =
                     match spliced with
                     | None -> None
-                    | Some (ops, rootExpr, ev, mids) ->
-                        match outcome copyBind ops rootExpr e with
-                        | TnfApply (nfExpr, shape, why) when enabled ->
-                            recordTransposeNF subject Blade.Effects.Applied [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
+                    | Some (ops, rootExpr, ev, mids, seeds) ->
+                        match outcome (Some (mids, seeds)) destination ops rootExpr e with
+                        | TnfApply (nfExpr, shape, why, proof) when enabled ->
+                            recordApplied subject proof [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
                             for m in mids do
                                 splicedThrough <- splicedThrough.Add (m, subject :: (Map.tryFind m splicedThrough |> Option.defaultValue []))
                             Some nfExpr
-                        | TnfApply (_, shape, why) ->
+                        | TnfApply (_, shape, why, _) ->
                             recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") [ shape; ev; why; tnfLegality; tnfCost ops rootExpr ]
                             Some (asWritten ())
                         | TnfDecline (why, shape) ->
@@ -1311,7 +1668,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 match viaSplice with
                 | Some r -> r
                 | None ->
-                match outcome copyBind ops0 base1 e with
+                match outcome None destination ops0 base1 e with
                 | TnfKeep ->
                     (match ops0 with
                      | [ (TnfNeg | TnfConj) as a ] ->
@@ -1327,14 +1684,16 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | TnfDecline (why, shape) ->
                     recordTransposeNF subject (Blade.Effects.Declined why) [ shape ]
                     asWritten ()
-                | TnfApply (_, shape, why) when not enabled ->
+                | TnfApply (_, shape, why, _) when not enabled ->
                     recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") [ shape; why; tnfLegality; tnfCost ops0 base1 ]
                     asWritten ()
-                | TnfApply (nfExpr, shape, why) ->
-                    recordTransposeNF subject Blade.Effects.Applied [ shape; why; tnfLegality; tnfCost ops0 base1 ]
+                | TnfApply (nfExpr, shape, why, proof) ->
+                    recordApplied subject proof [ shape; why; tnfLegality; tnfCost ops0 base1 ]
                     nfExpr
+            | IRCompute (IRApplyCombinator info) when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
+            | IRApplyCombinator info when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
             | IRReduceCompute (comp, k, seed) ->
-                absorbFoldCompute subject inRepro locals (go false comp) (go false k) (go false seed)
+                absorbFoldCompute subject inRepro locals (go None comp) (go None k) (go None seed)
             // RULE 4, A STRUCTURAL-MAP RELATION in the sharing partition (plan
             // 2.2, 3): `f(A, transpose(A, [0, 1]))` into an identity-sensitive
             // callee (a comm / anticomm group over the two positions) hands f
@@ -1344,7 +1703,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             // transpose is erased by its certificate at typecheck: that call
             // IS `f(A, A)`, the shared instance, and never reaches here.)
             | IRApp ((IRVar (fid, _) as h), args, rt) ->
-                let args' = args |> List.map (go false)
+                let args' = args |> List.map (go None)
                 (match Map.tryFind fid funcs with
                  | Some callee when not (callee.CommGroups.IsEmpty && callee.AntisymGroups.IsEmpty) ->
                     let groups = callee.CommGroups @ callee.AntisymGroups
@@ -1369,18 +1728,20 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             // A block let's value: an assignable ARRAY let (MutableArrayLets)
             // deep-copies an existing array (genVarAliasBinding, Interp.Core,
             // EmitLlvm.bindNamed), like an assignable module binding.
+            // `let t = transpose(X)` whose one reader is a row fold over t: the reader takes the transpose in place
+            | IRLet (id, (IRTranspose _ as t), body) when site.IsNone && (letFold id t body).IsSome -> go None (letFold id t body).Value
             | IRLet (id, v, body) ->
                 let isCopy =
                     modul.MutableArrayLets.Contains id
                     && (try aliasableArrayType (typeOf v) with _ -> false)
-                let v' = go isCopy v
-                let body' = go false body
+                let v' = go (if isCopy then Some id else None) v
+                let body' = go None body
                 match absorbFoldNest subject inRepro locals id v' body' with
                 | Some r -> r
                 | None -> IRLet (id, v', body')
             | ExprShape ([], _) -> e
-            | ExprShape (children, rebuild) -> rebuild (children |> List.map (go false))
-        go rootCopy root
+            | ExprShape (children, rebuild) -> rebuild (children |> List.map (go None))
+        go (if rootCopy then site |> Option.map _.Id else None) root
     let bindings' =
         modul.Bindings |> List.map (fun b ->
             let v' = rewriteIn b.Name (Some b) Set.empty false (copyOnBind b) b.Value |> absorbPointwise b
@@ -1396,6 +1757,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                     match Map.tryFind rid named with
                     | Some (opsR, rootR, midsR) -> (opsR @ ops, rootR, midsR @ [ b.Id ])
                     | None -> (ops, rootExpr, [ b.Id ])
+                declarations[b.Id] <- v'
                 named <- named.Add (b.Id, entry)
              | _ -> ())
             { b with Value = v' })
@@ -1456,7 +1818,7 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                         recordTransposeNF cb.Name (Blade.Effects.Declined $"`{cb.Name}` is kept: the print selection names it") [ ev ]
                         decided <- decided.Add cid
                     | [], Some _ ->
-                        recordTransposeNF cb.Name Blade.Effects.Applied
+                        recordApplied cb.Name (ProofObligations.Unsupported "unused binding elision")
                             [ $"`{cb.Name}` is elided: no reader is left, the print selection (BLADE_PRINT / --print) excludes it, and its value is a transpose chain of a stored array (no failure, no effect): no allocation, no copy"; ev ]
                         bindingsOut <- bindingsOut |> List.filter (fun b -> b.Id <> cid)
                         decided <- decided.Add cid
@@ -1608,16 +1970,27 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
 /// identity cross-check (recordAliasIdentity).
 let private aliasPlanAdmission (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) =
     let chainOf = aliasPlanChain programFuncs modul
-    let closure = lazy (aliasWriteClosure programFuncs foreignRefs modul)
+    let analysis = lazy (aliasAnalysis programFuncs foreignRefs modul)
+    let closure = lazy (fst analysis.Value)
     fun (aid: IRId) (aty: IRType) (src: IRBinding) ->
         if not (aliasableArrayType aty) then Error "the alias is not a plain or compact stored array (compound, sparse, ragged, orbit and virtual shapes keep their own path)"
         else
         match chainOf src with
         | Error why -> Error why
         | Ok (how, chain, reach) ->
-            match closure.Force() (Set.union reach (Set.add aid (chain |> List.map _.Id |> Set.ofList))) with
+            let seeds = Set.union reach (Set.add aid (chain |> List.map _.Id |> Set.ofList))
+            match closure.Force() seeds with
             | Error why -> Error $"the copy keeps the two independent: {why}"
-            | Ok why -> Ok [ $"storage of `{src.Name}`: {how}"; why; "main's top level: the shared pool lives to program exit" ]
+            | Ok why ->
+                let evidence = [ $"storage of `{src.Name}`: {how}"; why; "main's top level: the shared pool lives to program exit" ]
+                let proof = lazy (
+                    if not reach.IsEmpty then ProofObligations.Unsupported "alias of a call or deferred storage root"
+                    else
+                        let binding : ProofObligations.Binding =
+                            { Scope = modul.Name; Source = src.Id; Destination = aid }
+                        ProofObligations.Supported (ProofObligations.ReadOnlyAlias
+                            (binding, { Graph = (snd analysis.Value).Value; Seeds = Set.toList seeds })))
+                Ok (evidence, proof)
 
 /// Plan the read-only aliases of the module's top-level bindings (rule 2
 /// above): every ASSIGNABLE `let X = Y` over a stored array records a
@@ -1632,7 +2005,7 @@ let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (m
     let decide (subject: string) (aid: IRId) (aname: string) (aty: IRType) (src: IRBinding) =
         let where = if byId.ContainsKey aid then "" else $" (a block let of `{subject}`)"
         let what = $"`{aname} = {src.Name}`{where}: a read-only alias of `{src.Name}`'s storage (no allocation, no pool copy)"
-        let decision : Result<string list, string> = admission aid aty src
+        let decision = admission aid aty src
         // P5 step 2: the legality clause and the cost basis (the copy-on-bind
         // copy is the materialized baseline)
         let extra =
@@ -1640,10 +2013,10 @@ let planAliasElision (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (m
               Blade.CostModel.aliasCopyLine (fun id -> match Map.tryFind id byId with Some b -> b.Name | None -> $"__v{id}") aty src.Name aname ]
         match decision with
         | Error why -> recordTransposeNF subject (Blade.Effects.Declined why) [ $"`{aname} = {src.Name}` deep-copies (copy-on-bind)" ]
-        | Ok ev when not enabled -> recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ((what :: ev) @ extra)
-        | Ok ev ->
+        | Ok (ev, _) when not enabled -> recordTransposeNF subject (Blade.Effects.Declined "disabled by BLADE_TRANSPOSE_ELIDE") ((what :: ev) @ extra)
+        | Ok (ev, proof) ->
             AliasElideTable.record aid
-            recordTransposeNF subject Blade.Effects.Applied ((what :: ev) @ extra)
+            recordApplied subject proof.Value ((what :: ev) @ extra)
     let isArray (t: IRType) = match stripUnits t with ArrayElem _ -> true | _ -> false
     for b in modul.Bindings do
         match b.Value with
@@ -1722,6 +2095,19 @@ let recordAliasIdentity (programFuncs: IRCallable list) (foreignRefs: Set<IRId>)
     let entries = Blade.Types.StoredAliasIdentity.all ()
     if not entries.IsEmpty then
         let byId = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
+        // The checker judged the program as it is written. The NaN rule (NanPoison.sortKey) has since put a call
+        // of the key into a function of its own where the program only hands the key to `sort`, and a call of an
+        // unknown function counts as a write: read here as the key's name again, as `sort(xs, key)` is.
+        let programFuncs, modul =
+            if not (Blade.Knobs.nanPoisonOn ()) then programFuncs, modul
+            else
+                let asWritten (f: IRCallable) =
+                    { f with
+                        Body =
+                            f.Body |> mapIRExpr (function
+                                | IRUnaryOp (IRNanTest (NanDecides (what, _), _), IRApp (key, args, _)) when what = nanSortKey -> IRTuple (key :: args)
+                                | e -> e) }
+                programFuncs |> List.map asWritten, { modul with Functions = modul.Functions |> List.map asWritten }
         let admission = aliasPlanAdmission programFuncs foreignRefs modul
         for e in entries do
             match Map.tryFind e.AliasId byId with

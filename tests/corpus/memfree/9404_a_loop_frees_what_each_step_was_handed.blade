@@ -1,0 +1,63 @@
+// TEST: a loop frees what each of its steps was handed, not when it ends
+// Gaps G964, G981 (deep review 5). An array a call hands up goes to the smallest scope it cannot outlive: the step of a
+// recursion, the cell of a map, the row of a map of rows, one expression. The owned-move test compares the largest
+// number of blocks alive at one time at 40 and at 4 trips, in main and in functions.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let a0: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function descend(n: Int64, x: A) -> A = if n <= 0 then x else descend(n - 1, x * 2.0 |> compute)
+function deep(n: Int64, k: Float64) = {
+    let r = make(k)
+    if n <= 0 then (r, Float64(1.0)) else deep(n - 1, k)
+}
+// the steps of a recursion of main
+let rec walk: Array<Float64 like Trips> =
+    match walk with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n -> prefix :: {
+        let t = descend(2, a0)
+        let h = deep(1, Float64(n))
+        prefix(n - 1) * 0.5 + t(1) + h[0](0)
+    }
+let rec rows: Array<Float64 like Trips, C> =
+    match rows with
+    | zero -> zero
+    | zero :: s -> zero :: a0
+    | prefix :: n -> prefix :: {
+        let p = prefix(n - 1)
+        let t = descend(2, p * 0.125 |> compute)
+        t + 1.0 |> compute
+    }
+// the cells and the rows of a map of main
+let cells = reduce(method_for(range<Trips>) <@> lambda(t) -> {
+    let r = descend(2, a0)
+    let h = deep(1, Float64(t))
+    r(1) + h[0](0) }, (+))
+let in_place = reduce(method_for(range<Trips>) <@> lambda(t) -> reduce(descend(2, make(Float64(t))), (+)) + deep(3, Float64(t))[0](1), (+))
+let made = method_for(range<Trips>) <@> lambda(t) -> descend(2, make(Float64(t))) |> compute
+let made_by_block = method_for(range<Trips>) <@> lambda(t) -> {
+    let q = make(Float64(t))
+    descend(2, q)
+} |> compute
+// the same in functions, and on several threads
+function many(z: Float64) -> Float64 = reduce(method_for(range<Trips>) <@> lambda(t) -> {
+    let r = descend(2, a0)
+    r(1) + deep(2, Float64(t) + z)[0](1) }, (+))
+function steps(z: Float64) -> Float64 = {
+    let rec w: Array<Float64 like Trips> =
+        match w with
+        | zero -> zero
+        | zero :: s -> zero :: z
+        | prefix :: n -> prefix :: {
+            let t = descend(1, make(Float64(n)))
+            prefix(n - 1) * 0.5 + t(1)
+        }
+    reduce(w, (+))
+}
+function threads(z: Float64) = method_for(range<Trips>) <@> lambda(t) where omp(t: 1) -> descend(2, make(z + Float64(t))) |> compute
+let total = many(1.0) + steps(1.0) + reduce(threads(1.0), (+), axes = 2) + reduce(walk, (+)) + reduce(rows, (+), axes = 2)
+    + cells + in_place + reduce(made, (+), axes = 2) + reduce(made_by_block, (+), axes = 2)
+// EXPECT: total = 48396.0

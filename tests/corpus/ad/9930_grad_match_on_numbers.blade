@@ -1,0 +1,52 @@
+// TEST: Reverse Mode Through A Match On Numbers, With Literals, Guards And Names
+import ad as ad
+type I = Idx<4>
+type S = Array<Float64 like I>
+function f(x: Float64, n: Int64) -> Float64 = match n with
+    | 0 -> x
+    | 1 -> x * x
+    | k if k > 5 -> x * Float64(k)
+    | _ -> x ^ 3
+let (a0, b0) = ad.grad(f)(Float64(2.0), 0)
+let (a1, b1) = ad.grad(f)(Float64(2.0), 1)
+let (a7, b7) = ad.grad(f)(Float64(2.0), 7)
+let (a3, b3) = ad.grad(f)(Float64(2.0), 3)
+// the matched value is differentiated: a name in a pattern is that value
+function g(x: Float64) -> Float64 = 2.0 * (match x * x with
+    | y if y == 0.0 -> 0.0
+    | y if y > 4.0 -> y * x
+    | z -> z + x)
+// 2 x^3, slope 6 x^2; 2 (x^2 + x), slope 4x + 2; at 0 the first arm, slope 0
+let (g1, d1) = ad.grad(g)(Float64(3.0))
+let (g2, d2) = ad.grad(g)(Float64(1.0))
+let (g3, d3) = ad.grad(g)(Float64(0.0))
+// in a kernel, for each cell
+function h(x: S) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i: I) -> match i % 2 with
+        | 0 -> x(i) * x(i)
+        | _ -> { let t = 3.0 * x(i)
+            t + 1.0 } |> compute
+    reduce(y, (+))
+}
+let x0: S = [1.0, 2.0, 3.0, 4.0]
+let mut dx: S = [0.0, 0.0, 0.0, 0.0]
+let v = ad.grad(h)(x0, dx)
+let (w, dw) = ad.jvp(f)(Float64(2.0), 3, Float64(1.0))
+// EXPECT: a0 = 2.0
+// EXPECT: b0 = 1.0
+// EXPECT: a1 = 4.0
+// EXPECT: b1 = 4.0
+// EXPECT: a7 = 14.0
+// EXPECT: b7 = 7.0
+// EXPECT: a3 = 8.0
+// EXPECT: b3 = 12.0
+// EXPECT: g1 = 54.0
+// EXPECT: d1 = 54.0
+// EXPECT: g2 = 4.0
+// EXPECT: d2 = 6.0
+// EXPECT: g3 = 0.0
+// EXPECT: d3 = 0.0
+// EXPECT: v = 30.0
+// EXPECT: dx = [2.0, 3.0, 6.0, 3.0]
+// EXPECT: w = 8.0
+// EXPECT: dw = 12.0

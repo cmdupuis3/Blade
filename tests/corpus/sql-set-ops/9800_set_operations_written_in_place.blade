@@ -1,0 +1,70 @@
+// TEST: a set operation or a sort written in place has the length of its result
+// Gap G1460 (deep review 5), wider than G365. Read in place, `unique(X)` kept the axis of X: a fold walked X's length over
+// the shorter result (59364 for 3), `extents` answered 5 for 1, and a filtered operand's result was read as a compound (BL9002).
+type I = Idx<5>
+let X: Array<Int64 like I> = [3, 3, 3, 3, 3]
+let Y: Array<Int64 like I> = [5, 3, 5, 7, 3]
+let Z: Array<Float64 like I> = [5.0, 3.0, 5.0, 7.0, 3.0]
+let u1 = reduce(unique(X), (+))
+let u2 = extents(unique(X))
+let i1 = reduce(intersect(Y, X), (+))
+let i2 = extents(intersect(Y, X))
+let n1 = reduce(union(X, Y), (+))
+let n2 = extents(union(X, Y))
+let n3 = extents(union(Y, [1, 2, 3, 4]))
+let s1 = reduce(sort(Y, lambda(v) -> v), lambda(a, b) -> a * 2 + b)
+let s2 = extents(sort(Y, lambda(v) -> v))
+// EXPECT: u1 = 3
+// EXPECT: u2 = 1
+// EXPECT: i1 = 3
+// EXPECT: i2 = 1
+// EXPECT: n1 = 15
+// EXPECT: n2 = 3
+// EXPECT: n3 = 6
+// EXPECT: s1 = 109
+// EXPECT: s2 = 5
+// over a filtered array the result is a dense one
+let keep = mask(Z, lambda(v) -> v > 4.0)
+let s3 = reduce(sort(compound(Z, keep), lambda(v) -> v), (+))
+let s4 = extents(sort(compound(Z, keep), lambda(v) -> v))
+let s5 = sort(compound(Z, keep), lambda(v) -> -v)(0)
+let u3 = reduce(unique(compound(Z, keep)), (+))
+let u4 = extents(unique(compound(Z, keep)))
+// EXPECT: s3 = 17.0
+// EXPECT: s4 = 3
+// EXPECT: s5 = 7.0
+// EXPECT: u3 = 12.0
+// EXPECT: u4 = 2
+// an operand of join, of arithmetic, of a map, of another set operation; a cell of it
+let j1 = reduce(join(unique(X), X, 0), (+))
+let j2 = extents(join(unique(X), unique(Y), 0))
+let j3 = join(unique(X), unique(Y), 0)
+let m1 = unique(Y) + 1
+let m2 = method_for(unique(Y), X) <@> lambda(v, w) -> v * w |> compute
+let r1 = unique(Y)(1)
+let e1 = extents(unique(union(X, unique(Y))))
+let e2 = reduce(sort(unique(Y), lambda(v) -> -v), lambda(a, b) -> a * 2 + b)
+// EXPECT: j1 = 18
+// EXPECT: j2 = 4
+// EXPECT: j3 = [3, 5, 3, 7]
+// EXPECT: m1 = [6, 4, 8]
+// EXPECT: m2 = [[15, 15, 15, 15, 15], [9, 9, 9, 9, 9], [21, 21, 21, 21, 21]]
+// EXPECT: r1 = 3
+// EXPECT: e1 = 3
+// EXPECT: e2 = 41
+// in a function, in a generic one, as an argument, in a kernel
+function total(xs: T^1) -> T^0 = reduce(xs, (+))
+function mean(row: T^1) -> T^0 = reduce(row, (+)) / Float64(extents(row))
+function plain(xs: Array<Int64 like I>, ys: Array<Int64 like I>) =
+    (reduce(unique(xs), (+)), extents(unique(xs)), reduce(intersect(ys, xs), (+)), extents(union(xs, ys)), total(unique(ys)), total(union(xs, ys)))
+function generic(xs: T^1, ys: T^1) = (reduce(unique(xs), (+)), extents(unique(xs)), reduce(intersect(ys, xs), (+)), extents(union(xs, ys)))
+let p = plain(X, Y)
+let g = generic(X, Y)
+let a1 = total(unique(X))
+let a2 = mean(unique(Z))
+let k = method_for(0..2) <@> lambda(i) -> reduce(unique(X), (+)) + extents(unique(Y)) + i |> compute
+// EXPECT: p = (3, 1, 3, 3, 15, 15)
+// EXPECT: g = (3, 1, 3, 3)
+// EXPECT: a1 = 3
+// EXPECT: a2 = 5.0
+// EXPECT: k = [6, 7]

@@ -1,0 +1,13 @@
+// TEST: A Guard Over A Sum Type Is Refused (rejects)
+// A sum type has no zero (formalism 10.4), so such a guard has no value where its condition is false. BL9002 before
+// (gap G1441).
+type Shape = Circle : Float64 | Empty
+let p = 1
+let xs: Array<Float64 like Idx<2>> = [1.5, 2.5]
+let a = guard(p > 3, method_for(xs) <@> lambda(x) -> Circle(x)) |> compute
+let b = 1
+// REJECT-AT: codegen
+// ERROR-CONTAINS: a sum type has no zero variant
+// WARN-CODEGEN: a sum type has no zero variant
+// (No `// ERROR: BL7004` pin: the harness emits and compiles directly, and BL7004 is minted by the driver;
+// on this path the `#error` text is the pin, as in loops/190.)

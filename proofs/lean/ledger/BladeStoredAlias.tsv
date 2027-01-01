@@ -1,0 +1,5 @@
+rocq_name	status	lean_ref	note
+backward_complete	ported	Blade.StoredAlias.backward_complete	
+alias_criterion	ported	Blade.StoredAlias.alias_criterion	
+class_stable	ported	Blade.StoredAlias.class_stable	
+stored_read_preserved	ported	Blade.StoredAlias.stored_read_preserved	

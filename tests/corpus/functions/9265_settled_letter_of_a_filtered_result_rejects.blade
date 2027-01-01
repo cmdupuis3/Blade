@@ -1,0 +1,9 @@
+// TEST: The Letter A Filtered Result Settles Holds At The Call (rejects)
+// Decisions G1053 and D2.5: `T` is Float64 in `shifted`, so a Float32 argument is refused, as under a
+// dense result.
+// ERROR: BL3001 @ 8:17
+let h: Float64 = 0.5
+function shifted(a: T^1) -> T^1 = { let ys = a <@> lambda(x) -> x + h |> compute
+    compound(ys, mask(ys, lambda(y) -> y > 2.0)) }
+let small = Float32([1.0, 2.0])
+let r = shifted(small)

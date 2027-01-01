@@ -1,0 +1,8 @@
+// TEST: A Write Into An Inner Struct Is Checked By The Outer One (aborts)
+// Gap G1340: only the struct whose field was written was checked.
+// ABORT: error[BL8001]: Constraint violation in Outer
+struct Inner { a: Int64 }
+struct Outer { p: Inner, most: Int64 } where p.a <= most
+let mut o = Outer { p = Inner { a = 1 }, most = 3 }
+o.p.a = 7
+let x = o.p.a

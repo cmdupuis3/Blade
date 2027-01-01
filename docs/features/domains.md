@@ -26,6 +26,9 @@ let corner = R((8, 6))
 - `Array<T like Band>` stores only the solutions. Read a cell with its key, `R((i, j))`; a wildcard
   key `R((2, _))` gives a row. A key that is not a solution aborts (BL8006).
 - `idx_card(Band)` is the number of solutions, at compile time.
+- The clause reads unsigned fields, and the unsigned statics it names, as signed Int64: `a - b <= 1` over
+  two `Nat` fields admits `a = 1, b = 2`. This holds for the domain, for a `let static` value and for a value
+  built at run time. A static or a field bound that Int64 does not hold is refused in a clause (BL3043).
 - A field is `Int32<min=.., max=..>`, `Int64<..>`, `Nat`, or `Nat<X>` for a named index type `X`,
   which takes X's range and hands the kernel an index of type `X`, so `a(i)` needs no cast.
 - A domain is the whole iteration space: `range<Band, J>` is refused.
@@ -69,9 +72,12 @@ let s = reduce(method_for(range<Near>) <@> lambda(i, j) -> x((i : Pts)) * x((j :
 ```
 
 - A licensed `+` or `*` fold over a band walks it diagonal by diagonal, which keeps the inner loop
-  contiguous. `where omp` on the fold kernel also runs it on a thread team in the C++ lane. The
+  contiguous. The C++ lane takes four diagonals to a run when the kernel is small. `where omp` on the fold kernel also runs it on a thread team in the C++ lane. The
   conditions are in formalism §3.5 ("Diagonal order of a licensed band fold").
 - A table-enumerated domain cannot be folded unforced (BL7004); write `|> compute` first.
+- A cast such as `(i : Pts)` costs nothing here: the fields' bounds prove it, so it is not checked
+  (`[range-proof v1]` in `blade plan`). A cast they do not prove, `(i + 1 : Pts)`, is checked in every cell. A
+  parameter of a named function has the range that all calls in the program give it.
 - `blade plan` prints one `[domain-enum v1]` line per use: the bounds, the cell count, whether it
   streams or fills, and the order with its reason.
 

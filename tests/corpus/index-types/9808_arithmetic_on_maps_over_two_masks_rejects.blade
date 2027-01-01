@@ -1,0 +1,10 @@
+// TEST: maps over two masks do not add (rejects)
+// Gap G1467 (deep review 5). `compound(a, m) + compound(a, k)` was refused, but a map forgot its mask, and this gave
+// [8.0, 12.0], sums of unrelated cells.
+let a: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let m = mask(a, lambda(x) -> x > 2.0)
+let k = mask(a, lambda(x) -> x < 3.0)
+let c = compound(a, m) * 2.0
+let g = compound(a, k) * 2.0
+let e = c + g
+// ERROR: BL3016

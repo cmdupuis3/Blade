@@ -93,6 +93,11 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
             let autoCloseRank =
                 if (subst.GetArityConstraint n).IsSome then None
                 else subst.GetRankLowerBound(n)
+            match subst.GetRowDefault n with
+            | Some row when (subst.GetArityConstraint n).IsSome ->
+                subst.Bind(n, row)
+                row
+            | _ ->
             match autoCloseRank with
             | Some k when k > 0 ->
                 let mkId () = match (subst.Fresh() : IRType) with IRTInfer i -> i | _ -> 0
@@ -256,6 +261,8 @@ type SubscriptGuardCtx = {
     /// The keys of an INTEGER-valued EnumIdx, in declaration (= ordinal)
     /// order; None for any other type name.
     EnumKeys: string -> int64 list option
+    /// The EnumIdx a static mask chose the values of `tag` among (SharedTables.KeptEnums).
+    KeptFrom: string -> string option
     /// Lambda parameters a RANGE operand feeds (`method_for(range<I>) <@>
     /// lambda(i) -> ..`), collected over the whole module before zonk
     /// (TypeCheck.rangeFedLambdaParams). Every OTHER user lambda parameter of
@@ -830,9 +837,45 @@ let private enumKeyOrdinal (ix: IRIndexType) (a: TypedExpr) : TypedExpr option =
             |> Option.map (List.map (fun k -> fun (v: TypedExpr) ->
                 mkTypedSpan (TExprLit (Blade.Ast.LitInt k)) (if isOpen then IRTScalar ETInt64 else v.Type) a.Span))
         else None
+    // A value of the integer EnumIdx a static mask chose among, into the axis of the values it kept
+    // (decision G1008): it is a POSITION of that EnumIdx, looked up among the kept positions.
+    let keptPositions =
+        match subscriptGuardCtx.Value, ix.Tag, IR.stripUnits a.Type with
+        | Some ctx, Some tag, IntTaggedIndex parent when parent <> tag && ctx.KeptFrom tag = Some parent ->
+            (match ctx.EnumKeys tag, ctx.EnumKeys parent with
+             | Some kept, Some all ->
+                 kept |> List.map (fun k -> fun (v: TypedExpr) -> mkTypedSpan (TExprLit (Blade.Ast.LitInt (int64 (List.findIndex ((=) k) all)))) v.Type a.Span)
+                 |> Some
+             | _ -> None)
+        | _ -> None
+    // ... and a kept value into the whole axis: its place there, with nothing to check.
+    let widened =
+        match subscriptGuardCtx.Value, ix.Tag, IR.stripUnits a.Type with
+        | Some ctx, Some tag, IntTaggedIndex own when own <> tag && ctx.KeptFrom own = Some tag ->
+            (match ctx.EnumKeys own, ctx.EnumKeys tag with
+             | Some kept, Some all when not kept.IsEmpty ->
+                 let mk k ty = mkTypedSpan k ty a.Span
+                 let intTy = IRTScalar ETInt64
+                 let vid = ctx.FreshId ()
+                 let name = $"__ek{vid}"
+                 let v = mk (TExprVar (name, vid, None)) a.Type
+                 let place k = mk (TExprLit (Blade.Ast.LitInt (int64 (List.findIndex ((=) k) all)))) intTy
+                 let tb : TypedBinding = {
+                     Name = name; VarId = vid; Type = a.Type
+                     Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
+                     SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+                 let last = kept.Length - 1
+                 let ordinal =
+                     List.foldBack (fun (i, k) (rest: TypedExpr) ->
+                         let here = mk (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpEq, v, mk (TExprLit (Blade.Ast.LitInt (int64 i))) v.Type)) (IRTScalar ETBool)
+                         mk (TExprIf (here, place k, rest)) intTy) (List.indexed kept |> List.take last) (place kept[last])
+                 Some (mk (TExprBlock ([ TStmtLet tb ], Some ordinal)) intTy)
+             | _ -> None)
+        | _ -> None
+    if widened.IsSome then widened else
     match subscriptGuardCtx.Value, ix.Tag with
-    | Some ctx, Some tag when isStringKey || isIntValue ->
-        match keyLabels ctx tag with
+    | Some ctx, Some tag when isStringKey || isIntValue || keptPositions.IsSome ->
+        match keptPositions |> Option.orElseWith (fun () -> keyLabels ctx tag) with
         | Some labels when not labels.IsEmpty ->
             let span = a.Span
             let mk k ty = mkTypedSpan k ty span
@@ -849,7 +892,7 @@ let private enumKeyOrdinal (ix: IRIndexType) (a: TypedExpr) : TypedExpr option =
                 |> List.reduce (fun l r -> mk (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpOr, l, r)) boolTy)
             let what = if isStringKey then "label" else "key"
             let check =
-                TStmtExpr (mk (TExprConstraintCheck (cond, "BL8006", $"index out of bounds: a key that is not a {what} of {tag}")) IRTUnit)
+                TStmtExpr (mk (TExprConstraintCheck (cond, "BL8006", $"index out of bounds: a key that is not a {what} of {Blade.IRPrint.typeDisplayName tag}")) IRTUnit)
             let ordinal =
                 labels
                 |> List.mapi (fun i s -> (i, s))
@@ -1050,7 +1093,7 @@ let private refuseKeys (span: Blade.Ast.Span) (msg: string) : unit =
 let private refuseMixedKeys (span: Blade.Ast.Span) (parts: IRType list) : unit =
     if parts |> List.exists isWildcardInt then
         parts |> List.tryPick keyedType |> Option.iter (fun tag ->
-            refuseKeys span $"a value of the EnumIdx type '{tag}' and a `Nat<_>` value meet here: the first is a KEY, represented as its position, the second a plain integer. Write both as integers, `Int64(c)`, or both as '{tag}'")
+            refuseKeys span $"a value of the EnumIdx type '{displayTagName tag}' and a `Nat<_>` value meet here: the first is a KEY, represented as its position, the second a plain integer. Write both as integers, `Int64(c)`, or both as '{displayTagName tag}'")
 
 /// The cells an operand hands a kernel, one type per parameter it fills: the
 /// coordinates of a range, else the element (a row's own element, for a kernel
@@ -1092,7 +1135,7 @@ let rec private observeKernel (subst: Subst) (fed: IRType list) (permuted: bool)
         | TExprLambda li when k.Span.StartLine = 0 -> li.Body.Span
         | _ -> k.Span
     let refuse (tag: string) =
-        refuseKeys at $"this kernel takes an integer that names no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Take the value as it is and spell the key where it is used, `lambda(c) -> f(Int64(c))`, or hand over the keys, `Int64(xs)`"
+        refuseKeys at $"this kernel takes an integer that names no index type, and it is handed values of the EnumIdx type '{displayTagName tag}': each is a KEY, represented as its position. Take the value as it is and spell the key where it is used, `lambda(c) -> f(Int64(c))`, or hand over the keys, `Int64(xs)`"
     match k.Kind with
     | TExprReynolds (inner, anti) ->
         let inner' = observeKernel subst fed true inner
@@ -1212,7 +1255,7 @@ let private observeApply (subst: Subst) (info: TypedApplyInfo) : TypedApplyInfo 
                  elif haloOrInteger out.ElemType then keyedType ret
                  else None
              tag |> Option.iter (fun tag ->
-                 refuseKeys kernel.Span $"this kernel's value and the element type its map was given disagree on whether it is a key of the EnumIdx type '{tag}' or a plain integer: spell the result as an integer, `Int64(..)`")
+                 refuseKeys kernel.Span $"this kernel's value and the element type its map was given disagree on whether it is a key of the EnumIdx type '{displayTagName tag}' or a plain integer: spell the result as an integer, `Int64(..)`")
          | _ -> ())
         if obj.ReferenceEquals (kernel, info.Kernel) then info else { info with Kernel = kernel }
 
@@ -1233,7 +1276,7 @@ let private refuseFoldOverKeys (subst: Subst) (a: TypedExpr) (kernel: TypedExpr)
                 keysHiddenBy cell at.ElemType
                 |> Option.orElseWith (fun () -> if init.IsNone then keysHiddenBy acc at.ElemType else None)
                 |> Option.iter (fun tag ->
-                    refuseKeys k.Span $"a fold whose kernel takes an integer that names no index type, over values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Fold the keys, `reduce(Int64(xs), ..)`")
+                    refuseKeys k.Span $"a fold whose kernel takes an integer that names no index type, over values of the EnumIdx type '{displayTagName tag}': each is a KEY, represented as its position. Fold the keys, `reduce(Int64(xs), ..)`")
             | _ -> ()) kernels operands
 
 /// An ANONYMOUS slot: no tag, or the `__anon` tag a stored anonymous range
@@ -1777,7 +1820,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
         let observed (k: int) (a: TypedExpr) =
             match intEnumKeysOfType a.Type, subscriptGuardCtx.Value with
             | Some (tag, _), Some ctx when isGroupAxis k ->
-                ctx.EnumKeyErrors.Add((a.Span, $"a value of the EnumIdx type '{tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {tag}> = ...`, and index that, or write the position itself (`Int64(..)` of the value is its written value)"))
+                ctx.EnumKeyErrors.Add((a.Span, $"a value of the EnumIdx type '{displayTagName tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {displayTagName tag}> = ...`, and index that, or write the position itself (`Int64(..)` of the value is its written value)"))
                 a
             // (a compound's or a sparse array's key: keyedSubscripts)
             | _ when isKeyedRecord at.IndexTypes[k] -> a
@@ -1828,7 +1871,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
             // label is none. The grouped value itself takes one (groupReadSubscripts).
             (match a.Type, subscriptGuardCtx.Value with
              | LabelType (tag, _), Some ctx when ix.IxKind = IxKGroupOuter || isGroupAxis k ->
-                 ctx.EnumKeyErrors.Add((a.Span, $"a label of '{tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {tag}> = ...`, and index that"))
+                 ctx.EnumKeyErrors.Add((a.Span, $"a label of '{displayTagName tag}' does not index a per-group result, whose axis is counted by position: give the result its key type, `let s: Array<Float64 like {displayTagName tag}> = ...`, and index that"))
              | _ -> ())
             // THE RAGGED INNER COORDINATE (formalism 3.10): checked at run
             // time against its row's own length, `extents(u(i))` (BL8006). It
@@ -2672,8 +2715,8 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
              if isR e then
                  let tag = (intEnumKeysOfType e.Type).Value |> fst
                  report e.Span
-                     ($"arithmetic on a value of the EnumIdx type '{tag}' computes on its KEY, an Int64, but this result "
-                      + $"was typed as '{tag}' itself: the operand is a kernel parameter typed before it met '{tag}'. "
+                     ($"arithmetic on a value of the EnumIdx type '{displayTagName tag}' computes on its KEY, an Int64, but this result "
+                      + $"was typed as '{displayTagName tag}' itself: the operand is a kernel parameter typed before it met '{displayTagName tag}'. "
                       + "Spell the key where it is computed on -- `Int64(c) + 1` -- or write the kernel as "
                       + "`method_for(range<R>) <@> lambda(r) -> ...` / `method_for(xs) <@> lambda(c) -> ...`, which types it as R.")
                  e
@@ -2727,7 +2770,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
                              | _ -> false) ->
         report e.Span "a sort key that is a value of an EnumIdx sorts by its KEY: spell it, `lambda(c) -> Int64(c)`"
         e
-    | (TExprDisplayEmit (_, _, d, _, _) | TExprDisplayJson (_, d) | TExprDisplayNum d) when isRArray d || isR d ->
+    | (TExprDisplayEmit (_, _, d, _, _) | TExprDisplayJson (_, d, _) | TExprDisplayNum d) when isRArray d || isR d ->
         report e.Span "displaying EnumIdx values: map them to their keys first, `method_for(xs) <@> lambda(c) -> Int64(c)`"
         e
     | TExprApp (f, args) ->
@@ -2775,7 +2818,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
              // others' keys), or a function that reads the integer the other way.
              for (p, a) in List.zip (List.truncate args'.Length ps) (List.truncate ps.Length args') do
                  keysHiddenBy p a.Type |> Option.iter (fun tag ->
-                     report a.Span $"this argument holds values of the EnumIdx type '{tag}' where the parameter takes integers that name no index type: each value is a KEY, represented as its position. Hand over the keys, `Int64(xs)` for an array, `lambda(n) -> f(..)` over an Int64 for a function")
+                     report a.Span $"this argument holds values of the EnumIdx type '{displayTagName tag}' where the parameter takes integers that name no index type: each value is a KEY, represented as its position. Hand over the keys, `Int64(xs)` for an array, `lambda(n) -> f(..)` over an Int64 for a function")
              if List.forall2 (fun (x: TypedExpr) y -> obj.ReferenceEquals (x, y)) args args' then e
              else { e with Kind = TExprApp (f, args') }
          | _ -> e)
@@ -2799,7 +2842,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
     | TExprBind (a, { Type = FuncElem (p :: _, _) }) ->
         let source = match a.Type with IRTComputation t -> t | t -> t
         keysHiddenBy p source |> Option.iter (fun tag ->
-            report e.Span $"this continuation takes integers that name no index type, and it is handed values of the EnumIdx type '{tag}': each is a KEY, represented as its position. Hand over the keys, `Int64(xs)`")
+            report e.Span $"this continuation takes integers that name no index type, and it is handed values of the EnumIdx type '{displayTagName tag}': each is a KEY, represented as its position. Hand over the keys, `Int64(xs)`")
         e
     | _ -> e
 
@@ -2904,7 +2947,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprUnique a -> TExprUnique (z a)
         | TExprContains (a, v) -> TExprContains (z a, z v)
         | TExprDisplayEmit (h, q, d, m, idOpt) -> TExprDisplayEmit (h, q, z d, m, Option.map z idOpt)
-        | TExprDisplayJson (r, d) -> TExprDisplayJson (r, z d)
+        | TExprDisplayJson (r, d, m) -> TExprDisplayJson (r, z d, Option.map z m)
         | TExprDisplayNum d -> TExprDisplayNum (z d)
         | TExprDisplayStr d -> TExprDisplayStr (z d)
         | TExprGroupBy (v, k) -> TExprGroupBy (z v, z k)
@@ -3072,7 +3115,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprZip es -> TExprZip (zs es)
         | TExprStack es -> TExprStack (zs es)
         | TExprJoin (es, d) -> TExprJoin (zs es, d)
-        | TExprSubset (a, d, lo, n) -> TExprSubset (z a, d, lo, n)
+        | TExprSubset (a, d, lo, hi) -> TExprSubset (z a, d, z lo, z hi)
         | TExprSequence es -> TExprSequence (zs es)
         | TExprAlign (es, sp) -> TExprAlign (zs es, sp)
         // Structured

@@ -1,0 +1,13 @@
+// TEST: A Run-Time Unsigned Value In The Clause Is Read Signed
+// Decision G827: `a - b <= cap` with `cap: Nat` beside unsigned fields.
+let cap: Nat = 2
+static struct C { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a - b <= cap
+let c = C { a = 0, b = 3 }
+// EXPECT: c = C { a = 0, b = 3 }
+static function low(x: Nat) -> Nat = x
+let static k: Nat = 1
+static struct D { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a - b <= low(k)
+let static cells = idx_card(D)
+// EXPECT: cells = 13
+let d = D { a = 1, b = 3 }
+// EXPECT: d = D { a = 1, b = 3 }

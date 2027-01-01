@@ -1,0 +1,50 @@
+// TEST: run time lengths that a block hands on stay
+// The neighbours of 2303: an array computed inside the block, whose lengths may lie in the table of the one assigned
+// over, leaves the block as its value, by an assignment, in a tuple and in a struct; so does the assigned one.
+type C = Idx<3>
+type Trips = Idx<40>
+struct Run { r: Float64^1 }
+let ks = Float64(0..100) |> compute
+let nn = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let rt = Float64(0..nn) |> compute
+let mut kept: Float64^1 = rt * 1.0 |> compute
+function halfg(u: T^1) -> T^1 = u * 0.5
+function plus1(u: T^1) -> T^1 = u + 1.0
+function scaled(k: Float64) -> Float64^1 = rt * k |> compute
+function longer(k: Float64) -> Float64^1 = Float64(0..nn + 2) * k |> compute
+function value_of(k: Float64) -> Float64 = {
+    let y = { let mut x = scaled(k); let y = x + 1.0 |> compute; x = longer(k); x = halfg(x); y }
+    let g = longer(7.0)
+    reduce(y, (+)) + Float64(extents(y)) + g(1)
+}
+function assigned(k: Float64) -> Float64 = {
+    let mut y = scaled(k)
+    if k > 0.0 then { let mut x = longer(k); let z = plus1(x); x = scaled(k); x = halfg(x); y = z } else { y = halfg(y) }
+    let g = longer(7.0)
+    reduce(y, (+)) + Float64(extents(y)) + g(1)
+}
+function tupled(k: Float64) -> Float64 = {
+    let t = { let mut x = scaled(k); let y = x + 1.0 |> compute; x = longer(k); x = halfg(x); (y, x(1)) }
+    let g = longer(7.0)
+    reduce(t[0], (+)) + t[1] + Float64(extents(t[0])) + g(1)
+}
+function in_struct(k: Float64) -> Float64 = {
+    let mut h = Run { r = scaled(1.0) }
+    if k > 0.0 then { let mut x = scaled(k); let y = plus1(x); x = longer(k); h.r = y } else { h.r = longer(k) }
+    let g = longer(7.0)
+    reduce(h.r, (+)) + Float64(extents(h.r)) + g(1)
+}
+function module_takes(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = scaled(k); let y = x + 1.0 |> compute; x = longer(k); x = halfg(x); kept = y; x(1) } else 0.5)
+function by_function(k: Float64) -> Float64 = {
+    let mut y = scaled(k)
+    let put = lambda(c: Float64) -> { let mut x = longer(c); let z = x + 1.0 |> compute; x = scaled(c); x = halfg(x); y = z; x(1) }
+    let s = put(k)
+    let g = longer(7.0)
+    s + reduce(y, (+)) + Float64(extents(y)) + g(1)
+}
+let each = [value_of(3.0), assigned(3.0), tupled(3.0), in_struct(3.0), module_takes(3.0), by_function(3.0)]
+let shown = [reduce(kept, (+)), Float64(extents(kept))]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> { let k = Float64(t); value_of(k) + assigned(k) + tupled(k) + in_struct(k) + by_function(k) }, (+))
+// EXPECT: each = [33.0, 64.0, 34.5, 33.0, 2.5, 65.5]
+// EXPECT: shown = [22.0, 4.0]
+// EXPECT: total = 41530.0

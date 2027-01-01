@@ -224,18 +224,22 @@ let private dispatchInner (args: string[]) : int =
                 match Blade.CodeGenPrivateSpool.knobPolicy () with
                 | Error why -> reportFailure $"BLADE_PRIVATE_SPOOL: {why} (expected root=<absolute local-drive dir>,mem=<size>,disk=<size>[,resident=<size>]; unset or off = no grant)"
                 | Ok policy -> body { Blade.CodeGenState.defaultProgramEmissionOptions with PrivateSpool = policy }
+            let mode =
+                if o.VerifyBackend then ProofObligations.RequireBackend
+                elif o.VerifyLean = Some true || o.VerifyTransposes then ProofObligations.On
+                else ProofObligations.Off
             match verb, o.File with
             | _, None -> usageFailure $"{verb} needs a source file (e.g. {verb} prog.blade)"
-            | "run", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> runFile opts f o.Verbose o.Mpi strictPins))
+            | "run", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> runFile mode opts f o.Verbose o.Mpi strictPins))
             | "compile", Some f ->
                 withGrant (fun opts ->
                 inSourceDir f (fun () ->
-                    match compileToExeWith opts f o.Output o.Verbose strictPins with
+                    match compileToExeWith mode opts f o.Output o.Verbose strictPins with
                     | Ok path -> printfn "%s" path; 0
                     | Error e -> reportFailure e.Text))
-            | "emit", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> emitFile opts f o.Output o.Verbose strictPins))
-            | "check", Some f -> inSourceDir f (fun () -> checkFile f strictPins)
-            | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile opts f o.Json))
+            | "emit", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> emitFile mode opts f o.Output o.Verbose strictPins))
+            | "check", Some f -> inSourceDir f (fun () -> checkFileWith mode f strictPins)
+            | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile mode opts f o.Json o.VerifyTransposes))
 
     // Native-toolchain health report (docs/plans/plan-toolchain-packaging.md).
     | [| "doctor" |] -> Blade.Doctor.runDoctor false
@@ -281,7 +285,7 @@ let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) 
     let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
     match file with
     | Some f when d.Span.StartLine > 0 ->
-        (try Some (Blade.Diagnostics.SourceMap.ofSources [ (f, File.ReadAllText f) ]) with _ -> None)
+        (sourceMapOfFile f)
     | _ -> None
 
 /// Top-level error boundary: turns any escaping exception into a rendered
@@ -290,6 +294,11 @@ let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) 
 /// BL9001 internal compiler error (.NET stack shown only under --verbose).
 /// Existing eprintfn error paths inside dispatchInner are untouched.
 let dispatch (args: string[]) : int =
+    // Accept the same switch before the verb and among its file options.
+    let args =
+        if args.Length >= 2 && isLeanFlag args[0] && supportsLean args[1] then
+            Array.append [| args[1]; args[0] |] args[2..]
+        else args
     let verbose = args |> Array.contains "--verbose"
     try
         dispatchInner args

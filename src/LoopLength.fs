@@ -41,6 +41,11 @@ let private cellUnits = 8.0
 let private divisionUnits = 8.0
 let private libmUnits = 256.0
 
+/// One multiply-add of a contraction (gram, matmul, gram_apply): a cell and two operations.
+let private multiplyAddUnits = cellUnits + 2.0
+/// The same in plain cells.
+let multiplyAddCells = multiplyAddUnits / cellUnits
+
 let private isArrayType (t: IRType) = match stripUnits t with ArrayElem _ -> true | _ -> false
 
 /// Work in eighths of a cell: a constant, plus so much for each cell of a ROW
@@ -128,12 +133,13 @@ let private iterations (rows: Set<IRId>) (p: ApplyInfo) : Work =
 let private operatorUnits (op: IRBinOp) =
     match op with
     | IRDiv | IRMod -> divisionUnits
+    | IRMath2 ("min" | "max") -> 1.0
     | IRCaret | IRMath2 _ -> libmUnits
     | _ -> 1.0
 
 let private unaryUnits (op: IRUnaryOp) =
     match op with
-    | IRMath ("abs" | "floor" | "ceil" | "trunc" | "round") -> 1.0
+    | IRMath ("abs" | "floor" | "ceil" | "trunc" | "round" | "sign") -> 1.0
     | IRMath "sqrt" -> divisionUnits
     | IRMath _ | IRArg -> libmUnits
     | _ -> 1.0
@@ -188,7 +194,8 @@ let rec private work (rows: Set<IRId>) (resolve: IRExpr -> IRCallable option) (d
     | IRProdSum args ->
         let cells = if args.IsEmpty then ok 0.0 else cellsOfOneOf rows args
         all args (sweep cells (ok (float args.Length)))
-    | IRGram (a, b, _) -> all [ a; b ] (contraction (typeOf a) (typeOf b) true)
+    // (one array twice: half of the pairs, as CodeGenState.intrinsicRowLoop prices its loop)
+    | IRGram (a, b, same) -> all [ a; b ] (times (contraction (typeOf a) (typeOf b) true) (ok (if same then 0.5 else 1.0)))
     | IRMatmul (a, b) -> all [ a; b ] (contraction (typeOf a) (typeOf b) false)
     | IRGramApply (a, b, v) -> all [ a; b; v ] (add (sweep (cellsOfType (typeOf a)) (ok 2.0)) (sweep (cellsOfType (typeOf b)) (ok 2.0)))
     | other -> Error (Unpriced (other.GetType().Name))
@@ -210,7 +217,7 @@ and private contraction (ta: IRType) (tb: IRType) (gram: bool) : Work =
     match stripUnits ta, stripUnits tb with
     | ArrayElem a, ArrayElem b when not a.IndexTypes.IsEmpty && b.IndexTypes.Length = 2 ->
         let free = if gram then b.IndexTypes[0] else b.IndexTypes[1]
-        times (cellsOfIndexes a.IndexTypes a.ElemType) (times (cellsOfIndexes [ free ] b.ElemType) (ok (cellUnits + 2.0)))
+        times (cellsOfIndexes a.IndexTypes a.ElemType) (times (cellsOfIndexes [ free ] b.ElemType) (ok multiplyAddUnits))
     | _ -> Error (Unpriced "a contraction of other than two matrices")
 
 let private guarded (f: unit -> Work) : Work =

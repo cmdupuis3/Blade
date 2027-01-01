@@ -1,0 +1,9 @@
+// TEST: A Write Into A Struct That Is A Cell Of A Field Is Checked By The Holder (aborts)
+// Gap G1340.
+// ABORT: error[BL8001]: Constraint violation in Outer
+struct Inner { a: Int64 }
+struct Outer { ps: Array<Inner like Idx<2>>, most: Int64 } where ps(0).a <= most
+let mut o = Outer { ps = [Inner { a = 1 }, Inner { a = 2 }], most = 3 }
+o.ps(1).a = 9
+o.ps(0).a = 7
+let x = o.ps(0).a

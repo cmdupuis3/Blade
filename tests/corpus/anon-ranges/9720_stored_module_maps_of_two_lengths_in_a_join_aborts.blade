@@ -1,0 +1,8 @@
+// TEST: Two Maps Of The Module Stored By A Read, Then Joined, Of Different Lengths (aborts)
+// Gap G1452 at top level: reading a cell stores the map under its name, and the join folds the stored cells.
+// ABORT: BL8011
+let n: Int64 = 3
+let w = method_for(0..n) <@> lambda(k) -> k * 2
+let v = method_for(0..n + 1) <@> lambda(k) -> k * 3
+let c = w(0) + v(0)
+let (a, b) = object_for(<&!>) <@> (reduce(w, (+), 1), reduce(v, (+), 2))

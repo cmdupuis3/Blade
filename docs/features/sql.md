@@ -57,7 +57,8 @@ let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
 mask : Array<T like I> × (T -> Bool) -> Array<Bool like I>
 ```
 
-One pass; `m(i) = pred(A(i))`. The result keeps **A's own index space** — no
+One pass; `m(i) = pred(A(i))`. The predicate answers one Bool per cell: a number or
+an array (`a > ys` over an array `ys`) is refused (BL3001). The result keeps **A's own index space** — no
 values are copied and no compaction happens here. Compaction is deferred to
 `compound`, so a mask composes with companion columns over the same index space
 (the coordinates still mean the same thing).
@@ -95,6 +96,12 @@ present cells return their dense value; cardinality is the pass count.
   identity). The masked leading dims collapse into a single `CompoundIdx` axis;
   remaining dims become a trailing stride.
 - `compound(A, mask(A, p))` inline auto-materializes the mask first.
+- A symmetric or antisymmetric pair behind the masked dims stays packed (`B(i, b, c)` reads either order); what
+  such an array can do is in [formalism](../formalism.md) §3.5, packed blocks.
+- A function may make a `compound` or a `sparse` array and return it, and so may an expression
+  (`reduce(compound(A, m), (+))`). In the body of a lambda kernel, or in a block that is an arm of an `if`, the
+  C++ back end refuses it (BL7004): call a declared function there. The mask passes of the next section are
+  joined for arrays made at the top of the program only.
 - The **static** type-annotation form `CompoundIdx<mask>` exists (v10 §4.4–4.5)
   and is the reserved compile-time path; the runtime `compound()` builder is the
   exercised route in v7. Both denote the same index semantics.
@@ -211,7 +218,8 @@ An INTEGER NetCDF variable is refused only on an explicit attribute:
 `NC_FILL_INT`, `NC_FILL_SHORT` and `NC_FILL_BYTE` are representable integers,
 so an unwritten integer cell is indistinguishable from a stored one.
 NaN that a program COMPUTES is untouched — the rule is about values entering
-the program, not arithmetic inside it. The rule holds in every lane: the
+the program, not arithmetic inside it (that is the NaN rule, `BLADE_NAN_POISON`, off by
+default: formalism §2.4). The rule holds in every lane: the
 compiled reader scans the buffer it filled, the interpreter scans the same
 cells with the same predicate, and a compile-time fold (`let static ... |>
 read`) fails the `let static` assertion (BL4002, the code of every
@@ -301,13 +309,19 @@ Full **SQL set semantics** — value-based and deduplicating:
   km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
   literal array takes the other's width.
 
-Result extent is dynamic (runtime cardinality). Implementation: two-pass
-`unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
+Result extent is dynamic (runtime cardinality). Implementation: one
+pass over a first-occurrence key index (`src/cpp/blade_first_index.hpp`), which `unique` and
+`group_keys` use too. VALUE EQUALITY is the class of §9's key order, in every lane:
 every NaN is ONE value, `-0.0` and `+0.0` are one value, other values by `==`;
 each class keeps its FIRST occurrence (a `-0.0` before a `0.0` stays `-0.0`).
+(With the NaN rule on, no array holds a NaN, so the first of these never comes up.)
 The same holds for `unique` (§4). `contains` (§5) stays the scalar `==`: a NaN
 target matches nothing (gap G126, `sql-set-ops/014`). Contrast with §1's positional mask combination — masks preserve
 coordinates, set ops produce fresh dense value arrays.
+
+A set operation may be written where its result is used: `reduce(unique(xs), (+))`,
+`extents(union(a, b))`, `join(unique(a), b, 0)`. The result has its own length there too
+(`sql-set-ops/9800`). The LLVM lane has no set operations; such a program runs in the C++ lane.
 
 Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 "Union A Subsumes B"); Reynolds composition in `reynolds/019–020`.
@@ -318,7 +332,7 @@ Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 unique : Array<T> -> Array<T>   // rank-1, dynamic extent ≤ input
 ```
 
-First-occurrence dedup; two-pass set for exact allocation. Works for integer and
+First-occurrence dedup in one pass. Works for integer and
 float element types. Tests: `sql-unique-contains/001–003`.
 
 ## 5. `contains(A, x)` — membership
@@ -812,6 +826,10 @@ One offsets table drives the whole walk, so this is the ordinary ragged peel wit
 k row params bound at the same group — the ragged axis is *not* a product axis
 and no outer product is formed.
 
+- **A map that keeps the rows keeps the grouping.** `let h = ga * 2.0 |> compute` or a per-group row
+  map (`lambda(r) -> r - reduce(r, (+)) / Float64(extents(r))`) walks with `ga`, `gb` and other maps of
+  them (`sql-group-by/9710`). Arrays of two `group_keys` calls do not walk together, whatever their
+  keys (BL3027, `sql-group-by/9711`).
 - **A parameter binds the ROW when its written annotation is rank-1**, and the
   element otherwise. Any rank-1 spelling counts — `Array<T like RaggedIdx<_>>`,
   the abstract `T^1` / `T<unit>^1`, or a concrete rank-1 array type — and a
@@ -863,13 +881,11 @@ in ascending source order, from its own seed (or its first value), with its own
 kernel — the pass only interleaves independent chains — and the failures are
 where they were (a bad positional / EnumIdx key aborts at the grouping, row by
 row; an unseeded fold's empty group raises BL8003 at that fold, with the same
-location and frames as before). In the default build a LICENSED float fold (a
-builtin `+` over Float64, a Float64 prodsum) keeps today's form in both lanes --
-the C++ lane's per-group lane tree, the LLVM lane's flagged recurrence --
-because the one pass's ascending chain is a different association;
-`BLADE_FP_REPRO=1` takes the pass, and the experimental
-`BLADE_GROUP_AGG=licensed` opts into the association change. Integer folds,
-counts and kernels with no reorder licence take it in every build. Every
+location and frames as before). Every build takes the pass, for floats too: each group is summed in the written
+order, first row to last, so the value is the one that `BLADE_FP_REPRO=1` and
+the interpreter give (only the rounding of `a * b + c` may still differ, see
+[fast folds](fast-folds.md)). `BLADE_GROUP_AGG=0` gives the old form, in which a
+float sum may run in lanes per group. Every
 grouped value source -- count-only and unused ones included -- must be proved
 stored with a write-free producer (a parameter through every call site's
 argument), and each fold's state, kernel parameters, kernel result, element and
@@ -897,7 +913,8 @@ scalar: a complex key (no order), a tuple key and an array key are refused at
 the type check (BL3033), as is a range over a non-plain record
 (`range<SymIdx<2, n>>`, whose cells are index tuples) (gap G126,
 `sql-sort/011`-`014`). A descending key `-x` therefore still puts NaN
-keys first (a negated NaN is a NaN). The result is unique -- the order by
+keys first (a negated NaN is a NaN). With the NaN rule on (`BLADE_NAN_POISON`), a key
+that is a NaN stops the program instead (BL8018). The result is unique -- the order by
 (key, input position) -- so how often or in what order the key is evaluated
 is unspecified; the compiler evaluates a total, write-free key once per
 element (`sort-form v1`, `BLADE_SORT_FORM`). A range operand sorts its own
@@ -991,10 +1008,11 @@ and unseeded twins). In the PARTIAL form the seed applies **per folded group**,
 not once globally: `reduce(grid, (+), 100.0)` adds 100 to every row, while
 `reduce(grid, (+), 100.0, axes = 2)` adds it once to the grand total.
 
-**Restrictions**, inherited unchanged by both forms: the folded axes must be
-plain (non-compact) storage — folding the canonical cells and the logical
-(mirrored) cells of a symmetric/antisymmetric/Hermitian record differ, so those
-are rejected with a `decompact(A, d)` steer — and the kernel must be
+Over symmetric, antisymmetric and Hermitian storage both forms fold the logical
+(mirrored) cells, as over the decompacted array; what is refused there is listed in
+[symmetric-arrays.md](symmetric-arrays.md).
+
+**Restrictions**, inherited unchanged by both forms: the kernel must be
 **unit-endomorphic** (`T × T -> T` above is literal: `+`/`-` preserve an
 element's unit, `*`/`/` do not, since folding n of them yields a grade that
 depends on the extent). **The `omp` fold licence is honoured by the rank-1 fold

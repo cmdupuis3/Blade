@@ -1,0 +1,12 @@
+// TEST: A Map Over (m, m) With Row Kernels While Another Map Over m Waits
+// Gap G1246: `a * b` over the arrays of a generic body is an applied `object_for`, which the write judgment took for a call
+// of an unknown function, one that may write its arguments. So the map g "wrote" m and was refused, BL4005, though
+// nothing writes.
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let z = method_for(m) <@> lambda(r: T^1) -> reduce(r, (+))
+let g = method_for(m, m) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b, (+)) |> compute
+let h = method_for(m) <@> lambda(r: T^1) -> reduce(exp(r - r), (+)) |> compute
+let zz = z |> compute
+// EXPECT: g = [[5.0, 11.0], [25.0]]
+// EXPECT: h = [2.0, 2.0]
+// EXPECT: zz = [3.0, 7.0]

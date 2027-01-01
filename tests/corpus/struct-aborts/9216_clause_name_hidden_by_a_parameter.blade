@@ -1,0 +1,11 @@
+// TEST: The Clause Reads The Names Of Its Declaration (aborts)
+// Gap G1340: only a struct bound to a name was checked.
+// ABORT: error[BL8001]: Constraint violation in P
+let lim: Int64 = 3
+struct P { a: Int64 } where a <= lim
+// The clause read this parameter, and x was 15.
+function f(lim: Int64) = {
+    let p = P { a = 5 }
+    p.a + lim
+}
+let x = f(10)

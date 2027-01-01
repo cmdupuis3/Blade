@@ -126,6 +126,12 @@
          by every gate that used to read only process env (BLAS/LAPACK tiers,
          NETCDF_DIR, MSMPI_BIN). Written by the future `blade setup`. -->
     <Compile Include="src/Toolchain.fs" />
+    <!-- Blade's own exp & co. in F# (the twin of cpp/blade_math_body.h) and
+         their constants, written by tools/blade-math/generate.py. -->
+    <Compile Include="src/BladeMathConstants.fs" />
+    <Compile Include="src/BladeMath.fs" />
+    <!-- the real functions the compiler evaluates itself; needs Platforms.fs -->
+    <Compile Include="src/RealFns.fs" />
     <!-- The print selection (BLADE_PRINT, the print flag): one parser and the
          conservative pre-qualification resolver every optimizer plan and
          printer reads (gap G200). Dependency-free. -->
@@ -152,6 +158,11 @@
          environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
          recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
     <Compile Include="src/Failure.fs" />
+    <!-- The links from the compiler to the theorems behind what it does: a
+         table of data, cited by `proof link <id>` in source comments and
+         printed by `blade plan`; must precede every file that prints a link
+         (TypeCheckSupport.fs is the first). -->
+    <Compile Include="src/ProofLinks.fs" />
     <!-- Nullness (K15): the repeated places where a .NET null meets the compiler's own types (the
          null-or-empty patterns, Process.Start, the Path name helpers, a JSON string's text, `boxed`);
          after Failure.fs, so a cannot-be-null arm raises through the failure channel. -->
@@ -205,15 +216,19 @@
          GradExpand.fs (pre-sweep expansions: sort-as-permutation, renaming,
          hoisting, rec-arrays, static extents), GradFusion.fs (C7 pipeline
          fusion + peel classification), GradPackUnroll.fs (Route A pack
-         unrolling + grouped-peel lowering), GradNormalize.fs (inlining +
+         unrolling + grouped-peel lowering), GradBranches.fs (if and match as
+         statements), GradNormalize.fs (inlining +
          AD-able-subset analysis), GradSweeps.fs (the adjoint and tangent
          sweeps), Grad.fs (synthesize/expand drivers + the public surface). -->
     <Compile Include="src/GradCommon.fs" />
     <Compile Include="src/GradExpand.fs" />
     <Compile Include="src/GradFusion.fs" />
     <Compile Include="src/GradPackUnroll.fs" />
+    <Compile Include="src/GradBranches.fs" />
     <Compile Include="src/GradNormalize.fs" />
     <Compile Include="src/GradSweeps.fs" />
+    <!-- Whole sums of a finished gradient written as folds (rule ad-fold). -->
+    <Compile Include="src/GradFolds.fs" />
     <Compile Include="src/Grad.fs" />
     <!-- OrbIdx storage/indexing bijections (docs/plan-orbidx-bijections.md
          Phase 2, pure-function layer): the §4 checked cardinality fold, the §5
@@ -253,6 +268,8 @@
     <!-- A projection of a named wholly-deferred tuple is its member (gap G326):
          the IR normalization Lowering runs before its write judgments. -->
     <Compile Include="src/IRDeferredTupleProj.fs" />
+    <!-- A compound array over packed symmetric blocks as every pass after it sees it (decision G1095). -->
+    <Compile Include="src/PackedBlocks.fs" />
     <Compile Include="src/IRMono.fs" />
     <!-- The closed purity/totality whitelist (G35 row slots, G7 threaded
          joins), lane-neutral so the optimizer's sibling-fold pass and the C++
@@ -272,10 +289,18 @@
          driver plus the surface other files name as `Optimize.<name>` (the
          families' re-exports). -->
     <Compile Include="src/OptimizeGates.fs" />
+    <Compile Include="src/NanPoison.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
     <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
+    <Compile Include="src/TransposeReplay.fs" />
+    <Compile Include="src/StructuralReplay.fs" />
+    <Compile Include="src/ProofObligations.fs" />
+    <Compile Include="src/ComputationReplay.fs" />
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
+    <!-- Integer ranges of IR expressions: the query (`intervalOf`, `kernelEnvs`) the generators may call,
+         and the pass that drops the run-time checks they prove (rule range-proof). -->
+    <Compile Include="src/OptimizeRanges.fs" />
     <Compile Include="src/OptimizeCse.fs" />
     <Compile Include="src/OptimizePoolReuse.fs" />
     <Compile Include="src/OptimizeFreezeIdiom.fs" />
@@ -297,12 +322,19 @@
     <Compile Include="src/OptimizeDecompact.fs" />
     <Compile Include="src/OptimizeCallElision.fs" />
     <Compile Include="src/OptimizeTranspose.fs" />
+    <!-- The escape rule copy elision and the storage of small arrays share. -->
+    <Compile Include="src/OptimizeEscape.fs" />
+    <Compile Include="src/OptimizeCopyElision.fs" />
+    <Compile Include="src/OptimizeSmallStorage.fs" />
     <Compile Include="src/OptimizeInPlace.fs" />
     <Compile Include="src/OptimizeStreaming.fs" />
     <Compile Include="src/OptimizeAssemblyDest.fs" />
     <Compile Include="src/OptimizeRowDest.fs" />
+    <Compile Include="src/OptimizeWrapSplit.fs" />
+    <Compile Include="src/OptimizeGuardRing.fs" />
     <Compile Include="src/OptimizeRecompute.fs" />
     <Compile Include="src/OptimizeSiblingMaps.fs" />
+    <Compile Include="src/OptimizeBlockedSweep.fs" />
     <Compile Include="src/OptimizeLateRewrites.fs" />
     <Compile Include="src/Optimize.fs" />
     <!-- One final-IR private statistic-spool certificate; no provider dependency. -->
@@ -328,6 +360,8 @@
     <!-- Provider registry: the core<->provider seam (ProviderSpec records
          keyed by surface module name). Compiles after IR.fs and before the
          provider implementations that register into it. -->
+    <!-- The spelling of the recurring C++ shapes: strings only. The providers write arrays too. -->
+    <Compile Include="src/EmitCpp.fs" />
     <Compile Include="src/providers/ProviderRegistry.fs" />
     <Compile Include="src/providers/NetcdfProvider.fs" />
     <Compile Include="src/providers/ZarrProvider.fs" />
@@ -613,7 +647,6 @@
     <Compile Include="src/ModuleResolve.fs" />
     <Compile Include="src/Ide.fs" />
     <Compile Include="src/Lowering.fs" />
-    <Compile Include="src/EmitCpp.fs" />
     <!-- The C++ emitter, eight layers in dependency order. CodeGenState.fs
          (AsyncLocal cells, env gates as functions, shape predicates, type
          rendering) is what the interpreter and Build/Cli reach through the
@@ -631,12 +664,14 @@
          C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
          fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
+    <Compile Include="src/OrbitProjection.fs" />
     <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
          write a result in place: a pass over the finished text of both compiled
          lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->
     <Compile Include="src/CodeGenSmallStorage.fs" />
     <Compile Include="src/CodeGenExpr.fs" />
     <Compile Include="src/CodeGenLoopNest.fs" />
+    <Compile Include="src/CodeGenNanLoops.fs" />
     <!-- What a function returns, rewritten into the forms whose storage the caller is
          proved to own; its one caller is CodeGen. -->
     <Compile Include="src/CodeGenReturns.fs" />
@@ -656,6 +691,7 @@
          group because it reads that layer's shared facts (fpReassocEnabled,
          foldReorderLicensed, the cpp/ runtime reader for its C shim) and
          BEFORE the interpreter, which it has nothing to do with. -->
+    <Compile Include="src/LlvmLoops.fs" />
     <Compile Include="src/EmitLlvm.fs" />
     <!-- Tree-walking IR interpreter (differential twin of CodeGen; output must
          byte-match compiled binaries). Value = runtime value universe;
@@ -693,6 +729,14 @@
          dispatches the verb and owns the serve regression block. -->
     <Compile Include="src/IdeServe.fs" />
     <Compile Include="src/Build.fs" />
+    <!-- Where the Lean proof layer is on this machine (lake, the project
+         proofs/lean, Mathlib's objects, the built library). Uses Build.fs's
+         tool probe; must precede Doctor.fs, which reports it, and the
+         proof-bridge test, which runs Lean through it. -->
+    <Compile Include="src/LeanLayer.fs" />
+    <Compile Include="src/BackendProjection.fs" />
+    <Compile Include="src/KernelReplay.fs" />
+    <Compile Include="src/BackendReplay.fs" />
     <!-- `blade doctor`: the native-toolchain health report. Real compile+run
          probes (the only reliable catch for the Windows PATH-shadow trap)
          over Build.fs's helpers and LinAlgPatterns' tier expansion; must
@@ -838,6 +882,8 @@
          (NEW vs BLADE_CELL_EPILOGUE=0), plus the LLVM lane's parity. g++. -->
     <Compile Include="tests/CellEpilogueTests.fs" />
     <Compile Include="tests/OwnedMoveTests.fs" />
+    <Compile Include="tests/FlatRowsTests.fs" />
+    <Compile Include="tests/SmallStorageTests.fs" />
     <!-- Cleanup K10: IR.(|ExprShape|) checked against a reflection oracle over
          IRExpr's fields, over every single-file corpus program that lowers
          (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
@@ -898,8 +944,16 @@
     <Compile Include="tests/RingProverTests.fs" />
     <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
     <Compile Include="tests/PrivateMemoTests.fs" />
+    <Compile Include="tests/NanPoisonTests.fs" />
     <Compile Include="tests/ExamplesTests.fs" />
     <Compile Include="tests/TestMap.fs" />
+    <!-- The bridge to the Lean proof layer: the table of src/ProofLinks.fs
+         against the sources, the ledgers and compiler-links.tsv ("Proof
+         Links", no Lean needed), and compiler decisions checked by Lean
+         against the models of proofs/lean ("Proof Bridge", skipped without
+         Lean). Uses TestMap.repoRoot; must precede CliSelfTests.fs and
+         RunAll.fs, which run its blocks. -->
+    <Compile Include="tests/ProofBridgeTests.fs" />
     <Compile Include="tests/CheckoutGuard.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
@@ -1078,12 +1132,38 @@
       <Link>cpp/blade_fold_lanes.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/blade_select_fold.h">
+      <Link>cpp/blade_select_fold.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_orbit_scatter.hpp">
       <Link>cpp/blade_orbit_scatter.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- A test program with a main of its own, so not in cpp/: that folder holds what an emitted
+         program may include, and Diagnostics Core scans it for panics (tests/Test_Diagnostics.fs). -->
     <None Include="tests/runtime/private_spool_tests.cpp">
-      <Link>cpp/private_spool_tests.cpp</Link>
+      <Link>runtime-tests/private_spool_tests.cpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math.h">
+      <Link>cpp/blade_math.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_body.h">
+      <Link>cpp/blade_math_body.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_constants.h">
+      <Link>cpp/blade_math_constants.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_math_tests.c">
+      <Link>cpp/blade_math_tests.c</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/vecmath_tests.c">
+      <Link>cpp/vecmath_tests.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/fold_lanes_tests.cpp">
@@ -1152,14 +1232,44 @@
     <!-- The BLADE_LLVM lane's tile core (microkernel review item M6): a serial
          C driver over blade_tiles.h, compiled by clang per policy key
          (Build.buildLlvmTilesObject) and linked only into a .ll that calls it. -->
+    <None Include="src/cpp/blade_llvm_vecmath.c">
+      <Link>cpp/blade_llvm_vecmath.c</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_llvm_inline.c">
+      <Link>cpp/blade_llvm_inline.c</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_llvm_tiles.c">
       <Link>cpp/blade_llvm_tiles.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <!-- The display print form's float spelling (P3-26): one C text, included by
          blade_runtime.hpp and by blade_llvm_shim.c. -->
+    <None Include="src/cpp/blade_first_index.hpp">
+      <Link>cpp/blade_first_index.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_dense.hpp">
+      <Link>cpp/blade_dense.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_fft.hpp">
+      <Link>cpp/blade_fft.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_shortest.h">
       <Link>cpp/blade_shortest.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- Vector bodies of eleven math functions with the platform libm's bits:
+         C, so that the shim of the LLVM lane can include it too. -->
+    <None Include="src/cpp/blade_vecmath.h">
+      <Link>cpp/blade_vecmath.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_vecmath_body.h">
+      <Link>cpp/blade_vecmath_body.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <!-- Membership hoisting's C core (round 3, B-T1): the representation

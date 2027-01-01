@@ -1,0 +1,18 @@
+name = "BladeRep"
+version = "0.1.0"
+defaultTargets = ["BladeRep"]
+testDriver = "Checks"
+
+[leanOptions]
+autoImplicit = false
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.37.1"
+
+[[lean_lib]]
+name = "BladeRep"
+
+[[lean_lib]]
+name = "Checks"

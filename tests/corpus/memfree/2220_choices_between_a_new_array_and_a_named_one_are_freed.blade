@@ -1,0 +1,49 @@
+// TEST: Memfree Choices Between A New Array And A Named One Are Freed
+// Gap G1107: an `if` with a call's array on one arm and somebody else's on the other, bound to a name, folded, read
+// or handed on where it stands, assigned, a member of a tuple, returned under a name: what the call made is freed, and
+// the named array is not copied. The forms the LLVM lane compiles itself; the owned-move test counts the blocks left at
+// 40 and at 4 trips in both lanes.
+type Trips = Idx<40>
+type Four = Idx<4>
+type Two = Idx<2>
+type A = Array<Float64 like Four>
+type M = Array<Float64 like Two, Four>
+let x: A = [1.0, 2.0, 3.0, 4.0]
+let y: M = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+function sc(v: A, c: Float64) -> A = v * c |> compute
+function sm(v: M, c: Float64) -> M = v * c |> compute
+function tot(v: A) -> Float64 = reduce(v, (+))
+function lends(k: Int64, v: mut A) -> A = { let w = if k > 1 then sc(v, 2.0) else v
+    w }
+function bound(k: Int64, a: A) -> Float64 = { let w = if k > 2 then sc(a, 2.0) else if k > 1 then a else sc(a, 5.0)
+    reduce(w, (+)) + w(1) }
+function folded(k: Int64, a: A) -> Float64 = 1.0 + reduce(if k > 1 then sc(a, 2.0) else a, (+))
+function given(k: Int64, a: A) -> Float64 = tot(if k > 1 then a else sc(a, 2.0)) + tot(if k > 1 then sc(a, 2.0) else sc(a, 3.0))
+function read(k: Int64, a: A) -> Float64 = (if k > 1 then sc(a, 2.0) else a)(1)
+function local(k: Int64, a: A) -> Float64 = { let b = sc(a, 3.0)
+    let w = if k > 1 then sc(b, 2.0) else b
+    let v = if k > 2 then w else sc(w, 2.0)
+    v(0) + w(1) + b(2) }
+function rows(k: Int64, m: M) -> Float64 = { let w = if k > 1 then sm(m, 2.0) else m
+    let r = w(1)
+    let s = if k > 2 then m(0) else sc(r, 2.0)
+    r(0) + s(1) }
+function assigned(k: Int64, a: A) -> Float64 = { let mut w = sc(a, 1.0)
+    w = if k > 1 then sc(w, 2.0) else w
+    w = if k > 2 then sc(a, 3.0) else a
+    reduce(w, (+)) }
+function member(k: Int64, a: A) -> Float64 = { let t = ((if k > 1 then sc(a, 2.0) else a), Float64(1.0))
+    t[0](3) + t[1] }
+function computed(k: Int64, a: A) -> Float64 = { let v = (if k > 1 then sc(a, 2.0) else a) + a |> compute
+    let mut u = if k > 2 then sc(a, 2.0) else a
+    u(0) = 9.0
+    reduce(v, (+)) + reduce(u, (+)) + a(0) }
+function handed(k: Int64, a: A) -> Float64 = { let mut b = sc(a, 1.0)
+    let d = lends(k, b)
+    d(1) + b(2) }
+function step(k: Int64) -> Float64 =
+    bound(k, x) + folded(k, x) + given(k, x) + read(k, x) + local(k, x) + rows(k, y) + assigned(k, x) + member(k, x) + computed(k, x) + handed(k, x)
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [220.0, 220.0, 209.0, 222.0]
+// EXPECT: total = 8710.0

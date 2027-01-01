@@ -400,7 +400,7 @@ let run (builder: IRBuilder) (functions: IRCallable list) foreign (m: IRModule) 
         | Some ko ->
           match ko.Body with
           | IRReduceCompute (IRApplyCombinator inner, _, _) when enabled || inner.AlgebraRequest.IsSome ->
-            match resolve inner.Kernel, recogniseWalk id resolve string (IRApplyCombinator outer) fold seed with
+            match resolve inner.Kernel, recogniseWalk (fun f -> not repro && plus f) id resolve string (IRApplyCombinator outer) fold seed with
             | Some ki, Walk shape when shape.Strict && shape.Rank = 2 && shape.AccTy = shape.ElemTy ->
                 let req = inner.AlgebraRequest
                 let span = req |> Option.map snd |> Option.defaultWith (fun () -> declSpanOf subject)

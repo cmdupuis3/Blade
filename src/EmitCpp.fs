@@ -27,6 +27,51 @@ let forLoopFrom (ind: string) (var: string) (start: string) (bound: string) : st
     $$"""{{ind}}for (int64_t {{var}} = {{start}}; {{var}} < {{bound}}; {{var}}++) {"""
 
 // ----------------------------------------------------------------------------
+// Dense arrays
+// ----------------------------------------------------------------------------
+
+/// THE C++ OF A DENSE ARRAY, in one place (decision G1285). A dense array of rank 2
+/// and more is `Array<T, N>`, whose rows are a table of pointers beside the cells, or
+/// (`flat`) `DenseArray<T, N>`, whose rows are computed from the lengths. Everything
+/// that declares, allocates or frees one, or names its type or the type of its rows,
+/// asks here. `flat` is CodeGenState.flatRows: the functions of the same names there
+/// supply it. At rank 1 there is no table and the two are one.
+///
+/// Packed (symmetric, antisymmetric, orbit), ragged and grouped arrays have rows of
+/// different lengths and keep their tables; their sites do not come here.
+let denseTypeAs (flat: bool) (elem: string) (rank: int) : string =
+    if flat && rank >= 2 then $"DenseArray<{elem}, {rank}>" else $"Array<{elem}, {rank}>"
+
+/// The type of `.data`.
+let denseRowsTypeAs (flat: bool) (elem: string) (rank: int) : string =
+    if flat && rank >= 2 then $"typename dense_rows<{elem}, {rank}>::type" else $"typename promote<{elem}, {rank}>::type"
+
+/// New rows for the lengths in the table `extents`.
+let denseAllocAs (flat: bool) (elem: string) (rank: int) (extents: string) : string =
+    if flat && rank >= 2 then $"allocate_flat<{elem}, {rank}>({extents})"
+    else $"allocate<typename promote<{elem}, {rank}>::type, nullptr>({extents})"
+
+/// The free of the array `name` (no `;`).
+let denseFreeAs (flat: bool) (elem: string) (rank: int) (name: string) : string =
+    if flat && rank >= 2 then $"deallocate_flat<{elem}, {rank}>({name}.data, {name}.extents)"
+    else $"deallocate<typename promote<{elem}, {rank}>::type, nullptr>({name}.data, {name}.extents)"
+
+/// The declaration of a new dense array: `extents` names its table of lengths.
+let denseDeclAs (flat: bool) (ind: string) (elem: string) (rank: int) (name: string) (extents: string) : string =
+    $"{ind}{denseTypeAs flat elem rank} {name} = {{ {denseAllocAs flat elem rank extents}, {extents} }};"
+
+let private poolArgsRe =
+    System.Text.RegularExpressions.Regex(@"^typename promote<(.+), (\d+)>::type, nullptr$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The free of the pool of `data` under the template arguments its allocation was
+/// registered with (CodeGenState.TrackedAlloc): dense arrays through denseFreeAs, any
+/// other as it was allocated. No `;`.
+let poolFreeAs (flat: bool) (routine: string) (args: string) (data: string) (extents: string) : string =
+    let m = if flat && routine = "deallocate" then poolArgsRe.Match args else System.Text.RegularExpressions.Match.Empty
+    if m.Success && int m.Groups[2].Value >= 2 then $"deallocate_flat<{m.Groups[1].Value}, {m.Groups[2].Value}>({data}, {extents})"
+    else $"{routine}<{args}>({data}, {extents})"
+
+// ----------------------------------------------------------------------------
 // Array allocation
 // ----------------------------------------------------------------------------
 
@@ -45,8 +90,10 @@ type ArrayAlloc = {
     Extents: string        // extents array expression
 }
 
-let arrayAlloc (a: ArrayAlloc) : string =
+/// (`flat`: a dense one through denseDeclAs. CodeGenState.arrayAlloc supplies it.)
+let arrayAllocAs (flat: bool) (a: ArrayAlloc) : string =
     match a.Strict with
+    | None when a.Symm = "nullptr" -> denseDeclAs flat a.Ind a.Elem a.Rank a.Name a.Extents
     | Some strictArg ->
         sprintf "%sArray<%s, %d> %s = { allocate_strict<typename promote<%s, %d>::type, %s, %s>(%s), %s };"
             a.Ind a.Elem a.Rank a.Name a.Elem a.Rank a.Symm strictArg a.Extents a.Extents
@@ -64,7 +111,7 @@ let arrayAlloc (a: ArrayAlloc) : string =
 type CompactScatter = {
     Ind: string
     Name: string     // compact binding name; prefixes every local (_r/_c/_t/...)
-    IdxName: string  // compound_index_t instance (supplies the mask vector)
+    IdxName: string  // compound_index_t instance (its `_grid` and `_pool` are the mask's cells)
     /// Is the trailing extent STATICALLY 1 (no trailing dims)? Then the copy
     /// is one element per grid cell and the BRANCHLESS form is emitted -- see
     /// the note below for why that is gated on this and not emitted always.
@@ -130,12 +177,12 @@ let compactScatter (s: CompactScatter) : string =
         + $$"""{ size_t {{n}}_r = 0; """
         + $$"""for (size_t {{n}}_c = 0; {{n}}_c < {{s.IdxName}}_grid; {{n}}_c++) { """
         + $"{n}_compact[{n}_r] = {n}_densepool[{n}_c]; "
-        + $$"""{{n}}_r += (size_t)(!!{{s.IdxName}}_maskvec[{{n}}_c]); } }"""
+        + $$"""{{n}}_r += (size_t)(!!{{s.IdxName}}_pool[{{n}}_c]); } }"""
     else
         s.Ind
         + $$"""{ size_t {{n}}_r = 0; """
         + $"for (size_t {n}_c = 0; {n}_c < {s.IdxName}_grid; {n}_c++) "
-        + $$"""if ({{s.IdxName}}_maskvec[{{n}}_c]) { """
+        + $$"""if ({{s.IdxName}}_pool[{{n}}_c]) { """
         + $"for (size_t {n}_t = 0; {n}_t < {n}_trail; {n}_t++) "
         + $"{n}_compact[{n}_r * {n}_trail + {n}_t] = {n}_densepool[{n}_c * {n}_trail + {n}_t]; "
         + $$"""{{n}}_r++; } }"""

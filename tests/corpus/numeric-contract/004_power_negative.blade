@@ -1,0 +1,4 @@
+// TEST: Wide negative exponent (aborts)
+function power(x: Int32, k: Int64) -> Int32 = x ^ k
+let bad = power(2, -4294967296)
+// ABORT: BL8013

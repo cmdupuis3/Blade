@@ -183,13 +183,13 @@ let rec internal containsSort (e: Expr) : bool =
     | _ -> false
 
 /// Every name a surface statement list binds with a plain `let <name>`,
-/// nested loops included. The sort expansion checks its synthesized names
-/// against this (plus the parameters) BEFORE emitting them.
+/// nested loops and the arms of choices included. The sort expansion checks its
+/// synthesized names against this (plus the parameters) BEFORE emitting them.
 let rec internal surfaceBoundNames (ss: Stmt list) : Set<string> =
     ss |> List.fold (fun acc s ->
+        let acc = nestedStmts s |> List.fold (fun acc body -> Set.union acc (surfaceBoundNames body)) acc
         match unwrapStmt s with
         | StmtLet { Pattern = { Kind = PatternKind.PatVar n } } -> Set.add n acc
-        | StmtForIn (_, _, body) -> Set.union acc (surfaceBoundNames body)
         | _ -> acc) Set.empty
 
 /// Expand a `let <name> = sort(<A>, <key>)` into the permutation plumbing
@@ -440,6 +440,11 @@ let internal combinatorOpMsg (op: BinOp) : string =
     | _ ->
         $"{subsetHead}; loop-object combinator operators are not differentiable"
 
+/// The refusal of a `match` or a block in a position it cannot be lifted out of.
+let internal misplacedChoiceMsg (what: string) : string =
+    let kernel = if reverseMode () then "" else " or in the kernel of a map"
+    $"{what} is differentiated as the value of a `let`, an operand of arithmetic, an argument, a returned value or an arm of another; here it stands inside a form that does not always evaluate it or is not lowered to statements, such as `guard`, `&&`, `||` or a sort key{kernel} (v1): bind it to a `let` first"
+
 /// Walk an expression, validating it stays inside the differentiable
 /// fragment, and call `onVar` for every variable REFERENCE (not index
 /// positions, which are int-typed and non-differentiable, but we still
@@ -464,7 +469,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
     // would otherwise walk into the `<@>` and hit grad's combinator refusal).
     // The materialized identity index array computes no float and reads no
     // array: nothing to taint, nothing to differentiate.
-    | IndexIota -> Ok ()
+    | IndexIota | ZeroFormer _ -> Ok ()
     // C7: `sort`. The OPERAND is visited (its taint is the sorted result's);
     // the KEY deliberately is NOT. The permutation is piecewise constant in
     // the data, so it carries no derivative -- and a key that closed over
@@ -586,19 +591,21 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
     | { Kind = ExprKind.ExprTupleIndex (t, _) } -> walkExpr fname ctx onVar inKernel t
     | { Kind = ExprKind.ExprArrayLit elems } ->
         elems |> iterR (walkExpr fname ctx onVar inKernel)
+    // A choice still inside an expression (GradBranches lifts the others to
+    // statements). One over literals has no derivative. In the kernel of a
+    // forward-mode map the tangent of an `if` is the choice of the tangents. In
+    // reverse mode the sweep would decide any other a second time, where the
+    // condition may round differently, so it is refused.
+    | { Kind = ExprKind.ExprIf _ } when reverseMode () && not (literalDecides e) -> err fname (misplacedChoiceMsg "an `if`")
     | { Kind = ExprKind.ExprIf (c, t, f) } ->
-        // Forward mode admits branches: the tangent is the branch of
-        // tangents under the SAME condition (exact off the boundary,
-        // subgradient convention at it -- the primal is not differentiable
-        // there either). Reverse mode still refuses: the adjoint would
-        // need the taken branch recorded.
-        if errMode.Value = "jvp" then
-            walkExpr fname ctx onVar inKernel c
-            |> Result.bind (fun () -> walkExpr fname ctx onVar inKernel t)
-            |> Result.bind (fun () -> walkExpr fname ctx onVar inKernel f)
-        else err fname "if/else is not supported in differentiated code yet"
-    | { Kind = ExprKind.ExprMatch _ } -> err fname "match is not supported in differentiated code"
-    | { Kind = ExprKind.ExprBlock _ } -> err fname "nested block expressions are not supported in differentiated code"
+        walkExpr fname ctx onVar inKernel c
+        |> Result.bind (fun () -> walkExpr fname ctx onVar inKernel t)
+        |> Result.bind (fun () -> walkExpr fname ctx onVar inKernel f)
+    | { Kind = ExprKind.ExprMatch (scrutinee, cases) } when literalDecides e ->
+        walkExpr fname ctx onVar inKernel scrutinee
+        |> Result.bind (fun () -> cases |> iterR (fun c -> walkExpr fname ctx onVar inKernel c.Body))
+    | { Kind = ExprKind.ExprMatch _ } -> err fname (misplacedChoiceMsg "a `match`")
+    | { Kind = ExprKind.ExprBlock _ } -> err fname (misplacedChoiceMsg "a block `{ ... }`")
     | { Kind = ExprKind.ExprLet _ } -> err fname "expression-level let is not supported in differentiated code"
     | ConstFill _ -> Ok ()   // literal fill: computes nothing, reads nothing
     // C8: a fold inside a KERNEL body stays where it is (see the `inKernel`
@@ -628,6 +635,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
         err fname $"{subsetHead}; loop-object combinators (compute/pure) are not differentiable here"
     | { Kind = ExprKind.ExprTuple _ } -> err fname "tuple values are not supported in differentiated code"
     | { Kind = ExprKind.ExprField _ } -> err fname "struct field access is not supported in differentiated code"
+    | { Kind = ExprKind.ExprStruct _ } -> err fname "struct values are not supported in differentiated code"
     | _ -> err fname "unsupported expression form in differentiated code"
 
 // Renaming (for inlining)
@@ -1034,6 +1042,21 @@ and internal renamePatGuards (renInner: Map<string, string>) (p: Pattern) : Resu
     | PatternKind.PatTyped (sub, t) ->
         renamePatGuards renInner sub |> Result.map (fun sub' -> { p with Kind = PatternKind.PatTyped (sub', t) })
 
+/// A pattern with its binders renamed.
+let rec internal renameBinders (ren: Map<string, string>) (p: Pattern) : Pattern =
+    let r = renameBinders ren
+    let kind =
+        match p.Kind with
+        | PatternKind.PatWildcard | PatternKind.PatLit _ -> p.Kind
+        | PatternKind.PatVar n -> PatternKind.PatVar (Map.tryFind n ren |> Option.defaultValue n)
+        | PatternKind.PatTuple ps -> PatternKind.PatTuple (List.map r ps)
+        | PatternKind.PatCons (a, b) -> PatternKind.PatCons (r a, r b)
+        | PatternKind.PatStruct (n, fields) -> PatternKind.PatStruct (n, fields |> List.map (fun (f, q) -> (f, r q)))
+        | PatternKind.PatVariant (n, sub) -> PatternKind.PatVariant (n, Option.map r sub)
+        | PatternKind.PatGuarded (q, g) -> PatternKind.PatGuarded (r q, g)
+        | PatternKind.PatTyped (q, t) -> PatternKind.PatTyped (r q, t)
+    { p with Kind = kind }
+
 let rec internal renameNStmts (ren: Map<string, string>) (stmts: NStmt list) : Result<NStmt list, string> =
     stmts
     |> traverseR (fun s ->
@@ -1048,15 +1071,24 @@ let rec internal renameNStmts (ren: Map<string, string>) (stmts: NStmt list) : R
             let var' = Map.tryFind var ren |> Option.defaultValue var
             renameExpr ren lo |> Result.bind (fun lo' ->
             renameExpr ren hi |> Result.bind (fun hi' ->
-            renameNStmts ren body |> Result.map (fun b' -> NFor (var', lo', hi', b')))))
+            renameNStmts ren body |> Result.map (fun b' -> NFor (var', lo', hi', b'))))
+        | NIf b ->
+            // (GradBranches gave every binder of an arm a name of its own)
+            rebuildBranchR (renameExpr ren) (renameNStmts ren) b
+            |> Result.map (fun b ->
+                NIf { b with Bind = b.Bind |> Option.map (fun (n, m) -> ((Map.tryFind n ren |> Option.defaultValue n), m))
+                             Arms = b.Arms |> List.map (fun a -> { a with Pattern = renameBinders ren a.Pattern }) }))
 
-/// All names BOUND anywhere in a statement list (lets + loop vars).
+/// All names BOUND anywhere in a statement list (lets, loop variables, patterns).
 let rec internal boundNames (stmts: NStmt list) : string list =
     stmts |> List.collect (fun s ->
         match s with
         | NLet (n, _, _) -> [n]
         | NAssign _ -> []
-        | NFor (var, _, _, body) -> var :: boundNames body)
+        | NFor (var, _, _, body) -> var :: boundNames body
+        | NIf b ->
+            (b.Bind |> Option.map fst |> Option.toList)
+            @ (b.Arms |> List.collect (fun a -> patternBoundNames a.Pattern @ boundNames a.Body)))
 
 // ANF + inlining
 
@@ -1078,8 +1110,7 @@ let internal writtenByHoisted (ctx: Ctx) (stmts: NStmt list) : Set<string> * Set
         ss |> List.collect (fun s ->
             match unwrapStmt s with
             | StmtExpr { Kind = ExprKind.ExprAssign (l, _) } | StmtAssign (l, _, _) -> root true l
-            | StmtForIn (_, _, body) -> targets body
-            | _ -> [])
+            | _ -> nestedStmts s |> List.collect targets)
     let writes =
         stmts
         |> List.collect (function NLet (_, _, v) -> Set.toList (allVarsDeep v) | _ -> [])
@@ -1143,6 +1174,11 @@ let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt 
         recurse inner |> Result.map (fun (s, i') -> (s, re (ExprTyped (i', t))))
     | ExprKind.ExprArrayLit elems ->
         hoistAll elems |> Result.map (fun (stmts, es) -> (stmts, re (ExprArrayLit es)))
+    // (evaluated wherever the expression is, so a call in it runs either way)
+    | ExprKind.ExprCompute ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) } as inner) when Map.containsKey f ctx.Decls ->
+        recurse inner |> Result.map (fun (s, i') -> (s, re (ExprCompute i')))
+    | ExprKind.ExprPure ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) } as inner) when Map.containsKey f ctx.Decls ->
+        recurse inner |> Result.map (fun (s, i') -> (s, re (ExprPure i')))
     | _ -> Ok ([], e)
 
 // Pre-normalization of the imperative-free surface constructs. Recursive
@@ -1269,8 +1305,13 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
         // found -- the forms `substKern` refuses to cross are binders, and a
         // slice or seed containing one is refused downstream by the
         // AD-able-subset walk regardless.
+        // A binder in the way (a block, a `match`): the name is bound around the
+        // expression instead, and GradBranches makes that a statement.
         let subst (nm: string) (repl: Expr) (x: Expr) : Expr =
-            substKern nm repl x |> Option.defaultValue x
+            match substKern nm repl x with
+            | Some x' -> x'
+            | None ->
+                inheritSpan x (ExprLet ({ Mutability = BindLet; Pattern = synPat (PatVar nm); Type = None; Value = repl }, x))
         let hasPrefix (e: Expr) = mentionsVar prefixVar e
         if hasPrefix def.SliceExpr then
             // A genuine recurrence lowers to the DIRECT element-write loop in
@@ -1294,20 +1335,42 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
                 | ExprKind.ExprApp (fh, args) -> onlyPrevReads fh && List.forall onlyPrevReads args
                 | ExprKind.ExprArrayLit es -> List.forall onlyPrevReads es
                 | ExprKind.ExprIf (c, t, f2) -> onlyPrevReads c && onlyPrevReads t && onlyPrevReads f2
-                | _ -> false
+                | ExprKind.ExprTuple es -> List.forall onlyPrevReads es
+                | ExprKind.ExprMatch (s, cases) ->
+                    onlyPrevReads s
+                    && cases |> List.forall (fun c ->
+                        not (List.contains prefixVar (patternBoundNames c.Pattern))
+                        && Option.forall onlyPrevReads c.Guard && onlyPrevReads c.Body)
+                | ExprKind.ExprLet (b, body) ->
+                    not (List.contains prefixVar (patternBoundNames b.Pattern)) && onlyPrevReads b.Value && onlyPrevReads body
+                | ExprKind.ExprBlock (ss, Some fin) ->
+                    ss |> List.forall (fun s ->
+                        match unwrapStmt s with
+                        | StmtLet b -> not (List.contains prefixVar (patternBoundNames b.Pattern)) && onlyPrevReads b.Value
+                        | s -> not (stmtMentionsDeep (Set.singleton prefixVar) s))
+                    && onlyPrevReads fin
+                // a fold in the step, over an array or a map (the lowered loop is asked
+                // again, GradNormalize.CarryLoop, so a shadowed step is not taken for it)
+                | ExprKind.ExprReduce (a, k, init, axes) -> [ a; k ] @ Option.toList init @ Option.toList axes |> List.forall onlyPrevReads
+                | ExprKind.ExprMethodFor es | ExprKind.ExprZip es -> List.forall onlyPrevReads es
+                | ExprKind.ExprObjectFor k | ExprKind.ExprCompute k | ExprKind.ExprPure k -> onlyPrevReads k
+                | ExprKind.ExprLambda (ps, _, body) when ps |> List.forall (fun p -> p.Name <> prefixVar && p.Default.IsNone) -> onlyPrevReads body
+                | _ -> not (hasPrefix x)
             match def.SeedArm with
             | None -> err fname $"recursive array '{name}': a recurrence needs a `zero :: n` seed arm to be differentiable (v1)"
             | Some (seedStep, seedExpr) ->
                 if not (onlyPrevReads def.SliceExpr) then
                     err fname $"recursive array '{name}': a differentiable recurrence may read the immediate predecessor `prefix(n - 1)` only (deeper lags rely on implicit-zero reads a direct loop cannot supply, v1)"
                 else
-                    let sliceB = subst prefixVar bufVar def.SliceExpr
+                    renameExpr (Map.ofList [ (prefixVar, bufName) ]) def.SliceExpr
+                    |> (function Ok e -> Ok e | Error m -> err fname m)
+                    |> Result.map (fun sliceB ->
                     let seedWrite = [ StmtExpr (syn (ExprAssign (sAt (iLit 0L), subst seedStep (iLit 0L) seedExpr))) ]
                     let loop =
                         StmtForIn (stepVar,
                                    syn (ExprDotDot (iLit 1L, iLit (int64 n))),
                                    [ StmtExpr (syn (ExprAssign (sAt (v stepVar), sliceB))) ])
-                    Ok (bufLet :: (seedWrite @ [loop]), n)
+                    (bufLet :: (seedWrite @ [loop]), n))
         else
             // Pure construction (no carried state): direct element writes.
             let loopStart, seedStmts =
@@ -1363,7 +1426,7 @@ let rec internal hoistReduces (fname: string) (ctx: Ctx) (extents: Map<string, i
              err fname (if errMode.Value = "jvp"
                         then "reduce in differentiated code supports the `(+)` and `(*)` section kernels"
                         else "reduce in differentiated code supports only the additive kernel `(+)` (v1)")
-         | _ -> err fname "reduce in differentiated code supports only section kernels; lambda kernels are not differentiable (v1)")
+         | _ -> err fname "reduce in differentiated code supports only section kernels; a lambda, or a function by name as in `reduce(x, max)`, is not differentiable as one (v1)")
         |> Result.bind (fun secOp ->
         recurse src |> Result.bind (fun (srcPre, src') ->
         let initE =
@@ -1473,6 +1536,10 @@ let rec internal staticExtentOf (ctx: Ctx) (env: Map<string, int>) (e: Expr) : i
     | ExprKind.ExprMethodFor (first :: _) -> staticExtentOf ctx env first
     // C7: sorting permutes a rank-1 array, so the extent is the operand's
     | ExprKind.ExprSort (a, _) -> staticExtentOf ctx env a
+    // the arms of a choice have one shape
+    | ExprKind.ExprIf (_, t, f) -> staticExtentOf ctx env t |> Option.orElseWith (fun () -> staticExtentOf ctx env f)
+    | ExprKind.ExprMatch (_, cases) -> cases |> List.tryPick (fun c -> staticExtentOf ctx env c.Body)
+    | ExprKind.ExprBlock (_, Some fin) -> staticExtentOf ctx env fin
     // Pipelines (C7) are FUSED away before anything reaches here, so these
     // arms only ever fire for a pipeline fusion DECLINED. They exist as
     // defense in depth: without them a declined pipeline dies with
@@ -1531,6 +1598,20 @@ let internal substWindowReads (fname: string) (wname: string) (h: Blade.Types.Ha
         | ExprKind.ExprIf (c, t, f) ->
             go c |> Result.bind (fun c' -> go t |> Result.bind (fun t' -> go f |> Result.map (fun f' -> re (ExprIf (c', t', f')))))
         | ExprKind.ExprTuple es -> traverseR go es |> Result.map (fun es' -> re (ExprTuple es'))
+        | ExprKind.ExprMatch (scrutinee, cases) when cases |> List.forall (fun c -> not (List.contains wname (patternBoundNames c.Pattern))) ->
+            go scrutinee |> Result.bind (fun s' ->
+            cases |> traverseR (fun c ->
+                (match c.Guard with None -> Ok None | Some g -> go g |> Result.map Some) |> Result.bind (fun g' ->
+                go c.Body |> Result.map (fun b' -> { c with Guard = g'; Body = b' })))
+            |> Result.map (fun cases' -> re (ExprMatch (s', cases'))))
+        | ExprKind.ExprBlock (stmts, Some fin) when not (Set.contains wname (surfaceBoundNames stmts)) ->
+            let stmt (s: Stmt) =
+                match unwrapStmt s with
+                | StmtLet b -> go b.Value |> Result.map (fun x -> StmtLet { b with Value = x })
+                | s when stmtMentionsDeep (Set.singleton wname) s ->
+                    err fname $"a write in a stencil's kernel block that reads the window '{wname}' is not supported in reverse mode (v1)"
+                | s -> Ok s
+            traverseR stmt stmts |> Result.bind (fun stmts' -> go fin |> Result.map (fun fin' -> re (ExprBlock (stmts', Some fin'))))
         | _ ->
             if mentionsVar wname e then
                 err fname $"this kernel form reads the halo window '{wname}' in a way reverse mode does not support (v1): the window may be read as `{wname}(o)` inside arithmetic, intrinsic calls, array reads, `if` and tuples"
@@ -1540,6 +1621,7 @@ let internal substWindowReads (fname: string) (wname: string) (h: Blade.Types.Ha
 let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr) : int list option =
     match e with
     | ConstFill ({ Kind = ExprKind.ExprLit (LitInt n) }, _) -> Some [int n]
+    | ZeroFormer dims -> Some dims
     // A sole-halo stencil map kept as a local by the reverse gather route:
     // its shape is the shrunk interior N - Shrink, from the surface
     // literals. Its FLOW is GradSweeps.adjointOfInit's gather arm (the
@@ -1598,6 +1680,10 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
          | _ -> None)
     // C7: a sort is a permutation -- same shape as its (rank-1) operand
     | ExprKind.ExprSort (a, _) -> staticDimsOf ctx denv a
+    // the arms of a choice have one shape (their locals' names are their own)
+    | ExprKind.ExprIf (_, t, f) -> staticDimsOf ctx denv t |> Option.orElseWith (fun () -> staticDimsOf ctx denv f)
+    | ExprKind.ExprMatch (_, cases) -> cases |> List.tryPick (fun c -> staticDimsOf ctx denv c.Body)
+    | ExprKind.ExprBlock (_, Some fin) -> staticDimsOf ctx denv fin
     // a solve against LU factors: the right-hand side's shape
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, [ _; _; b ]) when isLuSolveName n -> staticDimsOf ctx denv b
     // Lifted arithmetic: array operands of one operator have one shape (the
@@ -1689,6 +1775,16 @@ let internal zeroFillOfDims (ctx: Ctx) (dims: int list) : Expr =
         syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                           syn (ExprMethodFor [ syn (ExprRange slots) ]),
                                           syn (ExprLambda (ps, None, wLit ctx.Width 0.0))))))
+
+/// The zero start of an array the transform builds cell by cell. Up to 4096 cells it
+/// is an array literal; past that a fill, so that the text of a derivative does not
+/// grow with its arrays (gaps G68, G118, G1277). The same +0.0 in every cell.
+let internal bufferOfDims (ctx: Ctx) (dims: int list) : Expr =
+    let cells = dims |> List.fold (fun n d -> n * int64 d) 1L
+    match dims with
+    | _ when cells <= 4096L -> zerosOfDims ctx.Width dims
+    | [ n ] -> zeroFill ctx.Width (iLit (int64 n))
+    | _ -> zeroFillOfDims ctx dims
 
 /// Nested accumulation loops over `dims`: lhs(idx...) += rhs(idx...).
 let internal accumLoop (ctx: Ctx) (dims: int list)

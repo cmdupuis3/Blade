@@ -1,0 +1,8 @@
+// TEST: a scalar argument and a scalar result are not stores
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function id(x: Float64) -> Float64 = x
+function drop(x: Float64, y: Float64) -> Float64 = y
+let y = drop(id(z / z), 3.0)
+// EXPECT: y = 3.0

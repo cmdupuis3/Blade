@@ -51,15 +51,19 @@ let internal traverseO (f: 'a -> 'b option) (xs: 'a list) : 'b list option =
 /// Keep in sync with StaticEval.evalBuiltin and derivRule below.
 let mathIntrinsics : Set<string> =
     Set.ofList [
-        "exp"; "log"; "log10"; "sqrt"
+        "exp"; "log"; "log10"; "log2"; "log1p"; "expm1"; "sqrt"
         "sin"; "cos"; "tan"
         "sinh"; "cosh"; "tanh"
         "asin"; "acos"; "atan"
-        "floor"; "ceil"
-        "lgamma"; "digamma"
+        "floor"; "ceil"; "round"; "trunc"; "sign"
+        "erf"; "lgamma"; "digamma"
     ]
 
 let isMathIntrinsic (name: string) : bool = Set.contains name mathIntrinsics
+
+/// The intrinsics whose value is a whole number: an integer cast around one is licensed, `Int64(round(x))`.
+let roundingIntrinsics : Set<string> = Set.ofList [ "floor"; "ceil"; "round"; "trunc" ]
+let isRoundingIntrinsic (name: string) : bool = Set.contains name roundingIntrinsics
 
 /// BINARY math intrinsics -- plain two-argument calls (`atan2(y, x)`) that
 /// TypeCheck rewrites to `TExprBinOp (Elementwise, OpMath2 name, ...)` when the
@@ -67,14 +71,19 @@ let isMathIntrinsic (name: string) : bool = Set.contains name mathIntrinsics
 /// that one is documented unary and `TypeCheck.isUnaryIntrinsic` /
 /// `etaExpandFunctionKernel` read it for an arity they cannot otherwise
 /// recover, so widening it would eta-expand `atan2` to one parameter.
-/// Real-only (neither has a std::complex overload), and their result is
-/// always dimensionless -- see TypeCheck.unitRulesForOp's OpMath2 arms.
+/// Real-only (none has a std::complex overload). The units are
+/// TypeCheck.unitRulesForOp's OpMath2 arms: atan2 and log_base answer a number,
+/// hypot, min and max a value in their operands' unit. `min` and `max` are the two
+/// that integers keep their type through (Ast.OpMinMax).
 /// Keep in sync with StaticEval.evalBuiltin, `adjointOf`'s binary-intrinsic
 /// arm below, and CodeGen's IRMath2 rendering.
 let binaryMathIntrinsics : Set<string> =
-    Set.ofList [ "atan2"; "log_base" ]
+    Set.ofList [ "atan2"; "log_base"; "hypot"; "min"; "max" ]
 
 let isBinaryMathIntrinsic (name: string) : bool = Set.contains name binaryMathIntrinsics
+
+/// The two-argument intrinsics that read two values of ONE unit; the others read pure numbers.
+let readsOneMagnitude (name: string) : bool = name <> "log_base"
 
 /// TERNARY math intrinsics: `fma(a, b, c)` = a*b + c rounded once. TypeCheck
 /// types it as its own TExprFma node (never a binop chain, so no pass can
@@ -206,12 +215,12 @@ let internal predOf (e: Expr) =
 /// OUTSIDE the product so the base only ever meets the literal 0.0 -- an
 /// active (float) exponent has a float base, since an integer base beneath a
 /// float exponent is refused by the mixing rule (BL3020, formalism 2.4)
-/// before AD runs. A NaN base is != 0 and stays NaN. A literal base needs no
+/// before AD runs. A NaN base is != 0 and stays NaN. A nonzero literal base needs no
 /// guard.
 let internal powExpPartial (b: Expr) (e: Expr) : Expr =
     let partial = mul (pow b e) (call "log" [b])
     match b.Kind with
-    | ExprKind.ExprLit _ -> partial
+    | ExprKind.ExprLit (LitFloat x) when x <> 0.0 -> partial
     | _ -> syn (ExprGuard (syn (ExprBinOp (Elementwise, OpNeq, b, fLit 0.0)), partial))
 
 /// Intrinsics whose derivative is IDENTICALLY ZERO (a.e.), so `derivRule`
@@ -220,7 +229,7 @@ let internal powExpPartial (b: Expr) (e: Expr) : Expr =
 /// an intrinsic with no rule that is silently treated as zero-derivative
 /// yields a WRONG gradient with no diagnostic, which is worse than a refusal.
 /// adjointOf refuses anything outside this set that derivRule cannot handle.
-let internal zeroDerivIntrinsics : Set<string> = Set.ofList [ "floor"; "ceil" ]
+let internal zeroDerivIntrinsics : Set<string> = Set.ofList [ "floor"; "ceil"; "round"; "trunc"; "sign" ]
 
 /// d/du of intrinsic(u), as a function of the FORWARD expression u.
 /// Returns None for the zero-derivative intrinsics above AND for any
@@ -235,6 +244,11 @@ let internal derivRule (name: string) (u: Expr) : Expr option =
     // spelled as a decimal so the emitted derivative carries the same rounding
     // as the forward pass's std::log10 base; both back ends constant-fold it.
     | "log10" -> Some (div (fLit 1.0) (mul u (call "log" [fLit 10.0])))
+    | "log2" -> Some (div (fLit 1.0) (mul u (call "log" [fLit 2.0])))
+    | "log1p" -> Some (div (fLit 1.0) (add (fLit 1.0) u))
+    | "expm1" -> Some (call "exp" [u])
+    // d/du erf(u) = 2 / sqrt(pi) exp(-u^2)
+    | "erf" -> Some (mul (fLit 1.1283791670955126) (call "exp" [neg (mul u u)]))
     | "sqrt" -> Some (div (fLit 1.0) (mul (fLit 2.0) (call "sqrt" [u])))
     | "sin" -> Some (call "cos" [u])
     | "cos" -> Some (neg (call "sin" [u]))
@@ -251,7 +265,7 @@ let internal derivRule (name: string) (u: Expr) : Expr option =
     // This is what makes gamma / beta / poisson log-likelihoods -- whose
     // normalizers are all lgamma -- differentiable, and so HMC-able.
     | "lgamma" -> Some (call "digamma" [u])
-    | "floor" | "ceil" -> None
+    | _ when Set.contains name zeroDerivIntrinsics -> None
     // digamma is now the frontier: d/dx psi(x) = psi'(x) is trigamma, which
     // the language does not have, so it is REFUSED below rather than silently
     // differentiated to zero. Adding trigamma would move this line, not
@@ -267,6 +281,70 @@ type internal NStmt =
     | NLet of name: string * isMut: bool * value: Expr
     | NAssign of lhs: Expr * rhs: Expr
     | NFor of var: string * lo: Expr * hi: Expr * body: NStmt list
+    /// An `if` or a `match`, always a statement of its own (GradBranches lifts
+    /// it out of the expression it stands in).
+    | NIf of NBranch
+
+/// A choice between arms. Exactly one arm runs, in the primal and in either
+/// sweep: a derivative never evaluates a partial of an arm that was not taken
+/// (`if x > 0.0 then sqrt(x) else 0.0` at 0 would be 0 * inf).
+and internal NBranch =
+    { /// The name that holds the taken arm's value, and whether it is `let mut`;
+      /// None for a choice between writes.
+      Bind: (string * bool) option
+      /// The condition of an `if` (a flag's name, once lifted), or the matched value.
+      Test: Expr
+      IsMatch: bool
+      /// An `if` has two: `true` and `_`.
+      Arms: NArm list
+      /// Reverse mode: the cell this statement writes the arm it takes into, for the
+      /// sweep to read instead of deciding again (GradBranches.recordChoices).
+      Recorded: Expr option }
+
+and internal NArm =
+    { Pattern: Pattern
+      Guard: Expr option
+      /// Statements of the arm. What they bind is seen in this arm only.
+      Body: NStmt list
+      Value: Expr option }
+
+/// What a choice tests: the components of a tuple written in place, or one value.
+let internal testedParts (b: NBranch) : Expr list =
+    match b.Test.Kind with
+    | ExprKind.ExprTuple es -> es
+    | _ -> [ b.Test ]
+
+/// The expressions of a choice outside its arms' statements.
+let internal branchExprs (b: NBranch) : Expr list =
+    testedParts b @ (b.Arms |> List.collect (fun a -> Option.toList a.Guard @ Option.toList a.Value))
+
+let internal ifBranch (bind: (string * bool) option) (test: Expr) (yes: NStmt list * Expr option) (no: NStmt list * Expr option) : NStmt =
+    let arm p (body, value) = { Pattern = synPat p; Guard = None; Body = body; Value = value }
+    NIf { Bind = bind; Test = test; IsMatch = false; Recorded = None
+          Arms = [ arm (PatLit (LitBool true)) yes; arm PatWildcard no ] }
+
+/// A choice with its expressions and its arms' statements rewritten; the first refusal ends it.
+let internal rebuildBranchR (expr: Expr -> Result<Expr, string>) (stmts: NStmt list -> Result<NStmt list, string>) (b: NBranch) : Result<NBranch, string> =
+    let opt o = match o with None -> Ok None | Some e -> expr e |> Result.map Some
+    expr b.Test |> Result.bind (fun test ->
+    b.Arms
+    |> traverseR (fun a ->
+        opt a.Guard |> Result.bind (fun g ->
+        stmts a.Body |> Result.bind (fun body ->
+        opt a.Value |> Result.map (fun value -> { a with Guard = g; Body = body; Value = value }))))
+    |> Result.map (fun arms -> { b with Test = test; Arms = arms }))
+
+/// The Option twin of `rebuildBranchR`.
+let internal rebuildBranchO (expr: Expr -> Expr option) (stmts: NStmt list -> NStmt list option) (b: NBranch) : NBranch option =
+    let lift f x = match f x with Some y -> Ok y | None -> Error ""
+    match rebuildBranchR (lift expr) (lift stmts) b with
+    | Ok b' -> Some b'
+    | Error _ -> None
+
+let internal mapBranch (expr: Expr -> Expr) (stmts: NStmt list -> NStmt list) (b: NBranch) : NBranch =
+    { b with
+        Test = expr b.Test
+        Arms = b.Arms |> List.map (fun a -> { a with Guard = Option.map expr a.Guard; Body = stmts a.Body; Value = Option.map expr a.Value }) }
 
 /// One module-level single-name binding, as the differentiator reads it.
 ///
@@ -309,6 +387,9 @@ type internal Ctx = {
     /// differentiated -- a PREFIX snapshot taken at that body's declaration,
     /// so nothing resolves through a `let` declared below it.
     ModuleLets: Map<string, ModuleLet>
+    /// The constructors of the program's sum types: in a pattern `Clear` is
+    /// written like a variable, and the checker alone could tell them apart.
+    Ctors: Set<string>
     /// Fresh-suffix counter, shared across one expand run. A `ref` CELL, not a
     /// `mutable` field: the synthesis loop derives per-request contexts with
     /// `{ ctx with Decls = available }`, and a record copy would duplicate a
@@ -443,6 +524,13 @@ let internal haloGatherEnabled () : bool =
 /// OFF: the K passes. Read per call; an optimizer gate (opt-diff compares).
 let internal adGatherFuseEnabled () : bool =
     match Blade.Toolchain.envSwitch Blade.Knobs.adGatherFuse with
+    | Blade.Toolchain.SwitchOff -> false
+    | _ -> true
+
+/// Whole sums of a gradient stay folds (GradFolds, rule `ad-fold v1`). OFF:
+/// the loops and buffers the sweeps write. Read per call; an optimizer gate.
+let internal adFoldEnabled () : bool =
+    match Blade.Toolchain.envSwitch Blade.Knobs.adFold with
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 
@@ -894,11 +982,80 @@ let rec internal literalDecides (e: Expr) : bool =
         not args.IsEmpty && List.forall literalDecides args
     | _ -> false
 
+/// The flag of an `if`, bound ahead of it (GradBranches): `__if4`, or `__in2___if4`
+/// in an inlined body.
+let internal isFlagLet (name: string) : bool =
+    name.StartsWith "__if" || (name.StartsWith "__in" && name.Contains "___if")
+
+/// An `if` or a `match` as written: what it tests, whether it is a `match`, its
+/// arms, and what an ascription or a `compute` around it makes of each arm's value.
+type internal SurfaceChoice =
+    { Tested: Expr
+      Matches: bool
+      Cases: MatchCase list
+      Wrap: Expr -> Expr }
+
+/// The choice `e` is. One that literals alone decide the type of
+/// (`if c then 1.0 else 2.0`) is not taken apart: it has no derivative, and a name
+/// for it would lose the width its surroundings give it.
+let rec internal (|ChoiceValue|_|) (e: Expr) : SurfaceChoice option =
+    let arm p (body: Expr) : MatchCase = { Pattern = inheritPatSpan (synPat PatWildcard) p; Guard = None; Body = body }
+    match e.Kind with
+    | _ when literalDecides e -> None
+    | ExprKind.ExprIf (c, t, f) ->
+        Some { Tested = c; Matches = false; Cases = [ arm (PatLit (LitBool true)) t; arm PatWildcard f ]; Wrap = id }
+    | ExprKind.ExprMatch (scrutinee, cases) when not cases.IsEmpty ->
+        Some { Tested = scrutinee; Matches = true; Cases = cases; Wrap = id }
+    | ExprKind.ExprTyped (ChoiceValue c, t) -> Some { c with Wrap = fun x -> inheritSpan e (ExprTyped (c.Wrap x, t)) }
+    | ExprKind.ExprCompute (ChoiceValue c) -> Some { c with Wrap = fun x -> inheritSpan e (ExprCompute (c.Wrap x)) }
+    | _ -> None
+
+/// The statements of an arm and its value.
+let internal armParts (e: Expr) : Stmt list * Expr option =
+    match e.Kind with
+    | ExprKind.ExprBlock (ss, fin) -> (ss, fin)
+    | _ -> ([], Some e)
+
+let internal armOfParts (at: Expr) (ss: Stmt list, fin: Expr option) : Expr =
+    match ss, fin with
+    | [], Some e -> e
+    | _ -> inheritSpan at (ExprBlock (ss, fin))
+
+let internal choiceExpr (at: Expr) (tested: Expr) (matches: bool) (cases: MatchCase list) : Expr =
+    match matches, cases with
+    | false, [ t; f ] -> inheritSpan at (ExprIf (tested, t.Body, f.Body))
+    | _ -> inheritSpan at (ExprMatch (tested, cases))
+
+/// A statement whose arms hold statements: a `let` of a choice, or a choice between
+/// writes. Its arms, and the statement with other arms in their place.
+let internal (|ChoiceStmt|_|) (s: Stmt) : ((Stmt list * Expr option) list * ((Stmt list * Expr option) list -> Stmt)) option =
+    let parts (c: SurfaceChoice) =
+        c.Cases |> List.map (fun k -> (let (ss, fin) = armParts k.Body in (ss, Option.map c.Wrap fin)))
+    let rebuilt (at: Expr) (c: SurfaceChoice) arms =
+        choiceExpr at c.Tested c.Matches (List.map2 (fun (k: MatchCase) a -> { k with Body = armOfParts k.Body a }) c.Cases arms)
+    let writes (e: Expr) (c: SurfaceChoice) = Some (parts c, fun arms -> StmtExpr (rebuilt e c arms))
+    match s with
+    | StmtLet ({ Value = ChoiceValue c } as b) -> Some (parts c, fun arms -> StmtLet { b with Value = rebuilt b.Value c arms })
+    | StmtExpr ({ Kind = ExprKind.ExprMatch (m, cases) } as e) -> writes e { Tested = m; Matches = true; Cases = cases; Wrap = id }
+    | StmtExpr ({ Kind = ExprKind.ExprIf (c, t, f) } as e) ->
+        let arm body : MatchCase = { Pattern = synPat PatWildcard; Guard = None; Body = body }
+        writes e { Tested = c; Matches = false; Cases = [ arm t; arm f ]; Wrap = id }
+    | _ -> None
+
+/// The statement lists nested in `s`: a loop's body, a choice's arms.
+let internal nestedStmts (s: Stmt) : Stmt list list =
+    match unwrapStmt s with
+    | StmtForIn (_, _, body) -> [ body ]
+    // (an arm that ends in a write carries it as its last expression)
+    | ChoiceStmt (arms, _) -> arms |> List.map (fun (ss, fin) -> ss @ (fin |> Option.map StmtExpr |> Option.toList))
+    | _ -> []
+
 /// `note`: told every let bound, with the annotation `toStmts` is to restore.
 let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -> unit) (stmts: Stmt list) : Result<NStmt list, string> =
-    let one stmt =
+    let one stmt : Result<NStmt list, string> =
         match unwrapStmt stmt with
         | StmtSpanned _ -> err fname "internal: unwrapStmt left a span"
+        | StmtLet { Pattern = { Kind = PatternKind.PatVar _ }; Value = ChoiceValue _ } as s -> convertChoice fname note s
         | StmtLet binding ->
             match binding.Pattern.Kind with
             | PatternKind.PatVar name ->
@@ -922,10 +1079,10 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                                when literalDecides binding.Value -> Some ty
                            | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
                            | _ -> None)
-                Ok (NLet (name, isMut, value))
-            | _ -> err fname "tuple/struct patterns in let are not differentiable (v1); bind names individually"
+                Ok [ NLet (name, isMut, value) ]
+            | _ -> err fname "tuple/struct patterns in let are not differentiable (v1), but for a tuple written in place, `let (a, b) = (x, y)`; bind names individually"
         | StmtExpr { Kind = ExprKind.ExprAssign (lhs, rhs) } ->
-            Ok (NAssign (lhs, rhs))
+            Ok [ NAssign (lhs, rhs) ]
         | StmtAssign (lhs, op, rhs) ->
             // Defensive: the parser emits ExprAssign, but normalize
             // StmtAssign if one arrives.
@@ -936,14 +1093,46 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                 | AssignSub -> sub lhs rhs
                 | AssignMul -> mul lhs rhs
                 | AssignDiv -> div lhs rhs
-            Ok (NAssign (lhs, rhs'))
+            Ok [ NAssign (lhs, rhs') ]
+        | ChoiceStmt _ as s -> convertChoice fname note s
         | StmtExpr _ ->
             err fname "bare expression statements are not supported in differentiated code"
         | StmtForIn (var, { Kind = ExprKind.ExprDotDot (lo, hi) }, body) ->
-            convertStmts fname note body |> Result.map (fun nbody -> NFor (var, lo, hi, nbody))
+            convertStmts fname note body |> Result.map (fun nbody -> [ NFor (var, lo, hi, nbody) ])
         | StmtForIn _ ->
             err fname "for-in ranges must use the a..b form in differentiated code"
-    stmts |> traverseR one
+    stmts |> traverseR one |> Result.map List.concat
+
+/// `let y = if c then .. else ..`, `let y = match ..`, and either as a statement.
+and private convertChoice (fname: string) (note: string -> TypeExpr option -> unit) (s: Stmt) : Result<NStmt list, string> =
+    let choice (bind: (string * bool) option) (typed: Expr -> Expr) (c: SurfaceChoice) =
+        c.Cases
+        |> traverseR (fun k ->
+            // (a block that ends in a write or in another choice carries it as its last expression)
+            let ss, fin =
+                match bind, armParts k.Body with
+                | None, (ss, Some last) -> (ss @ [ StmtExpr last ], None)
+                | _, parts -> parts
+            match bind, fin with
+            | Some _, None -> err fname "an arm of this choice has no value"
+            | _ ->
+                convertStmts fname note ss |> Result.map (fun body ->
+                    { Pattern = k.Pattern; Guard = k.Guard; Body = body; Value = fin |> Option.map (c.Wrap >> typed) }))
+        |> Result.map (fun arms -> [ NIf { Bind = bind; Test = c.Tested; IsMatch = c.Matches; Arms = arms; Recorded = None } ])
+    match s with
+    | StmtLet ({ Pattern = { Kind = PatternKind.PatVar name }; Value = ChoiceValue c } as b) ->
+        let scalar =
+            match b.Type with
+            | Some ((TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128) as ty)
+            | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" | "Complex64" | "Complex128"), []) as ty) -> Some ty
+            | _ -> None
+        note name (match scalar with Some _ -> None | None -> b.Type)
+        choice (Some (name, (b.Mutability = BindMut))) (fun e -> match scalar with Some ty -> inheritSpan e (ExprTyped (e, ty)) | None -> e) c
+    | StmtExpr { Kind = ExprKind.ExprMatch (m, cases) } -> choice None id { Tested = m; Matches = true; Cases = cases; Wrap = id }
+    | StmtExpr { Kind = ExprKind.ExprIf (c, t, f) } ->
+        let arm p body : MatchCase = { Pattern = synPat p; Guard = None; Body = body }
+        choice None id { Tested = c; Matches = false; Cases = [ arm (PatLit (LitBool true)) t; arm PatWildcard f ]; Wrap = id }
+    | _ -> err fname "internal: not a choice"
 
 /// A function body is either a block or a bare expression.
 let internal convertBody (fname: string) (note: string -> TypeExpr option -> unit) (body: Expr) : Result<NStmt list * Expr, string> =
@@ -997,6 +1186,16 @@ let internal zeroFormerOfCount (n: int64) (ty: TypeExpr) : Expr =
     syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (syn (ExprLit (LitInt n))) ]) ]),
                                       syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), ty))))))))
+
+/// A zero buffer of rank 2 and more, as `GradExpand.zeroFillOfDims` spells it, and its
+/// extents. It reads nothing, and nothing flows back into it.
+let internal (|ZeroFormer|_|) (e: Expr) : int list option =
+    match e.Kind with
+    | ExprKind.ExprCompute { Kind = ExprKind.ExprBinOp (_, OpApply,
+                                                        { Kind = ExprKind.ExprMethodFor [ { Kind = ExprKind.ExprRange slots } ] },
+                                                        { Kind = ExprKind.ExprLambda (_, None, { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitFloat 0.0) }, _) }) }) } ->
+        slots |> traverseO (function TyIdx { Kind = ExprKind.ExprLit (LitInt n) } -> Some (int n) | _ -> None)
+    | _ -> None
 
 /// The bounds of a `subset`'s range: lo, and hi unless it runs to the end of the axis. None when one is not a
 /// literal here (SubsetForms has already written every bound over module statics as its value).
@@ -1072,6 +1271,7 @@ let rec internal luFactorsOf (stmts: NStmt list) : Map<string, string> =
         | NLet (f, _, { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "__math_lu" }, [ { Kind = ExprKind.ExprVar a } ]) }) ->
             Map.add f a acc
         | NFor (_, _, _, body) -> Map.fold (fun m k v -> Map.add k v m) acc (luFactorsOf body)
+        | NIf b -> b.Arms |> List.fold (fun acc a -> Map.fold (fun m k v -> Map.add k v m) acc (luFactorsOf a.Body)) acc
         | _ -> acc) Map.empty
 /// The matrix behind a solve's factor operand: `f[0]` with `f` a recorded
 /// factor. Anything else (the two-halves spelling, a factor from outside the
@@ -1134,6 +1334,9 @@ let rec internal producesArray (ctx: Ctx) (dims: Map<string, int list>) (arrays:
     | ExprKind.ExprSort _ | ExprKind.ExprUnique _
     | ExprKind.ExprIntersect _ | ExprKind.ExprUnion _ -> true
     | ExprKind.ExprTyped (_, t) when isArrayTy ctx t -> true
+    | ExprKind.ExprIf (_, t, f) -> go t || go f
+    | ExprKind.ExprMatch (_, cases) -> cases |> List.exists (fun c -> go c.Body)
+    | ExprKind.ExprBlock (_, Some fin) -> go fin
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner
     | ExprKind.ExprGuard (_, inner) | ExprKind.ExprTyped (inner, _) -> go inner
     | ExprKind.ExprUnaryOp (_, inner) -> operand inner

@@ -441,6 +441,14 @@ module Codes =
             // BL3040: G537, the owner's ruling of 2026-12-20 -- the
             // constraints of a static struct admit no cell of its box.
             "BL3040", "constraints admit no cell"
+            // BL3041: G769, the owner's ruling of 2026-12-27 -- a value whose
+            // scale neither a return type nor an annotation fixes.
+            "BL3041", "the result's unit is not written"
+            // BL3043: decision G827 -- the clause reads coordinates as signed Int64.
+            "BL3043", "unsigned value past Int64 in a where clause"
+            // BL3045: decision G336 -- `@>>` over two different loops, or over
+            // something that is no loop application.
+            "BL3045", "composition over different loops"
             "BL3999", "type error"
             // BL4xxx: constraints / static
             "BL4001", "constraint violation"
@@ -684,6 +692,10 @@ module Codes =
             // and `blade run` reports the exit under this code
             // (Build.describeCrashExitAfter).
             "BL8017", "stack overflow"
+            // A NaN would be stored, shown or used to decide something (decision
+            // G848, formalism 2.4): under BLADE_NAN_POISON, off by default. The
+            // tests are placed by NanPoison.markModule.
+            "BL8018", "a NaN would be used"
             // BL9xxx: internal compiler errors
             "BL9001", "internal compiler error"
             "BL9002", "internal codegen invariant violated"

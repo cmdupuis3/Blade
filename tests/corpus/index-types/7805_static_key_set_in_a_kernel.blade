@@ -1,0 +1,27 @@
+// TEST: A key set known at compile time, walked and read inside a kernel that runs many times
+// WARN: BL4010
+// The key tables (one written as a rule the compiler enumerates, one in closed
+// form) are built once and shared by every evaluation of the kernel; each result
+// is its own array.
+//   odd products of 0..4 x 0..4: i, j both odd -> (1,1) (1,3) (3,1) (3,3)
+//   band |i - j| <= 1 over 0..4: 13 cells
+static struct Odd { i: Int64<min=0, max=4>, j: Int64<min=0, max=4> } where (i * j) % 2 == 1
+static struct Near { i: Int64<min=0, max=4>, j: Int64<min=0, max=4> } where abs(i - j) <= 1
+let table = method_for(0..100) <@> lambda(k) -> {
+    let r = method_for(range<Odd>) <@> lambda(i, j) -> Int64(k) * 100 + i * 10 + j |> compute
+    r((3, 1)) - r((1, 3)) + reduce(r, (+))
+} |> compute
+let band = method_for(0..100) <@> lambda(k) -> {
+    let r = method_for(range<Near>) <@> lambda(i, j) -> Int64(k) * 100 + i * 10 + j |> compute
+    r((4, 3)) - r((3, 4)) + reduce(r, (+))
+} |> compute
+// table(k) = 18 + 400 k + (11 + 13 + 31 + 33) = 400 k + 106
+// band(k) = 9 + 1300 k + 11 * 26 = 1300 k + 295   (the rows' and the columns' sums are 26)
+let t0 = table(0)
+let t99 = table(99)
+let b0 = band(0)
+let b99 = band(99)
+// EXPECT: t0 = 106
+// EXPECT: t99 = 39706
+// EXPECT: b0 = 295
+// EXPECT: b99 = 128995

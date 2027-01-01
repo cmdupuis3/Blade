@@ -1,6 +1,7 @@
 // TEST: A Named Method-Composition Stage Given Bool Values Is Refused (rejects)
-// ERROR: BL3001 @ 12:1
-// ERROR-CONTAINS: is not a number, and Blade converts nothing implicitly
+// ERROR: BL3045
+// ERROR-CONTAINS: the two sides walk different loops
+// Decision G336 (2026-12-27): the two sides walk different loops, which is refused before the stage is judged (BL3045).
 // ============================================================================
 // R11: functions/929 with the right stage bound to a name first. Base
 // printed `r = [2.0, 0.0]` (the Bools doubled; the LLVM lane fell back to

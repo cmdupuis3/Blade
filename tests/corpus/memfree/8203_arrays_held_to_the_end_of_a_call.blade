@@ -1,0 +1,54 @@
+// TEST: arrays a call holds to its end are freed once, and not when the result is one of them
+// Gap G1315: a function keeps what a waiting map or a second name may still read (`frame_pools`). One, several, more
+// than the holder keeps in place, arrays large enough for the heap, and a result that is held itself.
+type S = Idx<4>
+type L = Idx<70>
+type U = Array<Float64 like S, S>
+type V = Array<Float64 like S>
+type W = Array<Float64 like L>
+function reject(u: U, v: V) -> V = {
+    let coef = method_for(u) <@> lambda(row: V) -> {
+        let len2 = prodsum(row, row)
+        if len2 > 0.0 then prodsum(v, row) / len2 else Float64(0.0)
+    } |> compute
+    v - (method_for(transpose(u, [0, 1])) <@> lambda(col: V) -> prodsum(col, coef))
+}
+function large(v: W, k: Float64) -> W = {
+    let coef = v * k |> compute
+    v - (method_for(range<L>) <@> lambda(i) -> coef(i) * 0.5)
+}
+function many(v: W, k: Float64) -> W = {
+    let mut a = v * k |> compute
+    let r1 = a
+    a = a + 1.0 |> compute
+    let r2 = a
+    a = a + 1.0 |> compute
+    let r3 = a
+    a = a + 1.0 |> compute
+    let r4 = a
+    a = a + 1.0 |> compute
+    let r5 = a
+    a = a + 1.0 |> compute
+    a = a + r1(0) + r2(1) + r3(2) + r4(3) + r5(4) |> compute
+    a
+}
+function picks(v: W, k: Float64) -> W = {
+    let mut a = v * k |> compute
+    let b = v + k |> compute
+    let taken = if k > 1.0 then { a = b
+                                  1.0 } else 0.0
+    a
+}
+let u0: U = [[1.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 4.0]]
+let v0: V = [1.0, 2.0, 3.0, 4.0]
+let w0: W = method_for(range<L>) <@> lambda(i) -> Float64(i) |> compute
+let r = reject(u0, v0)
+let t1 = reduce(method_for(range<Idx<30>>) <@> lambda(k) -> reduce(reject(u0, v0 * Float64(k)), (+)), (+))
+let t2 = reduce(method_for(range<Idx<30>>) <@> lambda(k) -> reduce(large(w0, Float64(k)), (+)), (+))
+let t3 = reduce(method_for(range<Idx<30>>) <@> lambda(k) -> reduce(many(w0, Float64(k)), (+)), (+))
+let t4 = reduce(method_for(range<Idx<4>>) <@> lambda(k) -> reduce(picks(w0, Float64(k)), (+)), (+))
+// EXPECT: r = [0.0, 0.0, 3.0, 0.0]
+// EXPECT: t1 = 1305.0
+// EXPECT: t2 = -452812.5
+// EXPECT: t3 = 1386525.0
+// EXPECT: t4 = 7595.0

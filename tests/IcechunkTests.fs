@@ -1216,7 +1216,7 @@ let runIcechunkTests () =
                      && Array.forall2 (fun (a: float) (b: float) -> abs (a - b) <= 1e-12 * max 1.0 (abs b)) got expected)
                     (if got.Length <> expected.Length then $"{got.Length} vs {expected.Length} values"
                      else sprintf "%A" (Array.truncate 8 got))
-            | Blade.ProviderRegistry.PInts _ ->
+            | Blade.ProviderRegistry.PInts _ | Blade.ProviderRegistry.PNats _ ->
                 check ($"read: {label} -- values") false "payload came back as int64, not float"
 
     (try
@@ -1477,10 +1477,11 @@ let total = reduce(A, (+), axes = 2)
         loadAsModule (IRBuilder()) binding key
 
     /// The refusal a diverged axis earns: the ordinary NAMED-AXIS refusal, in
-    /// whichever of its two wordings applies -- the rank->=2 product rule
-    /// ("same axis tags and extents") for a 2-D variable, BL3027's rank-1
-    /// co-iteration message for a 1-D one. Both are the same fact: two index
-    /// types with different names are not one index space.
+    /// whichever of its three wordings applies -- the rank->=2 product rule
+    /// ("same axis tags and extents"), the rule that axes pair by position
+    /// ("two names on one axis must be the same name"), or BL3027's rank-1
+    /// co-iteration message. All are the same fact: two index types with
+    /// different names are not one index space.
     ///
     /// AND NO RAW PROVENANCE TAG, anywhere in the text. An axis tag is an
     /// internal identity ("__icaxis|lat@ic_launder:9f3a1c2b4d5e6f70#2") and the
@@ -1492,7 +1493,9 @@ let total = reduce(A, (+), axes = 2)
     let refusesOnAxes (r: Result<'a, string>) : bool =
         match r with
         | Error e ->
-            (e.Contains "same axis tags and extents" || e.Contains "DIFFERENT index types")
+            (e.Contains "same axis tags and extents" || e.Contains "DIFFERENT index types"
+             // (axes pair by position since decision G1091: two names on one axis)
+             || e.Contains "two names on one axis must be the same name")
             && not (e.Contains axisTagPrefix)
             && not (e.Contains providerPoolTagPrefix)
             && not (e.Contains providerOrbPoolTagPrefix)
@@ -3047,7 +3050,7 @@ let a: Array<Float64 like A> = b
                         // generator's docstring without reading an array dump.
                         check $"golden read: {label} -- whole-array sum is {total}"
                             (Array.sum got = total) (sprintf "%f" (Array.sum got))
-                    | Blade.ProviderRegistry.PInts _ ->
+                    | Blade.ProviderRegistry.PInts _ | Blade.ProviderRegistry.PNats _ ->
                         check $"golden read: {label}" false "payload came back as int64, not float"
             readsGolden mainKeyG "temp" gTempMain [4; 5] 3060.0 "branch main -> the corrected field"
             readsGolden tagKeyG "temp" gTempV1 [4; 5] 3040.0 "tag v1.0 -> the raw field"

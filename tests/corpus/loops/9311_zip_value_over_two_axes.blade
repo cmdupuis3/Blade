@@ -1,0 +1,18 @@
+// TEST: A Zip Over Two Axes As A Value
+// Decision G1084, over more than one axis: every cell is a tuple, and a partial read is a row of them. A range over two
+// axes gives its cell the tuple of its coordinates.
+type I = Idx<2>
+type J = Idx<2>
+let a: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0]]
+let m: Array<Int64 like I, J> = [[1, 2], [3, 4]]
+let z = zip(a, m)
+let w = z |> compute
+let c = z(1, 0)
+let row = z(1)
+let placed = zip(range<I, J>, a) |> compute
+let sums = method_for(z) <@> lambda(x, k) -> x * Float64(k) |> compute
+// EXPECT: w = [[(1.0, 1), (2.0, 2)], [(3.0, 3), (4.0, 4)]]
+// EXPECT: c = (3.0, 3)
+// EXPECT: row = [(3.0, 3), (4.0, 4)]
+// EXPECT: placed = [[((0, 0), 1.0), ((0, 1), 2.0)], [((1, 0), 3.0), ((1, 1), 4.0)]]
+// EXPECT: sums = [[1.0, 4.0], [9.0, 16.0]]

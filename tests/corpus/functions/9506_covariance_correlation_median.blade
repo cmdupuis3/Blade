@@ -1,0 +1,26 @@
+// TEST: stats: covariance, correlation and median of rows, as functions and as kernels
+// By hand: a and b have mean 2.5 and deviations (-1.5, -0.5, 0.5, 1.5) and (-0.5, -1.5, 1.5, 0.5), so the products sum to
+// 3 and the covariance is 3/4; both variances are 5/4.
+from stats import covariance, correlation, median, variance
+let a = Float64([1.0, 2.0, 3.0, 4.0])
+let b = Float64([2.0, 1.0, 4.0, 3.0])
+let c = covariance(a, b)
+let r = correlation(a, b)
+let same_as_variance = covariance(a, a) == variance(a)
+let even = median(b)
+let odd = median(Float64([3.0, 1.0, 2.0]))
+let one = median([5.0])
+let X = Float64([[1.0, 2.0, 3.0, 4.0], [2.0, 1.0, 4.0, 3.0]])
+let C = method_for(X, X) <@> covariance |> compute
+let M = method_for(X) <@> median |> compute
+let with_nan = median([1.0, 0.0, 2.0] / [1.0, 0.0, 1.0])
+let nan_is_kept = with_nan != with_nan
+// EXPECT: c = 0.75
+// EXPECT: r = 0.6
+// EXPECT: same_as_variance = true
+// EXPECT: even = 2.5
+// EXPECT: odd = 2.0
+// EXPECT: one = 5.0
+// EXPECT: C = [[1.25, 0.75], [1.25]]
+// EXPECT: M = [2.5, 2.5]
+// EXPECT: nan_is_kept = true

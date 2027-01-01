@@ -1,0 +1,5 @@
+// TEST: An Empty Static Struct With A Large Box (rejects)
+// Gap G1341: the contradiction is found without counting. The second conjunct needs an odd number
+// that is even.
+// ERROR: BL3040
+static struct None { a: Int64<min=0, max=1000000000000>, b: Int64<min=0, max=1000000000000> } where 2 * a - 2 * b == 1

@@ -6,13 +6,17 @@
 //
 // Report protocol: exactly one line on stderr at process exit --
 //   BLADE-MEMCHECK: baseline_bytes=<B> final_bytes=<F> outstanding_bytes=<D>
-//   outstanding_blocks=<N> allocs=<A> frees=<R> asan=<0|1>
+//   outstanding_blocks=<N> allocs=<A> frees=<R> asan=<0|1> peak_blocks=<P>
 // where D = F - B. `outstanding_bytes` counts bytes allocated after
 // instrumentation start and never freed: module-level bindings (deliberately
 // leaked -- see the "Deterministic deallocation" block in CodeGen.fs) plus
 // any escape from the scope-exit free discipline. A per-call or per-iteration
 // leak shows up as outstanding_bytes scaling with the trip count, far above
 // the module-binding footprint; the census harness separates the two by size.
+//
+// `peak_blocks` is the largest number of blocks alive at one time after the
+// start: a loop that frees all its arrays only when it ends shows there, though
+// nothing is outstanding.
 //
 // Accounting uses __sanitizer_install_malloc_and_free_hooks with our own
 // atomic counters rather than __sanitizer_get_current_allocated_bytes,
@@ -69,13 +73,15 @@ namespace blade_memcheck {
 // safely the instant they are installed regardless of static-init order.
 static std::atomic<long long> g_live_bytes;
 static std::atomic<long long> g_live_blocks;
+static std::atomic<long long> g_peak_blocks;
 static std::atomic<long long> g_allocs;
 static std::atomic<long long> g_frees;
 
 #if BLADE_MEMCHECK_HAS_ASAN
 inline void blade_mc_malloc_hook(const volatile void*, size_t size) {
     g_live_bytes.fetch_add((long long)size);
-    g_live_blocks.fetch_add(1);
+    const long long live = g_live_blocks.fetch_add(1) + 1;
+    for (long long peak = g_peak_blocks.load(); live > peak && !g_peak_blocks.compare_exchange_weak(peak, live); ) {}
     g_allocs.fetch_add(1);
 }
 inline void blade_mc_free_hook(const volatile void* p) {
@@ -108,6 +114,7 @@ struct Report {
 #endif
         baseline_bytes  = g_live_bytes.load();
         baseline_blocks = g_live_blocks.load();
+        g_peak_blocks.store(baseline_blocks);
         // The runtime's failure exit leaves through _Exit, which runs no static
         // destructor: the one report line is printed by this hook instead.
         blade_rt::on_failure_exit(report_on_failure_exit);
@@ -123,10 +130,11 @@ struct Report {
         fprintf(stderr,
                 "BLADE-MEMCHECK: baseline_bytes=%lld final_bytes=%lld "
                 "outstanding_bytes=%lld outstanding_blocks=%lld "
-                "allocs=%lld frees=%lld asan=%d\n",
+                "allocs=%lld frees=%lld asan=%d peak_blocks=%lld\n",
                 baseline_bytes, fin_bytes, fin_bytes - baseline_bytes,
                 fin_blocks - baseline_blocks,
-                g_allocs.load(), g_frees.load(), (int)BLADE_MEMCHECK_HAS_ASAN);
+                g_allocs.load(), g_frees.load(), (int)BLADE_MEMCHECK_HAS_ASAN,
+                g_peak_blocks.load() - baseline_blocks);
     }
 };
 

@@ -1,0 +1,46 @@
+// TEST: A function passed by name converts as one that is called
+// Decision G849, one rule with G769 (27 Dec). `ap(k, q)` was refused (unit-errors/297, and 308 in
+// a function's body): the arrow of `ap` writes the unit of what `k` gives back, so `k` converts.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function ap(f: Float64<km> -> Float64<km>, v: Float64<km>) -> Float64<km> = f(v)
+function into(f: Float64<km> -> Float64<meter>, v: Float64<km>) -> Float64<meter> = f(v)
+function any(f, v) = f(v)
+let k = lambda(x) -> x + h
+function g(x) = x + h
+function above(x) = x > h
+let a = ap(k, q)
+let b = ap(g, q)
+let c = ap(lambda(x) -> x + h, q)
+// the arrow's result is in another scale than its parameter
+let d = into(g, q)
+let e = into(lambda(x) -> x + h, q)
+// no arrow: the annotation the result flows into
+let i: Float64<meter> = any(g, q)
+let j: Float64<km> = any(k, q)
+let l: Float64<meter> = any(lambda(x) -> x + h, q)
+// in a function's body
+function o(z: Float64<km>) = { let k = lambda(x) -> x + h
+  ap(k, z) }
+let m = o(q)
+// a predicate and a sort key by name
+let n = mask(xs, above)
+function key(x) = h - x
+let p = sort(xs, key)
+let r = any(above, q)
+// EXPECT: a = 2.5
+// EXPECT: b = 2.5
+// EXPECT: c = 2.5
+// EXPECT: d = 2500.0
+// EXPECT: e = 2500.0
+// EXPECT: i = 2500.0
+// EXPECT: j = 2.5
+// EXPECT: l = 2500.0
+// EXPECT: m = 2.5
+// EXPECT: n = [true, true]
+// EXPECT: p = [2.0, 1.0]
+// EXPECT: r = true

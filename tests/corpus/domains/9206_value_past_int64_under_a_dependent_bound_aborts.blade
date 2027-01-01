@@ -1,0 +1,7 @@
+// TEST: A Value Past Int64 Under A Bound That Names Other Fields (aborts)
+// Decision G827: `max=a + b` is read signed, so it does not keep `c` in Int64's range itself.
+// ABORT: BL8001
+// ABORT: 'c' is past Int64's range
+static struct Dep { a: Nat, b: Nat, c: Nat<min=0, max=a + b> }
+let half = Nat(9223372036854775807)
+let bad = Dep { a = 1, b = 1, c = half + 6 }

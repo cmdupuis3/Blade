@@ -1,0 +1,8 @@
+// TEST: the cells of an outer product are stores (aborts)
+type I = Idx<3>
+let nought: Float64 = 0.0
+let a: Array<Float64 like I> = [1.0, 2.0, 0.0]
+let b: Array<Float64 like I> = [1.0 / nought, 2.0, 3.0]
+let c = b [*] a
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'c'

@@ -1,0 +1,13 @@
+// TEST: Orbit FMA handles full, fixed-prefix and signed floating sums
+type N = Idx<4>
+type M = Idx<3>
+let S: Array<Float64 like SymIdx<4,N>> = method_for(range<SymIdx<4,N>>) <@> lambda(i,j,k,l) -> Float64(i) * 100.0 + Float64(j) * 10.0 + Float64(k) + Float64(l) |> compute
+let row = reduce(S,(+),axes = 3)
+let T: Array<Float64 like SymIdx<2,M>, AntisymIdx<2,M>> = method_for(range<SymIdx<2,M>>, range<AntisymIdx<2,M>>) <@> lambda(i,j,k,l) -> Float64(i) + Float64(j) + 1.0 |> compute
+let energy = reduce(method_for(range<M,M,M,M>) <@> lambda(i,j,k,l) -> T(i,j,k,l)*T(i,j,k,l), (+), 7.0, axes = 4)
+let balance = reduce(T,(+),axes = 4)
+let score = reduce(method_for(range<M,M,M,M>) <@> lambda(i,j,k,l) -> T(i,j,k,l)*(T(i,j,k,l)+1.0), (+), axes = 4)
+// EXPECT: row = [612.0, 3592.0, 4664.0, 4908.0]
+// EXPECT: energy = 565.0
+// EXPECT: balance = 0.0
+// EXPECT: score = 558.0

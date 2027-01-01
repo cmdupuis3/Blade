@@ -29,6 +29,110 @@ open Blade.TypeCheckInferEntries
 open Blade.TypeCheckInferRecArray
 open Blade.TypeCheckInferArrayOps
 
+/// Counts are a property of the index type. A named array supplies that type
+/// without a read or a force. Evaluate the coordinates once, in source order.
+let inferOrbitCount ({ InferEntries.InferExpr = infer }) (env: TypeEnv) (span: Span) (name: string) (args: Expr list) =
+    let slice = name = "orbit_count_at"
+    let err text = Error (BuiltinArgErr $"{name}: {text}")
+    let intTy = IRTScalar ETInt64
+    let mk kind ty = mkTypedSpan kind ty span
+    let lit n = mk (TExprLit (LitInt n)) intTy
+    let bin op x y = mk (TExprBinOp (Elementwise, op, x, y)) intTy
+    let eq x y = mk (TExprBinOp (Elementwise, OpEq, x, y)) (IRTScalar ETBool)
+    let choose c x y = mk (TExprIf (c,x,y)) intTy
+    let occurrences x ys =
+        ys |> List.map (fun y -> choose (eq x y) (lit 1L) (lit 0L))
+           |> List.fold (bin OpAdd) (lit 0L)
+    let factor (ix: IRIndexType) law output xs =
+        let r = ix.Rank
+        let numer =
+            match output with
+            | None -> lit (int64 (OrbitCardinality.maximum law))
+            | Some a -> bin OpMul (lit (int64 (OrbitCardinality.factorial (r-1)))) (occurrences a xs)
+        // The j-th appearance of a coordinate contributes j to its
+        // factorial. No sort, inversion table or scalar division in the value type.
+        let repeats = xs |> List.mapi (fun i x -> occurrences x (List.take i xs)) |> List.tail
+        match law with
+        | OrbitCardinality.Strict _ ->
+            choose (eq (List.fold (bin OpAdd) (lit 0L) repeats) (lit 0L)) numer (lit 0L)
+        | OrbitCardinality.Singleton -> numer
+        | OrbitCardinality.Multinomial _ ->
+            let denominator = repeats |> List.fold (fun d m -> bin OpMul d (bin OpAdd (lit 1L) m)) (lit 1L)
+            bin OpDiv numer denominator
+    match args with
+    | ({ Kind = ExprKind.ExprVar _ } as source) :: coords ->
+      infer env source |> Result.bind (fun a ->
+        match env.Shared.Subst.Resolve a.Type with
+        | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
+            let axes = at.IndexTypes
+            let unsupported (ix: IRIndexType) =
+                ix.OrbitCardinality.IsNone || ix.Rank < 1 || ix.Rank > 20 ||
+                slotIsEnumIdx env ix || (tryEvalIntIR ix.Extent).IsNone
+            let logical = axes |> List.sumBy _.Rank
+            let required = logical + (if slice then 1 else 0)
+            if required <> coords.Length then err $"expected {required} coordinates after the array, got {coords.Length}"
+            elif axes |> List.exists unsupported then
+                err "use independent static Idx, SymIdx, AntisymIdx or HermitianIdx axes of rank up to 20"
+            else
+            let laws = axes |> List.choose _.OrbitCardinality
+            let limit = List.fold (fun w law -> w * OrbitCardinality.maximum law) 1I laws
+            if limit > bigint System.Int64.MaxValue then err "the product of the maximum orbit sizes exceeds Int64"
+            else
+            let slots = axes |> List.collect (fun ix -> List.replicate ix.Rank ix)
+            let slots = if slice then axes.Head :: slots else slots
+            let slots = slots |> List.map (fun ix -> { ix with Rank = 1; Symmetry = SymNone })
+            let one (ix: IRIndexType) (e: Expr) =
+                infer env e |> Result.bind (fun t ->
+                    match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
+                    | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64)
+                    | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64), _) -> Ok t
+                    | IRTInfer _ when (subscriptLiteralValue t).IsSome -> Ok { t with Type = intTy }
+                    | IRTInfer _ ->
+                        let expected =
+                            match ix.Tag with
+                            | Some tag when not (tag.StartsWith "__") -> IRTIdxTagged (intTy, IRefNamed tag)
+                            | _ -> intTy
+                        unify env.Shared.Subst t.Type expected |> Result.map (fun _ -> { t with Type = expected })
+                    | _ -> err "coordinates must be scalar integers or index values")
+            List.zip slots coords |> List.fold (fun state (ix,e) ->
+                state |> Result.bind (fun acc -> one ix e |> Result.map (fun t -> t :: acc))) (Ok [])
+            |> Result.bind (fun rev ->
+                let ts = List.rev rev
+                checkArrayIndexTags env a { at with IndexTypes = slots } ts |> Result.map (fun () ->
+                    let literals = List.choose subscriptLiteralValue ts
+                    if literals.Length = ts.Length then
+                        let coords = if slice then literals.Tail else literals
+                        let w, _ =
+                            (List.zip axes laws |> List.indexed) |> List.fold (fun (w,rest) (i,(ix,law)) ->
+                                let key, tail = List.splitAt ix.Rank rest
+                                let m =
+                                    if slice && i = 0 then OrbitCardinality.at law literals.Head key
+                                    else OrbitCardinality.count law key
+                                w*m, tail) (1I, coords)
+                        lit (int64 w)
+                    else
+                    let bindings =
+                        List.map2 (fun (ix: IRIndexType) t ->
+                            let id = env.Shared.Builder.FreshId()
+                            let label = $"__orbit_arg{id}"
+                            let v =
+                                match subscriptLiteralValue t with
+                                | Some k -> lit k
+                                | None ->
+                                    let cast = mk (TExprUnaryOp (OpCast "Int64", t)) intTy
+                                    checkedIndexConversion env cast intTy (defaultArg ix.Tag "axis") (Option.get (tryEvalIntIR ix.Extent)) span
+                            label, id, v) slots ts
+                    let vs = bindings |> List.map (fun (label,id,_) -> mk (TExprVar (label,id,None)) intTy)
+                    let values = if slice then List.tail vs else vs
+                    let result, _ =
+                        (List.zip axes laws |> List.indexed) |> List.fold (fun (w,rest) (i,(ix,law)) ->
+                            let xs, tail = List.splitAt ix.Rank rest
+                            let output = if i = 0 && slice then Some vs.Head else None
+                            bin OpMul w (factor ix law output xs), tail) (lit 1L, values)
+                    List.foldBack (fun (label,id,v) body -> mk (TExprLet (label,id,v,body)) intTy) bindings result))
+        | _ -> err "expected a named array with concrete index types")
+    | _ -> err "expected an array name followed by its logical coordinates"
+
 let rec inferLoadCompound ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (varE: Expr) (maskE: Expr) (alias: string) : TypeResult<TypedExpr> =
     inferExpr env varE |> Result.bind (fun tVar ->
     inferExpr env maskE |> Result.bind (fun tMask ->
@@ -352,6 +456,28 @@ and private intrinsicOperand (env: TypeEnv) (name: string) (resolvedArg: IRType)
         pureNumberOperand env $"{name}()" units tArg
         |> Result.map (fun t -> (IR.getUnits (env.Shared.Subst.Resolve t.Type), t))
 
+/// The type an elementwise projection (`abs`, `real`, `imag`, `arg`: projectionKind) gives of an operand that is still
+/// the open variable `vid`: what `kind` makes of the variable (Subst.ProjectionVar), so an array operand gives an array
+/// and the component width follows the instance. A `T^k` operand (k >= 1) is given its array shape first, so the
+/// projection is its ELEMENT's: an array-shaped projection minted later (a fold over the result) would carry a fresh
+/// element with no relation (D4). Only a SIGNATURE variable is shaped (a `T^k` parameter, or an array operation over one
+/// that keeps its type): a late-typed call result (`abs(lmean(v))`) is a scalar whose variable may carry an arity
+/// constraint it does not own, and shaping it would make that call's own scalars arrays (functions/198, G491).
+and private projectionOfOpen (env: TypeEnv) (tArg: TypedExpr) (name: string) (kind: DerivedKind) (vid: int) : TypeResult<IRType> =
+    let subst = env.Shared.Subst
+    let inSignature =
+        lazy (env.CurrentSignature |> List.exists (fun t -> (freeInferVars subst (subst.Resolve t)).Contains vid))
+    match subst.GetArityConstraint vid with
+    | Some k when k >= 1 && subst.IsPolymorphicId vid && inSignature.Value ->
+        requireArrayArgMinRank env tArg name k |> Result.map (fun arr ->
+            let elem =
+                match IR.stripUnits (subst.Resolve arr.ElemType) with
+                | IRTInfer eid -> subst.ProjectionVar (eid, kind)
+                | IRTScalar et -> IRTScalar (derivedElem kind et)
+                | _ -> arr.ElemType
+            mkArrayLike { arr with ElemType = elem })
+    | _ -> Ok (subst.ProjectionVar (vid, kind))
+
 // ---- abs(x): polymorphic numeric intrinsic ----
 // Deliberately NOT in mathIntrinsics (those are real-valued, typed
 // Float64, and carry derivative rules); abs preserves its operand's
@@ -375,34 +501,15 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             (match env.CurrentGenericObligations with
              | Some acc when env.Shared.Subst.IsPolymorphicId vid -> acc.Add(GONumericOperand (vid, "abs()", false))
              | _ -> ())
-            // abs of a complex is real: over a GENERIC operand the result is the operand's real counterpart (Subst.
-            // RealPartVar) -- the operand's type at a real instance, the component width at a complex one. A `T^k`
-            // operand (k >= 1) is given its array shape first, so the counterpart is its ELEMENT's: an array-shaped
-            // counterpart minted later (a fold over the result) would carry a fresh element with no relation (D4).
-            // Only a SIGNATURE variable is shaped (a `T^k` parameter, or an array operation over one that keeps its
-            // type): a late-typed call result (`abs(lmean(v))`) is a scalar whose variable may carry an arity constraint
-            // it does not own, and shaping it would make that call's own scalars arrays (functions/198, G491).
-            let inSignature =
-                env.CurrentSignature |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains vid)
-            match env.Shared.Subst.GetArityConstraint vid with
-            | Some k when k >= 1 && inSignature && env.Shared.Subst.IsPolymorphicId vid ->
-                requireArrayArgMinRank env tArg "abs" k |> Result.map (fun arr ->
-                    let elemR =
-                        match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-                        | IRTInfer eid when env.Shared.Subst.IsPolymorphicId eid -> env.Shared.Subst.RealPartVar eid
-                        | IRTScalar ETComplex64 -> IRTScalar ETFloat32
-                        | IRTScalar ETComplex128 -> IRTScalar ETFloat64
-                        | _ -> arr.ElemType
-                    mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (mkArrayLike { arr with ElemType = elemR }))
-            | _ ->
-            let resTy = if env.Shared.Subst.IsPolymorphicId vid then env.Shared.Subst.RealPartVar vid else tArg.Type
-            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) resTy)
+            projectionOfOpen env tArg "abs" RealCounterpart vid
+            |> Result.map (mkTyped (TExprUnaryOp (OpMath "abs", tArg)))
         // The same operand with a unit on it (a quotient of two generic values): the unit stays, as below.
         | IRTUnitAnnotated (IRTInfer vid, u) when env.Shared.Subst.IsPolymorphicId vid ->
             env.CurrentGenericObligations |> Option.iter (fun acc -> acc.Add(GONumericOperand (vid, "abs()", false)))
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.RealPartVar vid, u)))
         // ...as an open kernel value's does (`abs(r * w)`).
-        | OpenVar _ as t -> Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        | IRTUnitAnnotated (IRTInfer vid, u) when u.Open ->
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.ProjectionVar (vid, RealCounterpart), u)))
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
@@ -495,14 +602,20 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
                     | Some u -> IRTUnitAnnotated (IRTScalar width, u)
                     | None -> IRTScalar width
                 mkTyped (TExprUnaryOp (op, tArg)) resTy)
-        | OpenVar _ ->
-            // Unresolved operand (unannotated kernel/lambda parameter):
-            // DEFER the complex requirement -- the apply-site unification
-            // binds the param to the iterated element type. Result is
-            // provisionally Float64 (the Complex128-operand answer); the
-            // kernel re-stamp corrects the Complex64 width (-> Float32
-            // components).
-            Ok (mkTyped (TExprUnaryOp (op, tArg)) (IRTScalar ETFloat64))
+        | OpenVar vid as t ->
+            // Unresolved operand (an unannotated parameter, of a kernel or of
+            // a function): DEFER the complex requirement -- the apply site
+            // or the call decides what the parameter is. The result is what
+            // the accessor makes of it (projectionOfOpen): its shape, a row's
+            // or a cell's, with each cell's component. A known REAL operand
+            // of a kernel stays the Float64 cell it has always been.
+            let u = match t with IRTUnitAnnotated (_, u) -> Some u | _ -> None
+            (match env.Shared.Subst.GetElemHint vid with
+             | Some h when litClassOf h < 2 && env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid) -> Ok (IRTScalar ETFloat64)
+             | _ -> projectionOfOpen env tArg name (if name = "arg" then ComplexAngle else ComplexPart) vid)
+            |> Result.map (fun ty ->
+                let ty = match u, ty with Some u, IRTInfer _ when name <> "arg" -> IRTUnitAnnotated (ty, u) | _ -> ty
+                mkTyped (TExprUnaryOp (op, tArg)) ty)
         | ArrayElem arr ->
             // COMPLEX array operand: lift elementwise, same synthesis and
             // same eagerness as the math-intrinsic arm above -- `real(Z)`
@@ -645,7 +758,15 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
         match env.Shared.Subst.Resolve t.Type with
         | IRTScalar (ETFloat32 | ETFloat64 as et)
         | IRTUnitAnnotated (IRTScalar (ETFloat32 | ETFloat64 as et), _) -> Some et
+        // a part of a kernel's open cell, whose width is known (`complex(real(c), -imag(c))`, Subst.ProjectionVar)
+        | OpenVar v when not (env.Shared.Subst.ShapeSources v).IsEmpty ->
+            env.Shared.Subst.GetElemHint v |> Option.filter (fun et -> litClassOf et = 1)
         | _ -> None
+    // (such a part is one number here, and says so)
+    let fixedPart (t: TypedExpr) =
+        match env.Shared.Subst.Resolve t.Type, scalarFloat t with
+        | OpenVar v, Some et -> unify env.Shared.Subst (IRTInfer v) (IRTScalar et) |> ignore
+        | _ -> ()
     let inferred = inferExpr env reExpr, inferExpr env imExpr
     // (asked before the checks below pin an open part to a bare number)
     let unitsOpen =
@@ -660,6 +781,8 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
              | [ r; i ] ->
                  (match scalarFloat r, scalarFloat i with
                   | Some a, Some b when a = b ->
+                      fixedPart r
+                      fixedPart i
                       Some (node (if a = ETFloat32 then ETComplex64 else ETComplex128) r i)
                   | _ -> None)
              | _ -> None)
@@ -1057,8 +1180,42 @@ and inferDisplayEmitId ({ InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (
 // element type are transparent (stripUnits) -- a Float<meter> array
 // serializes like a Float array. Compact/ragged storage is rejected with
 // a decompact steer: JSON has no triangular layout, and silently
-// densifying here would hide an allocation.
-and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) : TypeResult<TypedExpr> =
+// densifying here would hide an allocation. `maskE` is the second form's Bool
+// array: plain dense and of the data's shape. Lengths both known here must
+// agree; the others are compared when the program runs (BL8011).
+and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrE: Expr) (maskE: Expr option) : TypeResult<TypedExpr> =
+    let withMask (at: IRArrayType) (tArr: TypedExpr) : TypeResult<TypedExpr> =
+        let json mask = mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr, mask)) (IRTScalar ETString)
+        match maskE with
+        | None -> Ok (json None)
+        | Some m ->
+            inferExpr env m |> Result.bind (fun tMask ->
+                // a parameter of open type (`m: M^1`) takes its shape here, as the data's does
+                (match env.Shared.Subst.Resolve tMask.Type with
+                 | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some at.IndexTypes.Length ->
+                     (match requireArrayArgMinRank env tMask "display.json_array" at.IndexTypes.Length with
+                      | Ok shaped -> unify env.Shared.Subst shaped.ElemType (IRTScalar ETBool) |> ignore
+                      | Error _ -> ())
+                 | _ -> ())
+                match env.Shared.Subst.Resolve tMask.Type with
+                | ArrayElem mt when (match IR.stripUnits (env.Shared.Subst.Resolve mt.ElemType) with IRTScalar ETBool -> true | _ -> false)
+                                    && mt.IndexTypes.Length = at.IndexTypes.Length
+                                    && mt.IndexTypes |> List.forall isPlainDenseIx ->
+                    let clash =
+                        List.zip at.IndexTypes mt.IndexTypes
+                        |> List.tryPick (fun (a, b) ->
+                            match a.Extent, b.Extent with
+                            | IRLit (IRLitInt n), IRLit (IRLitInt k) when n <> k -> Some (n, k)
+                            | _ -> None)
+                    (match clash with
+                     | Some (n, k) -> Error (BuiltinArgErr $"display.json_array: the mask must have the array's shape (an axis of {n} against one of {k})")
+                     | None ->
+                         // two named axes are two axes, whatever their lengths (BL3027), as in `x + w`
+                         List.zip at.IndexTypes mt.IndexTypes
+                         |> List.map (fun (a, b) -> contractedNamesAgree "display.json_array" [ ("the array", a); ("its mask", b) ])
+                         |> List.tryPick (function Error e -> Some e | Ok () -> None)
+                         |> function Some e -> Error e | None -> Ok (json (Some tMask)))
+                | other -> Error (BuiltinArgErr $"display.json_array: the mask must be a dense Bool array of the array's shape, got {ppIRType other}"))
     inferExpr env arrE |> Result.bind (fun tArr ->
         // An abstract-rank parameter (`x: T^1`) is still an
         // inference var carrying only its EXACT-rank arity constraint;
@@ -1113,7 +1270,7 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
                  // site supplies it, and both serializers reject
                  // non-numeric elements there.
                  | IRTInfer _ ->
-                     Ok (mkTyped (TExprDisplayJson (at.IndexTypes.Length, tArr)) (IRTScalar ETString))
+                     withMask at tArr
                  | other ->
                      Error (BuiltinArgErr $"display.json_array: element type must be numeric (Float64/Float32/Int64/Int32), got {ppIRType other}"))
         | ArrayElem at ->

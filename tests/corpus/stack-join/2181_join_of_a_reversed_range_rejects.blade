@@ -1,0 +1,6 @@
+// TEST: Join Of A Reversed Range (rejects)
+// ERROR: BL4004
+// ERROR-CONTAINS: argument 1 is a reversed range
+// Gap G1100: a reversed range has no stored form; it was BL7001 in the C++ lane.
+type I = Idx<3>
+let j = join(reverse<I>, range<I>, 0)

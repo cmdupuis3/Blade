@@ -58,7 +58,11 @@
 ///     (recursion rejected by a depth cap)
 ///   - float array literals
 ///
-/// Deliberately rejected (clean errors): if/match in differentiated code,
+/// `if` and `match` are statements of the fragment (GradBranches): the sweep
+/// runs the adjoint of the arm that ran.
+///
+/// Deliberately rejected (clean errors): a `match` or a block where it is not
+/// always evaluated (`guard`, `&&`, a sort key),
 /// combinator computations AND combinator operators, tuple-pattern lets,
 /// reads of an accumulator from expressions inside the loop that mutates it,
 /// writes to an accumulator after straight-line code has read it,
@@ -81,6 +85,7 @@ open Blade.GradCommon
 open Blade.GradExpand
 open Blade.GradFusion
 open Blade.GradPackUnroll
+open Blade.GradBranches
 open Blade.GradNormalize
 open Blade.GradSweeps
 
@@ -161,6 +166,7 @@ let private otherWidthLocal (w: AdWidth) (stmts: NStmt list) : string option =
                  | Some other when other <> w.Name -> Some $"the local '{n}' is {other} (its value converts, `{other}(...)`) in a {w.Name} function: a derivative is computed at the width of the function's own parameters, so keep the converted value inline (`{w.Name}({other}(x) * {other}(x))`) or declare the function at {other}"
                  | _ -> None)
             | NFor (_, _, _, body) -> go body
+            | NIf b -> b.Arms |> List.tryPick (fun a -> go a.Body)
             | NLet _ | NAssign _ -> None)
     go stmts
 
@@ -249,6 +255,7 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
              | Known (Some u), Some n -> Known (Some (UnitPow (u, n)))
              | _ -> Unknown)
         | ExprKind.ExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr), _, _) -> Known None
+        | ExprKind.ExprBinOp (_, OpMath2 ("min" | "max" | "hypot"), a, b) -> add (g a) (g b)
         | ExprKind.ExprBinOp (_, OpMath2 _, _, _) -> Known None
         | ExprKind.ExprBinOp (_, OpApply, loop, kernel) ->
             // `method_for(A, B) <@> lambda(a, b) -> body` / `method_for(zip(A, B))`
@@ -267,6 +274,7 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
         | ExprKind.ExprBinOp _ -> Unknown
         | ExprKind.ExprUnaryOp (OpNeg, a) -> g a
         | ExprKind.ExprUnaryOp (OpMath ("abs" | "floor" | "ceil"), a) -> g a
+        | ExprKind.ExprUnaryOp (OpMath "sign", _) -> Known None
         | ExprKind.ExprUnaryOp (OpMath _, a) ->
             // Transcendental intrinsics take a dimensionless argument and
             // answer one; over a dimensioned argument the checker rules.
@@ -281,6 +289,8 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
             (match (spine f).Kind with
              | ExprKind.ExprVar n when Map.containsKey n env -> env[n]
              | ExprKind.ExprVar "abs" -> (match args with [a] -> g a | _ -> Unknown)
+             | ExprKind.ExprVar ("min" | "max" | "hypot") -> (match args with [a; b] -> add (g a) (g b) | _ -> Unknown)
+             | ExprKind.ExprVar "sign" -> Known None
              | ExprKind.ExprVar "fma" -> (match args with [a; b; c] -> add (mul (g a) (g b)) (g c) | _ -> Unknown)
              | ExprKind.ExprVar n when isMathIntrinsic n || isBinaryMathIntrinsic n ->
                  if args |> List.forall (fun a -> g a = Known None) then Known None else Unknown
@@ -320,6 +330,11 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
                  | Some (Known None) -> Map.add n (go m rhs) m
                  | _ -> m)
             | NAssign _ -> m
+            | NIf b ->
+                let m = b.Arms |> List.fold (fun m a -> nstmtsEnv m a.Body) m
+                (match b.Bind with
+                 | Some (n, _) -> Map.add n (b.Arms |> List.choose _.Value |> List.fold (fun acc x -> add acc (go m x)) (Known None)) m
+                 | None -> m)
             | NFor (var, _, _, body) -> nstmtsEnv (Map.add var (Known None) m) body |> Map.add var (Known None)) env
     let env0 = paramUnits |> Map.map (fun _ u -> Known u)
     nstmtsEnv env0 stmts
@@ -335,8 +350,11 @@ let private carriesUnit (t: TypeExpr) : bool =
 /// The where-clause every synthesized derivative carries: the `__ad_body`
 /// conjunct alone (Constraints.adBodyConjunct -- the checker's veto on
 /// implicit unit-scale conversion inside the body).
-let private adBodyWhere : WhereClause option =
-    Some { Commutativity = []; Antisymmetry = []; Parallel = []; Repro = false; TDims = []
+/// The derivative of a `where repro` function is one too: it returns the function's
+/// value, and its sweep computes some of the function's values again.
+let private adBodyWhere (fd: FunctionDecl) : WhereClause option =
+    let repro = fd.WhereClause |> Option.exists _.Repro
+    Some { Commutativity = []; Antisymmetry = []; Parallel = []; Repro = repro; TDims = []
            Custom = [ ("__ad_body", []) ] }
 
 /// Does the program being expanded SPELL `n` anywhere (a binding, a
@@ -412,8 +430,14 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     match otherWidthLocal ctx.Width prep.Stmts with
     | Some why -> err fname $"ad.{modeName}: {why}"
     | None ->
-    let stmts = prep.Stmts
     let finalE = prep.FinalE
+    let wholeNumbers =
+        fd.Params |> List.choose (fun p ->
+            match declaredScalar ctx p.Type with
+            | Some (TyInt32 | TyInt64 | TyNamed (("Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), _)) -> Some p.Name
+            | _ -> None) |> Set.ofList
+    let trajectory s = match s with CarryLoop (buf, _, _, _, _, _) -> Some buf | _ -> None
+    recordChoices fname ctx wholeNumbers trajectory (foldInPlace prep.Stmts) |> Result.bind (fun (cells, stmts) ->
     (if vjp then
         (match finalE.Kind with
          | ExprKind.ExprVar _ -> Ok ()
@@ -437,8 +461,15 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     // the values the body overwrites and the sweep needs, bound to lets (gap G869)
     let stmts =
         match factsOf stmts with
-        | (_, Ok _, names) -> saveOverwritten ctx names (fun _ -> true) stmts
-        | _ -> stmts
+        | (_, Ok _, names) ->
+            ownCopiesInArms ctx names stmts |> Result.map (fun stmts ->
+                match factsOf stmts with
+                | (_, Ok _, names) -> saveOverwritten ctx names (fun _ -> true) stmts
+                | _ -> stmts)
+        | _ -> Ok stmts
+    match stmts with
+    | Error m -> err fname m
+    | Ok stmts ->
     checkLoopDiscipline fname ctx stmts |> Result.bind (fun () ->
     let dimsEnv, analyzed, names = factsOf stmts
     let readOnce =
@@ -497,6 +528,10 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                         // built as a zero FILL, never an n-cell literal (G68)
                         dims |> Option.map (fun ds -> NLet (dName n, true, ascribeCot n (zeroFillOfDims ctx ds) (Some ds)))
                 else Some (NLet (dName n, true, ascribeCot n (fLit 0.0) None))
+            | NIf { Bind = Some (n, _) } when Set.contains n diff ->
+                if Set.contains n arrays then
+                    Map.tryFind n dimsEnv |> Option.map (fun ds -> NLet (dName n, true, ascribeCot n (zeroFillOfDims ctx ds) (Some ds)))
+                else Some (NLet (dName n, true, ascribeCot n (fLit 0.0) None))
             | _ -> None)
     // reject function-level diff array locals whose initializer has neither
     // a literal shape nor (C6) a combinator reverse rule with known dims.
@@ -510,8 +545,16 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let badArrayLocal =
         let dimsMsg (form: string) =
             $"is initialized by {form}, whose shape is not statically known here; the reverse sweep sizes a cotangent BUFFER from it, so a partial answer is not available -- annotate the binding `Array<Float64 like Idx<n>, ...>`, or build it from operands with literal extents"
-        stmts |> List.tryPick (fun s ->
+        let rec bad (s: NStmt) =
             match s with
+            // the value of each arm is held to what a `let` of it is
+            | NIf b ->
+                b.Arms |> List.tryPick (fun a ->
+                    a.Body |> List.tryPick bad
+                    |> Option.orElseWith (fun () ->
+                        match b.Bind, a.Value with
+                        | Some (n, m), Some value -> bad (NLet (n, m, value))
+                        | _ -> None))
             | NLet (n, _, value) when Set.contains n diff && Set.contains n arrays ->
                 (match value with
                  | { Kind = ExprKind.ExprArrayLit _ } | ConstFill _ -> None
@@ -557,7 +600,8 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                           | ExprKind.ExprReplicate _ } -> Some (n, dimsMsg "a reindexing combinator")
                  | _ ->
                      Some (n, "must be initialized by an array literal, a constant fill, or a combinator with a reverse rule (`transpose`/`stack`/`sequence`/`replicate`/`join`/`gram`/`guard`/`sort`/`pure`/`compute`); a bare alias or an unsupported combinator is not differentiable in reverse mode"))
-            | _ -> None)
+            | _ -> None
+        stmts |> List.tryPick bad
     match badArrayLocal with
     | Some (n, why) -> err fname $"differentiable array local '{n}' {why}"
     | None ->
@@ -628,13 +672,14 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let stmtsCk, finalCk, cotsCk, revCk =
         checkpointCarries rc hasGradBuffers arrayParams scalarParams paramTys allParams
             stmts finalE (localDecls @ scalarCots) (seed @ reverse)
+    // the names the caller gets back are read behind the last statement
+    let returned = scalarDiff |> List.map (fun p -> dName p) |> Set.ofList
+    let stmtsCk, cotsCk, revCk = Blade.GradFolds.foldWholeSums rc returned stmtsCk cotsCk revCk
     // assemble: forward + primal + cot decls + seed + reverse + return
     let primalName = "__primal"
     letAnnotationOwner.Value <- fname
-    let fwd = toStmts stmtsCk @ [ StmtLet { Pattern = synPat (PatVar primalName)
-                                            Type = None
-                                            Value = finalCk
-                                            Mutability = BindLet } ]
+    let primal = StmtLet { Pattern = synPat (PatVar primalName); Type = None; Value = finalCk; Mutability = BindLet }
+    let fwd = toStmts (cells @ stmtsCk) @ [ primal ]
     let cotDecls = toStmts cotsCk
     let revStmts = toStmts revCk
     let retExpr =
@@ -662,11 +707,11 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     { Name = fname + suffix
       TypeParams = fd.TypeParams
       Params = gradParams
-      WhereClause = adBodyWhere
+      WhereClause = adBodyWhere fd
       ReturnType = retTy
       Body = inheritSpan fd.Body (ExprBlock (fwd @ cotDecls @ revStmts, Some retExpr))
       IsStatic = false
-      NameSpan = noSpan }))))))))))
+      NameSpan = noSpan })))))))))))
 
 let private synthesize (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, string> =
     synthesizeRev ctx fd false
@@ -814,7 +859,7 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
     { Name = fname + jvpSuffix
       TypeParams = fd.TypeParams
       Params = jvpParams
-      WhereClause = adBodyWhere
+      WhereClause = adBodyWhere fd
       ReturnType = Some (TyTuple retTys)
       Body = (letAnnotationOwner.Value <- fname; inheritSpan fd.Body (ExprBlock (toStmts swept, Some retExpr)))
       IsStatic = false
@@ -920,7 +965,7 @@ let private adAliasesOf (decls: Located<Decl> list) : Result<Set<string>, string
 
 /// Expand alias.grad() over one module's declarations. Import-gated: with no
 /// `import ad`, the pass is a no-op and bare `grad(...)` is simply unbound.
-let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list, string> =
+let private expandModule (ctors: Set<string>) (decls: Located<Decl> list) : Result<Located<Decl> list, string> =
     adAliasesOf decls |> Result.bind (fun aliases ->
     if Set.isEmpty aliases then Ok decls
     else
@@ -1020,7 +1065,7 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
     rewritten |> Result.bind (fun decls' ->
         if requestsOrdered.Count = 0 then Ok decls'
         else
-            let ctx = { Decls = funcDecls; TypeAliases = typeAliases; ModuleVals = moduleVals
+            let ctx = { Decls = funcDecls; TypeAliases = typeAliases; ModuleVals = moduleVals; Ctors = ctors
                         ModuleMuts = moduleMuts
                         ModuleLets = moduleLets; Fresh = ref 0
                         NormMemo = System.Collections.Generic.Dictionary()
@@ -1289,7 +1334,7 @@ let fuseProgram (program: Program) : Program =
         // keep minting distinct names (see Ctx.Fresh).
         let freshCell = ref 0
         let ctxNow () =
-            { Decls = funcDecls; TypeAliases = typeAliases; ModuleVals = Set.empty
+            { Decls = funcDecls; TypeAliases = typeAliases; ModuleVals = Set.empty; Ctors = Set.empty
               ModuleMuts = Set.empty
               ModuleLets = Map.empty; Fresh = freshCell
               NormMemo = System.Collections.Generic.Dictionary()
@@ -1351,10 +1396,18 @@ let fuseProgram (program: Program) : Program =
 
 /// Entry point: expand grad() across a program. Errors are compile errors.
 let private expandStr (program: Program) : Result<Program, string> =
+    // (an arm may name a constructor of an imported module, so every module's count)
+    let ctors =
+        program.Modules |> List.collect (fun m ->
+            m.Decls |> List.collect (fun d ->
+                match d.Value with
+                | DeclType (TyDeclSum (_, _, variants)) -> variants |> List.map _.Name
+                | _ -> []))
+        |> Set.ofList
     program.Modules
     |> List.fold (fun acc m ->
         acc |> Result.bind (fun ms ->
-            expandModule m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
+            expandModule ctors m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
         (Ok [])
     |> Result.map (fun ms -> { program with Modules = ms })
 

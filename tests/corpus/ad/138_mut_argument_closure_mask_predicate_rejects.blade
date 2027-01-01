@@ -5,7 +5,7 @@
 // refused fail closed beside the `mut` argument (BL4005).
 // ============================================================================
 type A = Array<Float64 like Idx<2>>
-function factory(a: A) -> (Float64 -> Float64) = lambda(t: Float64) -> t * a(0)
+function factory(a: A) -> (Float64 -> Bool) = lambda(t: Float64) -> t < a(0)
 let mut g: A = [2.0, 0.0]
 let kf = factory(g)
 function bump(y: mut A) -> Float64 = {

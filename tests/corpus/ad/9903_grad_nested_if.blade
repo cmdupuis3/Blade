@@ -1,0 +1,37 @@
+// TEST: Reverse Mode Through Nested Ifs, In Either Arm And In The Condition
+import ad as ad
+type I = Idx<4>
+type S = Array<Float64 like I>
+// a clamp: 0 below 0, x^2 up to 1, 2x - 1 above; slopes 0, 2x, 2
+function hub(x: Float64) -> Float64 =
+    if x < 1.0 then (if x < 0.0 then 0.0 else x * x) else 2.0 * x - 1.0
+let (a1, b1) = ad.grad(hub)(Float64(-1.0))
+let (a2, b2) = ad.grad(hub)(Float64(0.5))
+let (a3, b3) = ad.grad(hub)(Float64(3.0))
+// the condition itself chooses
+function q(x: Float64, y: Float64) -> Float64 =
+    if (if x > 0.0 then y > 0.0 else y < 0.0) then x * y else x + y
+let (c1, dx1, dy1) = ad.grad(q)(Float64(2.0), Float64(3.0))
+let (c2, dx2, dy2) = ad.grad(q)(Float64(-2.0), Float64(3.0))
+let x0: S = [-1.0, 0.5, 1.0, 3.0]
+function loss(x: S) -> Float64 = {
+    let y = method_for(x) <@> lambda(a) -> hub(a) * a |> compute
+    reduce(y, (+))
+}
+// (hub(a) a)' = hub'(a) a + hub(a): 0, 2 * 0.25 + 0.25, 2 + 1, 6 + 5
+let mut dx: S = [0.0, 0.0, 0.0, 0.0]
+let v = ad.grad(loss)(x0, dx)
+// EXPECT: a1 = 0.0
+// EXPECT: b1 = 0.0
+// EXPECT: a2 = 0.25
+// EXPECT: b2 = 1.0
+// EXPECT: a3 = 5.0
+// EXPECT: b3 = 2.0
+// EXPECT: c1 = 6.0
+// EXPECT: dx1 = 3.0
+// EXPECT: dy1 = 2.0
+// EXPECT: c2 = 1.0
+// EXPECT: dx2 = 1.0
+// EXPECT: dy2 = 1.0
+// EXPECT: v = 16.125
+// EXPECT: dx = [0.0, 0.75, 3.0, 11.0]

@@ -1,0 +1,12 @@
+// TEST: Math eig: a conjugate pair and two real eigenvalues of one modulus, and moduli whose squares underflow
+// The pair stays together with +im first. In `small` the squares of the eigenvalues are zero in Float64: an order read
+// from squared moduli was the order of extraction, [0.3, -0.5, 0.5].
+import math as m
+let A: Array<Float64 like Idx<4>, Idx<4>> = [[-0.5, 0.0, 0.0, 0.0], [0.0, 0.3, -0.4, 0.0], [0.0, 0.4, 0.3, 0.0], [0.0, 0.0, 0.0, 0.5]]
+let (re, im) = m.eig(A)
+let small: Array<Float64 like Idx<3>, Idx<3>> = [[0.3e-200, 0.0, 0.0], [0.0, -0.5e-200, 0.0], [0.0, 0.0, 0.5e-200]]
+let (re_s, im_s) = m.eig(small)
+let re_back = re_s * Float64(1e200)
+// EXPECT: re = [0.5, 0.3, 0.3, -0.5]
+// EXPECT: im = [0.0, 0.4, -0.4, 0.0]
+// EXPECT: re_back = [0.5, -0.5, 0.3]

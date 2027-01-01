@@ -1,0 +1,8 @@
+// TEST: A Cell Stored Into An Array Field Is Checked By The Clause (aborts)
+// Gap G1340: a cell store checked neither the clause that reads the array nor the element's bound.
+// ABORT: error[BL8001]: Constraint violation in S
+struct S { xs: Array<Int64 like Idx<2>>, most: Int64 } where xs(0) <= most
+let mut s = S { xs = [1, 2], most = 3 }
+s.xs(1) = 9
+s.xs(0) = 5
+let x = s.xs(0)

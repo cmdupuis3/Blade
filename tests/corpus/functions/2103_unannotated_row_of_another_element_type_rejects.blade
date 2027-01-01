@@ -1,0 +1,7 @@
+// TEST: An Unannotated Row Of Another Element Type Beside A Stored Array (rejects)
+// Gap G1121, the control: the two rows may differ in length, not in the letter's element type.
+// ERROR: BL3024
+function pick(a: T^1, b: T^1) -> T^1 = b
+let x: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let r = method_for(m) <@> lambda(b) -> pick(x, b) |> compute

@@ -42,13 +42,16 @@ let runInstanceGuardEmissionTests () : BlockResult =
          let v = Float64([1.0, 2.0, 3.0])\n"
     let cases =
         [ "a computed Int64 read through T^1 at a named axis is guarded", true,
-          header + "function g(m: T^1, k: Int64) = m(k)\nlet s = g(A, 1)\n"
+          header + "function g(m: T^1, k: Int64) = m(k)\nlet s = g(A, 1)\nlet z = g(A, 7)\n"
+          "a computed Int64 read through T^1 at positions known at run time only is guarded", true,
+          header + "function g(m: T^1, k: Int64) = m(k)\nlet ks: Array<Int64 like Idx<2>> = [1, 2]\nlet s = method_for(ks) <@> lambda(k) -> g(A, k) |> compute\n"
           "the same function called only with an anonymous array is guarded too (G192 (1))", true,
           header + "function g(m: T^1, k: Int64) = m(k)\nlet s = g(v, 1)\n"
           "a Nat<L> parameter read fed by range<L> is proven: no guard", false,
           header + "function g(m: T^1, k: Nat<L>) = m(k)\nlet r = method_for(range<L>) <@> lambda(i) -> g(A, i)\nlet t = reduce(r, (+))\n"
           "a Nat<_> parameter read is not proven: guarded", true,
           header + "function g(m: T^1, k: Nat<_>) = m(k)\nlet r = method_for(range<L>) <@> lambda(i) -> g(A, i)\nlet t = reduce(r, (+))\n"
+          + "let r2 = method_for(range<Idx<5>>) <@> lambda(i) -> g(A, i)\nlet t2 = reduce(r2, (+))\n"
           "a generic subscript (i: S) fed by the axis's own index is proven: no guard (G788)", false,
           "type L = Idx<4>\nlet a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]\nfunction at(m: T^1, i: S) -> T^0 = m(i)\nlet r = method_for(range<L>) <@> lambda(i) -> at(a, i) |> compute"
           "a generic subscript into a captured array over the same axis: no guard (G788)", false,
@@ -56,7 +59,7 @@ let runInstanceGuardEmissionTests () : BlockResult =
           "a generic subscript handed an Int64 is guarded", true,
           "type L = Idx<4>\nlet a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]\nfunction at(m: T^1, i: S) -> T^0 = m(i)\nlet k: Int64 = 2\nlet r = at(a, k)"
           "a forwarded T^1 read at a named axis is guarded", true,
-          header + "function g(m: T^1, k: Int64) = m(k)\nfunction h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)\n" ]
+          header + "function g(m: T^1, k: Int64) = m(k)\nfunction h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)\nlet z = h(A, 7)\n" ]
     for (name, wantGuard, src) in cases do
         match Blade.Tests.Functions.cppOf "instance_guards" src with
         | Ok cpp ->
@@ -100,7 +103,7 @@ let runInstanceGuardEmissionTests () : BlockResult =
           "anonymous slot: a data subscript is checked", true,
           anonHeader + "let ks: Array<Int64 like Idx<2>> = [1, 2]\nlet r = method_for(ks) <@> lambda(k) -> v(k) |> compute\n"
           "anonymous slot: a 0..4 iteration index is checked (the range overruns the slot)", true,
-          anonHeader + "let r = method_for(0..4) <@> lambda(i) -> v(i % 3) |> compute\n"
+          anonHeader + "let r = method_for(0..4) <@> lambda(i) -> v(i % 4) |> compute\n"
           "anonymous slot: a let-bound lambda fed by 0..3 and also called directly is checked", true,
           anonHeader + "let k = lambda(i) -> v(i)\nlet a = method_for(0..3) <@> k |> compute\nlet b = k(5)\n"
           "anonymous slot: a stored anonymous range read at data is checked", true,
@@ -124,6 +127,67 @@ let runInstanceGuardEmissionTests () : BlockResult =
             check name (has = wantGuard && hasLl = wantGuard)
                 $"C++ guard {has}, LLVM guard {hasLl}, wanted {wantGuard}"
         | Error e, _ | _, Error e -> check name false e
+    // The proved forms of four cases above (rule `range-proof v1`): no guard by default, the guard with the
+    // proof off, and the line `blade plan` prints. What is assumed of a named function's parameter holds for
+    // every call in the program, never for its type (src/OptimizeRanges.fs, THE CLOSED WORLD).
+    let withProof (value: string | null) (f: unit -> 'a) : 'a =
+        let prior = System.Environment.GetEnvironmentVariable "BLADE_RANGE_PROOF"
+        System.Environment.SetEnvironmentVariable ("BLADE_RANGE_PROOF", value)
+        try f () finally System.Environment.SetEnvironmentVariable ("BLADE_RANGE_PROOF", prior)
+    let planLines (src: string) : string list =
+        Blade.Effects.Decisions.start ()
+        let lowered = fst (Blade.Lowering.lowerCaptured src)
+        let ds = Blade.Effects.Decisions.drain ()
+        match lowered with
+        | Error e -> [ $"lower: {e}" ]
+        | Ok _ -> ds |> List.filter (fun d -> d.Rule = "range-proof") |> List.map Blade.Effects.Decisions.render
+    let proof = "applied [1 of 1 run-time check(s) proved by the index sets, loop bounds, branch conditions and calls that lead to them]"
+    let generic = header + "function g(m: T^1, k: Int64) = m(k)\n"
+    let provedCases =
+        [ "range proof: a computed Int64 read whose only call is in range", guardText, $"[range-proof v1] g @ 4:1: {proof}",
+          generic + "let s = g(A, 1)\n"
+          "range proof: a forwarded T^1 read whose only call is in range", guardText, $"[range-proof v1] g @ 4:1: {proof}",
+          generic + "function h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)\n"
+          "range proof: a Nat<_> parameter fed by range<L> only", guardText, $"[range-proof v1] g @ 4:1: {proof}",
+          header + "function g(m: T^1, k: Nat<_>) = m(k)\nlet r = method_for(range<L>) <@> lambda(i) -> g(A, i)\nlet t = reduce(r, (+))\n"
+          "range proof: v(i % 3) over 0..4 at an anonymous slot", anonGuard, $"[range-proof v1] lambda in r: {proof}",
+          anonHeader + "let r = method_for(0..4) <@> lambda(i) -> v(i % 3) |> compute\n"
+          "range proof: a call in a function that nothing calls does not count", guardText, $"[range-proof v1] g @ 4:1: {proof}",
+          generic + "function never() = g(A, 7)\nlet s = g(A, 1)\n" ]
+    for (name, guard, line, src) in provedCases do
+        let cpp value = withProof value (fun () -> Blade.Tests.Functions.cppOf "proved_guards" src)
+        match cpp null, cpp "0" with
+        | Ok on, Ok off ->
+            let lines = withProof null (fun () -> planLines src)
+            check name (not (on.Contains guard) && off.Contains guard && lines = [ line ])
+                $"guard {on.Contains guard}, with BLADE_RANGE_PROOF=0 {off.Contains guard}, plan: {lines}"
+        | Error e, _ | _, Error e -> check name false e
+    // The callers the pass is told of: none elsewhere, another module's (no fact from g's callers), unknown.
+    (let name = "range proof: a function that another module names, or callers nobody counted, prove nothing"
+     match withProof "0" (fun () -> fst (Blade.Lowering.lowerCaptured (generic + "let s = g(A, 1)\n"))) with
+     | Ok { Modules = [ m ] } ->
+        let guarded (census: Set<Blade.Types.IRId> option) =
+            withProof null (fun () ->
+                (Blade.OptimizeRanges.proveRangeChecksModule m.Functions census m).Functions
+                |> List.exists (fun f -> f.Body |> Blade.IR.existsIRExpr (function Blade.IR.IRConstraintCheck _ -> true | _ -> false)))
+        let readers =
+            m.Functions
+            |> List.filter (fun f -> f.Body |> Blade.IR.existsIRExpr (function Blade.IR.IRConstraintCheck _ -> true | _ -> false))
+            |> List.map _.Id |> Set.ofList
+        let seen = (guarded (Some Set.empty), guarded (Some readers), guarded None)
+        check name (seen = (false, true, true)) $"guarded with no caller elsewhere, a foreign reference, no census: {seen}"
+     | Ok _ -> check name false "not one module"
+     | Error e -> check name false (string e))
+    // The render lane runs one executable for many values of `k`: its source must not carry the value.
+    (let name = "range proof: a binding the render lane erased keeps the guard"
+     let csv = System.IO.Path.Combine (System.IO.Path.GetTempPath (), "blade_erased_" + System.Guid.NewGuid().ToString "N" + ".csv")
+     System.IO.File.WriteAllText (csv, Blade.IdeServe.cameraCsvText [ 1.5 ])
+     try
+        let src = generic + "let cam: Float64 = 1.5\nlet s = g(A, Int64(floor(cam)))\n"
+        match Blade.IdeServe.cameraErasedSource src [ "cam" ] csv |> Result.bind (Blade.Tests.Functions.cppOf "erased_guard") with
+        | Ok cpp -> check name (cpp.Contains guardText) "the emitted C++ carries no subscript guard"
+        | Error e -> check name false e
+     finally System.IO.File.Delete csv)
     // A plain slot beside a SPARSE key (the LLVM lane refuses the sparse range
     // map; the C++ emission carries the guard).
     let sparseSrc =

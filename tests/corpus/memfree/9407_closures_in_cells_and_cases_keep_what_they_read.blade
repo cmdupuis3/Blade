@@ -1,0 +1,73 @@
+// TEST: a closure another function made, handed back in a cell of an array or in a case of a sum type
+// Gap G641 (deep review 5, the review's programs). Each stands beside a closure of the body's own that dies first. No
+// rule counts the owners of such closures, so the arrays stay to the end of the program (a leak); they are never freed
+// under the closure. The owned-move test runs this one under the sanitizer.
+type Trips = Idx<40>
+type A = Array<Float64 like Idx<3>>
+type F = Int64 -> Float64
+type Maybe = Some : F | None
+function make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute
+function several(x: A) = [lambda(j: Int64) -> x(j), lambda(j: Int64) -> x(j) * 3.0]
+function wrapped(x: A) -> Maybe = Some(lambda(j: Int64) -> x(j) + 0.25)
+// the array of closures leaves
+function pair_cells(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    (lambda(j: Int64) -> u(j), several(t))
+}
+function second_cells(k: Float64) = {
+    let (a, b) = pair_cells(k)
+    b
+}
+// one of its cells leaves
+function pair_cell(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    let all = several(t)
+    (lambda(j: Int64) -> u(j), all(1))
+}
+function second_cell(k: Float64) = {
+    let (a, b) = pair_cell(k)
+    b
+}
+// the sum type leaves
+function pair_case(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    (lambda(j: Int64) -> u(j), wrapped(t))
+}
+function second_case(k: Float64) -> Maybe = {
+    let (a, b) = pair_case(k)
+    b
+}
+function read(m: Maybe) -> Float64 =
+    match m with
+    | None -> Float64(0.0)
+    | Some(f) -> f(1)
+// the function a pattern took out of it leaves
+function unwrap(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    let own = lambda(j: Int64) -> u(j)
+    let got = match wrapped(t) with
+        | Some(f) -> f
+        | None -> own
+    (own, got)
+}
+function second_got(k: Float64) = {
+    let (a, b) = unwrap(k)
+    b
+}
+function use(k: Float64) -> Float64 = {
+    let cs = second_cells(k)
+    let c = second_cell(k)
+    let m = second_case(k)
+    let g = second_got(k)
+    let clobber = make(77.0)
+    let again = make(88.0)
+    cs(0)(1) + cs(1)(2) + c(1) + read(m) + g(1) + clobber(0) + again(1)
+}
+let each = [use(1.0), use(4.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [187.5, 214.5]
+// EXPECT: total = 14160.0

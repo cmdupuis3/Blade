@@ -31,7 +31,7 @@
 // COMPLEX row has a complex mean; its variance is the mean of |x - mean|^2,
 // REAL at the component width (Complex64 -> Float32), and stddev its root.
 //
-// UNITS ride through all three, and this is checked, not hoped for: `mean` is a
+// UNITS ride through all of them, and this is checked, not hoped for: `mean` is a
 // sum divided by a COUNT, so its result carries the row's unit
 // (`Float64<meters>` row -> `Float64<meters>`), `variance` squares it
 // (-> `Float64<meters^2>`), and `stddev` halves that back to
@@ -81,3 +81,29 @@ function variance(row: T^1) = {
 /// longer answers "no signature" on the way through -- see
 /// tests/corpus/unit-errors/038).
 function stddev(row: T^1) = sqrt(variance(row))
+
+/// Population covariance of two rows of one length: the mean of (a - mean(a)) * (b - mean(b)). Divides by n. Its unit is
+/// the product of the two units, and `covariance(a, a)` is `variance(a)` for a real row.
+///
+/// Swapping the rows changes nothing, and `comm` says so: `method_for(X, X) <@> covariance` computes and stores each pair
+/// of rows of X once.
+///
+/// For REAL rows. No conjugate is taken, so two complex rows give the pseudo-covariance E[(a - E a)(b - E b)] and not
+/// the Hermitian one, whose value changes when the rows are swapped; write `mean((a - mean(a)) * conj(b - mean(b)))`.
+function covariance(a: T^1, b: T^1) where comm(a, b) = mean((a - mean(a)) * (b - mean(b)))
+
+/// Pearson's correlation of two real rows: their covariance over both standard deviations, a number without a unit
+/// between -1 and 1 (rounding can pass either by a little). A constant row has no correlation: 0.0 / 0.0, a NaN.
+function correlation(a: T^1, b: T^1) where comm(a, b) = covariance(a, b) / (stddev(a) * stddev(b))
+
+/// The median of a row: the middle cell of the sorted row, or the mean of the two middle ones when the length is even.
+/// It has the unit of the row. A row with a NaN has a NaN median; the program stops on an empty row (BL8006).
+function median(row: T^1) = {
+    let n = extents(row)
+    let sorted = sort(row, lambda(x) -> x)
+    // `sort` puts every NaN first; each half is taken alone, because the sum of two large cells has no value
+    // (`T(0.5)`, not `/ T(2)`: a row of integers has a `T(2)`, and its quotient would round the median)
+    if sorted(0) != sorted(0) then sorted(0)
+    else if n % 2 == 1 then sorted(n / 2)
+    else sorted(n / 2 - 1) * T(0.5) + sorted(n / 2) * T(0.5)
+}

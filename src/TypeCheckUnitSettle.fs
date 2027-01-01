@@ -66,25 +66,33 @@ let private pureNumber (s: Settle) (context: string) (have: UnitSig option) (t: 
          | Error e -> refuse s t.Span e; t, have)
     | _ -> t, have
 
-/// The unit two values chosen between share: their scales must already agree,
-/// as the branches of an `if` must outside a lambda.
-let private joined (s: Settle) (span: Span) (context: string) (a: UnitSig option) (b: UnitSig option) : UnitSig option =
+/// The unit two values chosen between share, and the second one, `arm`. Two scales must already agree, as the branches
+/// of an `if` must outside a lambda, unless one of `arms` has that of an unannotated parameter: the later value is
+/// converted to the first then (decision G769).
+let private joined (s: Settle) (bound: Bound) (span: Span) (context: string) (arms: TypedExpr list) (a: UnitSig option) (b: UnitSig option) (arm: TypedExpr) : UnitSig option * TypedExpr =
     match a, b with
-    | Some ua, Some ub when not (unitCompatible ua ub) ->
-        refuse s span (UnitMismatch (context, ppUnitSig ua, ppUnitSig ub))
-        a
-    | Some ua, Some ub ->
-        (match requireSameScale context ua ub with
-         | Ok () -> Some (unitJoin ua ub)
-         | Error e -> refuse s span e; a)
-    | Some u, None | None, Some u -> Some u
-    | None, None -> None
+    | Some ua, Some ub when unitCompatible ua ub && not (unitSameScale ua ub) && arms |> List.exists (scaleOfParam s.Env bound) ->
+        a, into s context ua b arm
+    | _ ->
+    let units =
+        match a, b with
+        | Some ua, Some ub when not (unitCompatible ua ub) ->
+            refuse s span (UnitMismatch (context, ppUnitSig ua, ppUnitSig ub))
+            a
+        | Some ua, Some ub ->
+            (match requireSameScale context ua ub with
+             | Ok () -> Some (unitJoin ua ub)
+             | Error e -> refuse s span e; a)
+        | Some u, None | None, Some u -> Some u
+        | None, None -> None
+    units, arm
 
 let private operatorName (op: BinOp) : string =
     match op with
     | OpAdd -> "addition"
     | OpSub -> "subtraction"
     | OpMod -> "remainder"
+    | OpMath2 name -> $"{name}()"
     | _ -> "comparison"
 
 /// The unit of the cells of `arr`, whose walk gave `walked`: a computed array's
@@ -130,14 +138,14 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         let l', lu = whole l
         let r', ru = whole r
         (match op, lu, ru with
-         | (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+         | (OpAdd | OpSub | OpMod | OpMinMax | OpMath2 "hypot" | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
                 when unitCompatible a b && not (unitSameScale a b) ->
              let r' = into s (operatorName op) a ru r'
              let node = { e with Kind = TExprBinOp (mode, op, l', r') }
              (match op with
-              | OpAdd | OpSub | OpMod when isNumber s e.Type ->
+              | OpAdd | OpSub | OpMod | OpMinMax | OpMath2 "hypot" when isNumber s e.Type ->
                   { node with Type = IRTUnitAnnotated (IR.stripUnits (s.Env.Shared.Subst.Resolve e.Type), unitJoin a b) }, Some (unitJoin a b)
-              | OpAdd | OpSub | OpMod -> node, Some (unitJoin a b)
+              | OpAdd | OpSub | OpMod | OpMinMax | OpMath2 "hypot" -> node, Some (unitJoin a b)
               | _ -> node, None)
          | _ ->
              // `^` and a two-operand transcendental read PURE NUMBERS: an exponent, a
@@ -147,14 +155,14 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
                  | OpCaret ->
                      (if (staticPowExponent r').IsSome then (l', lu) else pureNumber s "the base of ^" lu l'),
                      pureNumber s "the exponent of ^" ru r'
-                 | OpMath2 name when name <> "atan2" -> pureNumber s $"{name}()" lu l', pureNumber s $"{name}()" ru r'
+                 | OpMath2 name when not (Blade.GradCommon.readsOneMagnitude name) -> pureNumber s $"{name}()" lu l', pureNumber s $"{name}()" ru r'
                  | _ -> (l', lu), (r', ru)
              { e with Kind = TExprBinOp (mode, op, l', r') }, ruled (unitRulesForOpWith op lu ru (Some r)))
     | TExprUnaryOp (op, inner) ->
         let inner', u = whole inner
         let inner', u =
             match op with
-            | OpMath name when name <> "sqrt" && name <> "abs" -> pureNumber s $"{name}()" u inner'
+            | OpMath name when name <> "sqrt" && name <> "abs" && name <> "sign" -> pureNumber s $"{name}()" u inner'
             | _ -> inner', u
         { e with Kind = TExprUnaryOp (op, inner') }, ruled (unitRulesForUnaryOp op u)
     | TExprFma (a, b, c) ->
@@ -174,14 +182,17 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         let cond' = fst (whole cond)
         let a', ua = whole a
         let b', ub = whole b
-        { e with Kind = TExprIf (cond', a', b') }, joined s b.Span "conditional branches" ua ub
+        let units, b' = joined s bound b.Span "conditional branches" [ a; b ] ua ub b'
+        { e with Kind = TExprIf (cond', a', b') }, units
     | TExprMatch (scrut, cases) ->
         let scrut' = fst (whole scrut)
+        let bound = patternUnits s.Env bound scrut cases
         let cases', units =
             cases |> List.mapFold (fun sofar case ->
-                let guard = case.Guard |> Option.map (whole >> fst)
-                let body, u = whole case.Body
-                { case with Guard = guard; Body = body }, joined s case.Body.Span "the arms of this `match`" sofar u) None
+                let guard = case.Guard |> Option.map (settle s bound >> fst)
+                let body, u = settle s bound case.Body
+                let units, body = joined s bound case.Body.Span "the arms of this `match`" (cases |> List.map _.Body) sofar u body
+                { case with Guard = guard; Body = body }, units) None
         { e with Kind = TExprMatch (scrut', cases') }, units
     | TExprLet (name, id, value, body) ->
         let value', vu = whole value
@@ -195,8 +206,23 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
              { e with Kind = TExprBlock (stmts', Some f') }, u
          | None -> { e with Kind = TExprBlock (stmts', None) }, None)
     | TExprApp (f, args) ->
-        let f', fu = whole f
         let settledArgs = args |> List.map whole
+        let argUnits () =
+            List.map2 (fun (a: TypedExpr) (_, u) ->
+                if (memberTypes s.Env a.Type).IsNone then UnitLeaf u
+                else tupleUnits s.Env bound a |> Result.defaultValue None |> orWritten s.Env a.Type) args settledArgs
+        let f', fu =
+            match f.Kind with
+            // (a lambda applied where it is written: its parameters have the units of these arguments, as in the unit walk,
+            // which accepted two scales in its body for the conversion made here)
+            | TExprLambda info when info.Params.Length = args.Length ->
+                let given =
+                    List.map2 (fun (p: TypedParam) (u: UnitTree) ->
+                        if s.Env.Shared.UnwrittenUnitParams.Contains p.VarId then u else orWritten s.Env p.Type None) info.Params (argUnits ())
+                let env, inner = enterParams s.Env bound info.Params given
+                let body, units = settle { s with Env = env } inner info.Body
+                { f with Kind = TExprLambda { info with Body = body } }, units
+            | _ -> whole f
         let node = { e with Kind = TExprApp (f', List.map fst settledArgs) }
         (match s.Env.Shared.Subst.Resolve f.Type, f.Kind with
          // A read of an array's cells.
@@ -206,7 +232,7 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
          | FuncElem (_, ret), _ ->
              // The unit walk's claim, so that what it accepted for a conversion here is
              // converted: through a function that is passed one (`ap(dbl, x)`) too.
-             node, ruled (callUnits s.Env bound f args (List.map snd settledArgs)) |> Option.orElseWith (fun () -> elemUnits s ret)
+             node, ruled (callUnits s.Env bound f args (argUnits ())) |> Option.orElseWith (fun () -> elemUnits s ret)
          | _ -> node, None)
     | TExprIndex (arr, idxs, id) ->
         let arr', au = whole arr
@@ -225,12 +251,24 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
     // the enclosing parameters decide.
     | TExprApply info ->
         let cells = info.Arrays |> List.map whole
-        let cellUnits = List.map snd cells
-        let kernel', units = settleKernel s bound cellUnits info.Kernel
+        let cellUnits =
+            match nestedKernelOperands s.Env info with
+            | Some operands when operands.Length <> cells.Length -> operands |> List.map (whole >> snd)
+            | _ -> List.map snd cells
+        // (a cell that is a tuple has the units of its members)
+        let cellTrees =
+            match nestedKernelOperands s.Env info with
+            | Some operands when operands.Length = cellUnits.Length ->
+                List.map2 (fun a (u: UnitSig option) ->
+                    match (if u.IsSome then Ok None else tupleUnits s.Env bound a) with
+                    | Ok (Some (UnitNode _ as tree)) -> tree
+                    | _ -> UnitLeaf u) operands cellUnits
+            | _ -> List.map UnitLeaf cellUnits
+        let kernel', units = settleKernel s bound cellTrees info.Kernel
         // (`exp <@> a` keeps its kernel in the loop too, over the same cells)
         let loop' =
             match info.Loop.Kind with
-            | TExprObjectFor held -> { info.Loop with Kind = TExprObjectFor { held with Kernel = fst (settleKernel s bound cellUnits held.Kernel) } }
+            | TExprObjectFor held -> { info.Loop with Kind = TExprObjectFor { held with Kernel = fst (settleKernel s bound cellTrees held.Kernel) } }
             | _ -> fst (whole info.Loop)
         { e with Kind = TExprApply { info with Loop = loop'; Kernel = kernel'; Arrays = List.map fst cells } }, units
     // The unit of a lambda is its result's.
@@ -264,11 +302,11 @@ and private withUnits (s: Settle) (units: UnitSig option) (t: IRType) : IRType =
     | Some u when isNumber s t && not u.Open -> IRTUnitAnnotated (IR.stripUnits (s.Env.Shared.Subst.Resolve t), u)
     | _ -> t
 
-and private settleKernel (s: Settle) (bound: Bound) (cells: UnitSig option list) (kernel: TypedExpr) : TypedExpr * UnitSig option =
+and private settleKernel (s: Settle) (bound: Bound) (cells: UnitTree list) (kernel: TypedExpr) : TypedExpr * UnitSig option =
     match kernel.Kind with
     | TExprLambda info when info.Params.Length = cells.Length ->
-        let inner = List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId u m) bound info.Params cells
-        let body, units = settle s inner info.Body
+        let env, inner = enterParams s.Env bound info.Params cells
+        let body, units = settle { s with Env = env } inner info.Body
         { kernel with Kind = TExprLambda { info with Body = body } }, units
     | TExprReynolds (inner, sign) ->
         let inner', units = settleKernel s bound cells inner
@@ -344,6 +382,22 @@ let rec private collectOpenParams (s: Settle) (e: TypedExpr) : unit =
      | _ -> ())
     typedExprChildren e |> List.iter (collectOpenParams s)
 
+/// The unit a module's binding has to write (BL3041, decision G769): its value took the scale of an unannotated parameter
+/// or that of the quantity the parameter met, and nothing on the way fixed which (TypeCheckInferUnits.scaleChoice). A
+/// function is judged where it is called.
+let private unwrittenResult (s: Settle) (b: TypedBinding) : unit =
+    let writes = b.Ascribed && fixesScale s.Env Map.empty Map.empty [] (spelledTypeOf s.Env b.VarId b.Type) b.Value
+    // (a function's name: what it is made of may hold an open value)
+    if not writes then
+        match scaleChoice s.Env Map.empty Map.empty [] b.Value with
+        | Some choice ->
+            let shown = if b.Name.StartsWith "_" then "this value" else $"'{b.Name}'"
+            let at = if b.Value.Span.StartLine > 0 then b.Value.Span else choice.At
+            refuse s at (ResultUnitUnwritten (ppUnitSig choice.Param, ppUnitSig choice.Other, shown))
+        | _ -> ()
+    // (what a written type holds is read for its inner refusals alone)
+    else scaleChoice s.Env Map.empty Map.empty [] b.Value |> ignore
+
 /// The module with every lambda body's unit conversions in place, and the
 /// refusals. `unzonked` is the same module before zonk. A program that names no
 /// unit is returned as it is.
@@ -361,6 +415,8 @@ let settleModuleUnits (env: TypeEnv) (unzonked: TypedModule) (modul: TypedModule
         let binding (b: TypedBinding) =
             { b with Value = go b.Value; PostChecks = b.PostChecks |> List.map (fun (id, c) -> (id, go c)) }
         let func (f: TypedFunctionDecl) = { f with Body = go f.Body }
+        // (the calls at another scale are those of their unit instances by now)
+        env.Shared.UnitCallsSettled <- true
         let decls =
             modul.Decls |> List.map (fun decl ->
                 match decl with
@@ -369,4 +425,27 @@ let settleModuleUnits (env: TypeEnv) (unzonked: TypedModule) (modul: TypedModule
                 | TDeclFunction f -> TDeclFunction (func f)
                 | TDeclImpl impl -> TDeclImpl { impl with Methods = impl.Methods |> List.map func }
                 | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> decl)
+        if s.Errors.Count = 0 then
+            let meetings = ResizeArray<struct (Span * UnitSig * UnitSig * string option)>()
+            env.Shared.BareMeetings <- Some meetings
+            try
+                for decl in decls do
+                    match decl with
+                    | TDeclLet b | TDeclStatic b -> unwrittenResult s b
+                    // (at the units its parameters write; a parameter that writes none is each call's)
+                    | TDeclFunction f when f.Params |> List.forall (fun p -> not (env.Shared.UnwrittenUnitParams.Contains p.VarId)) ->
+                        scaleChoice env Map.empty Map.empty [ f.FuncId ] f.Body |> ignore
+                    | TDeclImpl impl ->
+                        for f in impl.Methods do
+                            if f.Params |> List.forall (fun p -> not (env.Shared.UnwrittenUnitParams.Contains p.VarId)) then
+                                scaleChoice env Map.empty Map.empty [ f.FuncId ] f.Body |> ignore
+                    | _ -> ()
+            finally
+                env.Shared.BareMeetings <- None
+                env.Shared.JudgedScales.Clear ()
+            for struct (at, param, other, place) in meetings do
+                refuse s at (match place with
+                             | Some place -> UnitlessPlace (ppUnitSig param, ppUnitSig other, place)
+                             | None -> BareNumberUnscaled (ppUnitSig param, ppUnitSig other))
+        env.Shared.UnitCallsSettled <- false
         { modul with Decls = decls }, s.Errors |> Seq.distinctBy (fun e -> (e.Span, e.Error)) |> List.ofSeq

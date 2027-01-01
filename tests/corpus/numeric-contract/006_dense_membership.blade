@@ -1,0 +1,11 @@
+// TEST: Dense membership visits all axes
+let a = Int64([[1, 2, 3], [4, 5, 6]])
+let first = contains(a, 1)
+let last = contains(a, 6)
+let absent = contains(a, 7)
+let b = Int64([[[1, 2]], [[3, 4]]])
+let deep = contains(b, 4)
+// EXPECT: first = true
+// EXPECT: last = true
+// EXPECT: absent = false
+// EXPECT: deep = true

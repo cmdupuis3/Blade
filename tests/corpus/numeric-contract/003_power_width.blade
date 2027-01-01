@@ -1,0 +1,8 @@
+// TEST: Signed power keeps base width and full exponent
+function iszero(x: Int32, k: Int64) -> Bool = (x ^ k) == 0
+let wrapped = iszero(65536, 2)
+let wide = iszero(2, 4294967296)
+let ordinary = iszero(2, 0)
+// EXPECT: wrapped = true
+// EXPECT: wide = true
+// EXPECT: ordinary = false

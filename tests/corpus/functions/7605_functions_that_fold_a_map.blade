@@ -1,0 +1,52 @@
+// TEST: functions_that_fold_a_map
+// `any`, `all`, `mean` and a maximum over an argument written as a map: the cells are folded as they are made, and
+// `any` and `all` stop at the block that decides them. The values are those of the stored map.
+from arrays import any, all, argmax, argmin
+from stats import mean
+type I = Idx<3001>
+type V = Array<Float64 like I>
+let x: V = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 17) - 8.0 |> compute
+let y: V = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 5) |> compute
+function covariance(a: V, b: V) -> Float64 = mean((a - mean(a)) * (b - mean(b)))
+function largest(a: V) -> Float64 = reduce(abs(a), lambda(p, q) -> if p > q then p else q)
+function cell(k: Int64) -> V = method_for(range<I>) <@> lambda(i) -> if Int64(i) == k then Float64(9.0) else Float64(0.0) |> compute
+
+let some = any(x > 7.5)
+let none = any(x > 8.5)
+let every = all(x < 8.5)
+let not_every = all(x < 7.5)
+// the deciding cell first, in the middle of a block, last
+let first = any(cell(0) > 5.0)
+let middle = any(cell(1555) > 5.0)
+let last = any(cell(3000) > 5.0)
+let past = any(cell(3001) > 5.0)
+let product = abs(mean(x * y) * 3001.0 + 73.0) < 0.000001
+let top = largest(x)
+let same = covariance(y, y) > 1.99 && covariance(y, y) < 2.01
+// the place of the extreme: the first of equals; a NaN beats every number
+let peak = argmax(x)
+let dip = argmin(x + y)
+let peak_late = argmax(cell(2999))
+// a NaN is no larger than anything, and a comparison with it is false
+let naught: Float64 = 0.0
+let holes: V = method_for(x) <@> lambda(v) -> (if v == 0.0 then naught / naught else v) |> compute
+let holes_any = any(holes > 7.5)
+let holes_all = all(holes < 8.5)
+let holes_peak = argmax(holes)
+// EXPECT: some = true
+// EXPECT: none = false
+// EXPECT: every = true
+// EXPECT: not_every = false
+// EXPECT: first = true
+// EXPECT: middle = true
+// EXPECT: last = true
+// EXPECT: past = false
+// EXPECT: product = true
+// EXPECT: top = 8.0
+// EXPECT: same = true
+// EXPECT: peak = 16
+// EXPECT: dip = 0
+// EXPECT: peak_late = 2999
+// EXPECT: holes_any = true
+// EXPECT: holes_all = false
+// EXPECT: holes_peak = 8

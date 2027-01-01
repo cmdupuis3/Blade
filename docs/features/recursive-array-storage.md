@@ -59,6 +59,7 @@ that the steps reuse, and the third holds row 9999.
 |---|---|---|---|
 | in a function or block, later read only at fixed rows, `u(9999)` | a ring of K + 1 rows, plus one row for each row read | `rec-window` | `BLADE_REC_WINDOW=0` |
 | in a function or block, later only folded, with or without a few fixed rows | the ring, with each fold advanced as its row is written | `rec-fold-ring` | `BLADE_REC_FOLD=0` |
+| in a function or block, with a `while` guard or its hand-written form, later read only at its last rows, `x(29)`, and read by no kernel or nested function | the ring; the repeated row is copied into the ring alone | `guard-ring` | `BLADE_REC_WINDOW=0` |
 | at the top level, where its value is printed | the ring; the loop runs a second time to print | `rec-print-replay` | `BLADE_REC_REPLAY=0` |
 
 K is the largest lag: 1 for `prefix(n - 1)`, 3 for `prefix(n - 3)`. None of this changes a value. Reads
@@ -69,9 +70,10 @@ The whole array is kept, and `blade plan` says why, when:
 - a step reads the prefix at anything but a constant lag, or uses it whole, as in
   `reduce(prefix, (+))`;
 - the array is used whole later: returned, passed on, given another name, or read at a computed row;
-- the array has a `while` guard or the hand-written form of it;
+- the array has a `while` guard and is read at an earlier row, or has no seed row;
 - the ring would save little. It must need at most max(8, N/4) rows;
-- the array is differentiated in reverse, which reads the stored values.
+- the array is differentiated in reverse, which reads the stored values;
+- a slice axis has a length only the run knows: the kept rows are sized when the program is compiled.
 
 To get the saving, end the block with the rows or folds you need rather than with the array.
 
@@ -94,10 +96,13 @@ The full conditions are in [knob-notes.md](../reference/knob-notes.md), under ea
 
 ## Not built
 
-- A length known only at run time, for the axis that recurs or for a slice's axis. Both are refused (BL3030).
+- A length known only at run time for the axis that recurs (BL3030). Give a static budget and a `while`
+  guard instead. (An axis of a slice may have one, `Array<Float64 like Step, Idx<n>>`, and a row of another
+  length stops the program, BL8011; the ring for such an
+  array is not built.)
 - `converged_at(x)`, the step at which the guard became false, and a warning on folds that count the
   repeated rows.
-- The ring for a guarded array.
+- The ring for a guarded array that is read at an earlier row than its last ones.
 - An elementwise result over the whole array computed as the rows are produced, `traj * 2.0 |> compute`.
 - Writing each row to a file as it is produced, so that a trajectory larger than memory can be saved.
 - The top-level form in the LLVM lane and the interpreter. They keep the whole array.

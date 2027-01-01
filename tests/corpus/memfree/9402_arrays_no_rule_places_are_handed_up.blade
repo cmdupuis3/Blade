@@ -1,0 +1,103 @@
+// TEST: arrays whose owner no rule can tell are handed up to the caller, which frees them
+// Gaps G964, G981 and G1107, what was left. A function that leaves nothing behind but its value knows which arrays it
+// made. Where no rule tells its caller whose a returned array is, it gives those it returns to the caller's holder.
+// Each line of `use` lost one or two arrays a call. The owned-move test counts the blocks at 40 and at 4 trips.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+struct Two { a: A, b: A }
+struct Hold { a: A }
+let ks = Float64(0..100) |> compute
+let nn = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let rt = Float64(0..nn) |> compute
+let a0: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function scaled(k: Float64) -> Float64^1 = rt * k |> compute
+function twice(a: A) -> A = a * 2.0 |> compute
+// G964: a function that calls itself for its value, or for its tuple
+function descend(n: Int64, x: A) -> A = if n <= 0 then x else descend(n - 1, x * 2.0 |> compute)
+function deep(n: Int64, k: Float64) = {
+    let r = make(k)
+    if n <= 0 then (r, Float64(1.0)) else deep(n - 1, k)
+}
+// members whose lengths only the run knows, one of them perhaps the caller's
+function run_time(k: Float64, x: Float64^1) = {
+    let s = scaled(k)
+    let r = if k > 3.0 then s else x
+    (r, s)
+}
+// a packed member that may be the caller's
+function products(k: Float64) = {
+    let v = method_for(range<C>, range<Idx<1>>) <@> lambda(i, j) -> k + Float64(i) |> compute
+    gram(v, v)
+}
+let p0 = products(1.0)
+function packed(k: Float64, x: Array<Float64 like SymIdx<2, 3>>) = {
+    let r = if k > 9.0 then x else products(k)
+    (r, Float64(1.0))
+}
+// a tuple chosen between two calls
+function first(k: Float64, x: A) = { let r = if k > 9.0 then x else make(k); (r, Float64(1.0)) }
+function second(k: Float64, x: A) = { let r = if k > 5.0 then x else make(2.0 * k); (r, Float64(2.0)) }
+function either(k: Float64) = if k > 20.0 then first(k, a0) else second(k, a0)
+// G981: two fields that hold one array, a field of the caller's beside one the call made
+function same_field(k: Float64, x: A) -> Two = {
+    let w = make(k)
+    let mut h = Two { a = x, b = w }
+    h.a = if k > 3.0 then w else x
+    h.b = w
+    h
+}
+function swapped(k: Float64) -> Two = {
+    let mut h = Two { a = make(k), b = make(2.0) }
+    let t = h.a
+    h.a = h.b
+    h.b = t
+    h
+}
+// a field a local closure assigns
+function by_closure(k: Float64) -> Hold = {
+    let mut h = Hold { a = make(1.0) }
+    function set(c: Float64) = { h.a = make(c) }
+    set(k)
+    h
+}
+// G1107: an arm that assigns a variable around it, a last value that is a choice with an outer array
+function counts(k: Float64) -> Float64 = {
+    let mut n: Float64 = 0.0
+    let w = if k > 2.0 then { n = n + 1.0; twice(a0) } else a0
+    w(1) + n
+}
+function last_choice(k: Float64, a: A) -> A = {
+    let mut w = make(k)
+    w = if k > 2.0 then twice(w) else a
+    w
+}
+function member_choice(k: Float64, x: mut A) = {
+    let w = if k > 2.0 then twice(x) else x
+    (w, Float64(1.0))
+}
+// handed up twice
+function onward(k: Float64) = {
+    let h = same_field(k, a0)
+    let g = descend(1, h.a)
+    (g, h.b)
+}
+function use(k: Float64) -> Float64 = {
+    let mut y = make(k)
+    let r = run_time(k, rt)
+    let p = packed(k, p0)
+    let e = either(k)
+    let s = same_field(k, a0)
+    let w = swapped(k)
+    let c = by_closure(k)
+    let l = last_choice(k, a0)
+    let m = member_choice(k, y)
+    let (g, b) = onward(k)
+    descend(2, make(k))(1) + deep(2, k)[0](1) + r[0](1) + r[1](2) + p[0](1, 0) + e[0](1) + s.a(0) + s.b(1)
+        + w.a(1) + w.b(2) + c.a(1) + counts(k) + l(1) + m[0](1) + g(0) + b(1)
+}
+let each = [use(1.0), use(4.0), use(12.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [39.0, 127.0, 254.0]
+// EXPECT: total = 16165.0

@@ -1,0 +1,19 @@
+// TEST: Apply-Then-Compose Over One Loop, However It Is Written
+// Decision G336: one loop object, the same array through an alias, the object orientation, a `<$>` stage, a chain.
+// The kernels are blocks, which fusion before the check leaves alone.
+let xs = Float64([1.0, 2.0, 3.0])
+let same = xs
+function f(x: Float64) -> Float64 = { x + 1.0 }
+function g(x: Float64) -> Float64 = { x * x }
+let L = method_for(xs)
+let left = L <@> f
+let a = left @>> (L <@> g) |> compute
+let b = (method_for(xs) <@> f) @>> (method_for(xs) <@> g) |> compute
+let c = (object_for(f) <@> xs) @>> (method_for(xs) <@> g) |> compute
+let d = (f <$> (L <@> f)) @>> (L <@> g) |> compute
+let e = (L <@> f) @>> (L <@> g) @>> (L <@> f) |> compute
+// EXPECT: a = [4.0, 9.0, 16.0]
+// EXPECT: b = [4.0, 9.0, 16.0]
+// EXPECT: c = [4.0, 9.0, 16.0]
+// EXPECT: d = [9.0, 16.0, 25.0]
+// EXPECT: e = [5.0, 10.0, 17.0]

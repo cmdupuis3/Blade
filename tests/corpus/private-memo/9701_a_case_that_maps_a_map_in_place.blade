@@ -1,0 +1,23 @@
+// TEST: A Match Case That Maps Over A Map Written In Place
+// Gap G1440: BL9001, "a function-body let bound a bare, unforced IRApplyCombinator". The case became a function of its
+// own, whose block held the inner map uncomputed. An uncomputed map a case binds and never reads evaluates nothing
+// (`bad` would divide by zero).
+type J = Idx<3>
+let k = 2
+let zs: Array<Float64 like J> = [1.0, 2.0, 3.0]
+let ws: Array<Int64 like J> = [0, 1, 2]
+let s = reduce((match 1 with | 1 -> (method_for(method_for(range<J>) <@> lambda(i) -> 1) <@> lambda(v) -> v + 1 |> compute) | _ -> (method_for(zs) <@> lambda(v) -> 4 |> compute)), lambda(p, q) -> if p > q then p else q)
+let a = match k with | 2 -> (method_for(method_for(range<J>) <@> lambda(i) -> Int64(i)) <@> lambda(v) -> v + 1 |> compute) | _ -> (method_for(range<J>) <@> lambda(v) -> Int64(4) |> compute)
+let b = match k with | 2 -> { let bad = method_for(ws) <@> lambda(w) -> 1 / w
+    7 } | _ -> 4
+let c = match k with | 2 -> { let g = method_for(zs) <@> lambda(v) -> v + 1.0
+    reduce(g, (+)) + reduce(method_for(g) <@> lambda(v) -> v * 2.0, (+)) } | _ -> 4.0
+let e = (match k with | 3 -> zs | _ -> (method_for(zs + 1.0) <@> lambda(v) -> v * 3.0 |> compute))(1)
+let f = lambda(n: Int64) -> reduce((match n with | 1 -> (method_for(method_for(zs) <@> lambda(v) -> v + 1.0) <@> lambda(v) -> 5.0 * v |> compute) | _ -> zs), (+))
+let g = f(1) + f(2)
+// EXPECT: s = 2
+// EXPECT: a = [1, 2, 3]
+// EXPECT: b = 7
+// EXPECT: c = 27.0
+// EXPECT: e = 9.0
+// EXPECT: g = 51.0

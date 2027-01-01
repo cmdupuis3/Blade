@@ -56,6 +56,7 @@ Forward mode takes more, because its derivatives run in program order.
 | Construct | Forward | Reverse |
 |---|---|---|
 | Elementwise and outer-product maps, `zip`, `halo` | yes | yes, bound to a `let` and computed |
+| A fold in the kernel of a map, `reduce(method_for(range<J>) <@> lambda(j) -> a(i, j) * x(j), (+))` | an array fold only: `reduce(row, (+))` | yes |
 | Arrays written as arithmetic: `2.0 * x`, `-x`, `x ^ 2`, `exp(x)`, `x [*] y` | yes | yes |
 | `transpose`, `stack`, `sequence`, `replicate`, `join`, `subset`, `split`, `guard`, `sort`, `gram`, `gram_apply` | yes | yes |
 | LU solves, `m.lu_solve` | yes | yes |
@@ -63,22 +64,109 @@ Forward mode takes more, because its derivatives run in program order.
 | Sums and means over the groups of `group_by` | yes | yes |
 | A map whose kernel has a `where` clause; `reynolds(...)` | yes | no |
 | Kernels that take whole rows, or a pack `Poly<T^k>` | yes | no |
-| `if` / `else` | yes | no |
+| `if` / `else`, blocks with locals, `match` | yes; in the kernel of a map only an `if` of plain expressions | yes |
 | Overwriting a number, a cell or a whole array: `s = s * x`, `a(0) *= x`, `y = 3.0 * y` | yes | yes, in straight-line code |
 | `reduce(..., (*))` | yes | no |
 | `compound`, `<\|:>` | yes, except a fold over the compacted array | no |
-| Joins `<&>`, `<&!>`; `>>=`; `match`; a `while`-guarded recursive array | no | no |
+| Joins `<&>`, `<&!>`; `>>=`; a `while`-guarded recursive array | no | no |
 | `<\|>` | never | never |
 
 A refusal is BL5500 in reverse mode and BL5501 in forward mode, and most name a spelling that works.
 A join, for example, is written as one `let` per leg. `<*>` works in reverse; in forward mode write
 the combined list, `method_for(A, B)`.
 
-At the boundary of an `if`, forward mode returns the derivative of the branch taken.
-
 `<|>` is refused for good. It picks the first non-zero value, so its result jumps where the left side
 reaches zero, and the arrays it is used on are meant to reach zero. Use `guard`, whose condition you
 write yourself.
+
+### `if` and `match`
+
+```blade
+import ad as ad
+type I = Idx<4>
+type S = Array<Float64 like I>
+// 0.5 a^2 near 0, and a line outside: a robust loss
+function robust(a: Float64) -> Float64 =
+    if a > 1.0 then a - 0.5 else if a < -1.0 then -a - 0.5 else 0.5 * a * a
+function loss(x: S, power: Int64) -> Float64 = {
+    let y = method_for(x) <@> lambda(a) -> robust(a) |> compute
+    let total = reduce(y, (+))
+    match power with
+    | 1 -> total
+    | 2 -> total * total
+    | _ -> { let t = total + 1.0
+        1.0 / t }
+}
+let x0: S = [3.0, 0.5, -2.0, -0.5]
+let mut dx: S = [0.0, 0.0, 0.0, 0.0]
+let v = ad.grad(loss)(x0, 1, dx)
+// EXPECT: v = 4.25
+// EXPECT: dx = [1.0, 0.5, -1.0, -0.5]
+```
+
+The derivative is that of the arm that ran, and the arms that did not run are not evaluated at all.
+`if x > 0.0 then sqrt(x) else 0.0` has the slope 0 at 0, not nan. On the boundary it is the derivative of the arm
+the condition picks. The condition has no derivative, also where it reads a differentiated value: a loss that
+jumps when a condition changes has a gradient that does not see the jump.
+
+What works, in reverse mode:
+
+- a choice as the value of a `let`, inside arithmetic, as an argument, as the returned value, or in the
+  condition or an arm of another;
+- in the kernel of a map (decided for each cell), of a stencil, and in the step of a `let rec`;
+- arms with locals, function calls, maps and folds of their own;
+- a choice between arrays of one shape;
+- an `if` or `match` of writes, `if c then { s = s * x } else { }`;
+- patterns with literals, guards, `_`, names, and tuples written in place, `match (n, x) with`. A name in such a
+  pattern is the matched number and carries its derivative;
+- a tuple taken apart where it is written, `let (a, b) = (x * x, y)`;
+- a `match` on an argument that is a sum type, a struct or a tuple. What it holds is held fixed: such an argument
+  has no gradient, as an integer has none.
+
+What is refused, with BL5500: a choice or a block in a position that is not always evaluated (`guard(c, if ..)`,
+`a && ..`, a sort key; bind it to a `let` first), and a `match` that takes apart a constructor or a tuple which the
+function itself built from differentiated numbers. In forward mode a `match` or a block in the kernel of a map is
+refused (BL5501); at statement level it works.
+
+**The sweep takes the arm the value took.** In a loop, and for the locals of an arm, the reverse sweep computes
+values a second time instead of storing them. A second computation may round differently: the C++ compiler joins
+`a * b + c` into one rounding in one loop and not in another. So a condition with floating-point arithmetic is
+decided once, in the forward pass, and stored: one integer for each cell or step. A
+condition over positions, literals and stored cells, `x(i) > 0.0`, comes out the same every time and is not stored.
+At function level each condition is one `let`. The condition of a `guard` is not stored, so that the many small guards
+of a model cost nothing: it is computed again, and within rounding of its threshold the default build may decide it
+differently. Under `where repro` it does not. Write an `if` where the body does not go to zero at the threshold.
+
+Tests: `tests/corpus/ad/9900-9915`, `9930-9936`.
+
+### A matrix times a vector as loops
+
+```blade
+import ad as ad
+type I = Idx<2>
+type J = Idx<3>
+type M = Array<Float64 like I, J>
+type X = Array<Float64 like J>
+function f(a: M, x: X) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) ->
+        reduce(method_for(range<J>) <@> lambda(j) -> a(i, j) * x(j), (+)) |> compute
+    reduce(y * y, (+))
+}
+let a0: M = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let x0: X = [1.0, -1.0, 2.0]
+let mut da: M = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let mut dx: X = [0.0, 0.0, 0.0]
+let v = ad.grad(f)(a0, x0, da, dx)
+// EXPECT: v = 146.0
+// EXPECT: da = [[10.0, -10.0, 20.0], [22.0, -22.0, 44.0]]
+// EXPECT: dx = [98.0, 130.0, 162.0]
+```
+
+In reverse mode a map is a loop, and its kernel is a body of statements in it. So the kernel may fold, bind locals,
+choose, and hold another map. A fold over a map in a kernel is one sum in the inner loop, forward and in reverse,
+and builds no array. A map may have any number of cells; an outer-product map of more than 65,536 was refused before.
+
+Tests: `tests/corpus/ad/9950`, `9951`.
 
 ### Arrays written as arithmetic
 
@@ -151,11 +239,11 @@ the trajectory (`BLADE_AD_CHECKPOINT`).
 
 What reverse mode accepts: a rank-1 floating-point recursive array of literal extent, with a
 `zero :: n` seed arm, whose step reads only the previous value, `prefix(n - 1)`. The step may be
-nonlinear. Refused, each with BL5500 and the reason:
+nonlinear, may fold an array, and may choose with `if` or `match`: the arm is decided from the stored
+trajectory. Refused, each with BL5500 and the reason:
 
 - deeper lags, `prefix(n - 2)`: they rely on reads before the start being zero, which the loop
   cannot express yet;
-- `if` / `else` inside the step;
 - a `while` guard: the number of steps would depend on the values;
 - slices of rank 1 or more, and recurrences over product keys.
 
@@ -184,7 +272,11 @@ A stencil's output cell reads a few input cells. In reverse, each input cell col
 cells that read it, and a window that does not exist at the edge contributes nothing. Written this way
 every iteration owns the cell it writes. The alternative, each output cell scattering into its inputs,
 gives the same bits; `BLADE_AD_HALO_GATHER=0` selects it, and it is also what a computed offset
-such as `w(0 - i)` uses.
+such as `w(0 - i)` and an `if` in the kernel use.
+
+The collecting is one pass over the input. Between the edges it has no condition and reads each value it
+needs once. An array that is only summed, like `d` here, costs nothing in reverse: its derivative is the
+same number in every cell, so there is no buffer for it, and the forward sum runs inside the stencil.
 
 Both directions read one record of the window, `HaloAccess` in `src/Types.fs`: which inputs an output
 range needs, and which outputs read an input. The extent checks and the stencil's rolling buffer use
@@ -211,6 +303,9 @@ it too. The cost of this choice is that a rule exists only where Blade can alrea
 - **`grad` and `jvp` check each other.** For any direction, the gradient's product with it must equal
   the directional derivative. The tests of each rule pin that difference at zero.
 
+- **A choice is a statement.** Before the sweeps run, every `if` and `match` is lifted out of the expression
+  it stands in (`src/GradBranches.fs`), its condition bound to a name ahead of it. The reverse sweep answers with
+  an `if` or a `match` of its own, whose arms hold the adjoints of the arms.
 - **Reverse mode evaluates forward expressions again**, after the whole body has run. So before a
   statement that overwrites a number, a cell or a whole array which was read, it keeps the old value in
   a `let` (`GradNormalize.saveOverwritten`). It cannot do that for a row (`let r = a(0)`, then a store
@@ -218,11 +313,14 @@ it too. The cost of this choice is that a rule exists only where Blade can alrea
 
 ## Not built
 
-- Joins and `match` in either mode; `if` / `else`, `compound` and `<|:>` in reverse.
+- Joins in either mode; `compound` and `<|:>` in reverse; `match` and blocks in a kernel in forward mode.
+- The derivative of a payload: a constructor, struct or tuple built from differentiated numbers.
+- A fold with any kernel but an operator section: `reduce(x, max)` and a lambda are refused (BL5500).
 - Reverse mode through `reynolds` and through kernels over a pack.
 - Choosing which arguments get a gradient in reverse mode.
 - Complex arguments. They need a convention for complex derivatives.
-- Deeper lags. Needs either `if` in the reverse subset or the first k - 1 steps written out separately.
+- Deeper lags. Needs the first k - 1 steps written out separately, or a choice on the step's number, which reverse
+  mode now has.
 - Wrap-around, clamped or reflected stencil edges, in either direction.
 - The reverse rule for reads through symmetric or antisymmetric storage inside a stencil. A cell that
   is read as both `A(i, j)` and `A(j, i)` must receive both contributions, with the sign of the swap.

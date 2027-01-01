@@ -1,0 +1,40 @@
+// TEST: prodsum, gram and gram_apply over two named axes (rejects)
+// Decision G1121 prodsum: a contraction walks an axis of each operand together, so
+// two names are refused as `a * b` over them is -- written directly, in a function
+// that calls it on its parameters, in one that calls that one, and in a kernel.
+// ERROR: BL3027 @ 29:21
+// ERROR: BL3027 @ 30:24
+// ERROR: BL3027 @ 31:18
+// ERROR: BL3027 @ 32:28
+// ERROR: BL3027 @ 33:28
+// ERROR: BL3027 @ 34:17
+// ERROR: BL3027 @ 35:19
+// ERROR: BL3027 @ 36:22
+// ERROR: BL3027 @ 37:21
+// ERROR: BL3027 @ 38:24
+// ERROR: BL3027 @ 39:24
+type K = Idx<3>
+type L = Idx<3>
+type R = Idx<2>
+type Q = Idx<2>
+let xk: Array<Float64 like K> = [1.0, 2.0, 3.0]
+let xl: Array<Float64 like L> = [1.0, 2.0, 3.0]
+let u: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let mk: Array<Float64 like R, K> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ml: Array<Float64 like R, L> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let q: Array<Float64 like Q> = [1.0, 2.0]
+function dot(x: T^1, y: T^1) = prodsum(x, y)
+function outer(x, y) = dot(x, y)
+function products(x: T^2, y: T^2) = gram(x, y)
+function act(x: T^2, y: T^2, z: T^1) = gram_apply(x, y, z)
+let a = prodsum(xk, xl)
+let b = prodsum(u, xk, xl)
+let c = gram(mk, ml)
+let d = gram_apply(mk, ml, q)
+let e = gram_apply(mk, mk, q)
+let f = dot(xk, xl)
+let g = outer(xk, xl)
+let h = products(mk, ml)
+let i = act(mk, mk, q)
+let j = method_for(mk, ml) <@> lambda(x, y) -> prodsum(x, y) |> compute
+let k = method_for(mk, ml) <@> dot |> compute

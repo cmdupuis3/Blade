@@ -1,7 +1,8 @@
 # NaN as poison
 
-Status: DESIGN 2026-12-24: nothing built. The owner chose the direction on 2026-12-24 ("Let's plan the poison
-strategy"); section 12 lists what is still the owner's to decide.
+Status: phases 0 to 3 built 2026-12-28, behind `BLADE_NAN_POISON`, which is OFF by default. Phases 4 to 6 are not
+built; section 11 says what is missing. The owner chose the direction on 2026-12-24 ("Let's plan the poison
+strategy") and ruled the seven points of section 12 on 2026-12-27 (decision G848).
 
 **Read** means read in the source at `25cb4e7`. **Measured** means run on 2026-12-24 in a Linux container (Intel Xeon
 2.1 GHz with AVX-512, 4 cores, g++ 14.2.0, clang 18.1.3), with the default flags unless the text says otherwise.
@@ -54,6 +55,9 @@ stop on the same programs.
 The last row corrects the first outline: a row mean inside a map would be tested once per row and again in the cell it
 goes into, and the second test sees everything the first one does.
 
+An operand that a map or a fold reads in place is in flight too, also when it is written `|> compute` inside the
+call: it has no name to be stored under. The map or fold that reads it is tested.
+
 Copies need no test, because their source was tested: `sort`, `transpose`, `stack`, `join`, `decompact`, mask
 compaction, gathers.
 
@@ -82,7 +86,9 @@ lane with a NaN made by `0.0 / 0.0`.
 | Float to integer casts (BL8014); `lgamma`, `digamma` (BL8008); bounded types and random-draw parameters (BL8001) | stop on a NaN (M) | no: already a stop |
 | `real(z)`, `imag(z)` | drop the other part, which decides nothing | no |
 | `+ - * / %`, unary `-`, `abs`, `fma`, `floor`, `ceil`, float to float casts, `atan2`, real `sqrt exp log sin ...` | NaN in, NaN out (`%`, `floor`, `atan2` M; the rest IEEE and libm) | no |
-| `min`, `max` | exist only in `let static`, and give NaN there (M) | no |
+| `min`, `max` | give the NaN back (M; since Dec 2026 names of the language, before only in `let static`) | no |
+| `hypot` | `hypot(inf, nan)` is `inf` (M, C99) | yes; this row was missing from the first version |
+| scalar `a <\|> b` | a NaN `a` is not zero, so it is picked and passed on | no |
 
 Three more places are not operators:
 
@@ -134,6 +140,12 @@ What it gives up:
 
 ### 3.1 The optimizer: arithmetic moves, tests stay
 
+**Built otherwise** (see section 5; the team's choice, not the owner's word): a test is part of the expression it
+guards, so whatever moves a kernel moves its tests, and nothing has to be put back. What a pass has to learn is that a
+test may move with its cell where nothing observable stands between. Compute elision and fusion have learned it; the
+others decline a cell with a test, as they do any cell that may stop (the register's row G848 has the count). Behind
+the optimizer, `NanPoison.dropRedundant` removes a test whose NaN a later test is sure to see.
+
 The first outline said that only laundering points touch the failure facts. The code says otherwise: **every statement
 that stores a float may now stop.** Two families of passes notice.
 
@@ -153,13 +165,13 @@ A pass that crosses a write, a print or another failing statement between the tw
 producer that may stop.
 
 **Scoped algebra runs before all of this** ([plan-indexed-algebra.md](plan-indexed-algebra.md), "Order, and NaN";
-experimental, not on master). It is the first optimizer pass of lowering and it rewrites cell arithmetic only: no
+experimental). It is the first optimizer pass of lowering, ahead of `NanPoison.markModule`, and it rewrites cell arithmetic only: no
 store, cell or axis goes away, so the list of 2.1 stands and the tests go on the program it leaves. Its own rule is
 that a float rewrite needs finite operands and proved ranges on both paths, and keeps the source otherwise. So it
 neither makes a NaN nor removes one, clause (b) of the failure contract holds, and the `opt-diff` check of section 10
 needs no exception. The facts of section 6 are the ranges it needs, so the two plans share one pass. One proposal in
 that plan drops the range for the odd terms of a licensed fold over an antisymmetric pair. It then misses a NaN as a
-reassociated fold does (4.1, second row), and it stands or falls with the licence sentence of 1.1.
+reassociated fold does (4.1, second row), which the licence sentence of 1.1 allows, ruled on 2026-12-27.
 
 A comparison with an unproven operand does not become "may abort" in `irNodeMayAbort`. It sets a flag that belongs to
 its statement. Inside the statement it may move and be vectorized. It may not be hoisted out of an arm or a guarded
@@ -237,6 +249,13 @@ once inlined, the loop still vectorizes (measured, g++).
 
 ## 5. Per lane
 
+**Built otherwise: one marking pass, not a test at each emitter's stores.** What: `src/NanPoison.fs` writes every test
+into the IR once, ahead of the optimizer, as an operator (`IRNanTest`) around the value on its way to a store or a
+decision, and a scan statement behind an array operation that has no cell of its own. Why: a forgotten emitter site, or a
+pass that forgets to move a test, is a silent wrong answer; an operator that a pass does not know makes it decline. This
+is the choice of the team that built it (Dec 2026), not the owner's word. The table's columns still say what each lane
+has to do with a test; the "places" in the C++ note below are not where it is done.
+
 | Lane | Store test | Laundering flag |
 |---|---|---|
 | Interpreter, `let static` | At the same stores. This is the reference | At each comparison, exactly when it runs. Per-operation tests only in `trace` |
@@ -298,15 +317,14 @@ The proofs have a switch, `BLADE_NAN_PROVE`. With it off, every store is tested.
 
 ## 7. Missing data is not NaN
 
-`0.0 / 0.0` is the only way to write a gap for a plot today. Three places do it (read): `stdlib/plot.blade`
-(`__group_mask`), and the notebooks `aspirin_energy.bladenb` and `tetris_shapes.bladenb`, which separate line segments
-that way.
+`0.0 / 0.0` was the only way to write a gap for a plot. Three places did it: `stdlib/plot.blade`, and the notebooks
+`aspirin_energy.bladenb` and `tetris_shapes.bladenb`, which separate line segments that way. **Built (phase 0):**
 
-- **Groups.** `__group_mask` blanks the points of other groups. Drop them instead: build a mask of `g(i) == k` and
-  pass `compound(x, m)` and `compound(y, m)`. For markers the picture is the same. For a line the gap closes, so check
-  the modes that draw one.
-- **Gaps.** Give `display.json_array` a second form with a Bool array of the same shape. It writes `null` where the
-  mask is false. The notebooks compute that mask already; it is their `if`.
+- **Gaps.** `display.json_array(A, m)` takes a Bool array of the same shape and writes `null` where it is false.
+- **Groups.** `plot.groups` writes each group's `y` with the mask `g(i) == k`. Its frames are byte for byte the old
+  ones. (This plan first said to drop the points of other groups, which would have closed the gaps of a line.)
+- **The notebooks** put a gap into a group without a name (-1), which `plot.groups` does not draw. No mask is needed.
+  Their frames differ from the old ones in one thing: `x` holds a number at a gap, where it was `null`.
 - `null` for `inf` stays. No `nan` literal is added.
 
 **Derivatives** follow the rule with no special case. `ad.grad` of `sqrt(x * x)` at 0 gives `(0.0, nan)` today
@@ -409,6 +427,17 @@ Each phase leaves the tree green. Until phase 5 the knob is off by default and t
 Size: a round of its own, with phases 1 to 3 the bulk. About 10 emitter and runtime files change. Each pass of 3.1
 needs a look; 37 source files name today's failure predicates (read), and most need no change.
 
+**What phases 1 to 3 left out** (28 Dec 2026):
+
+- the cell's number in the message (`cell 0 of 8`); the message has the array's name and the line;
+- a loop keeps the stop inside, and stays scalar, where it calls a function that may write or stop in another way, where
+  the emitter does not claim its cells independent, and in a threaded fold whose kernel does not hand a NaN on (a maximum);
+- the passes of 3.1 other than compute elision and fusion decline a cell with a test. The count is in the register, row G848;
+- the LLVM lane does not know `trace`, and refuses the scan of an array that is no stored pool of floats;
+- a kernel for a device is refused as device code and runs on the host (phase 4);
+- products of BLAS and LAPACK are covered already, by a scan behind the call; complex products are tested at their
+  operands, with no vector form of their own (phase 4).
+
 **Not built in the first version:** the replay; per-operation positions without `trace`; a `nan` literal; a way to
 turn a NaN into a value.
 
@@ -422,8 +451,10 @@ turn a NaN into a value.
    simple maps keep their test (section 6). Its measured cost is within noise.
 4. **May the default build stop where the written order would not** (4.1)? Recommendation: yes for the first version,
    with the message saying so. Those programs print `nan` today. The alternative is the replay in every program.
-5. **Should there be a way to accept a NaN on purpose**, as `x != x` does today? Recommendation: not yet. Test the
-   operands (`if y == 0.0`) or use a mask. Add one named function later if programs ask.
+5. **Should there be a way to accept a NaN on purpose**, as `x != x` does today? **Ruled: no, by design**, and not
+   only for now. Blade aims at mathematics without NaN at the user level. Test the operands (`if y == 0.0`) or use a
+   mask. A NaN is caught only in internal layers: the type providers, and the trap of this rule. An `isnan` primitive
+   exists for internal use only.
 6. **Should a NaN that was thrown away be reported?** Recommendation: only under `trace`, as a count at exit.
    Discarding one is legal.
 7. **What cost is acceptable for the default?** Recommendation: turn it on if the median over the bench suite is at

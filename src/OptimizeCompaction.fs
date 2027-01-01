@@ -1186,7 +1186,7 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             let evidence =
                 [ (if ms.Length = 1 then $"one selection index for its single companion ({names}, whose source is not the mask's own: the shared-selection path), freed once after `{lastName}`" else $"one selection index shared by {ms.Length} companions ({names}), freed once after `{lastName}`")
                   $"the index: counted in `{kb.Name}`'s own mask pass (cardinality m){posFillNote}; COMPLETE once the first companion `{firstName}` is bound (built at its site, before its wrapper) -- the invariant a later companion relies on: a companion read before a later one is built reads its own data and the already-complete index"
-                  $"lifetime: the plan owns the index; each companion's Compound wrapper borrows it and owns only its own compact data store (`deallocate_compound_shared_index`); in a scoped frame the ONE index-only free (`deallocate_compound_index_only`) would be registered with the last companion `{lastName}` -- compound() is top-level only (BL6002) and main's top level has no scope, so NO registration and NO free is executed in either lane (program lifetime); no companion frees the index"
+                  $"lifetime: the plan owns the index; each companion's Compound wrapper borrows it and owns only its own compact data store (`deallocate_compound_shared_index`); in a scoped frame the ONE index-only free (`deallocate_compound_index_only`) would be registered with the last companion `{lastName}` -- the plan covers top-level compounds only and main's top level has no scope, so NO registration and NO free is executed in either lane (program lifetime); no companion frees the index"
                   $"ONE branchless pass in {site} over `{xName}`'s axis: `b = {kb.Name}[i]; {colsShown}{posStore} q += b` (m + 1 cells per buffer, the slack never exposed) -- ascending, serial; identical values, cardinality and positions to each compound's own count / fill / gather passes ({ms.Length} index builds -> 1, {ms.Length} gathers -> 1 pass)"
                   selection
                   gatherLine
@@ -1196,9 +1196,11 @@ let private cfGroupDecision (ctx: CfContext) (kId: IRId) (ms: (IRId * int) list)
             Ok (s, evidence))
     | _ -> None
 
-/// Plan compaction fusion over the module's top-level bindings (`compound`
-/// is top-level only, BL6002). Records into `CompactionTable` and the
-/// decision collector (`compaction-fusion`); the IR is untouched.
+/// Plan compaction fusion over the module's top-level compounds
+/// (`CompoundInits`). One made inside a function or inside an expression is an
+/// `IRFiltered` node, which is not planned and gets no record. Records into
+/// `CompactionTable` and the decision collector (`compaction-fusion`); the IR
+/// is untouched.
 let planCompactionFusion (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs

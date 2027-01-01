@@ -51,7 +51,10 @@ type StructBoxSpec = {
 /// Number of values a field's box admits. Zero when the range is inverted:
 /// an EMPTY box is a legitimate (warned-about) outcome, not an error.
 let extent (b: FieldBox) : int64 =
-    if b.Hi < b.Lo then 0L else b.Hi - b.Lo + 1L
+    if b.Hi < b.Lo then 0L
+    else
+        let n = bigint b.Hi - bigint b.Lo + bigint.One
+        if n > bigint System.Int64.MaxValue then System.Int64.MaxValue else int64 n
 
 // Type classification
 
@@ -114,6 +117,7 @@ let private seqResult (rs: Result<'a, string> list) : Result<'a list, string> =
 let private foldBound (env: StaticEnv) (sname: string) (fname: string) (side: string) (e: Expr) : Result<int64, string> =
     match evalExpr env maxSteps e with
     | Ok (SVInt n) -> Ok n
+    | Ok (SVNat64 n) -> Error $"struct {sname}, field '{fname}': the {side} bound is {n}, and a domain's coordinates are signed Int64, whose largest value is {System.Int64.MaxValue}"
     | Ok v -> Error $"struct {sname}, field '{fname}': {side} bound is not static -- it folded to {ppStaticValue v}, not an integer"
     | Error why -> Error $"struct {sname}, field '{fname}': {side} bound is not static -- {why}"
 
@@ -122,17 +126,17 @@ let private fieldBox (env: StaticEnv) (sname: string) (f: FieldDecl) : Result<Fi
     if not (isIntFieldType f.Type) then
         Error ($"struct {sname}, field '{f.Name}': non-enumerable field type {(typeExprLabel f.Type)} -- an index-eligible struct needs every field Int with static bounds")
     else
-        // `Ast.fieldBoxBounds` hands back a HALF-OPEN pair whichever
-        // spelling was written (`max=b` becomes `b + 1`); subtracting one
-        // from the folded exclusive endpoint is the inclusive normalization.
+        // The inclusive box, whichever spelling was written: `max=b` is `b`, the
+        // end of `in lo .. hi` is `hi - 1`. (`b + 1`, as `Ast.fieldBoxBounds` writes it, wraps
+        // at the largest value of the type.)
         let isNat = (match f.Type with TyNamed (("Nat" | "Nat32" | "Nat64"), _) -> true | _ -> false)
-        match fieldBoxBounds f with
-        | Some loE, Some hiExclE ->
+        match f.Bound with
+        | Some { Lo = Some loE; Hi = Some hiE; HiInclusive = inclusive } ->
             foldBound env sname f.Name "min" loE |> Result.bind (fun lo ->
-            foldBound env sname f.Name "max" hiExclE |> Result.bind (fun hiExcl ->
+            foldBound env sname f.Name "max" hiE |> Result.bind (fun hi ->
                 if isNat && lo < 0L then
                     Error $"struct {sname}, field '{f.Name}': the box of an unsigned field cannot start below 0 (min folded to {lo})"
-                else Ok { Field = f.Name; Lo = lo; Hi = hiExcl - 1L }))
+                else Ok { Field = f.Name; Lo = lo; Hi = (if inclusive then hi else hi - 1L) }))
         | _ ->
             Error ($"struct {sname}, field '{f.Name}': unbounded field -- an index-eligible struct needs a static min and max")
 
@@ -154,7 +158,10 @@ let structStaticFenceOf
         fields
         |> List.map (fieldBox env name)
         |> seqResult
-        |> Result.map (fun boxes -> { Name = name; Fields = boxes; Conjuncts = declared })
+        |> Result.map (fun boxes ->
+            // (an unsigned static of the clause is read signed, as the fields are: formalism 2.4)
+            let names = fields |> List.map _.Name |> Set.ofList
+            { Name = name; Fields = boxes; Conjuncts = declared |> List.map (signedStatics env true (fun _ _ -> ()) names) })
 
 /// STRONG FENCE, by name, resolved against the static evaluator's struct
 /// registry (declaration order is irrelevant).
@@ -191,7 +198,9 @@ let evalConjunctsAtCell
         Error ($"""struct {spec.Name}: cell binds {{{(String.concat ", " cellNames)}}} but the box has fields {{{(String.concat ", " fieldNames)}}}""")
     else
         let cellEnv =
-            { env with Values = cell |> List.fold (fun m (n, v) -> Map.add n (SVInt v) m) env.Values }
+            { env with
+                Values = cell |> List.fold (fun m (n, v) -> Map.add n (SVInt v) m) env.Values
+                Locals = Set.union env.Locals (Set.ofList cellNames) }
         let rec go i (cs: Expr list) =
             match cs with
             | [] -> Ok true
@@ -368,9 +377,8 @@ let private projectForms (spec: StructBoxSpec) (card: int64 option) (forms: LinF
         let levelList = List.ofArray levels
         Ok { Name = spec.Name; Levels = levelList; Card = card |> Option.defaultWith (fun () -> domainCardOf levelList) }
 
-/// The recogniser. `spec.Conjuncts` are the DECLARED conjuncts; the box is
-/// `spec.Fields`.
-let domainPlanOf (env: StaticEnv) (spec: StructBoxSpec) : Result<DomainPlan, string> =
+/// The declared conjuncts as linear forms over the fields; Error names the first that is none.
+let private linearForms (env: StaticEnv) (spec: StructBoxSpec) : Result<LinForm list, string> =
     let fields = Array.ofList spec.Fields
     let fieldIx = fields |> Array.mapi (fun i f -> f.Field, i) |> Map.ofArray
     let numbered = spec.Conjuncts |> List.mapi (fun i c -> (i + 1, c))
@@ -380,7 +388,73 @@ let domainPlanOf (env: StaticEnv) (spec: StructBoxSpec) : Result<DomainPlan, str
             match constraintsOf env fieldIx c with
             | Ok more -> Ok (cs @ more)
             | Error why -> Error $"conjunct {n} of {spec.Name}: {why}")) (Ok [])
-    |> Result.bind (projectForms spec None)
+
+/// The recogniser. `spec.Conjuncts` are the DECLARED conjuncts; the box is
+/// `spec.Fields`.
+let domainPlanOf (env: StaticEnv) (spec: StructBoxSpec) : Result<DomainPlan, string> =
+    linearForms env spec |> Result.bind (projectForms spec None)
+
+/// Has a linear domain no cell (BL3040)? Its cost does not grow with the box (gap G1341):
+/// the fields are eliminated last to first (Fourier-Motzkin, each combination tightened to
+/// integers), which either contradicts itself -- no cell -- or bounds every field by the ones
+/// before it. A cell is then looked for inside those bounds; where one field of a pair has a unit
+/// coefficient, any choice extends, and the first try finds it. `None`: not decided within the
+/// budget, for coefficients that leave gaps between the integers. Error: not linear.
+let linearDomainIsEmpty (env: StaticEnv) (spec: StructBoxSpec) : Result<bool option, string> =
+    linearForms env spec |> Result.map (fun forms ->
+    let r = spec.Fields.Length
+    let floorDiv (a: bigint) (b: bigint) = let q = bigint.Divide (a, b) in (if (a.Sign * b.Sign) < 0 && q * b <> a then q - bigint.One else q)
+    // A constraint `sum a_i x_i <= c`, divided by the greatest common divisor of its coefficients.
+    let tighten (coefs: Map<int, bigint>) (c: bigint) =
+        let coefs = coefs |> Map.filter (fun _ a -> not a.IsZero)
+        let g = coefs |> Map.fold (fun g _ a -> bigint.GreatestCommonDivisor (g, a)) bigint.Zero
+        if g.IsZero then (coefs, c) else (coefs |> Map.map (fun _ a -> a / g), floorDiv c g)
+    let box =
+        spec.Fields |> List.mapi (fun i f ->
+            [ (Map.ofList [ (i, bigint.One) ], bigint f.Hi); (Map.ofList [ (i, bigint.MinusOne) ], -(bigint f.Lo)) ]) |> List.concat
+    let start = (forms |> List.map (fun f -> tighten (f.Vars |> Map.map (fun _ a -> bigint a)) (-(bigint f.K)))) @ box
+    let tightest cs = cs |> List.groupBy fst |> List.map (fun (coefs, same) -> (coefs, same |> List.map snd |> List.min))
+    // The constraints over the fields 0 .. v, for each v, from the last field down.
+    let maxConstraints = 2000
+    let rec eliminate v (cs: (Map<int, bigint> * bigint) list) (levels: (Map<int, bigint> * bigint) list list) =
+        let cs = tightest cs
+        if cs.Length > maxConstraints then None
+        elif v < 0 then Some (cs, levels)
+        else
+            let mine, others = cs |> List.partition (fun (a, _) -> a.ContainsKey v)
+            let uppers, lowers = mine |> List.partition (fun (a, _) -> a[v].Sign > 0)
+            let combined =
+                [ for (ua, uc) in uppers do
+                    for (la, lc) in lowers do
+                        let p, q = ua[v], -la[v]
+                        let sum = Map.fold (fun m k a -> Map.add k ((Map.tryFind k m |> Option.defaultValue bigint.Zero) + p * a) m) (ua |> Map.map (fun _ a -> q * a)) la
+                        yield tighten sum (q * uc + p * lc) ]
+            eliminate (v - 1) (others @ combined) (mine :: levels)
+    match eliminate (r - 1) start [] with
+    | None -> None
+    | Some (rest, _) when rest |> List.exists (fun (_, c) -> c.Sign < 0) -> Some true
+    | Some (_, levels) ->
+        let levels = Array.ofList levels
+        let mutable budget = 10_000
+        // Some true: a cell; Some false: none under this prefix; None: out of budget.
+        let rec find v (prefix: Map<int, bigint>) : bool option =
+            if v = r then Some true
+            else
+                let ends sign =
+                    levels[v] |> List.filter (fun (a, _) -> a[v].Sign = sign) |> List.map (fun (a, c) ->
+                        let rest = a |> Map.fold (fun acc k x -> if k = v then acc else acc - x * prefix[k]) c
+                        if sign > 0 then floorDiv rest a[v] else -(floorDiv rest (-a[v])))
+                let lo, hi = List.max (ends (-1)), List.min (ends 1)
+                let rec tries (x: bigint) =
+                    if x > hi then Some false
+                    elif budget <= 0 then None
+                    else
+                        budget <- budget - 1
+                        match find (v + 1) (Map.add v x prefix) with
+                        | Some false -> tries (x + bigint.One)
+                        | found -> found
+                tries lo
+        find 0 Map.empty |> Option.map not)
 
 /// Bounds of the containing product, including tightened difference bounds.
 let domainBox (p: DomainPlan) =
@@ -389,19 +463,25 @@ let domainBox (p: DomainPlan) =
     p.Levels |> List.map (fun l ->
         { Field = l.Field; Lo = endpoint List.max l.Lo; Hi = endpoint List.min l.Hi })
 
+/// The coordinate a front does not walk: it follows from the front's number and the others, so its weight is one. The
+/// last one where it can be; else the first, whose front is then the row itself (weights 1, 0, .., 0).
+let frontSolvedAxis (tau: int64 list) : int =
+    if List.last tau = 1L then tau.Length - 1 else List.findIndex ((=) 1L) tau
+
 /// Change coordinates to (s, x0, ..., x[r-2]), eliminating the unit last
 /// coefficient of s = tau.x. Undo rounded bounds to exact inequalities
 /// before substitution. No key enumeration, key sorting or scan of the box.
 let frontPlan (p: DomainPlan) (tau: int64 list) =
     let box = domainBox p
-    let kept = List.take (box.Length - 1) box
+    let solved = frontSolvedAxis tau
+    let kept = List.removeAt solved box
     let bound pick = (tau, box) ||> List.map2 (fun a b -> a * pick b) |> List.sum
     let time = { Field = "__front"; Lo = bound _.Lo; Hi = bound _.Hi }
     let unit i = { K = 0L; Vars = Map.ofList [(i, 1L)] }
     let last =
-        tau |> List.take kept.Length |> List.mapi (fun i a -> linScale -a (unit (i+1)))
+        tau |> List.removeAt solved |> List.mapi (fun i a -> linScale -a (unit (i+1)))
         |> List.fold linAdd (unit 0)
-    let coord i = if i = kept.Length then last else unit (i+1)
+    let coord i = if i = solved then last elif i < solved then unit (i+1) else unit i
     let constrain i lower (b: DomainAffine) =
         let rhs = b.Coefs |> List.fold (fun acc (j, a) -> linAdd acc (linScale a (coord j))) { K = b.Const; Vars = Map.empty }
         let diff = linAdd (linScale (abs b.Divisor) (coord i)) (linNeg rhs)

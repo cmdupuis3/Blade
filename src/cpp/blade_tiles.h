@@ -111,6 +111,79 @@ BLADE_TILE_INLINE unsigned blade_tile_lanes(size_t q0, size_t nr, size_t h, size
     return (hi >= VL ? all : (1u << hi) - 1u) & (lo >= VL ? 0u : all << lo);
 }
 
+/* THE BLOCK TRANSPOSE under every transposing pack: for r < rows and q < cnt,
+ *     dst[q * W + r] = src[r][s + q],
+ * times scale[s + q] when there is a scale (scale first: the simplex's W panel),
+ * and zero for rows <= r < BLADE_TILE_TB, so a ragged panel's padding costs
+ * nothing. rows, cnt <= BLADE_TILE_TB: 8 with AVX-512, else 4. It moves cells and
+ * computes only the one product. */
+#if BLADE_TILE_VBYTES == 64
+#define BLADE_TILE_TB 8
+static inline void blade_tile_transpose(const double* const* src, size_t rows, size_t s, size_t cnt, const double* scale,
+                                        double* dst, size_t W) {
+    __m512d a[8], t[8], u[8];
+    const __mmask8 m = (__mmask8)((1u << cnt) - 1u);
+    size_t r;
+    for (r = 0; r < 8; r++) {
+        a[r] = r < rows ? _mm512_maskz_loadu_pd(m, src[r] + s) : _mm512_setzero_pd();
+        if (scale) a[r] = _mm512_mul_pd(_mm512_maskz_loadu_pd(m, scale + s), a[r]);
+    }
+    for (r = 0; r < 8; r += 2) { t[r] = _mm512_unpacklo_pd(a[r], a[r + 1]); t[r + 1] = _mm512_unpackhi_pd(a[r], a[r + 1]); }
+    for (r = 0; r < 8; r += 4) {
+        u[r] = _mm512_shuffle_f64x2(t[r], t[r + 2], 0x88); u[r + 1] = _mm512_shuffle_f64x2(t[r + 1], t[r + 3], 0x88);
+        u[r + 2] = _mm512_shuffle_f64x2(t[r], t[r + 2], 0xdd); u[r + 3] = _mm512_shuffle_f64x2(t[r + 1], t[r + 3], 0xdd);
+    }
+    for (r = 0; r < 4; r++) {
+        if (r < cnt) _mm512_storeu_pd(dst + r * W, _mm512_shuffle_f64x2(u[r], u[r + 4], 0x88));
+        if (r + 4 < cnt) _mm512_storeu_pd(dst + (r + 4) * W, _mm512_shuffle_f64x2(u[r], u[r + 4], 0xdd));
+    }
+}
+#ifdef __cplusplus
+static inline void blade_tile_transpose(const float* const* src, size_t rows, size_t s, size_t cnt, const float*,
+                                        float* dst, size_t W) {
+    __m256 t[8], u[8];
+    size_t r;
+    for (r = 0; r < 8; r++) {
+        if (r >= rows) t[r] = _mm256_setzero_ps();
+        else if (cnt == 8) t[r] = _mm256_loadu_ps(src[r] + s);
+        else {
+            float e[8] = {0};
+            memcpy(e, src[r] + s, cnt * sizeof(float));
+            t[r] = _mm256_loadu_ps(e);
+        }
+    }
+    for (r = 0; r < 8; r += 2) { u[r] = _mm256_unpacklo_ps(t[r], t[r + 1]); u[r + 1] = _mm256_unpackhi_ps(t[r], t[r + 1]); }
+    for (r = 0; r < 8; r += 4) {
+        t[r] = _mm256_shuffle_ps(u[r], u[r + 2], 0x44); t[r + 1] = _mm256_shuffle_ps(u[r], u[r + 2], 0xee);
+        t[r + 2] = _mm256_shuffle_ps(u[r + 1], u[r + 3], 0x44); t[r + 3] = _mm256_shuffle_ps(u[r + 1], u[r + 3], 0xee);
+    }
+    for (r = 0; r < 4; r++) {
+        if (r < cnt) _mm256_storeu_ps(dst + r * W, _mm256_permute2f128_ps(t[r], t[r + 4], 0x20));
+        if (r + 4 < cnt) _mm256_storeu_ps(dst + (r + 4) * W, _mm256_permute2f128_ps(t[r], t[r + 4], 0x31));
+    }
+}
+#endif
+#else
+#define BLADE_TILE_TB 4
+#define BLADE_TILE_TRANSPOSE4(REAL)                                                                            \
+static inline void blade_tile_transpose(const REAL* const* src, size_t rows, size_t s, size_t cnt, const REAL* scale, \
+                                        REAL* dst, size_t W) {                                                 \
+    REAL t[4][4];                                                                                              \
+    size_t r, q;                                                                                               \
+    if (rows == 4 && cnt == 4) {   /* the compiler's own 4 x 4 */                                              \
+        for (q = 0; q < 4; q++) for (r = 0; r < 4; r++) t[q][r] = src[r][s + q];                               \
+        for (q = 0; q < 4; q++) for (r = 0; r < 4; r++) dst[q * W + r] = scale ? scale[s + q] * t[q][r] : t[q][r]; \
+    } else                                                                                                     \
+        for (q = 0; q < cnt; q++)                                                                              \
+            for (r = 0; r < 4; r++) dst[q * W + r] = r >= rows ? (REAL)0 : scale ? scale[s + q] * src[r][s + q] : src[r][s + q]; \
+}
+#ifdef __cplusplus
+BLADE_TILE_TRANSPOSE4(float)
+#endif
+BLADE_TILE_TRANSPOSE4(double)
+#undef BLADE_TILE_TRANSPOSE4
+#endif
+
 #ifdef __cplusplus
 #undef BLADE_TILE_VL
 #define BLADE_TILE_VL (BLADE_TILE_VBYTES / 4)
@@ -197,7 +270,7 @@ BLADE_TILE_INLINE void blade_tri_kloop_vb(size_t kc, const double* ap, const dou
     size_t s, r, h;
     for (s = 0; s < kc; s++) {
         blade_tile_vec b[BLADE_TILE_NV];
-        for (h = 0; h < BLADE_TILE_NV; h++) memcpy(&b[h], bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
+        for (h = 0; h < BLADE_TILE_NV; h++) b[h] = blade_tile_load(bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL);
         for (r = 0; r < BLADE_TILE_MR; r++) {
             const double a = ap[s * BLADE_TILE_MR + r];
             const blade_tile_vec av = BLADE_TILE_SPLAT(a);
@@ -378,13 +451,7 @@ BLADE_TILE_INLINE void blade_anti_tile_4x4(size_t n, const double* axp, const do
  * xj[r] already point at the block's first sample. */
 static inline void blade_sym3_pack_w(const double* xi, const double* const* xj, size_t rows,
                                      size_t kc, double* dst) {
-    size_t r, s;
-    for (r = 0; r < rows; r++) {
-        const double* row = xj[r];
-        for (s = 0; s < kc; s++) dst[s * BLADE_TILE_MR + r] = xi[s] * row[s];
-    }
-    for (r = rows; r < BLADE_TILE_MR; r++)
-        for (s = 0; s < kc; s++) dst[s * BLADE_TILE_MR + r] = 0.0;
+    blade_tile_pack_scaled(xj, rows, BLADE_TILE_MR, kc, xi, dst);
 }
 
 #endif /* __GNUC__ || __clang__ */

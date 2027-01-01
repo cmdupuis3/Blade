@@ -63,7 +63,7 @@ and private exprReads (id: IRId) (expr: IRExpr) : bool =
      let indices (xs: IRIndexType list) =
          if xs |> List.exists (fun ix -> List.contains id ix.Dependencies || exprReads id ix.Extent) then found <- true
      iterIRExpr (function
-        | IRZero ty | IRUninit ty -> types [ty]
+        | IRZero ty | IRUninit ty | IRFiltered (_, _, ty) -> types [ty]
         | IRArrayLit (_, at) -> types [mkArrayLike at]
         | IRApplyCombinator info ->
             types (info.OutputType :: (info.ArrayTypes |> List.map mkArrayLike))
@@ -87,6 +87,8 @@ let private owns (id: IRId) : bool =
     not (Blade.Optimize.MemberHoistTable.plansOf id).IsEmpty ||
     // a sibling-map member, or an input an earlier sibling's moved sweep reads
     Blade.Optimize.SiblingMapTable.isProtected id ||
+    // a map a blocked sweep computes inside its join, or an array that map reads
+    Blade.OptimizeBlockedSweep.BlockedSweepTable.isProtected id ||
     // a streamed provider sink's producer (never stored) or its write
     Blade.Optimize.SinkStreamTable.contains id ||
     // a never-stored assembly operand (assembly-dest v1) or its inputs

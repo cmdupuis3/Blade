@@ -1,12 +1,11 @@
 // TEST: a bare-T function takes an array argument whole
 // ============================================================================
-// The BASELINE of the arity-lift family: one bare abstract parameter, one
+// One bare abstract parameter, one
 // array argument. A bare `T` takes any rank whole (D1), so the elementwise
 // body answers an array of the argument's rank: the output rank is deduced
 // from the argument rather than refused. (`T^0` declares a scalar since the
 // owner's ruling of 2026-12-19, design-finding note 5: it would refuse the
-// array.) Pinned so the mixed-rank cases below (036-038) cannot be "fixed" by
-// regressing it.
+// array.) The mixed-rank cases are 036-041.
 // ============================================================================
 function sq0(x: T) -> T = x * x
 

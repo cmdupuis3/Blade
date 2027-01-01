@@ -1,0 +1,12 @@
+programs in build.QOY02O (not deleted)
+== integer division: Blade old, Blade new, gcc, gcc 16, clang (C at 512 bits)
+    13.448 ms median      13.394 min      13.491 max  spread   0.7%  x 1.000 of first   build.QOY02O/idiv_old
+     2.827 ms median       2.808 min       2.872 max  spread   2.3%  x 0.210 of first   build.QOY02O/idiv_new
+    13.444 ms median      13.407 min      13.610 max  spread   1.5%  x 1.000 of first   build.QOY02O/idiv_gcc
+    13.456 ms median      13.413 min      13.705 max  spread   2.2%  x 1.001 of first   build.QOY02O/idiv_gcc16
+    10.636 ms median      10.596 min      10.690 max  spread   0.9%  x 0.791 of first   build.QOY02O/idiv_clang
+    13.445 ms median      13.397 min      13.643 max  spread   1.8%  x 1.000 of first   build.QOY02O/idiv_big_old
+    15.564 ms median      15.522 min      15.815 max  spread   1.9%  x 1.158 of first   build.QOY02O/idiv_big_new
+    13.435 ms median      13.399 min      13.535 max  spread   1.0%  x 0.999 of first   build.QOY02O/idiv_big_gcc
+    13.471 ms median      13.385 min      13.581 max  spread   1.5%  x 1.002 of first   build.QOY02O/idiv_big_gcc16
+    13.336 ms median      13.321 min      13.463 max  spread   1.1%  x 0.992 of first   build.QOY02O/idiv_big_clang

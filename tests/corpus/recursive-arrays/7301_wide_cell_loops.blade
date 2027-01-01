@@ -1,0 +1,51 @@
+// TEST: the cell loops of recurrences and the vector width (rule vector-width, BLADE_VECTOR_WIDTH)
+// A row written in place and the interior of a front ask for 512-bit vectors when they are long enough and read at
+// unit stride. Lengths that are no multiple of a vector, so the loops have tails. The values do not depend on it.
+type T = Idx<12>
+type X = Idx<203>
+type Short = Idx<9>
+
+// a row written in place: 203 cells
+function step(u: Array<Float64 like X>) -> Array<Float64 like X> = u + 0.125 * (u - u * u)
+function rows() -> Float64 = {
+    let u0: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> Float64(i % 5) * 0.25 |> compute
+    let rec traj: Array<Float64 like T, X> =
+        match traj with
+        | zero -> zero
+        | zero :: s -> zero :: u0
+        | prefix :: n -> prefix :: step(prefix(n - 1))
+    traj(11, 3) * 100.0 + traj(11, 202)
+}
+let long_rows = rows()
+
+// the interior of a front, about 100 cells a front, one operand read backwards
+type I = Idx<150>
+type J = Idx<301>
+type Grid = <I, J>
+let weights: Array<Int32 like J> = method_for(range<J>) <@> lambda(j) -> Int32(j % 7) |> compute
+function fronts() -> Int32 = {
+    let rec d: Array<Int32 like Grid> =
+        match d with
+        | zero -> zero
+        | h :: (i, j) -> h :: {
+            let a = h(i - 1, j) + weights(j)
+            let b = h(i, j - 1) + Int32(1)
+            if a > b then a else b
+        }
+    d(149, 300)
+}
+let long_fronts = fronts()
+
+// too short for it
+function short_step(u: Array<Float64 like Short>) -> Array<Float64 like Short> = u * 0.5 + 1.0
+function short_rows() -> Float64 = {
+    let rec s: Array<Float64 like T, Short> =
+        match s with
+        | zero -> zero
+        | prefix :: n -> prefix :: short_step(prefix(n - 1))
+    s(11, 8)
+}
+let few_cells = short_rows()
+// EXPECT: long_rows = 93.4762319812734
+// EXPECT: long_fronts = 1195
+// EXPECT: few_cells = 1.99951171875

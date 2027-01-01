@@ -1215,14 +1215,15 @@ let transposeArray (arr: BladeArray) (d1: int) (d2: int) : BladeArray =
     loop 0 []
     out
 
-/// subset(A, d, lo..hi): `length` positions of axis `dim` from `start` on, copied into a new dense array
-/// (CodeGen's materializeSubsetForm).
-let subsetArray (arr: BladeArray) (dim: int) (start: int64) (length: int64) : BladeArray =
+/// subset(A, d, lo..hi): the positions lo, ..., hi - 1 of axis `dim`, copied into a new dense array
+/// (CodeGen's materializeSubsetForm). An empty range reads nothing. `written`: the bounds the program fixes, for the message.
+let subsetArray (arr: BladeArray) (dim: int) (lo: int64) (hi: int64) (written: (int64 * int64) option) : BladeArray =
+    let start, length = lo, max 0L (hi - lo)
     let r = arr.Extents.Length
     if dim < 0 || dim >= r then
         raise (ArrayOpUnsupported "subset: dimension index out of range")
-    if start + length > arr.Extents[dim] then
-        raise (InterpPanic ("BL8006", Blade.IR.subsetPastEnd dim start length, None, 0))
+    if length > 0L && (lo < 0L || hi > arr.Extents[dim]) then
+        raise (InterpPanic ("BL8006", Blade.IR.subsetPastEnd dim written, None, 0))
     let outExtents = Array.copy arr.Extents
     outExtents[dim] <- length
     let out = allocDense arr.ElemType arr.IndexTypes outExtents
@@ -1945,8 +1946,22 @@ let buildCompound (arrType: IRArrayType) (dense: BladeArray) (mask: BladeArray) 
     let leadExtents = mask.Extents
     let maskBits = flatLeaves mask |> Array.map toBoolv
     let (table, rankOf, card) = buildCompoundIndex leadExtents maskBits
-    let trailing = dense.Extents |> Array.skip (min leadRank dense.Extents.Length)
-    let denseVals = flatLeaves dense
+    // (a packed group of the dense operand is one axis here, over its stored cells: PackedBlocks)
+    let packed = dense.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone && ix.Rank >= 2)
+    let trailing =
+        if packed then
+            arrType.IndexTypes |> List.filter (fun ix -> ix.IxKind <> IxKCompound)
+            |> List.map (fun ix -> match Blade.IRPrint.tryEvalIntIR ix.Extent with Some n -> n | None -> Blade.Failure.internalError "interpreter" "a packed block of a length nobody knows")
+            |> Array.ofList
+        else dense.Extents |> Array.skip (min leadRank dense.Extents.Length)
+    let denseVals =
+        if packed then
+            let rec cells (s: Store) =
+                match s with
+                | SNested rows -> rows |> Array.collect cells
+                | leaf -> Array.init (storeCells leaf) (compactCell leaf)
+            cells dense.Data
+        else flatLeaves dense
     let trail = Array.fold (*) 1L trailing
     let itrail = int trail
     let compact = Array.create (cellCountOf [| card; trail |]) VUnit
@@ -2207,16 +2222,19 @@ type GroupKeyCase =
     | GKPositional of ngroups: int
     | GKEnum of values: Value[]
 
-/// An injective-enough string key for first-appearance dedup (mirrors the C++
-/// unordered_map keyed by the value / tuple; ints value-equal, strings ordinal).
+/// An injective string key for first-appearance dedup (mirrors the C++
+/// blade_rt::first_index keyed by the value / tuple; ints value-equal, strings
+/// ordinal, every NaN one key, -0.0 and +0.0 one key). Keys of a tuple are
+/// concatenated, so a string carries its length.
 let private valueDedupKey (v: Value) : string =
     match v with
     | VInt n -> "i" + string n
     | VInt32 n -> "i" + string (int64 n)
     | VNat32 n -> "i" + string n
     | VNat64 n -> "i" + string n
-    | VString s -> "s" + s
+    | VString s -> $"s{s.Length}:{s}"
     | VBool b -> "b" + (if b then "1" else "0")
+    | VFloat 0.0 | VFloat32 0.0f -> "f0"
     | VFloat f -> "f" + f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
     | VFloat32 f -> "f" + (float f).ToString("R", System.Globalization.CultureInfo.InvariantCulture)
     | VChar c -> "c" + string (int c)

@@ -1,0 +1,53 @@
+// TEST: The members of a tuple parameter are judged at the units of the call (rejects)
+// Gap G1323: a tuple argument had no unit, so meters were added to seconds, 505.0, without a word.
+// ERROR: BL3006 @ 30:34
+// ERROR: BL3006 @ 37:15
+// ERROR: BL3006 @ 38:21
+// ERROR: BL3006 @ 39:25
+// ERROR: BL3006 @ 40:19
+// ERROR: BL3006 @ 41:21
+// ERROR: BL3006 @ 43:20
+// ERROR: BL3006 @ 44:11
+// ERROR: BL3006 @ 45:15
+// ERROR: BL3006 @ 46:17
+// ERROR: BL3006 @ 47:20
+// ERROR: BL3006 @ 50:13
+// ERROR: BL3006 @ 52:9
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let two: Float64<km> = 2.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [1.0, 2.0]
+function t(p: (T, Int64)) = p[0] + h
+function arrays(p: (T^1, Int64)) = reduce(p[0], (+)) + h
+function nested(p: ((T, Int64), U)) = p[0][0] + h
+function apart(p: (T, Int64)) = { let (a, b) = p
+    a + h }
+function matched(p: (T, Int64)) = match p with | (a, b) -> a + h
+struct S { v: Float64<second>, n: Int64 }
+function of_struct(q: S) = q.v + h
+function both(p: (T, U)) = p[0] + p[1]
+function swapped(p: (T, U)) = (p[1], p[0])
+function same(x) = x
+function through(x: T) = t((x, 1))
+let l = lambda(p: (T, Int64)) -> p[0] + h
+let q = (s, Int64(1))
+let a = t((s, 1))
+let b = arrays((ts, 1))
+let c = nested(((s, 1), 2))
+let e = apart((s, 1))
+let f = matched((s, 1))
+let g = of_struct(S { v = s, n = 1 })
+let i = both((two, s))
+let j = t(q)
+let k = l((s, 1))
+let m = through(s)
+let n = method_for(ts) <@> lambda(x) -> t((x, 1)) |> compute
+// a tuple returned and taken apart by the caller
+let (o, z) = swapped((s, 1))
+let r = z + h
+let u = { let (v, w) = same((s, 1))
+    v + h }

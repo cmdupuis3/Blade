@@ -1,0 +1,46 @@
+// TEST: Functions: a kernel's cell handed to a generic function beside an array stays a cell
+// Gap G1147: the call gave the open parameter the array's type, so the kernel took the
+// whole operand, or a row of it, for its cell. Every map here has the value of the same
+// map with `ys * z` written out.
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function mul(a, b) = a * b
+let direct = method_for(m) <@> lambda(z) -> reduce(ys * z, (+)) |> compute
+let a = method_for(ys + 1.0) <@> lambda(z) -> mul(ys, z) |> compute
+let b = method_for(ys) <@> lambda(z) -> mul(ys, z + 1.0) |> compute
+let c = method_for(ys) <@> lambda(z) -> mul(ys, z) |> compute
+let d = method_for(m) <@> lambda(z) -> reduce(mul(ys, z), (+)) |> compute
+let e = method_for(m) <@> lambda(z) -> reduce(mul(z, ys), (+)) |> compute
+let f = (method_for(m) <@> lambda(z) -> mul(ys, z) |> compute)(1, 2, 1)
+let g = object_for(lambda(z) -> reduce(mul(ys, z), (+))) <@> m |> compute
+let h = method_for(zip(m, m)) <@> lambda(z, w) -> reduce(mul(ys, z), (+)) * w |> compute
+let i = method_for(m) <@> lambda(q) -> (method_for(q) <@> lambda(z) -> reduce(mul(ys, z), (+)) |> compute) |> compute
+let k = lambda(z) -> reduce(mul(ys, z), (+))
+let j = method_for(m) <@> k |> compute
+let l = object_for(lambda(z) -> z * 2.0) >>@ object_for(lambda(z) -> reduce(mul(ys, z), (+)))
+let n = l <@> m |> compute
+let o = mask(ys, lambda(z) -> reduce(mul(ys, z), (+)) > 10.0)
+let p = { let kb = lambda(z) -> reduce(mul(ys, z), (+))
+    method_for(m) <@> kb |> compute }
+// the callee's result may be the cell, the array or both
+function second(a, b) = { let s = a + b; b }
+let q = method_for(m) <@> lambda(z) -> second(ys, z) |> compute
+function both(a, b) = (a * b, b)
+let r = method_for(ys) <@> lambda(z) -> { let (u, v) = both(ys, z)
+    reduce(u, (+)) + v } |> compute
+// EXPECT: direct = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: a = [[2.0, 4.0, 8.0], [3.0, 6.0, 12.0], [5.0, 10.0, 20.0]]
+// EXPECT: b = [[2.0, 4.0, 8.0], [3.0, 6.0, 12.0], [5.0, 10.0, 20.0]]
+// EXPECT: c = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0], [4.0, 8.0, 16.0]]
+// EXPECT: d = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: e = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: f = 12.0
+// EXPECT: g = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: h = [[7.0, 28.0, 63.0], [112.0, 175.0, 252.0]]
+// EXPECT: i = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: j = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: n = [[14.0, 28.0, 42.0], [56.0, 70.0, 84.0]]
+// EXPECT: o = [false, true, true]
+// EXPECT: p = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: q = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: r = [8.0, 16.0, 32.0]

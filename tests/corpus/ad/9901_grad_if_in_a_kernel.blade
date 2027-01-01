@@ -1,0 +1,36 @@
+// TEST: Reverse Mode Through An If In A Map's Kernel Decides For Each Cell
+import ad as ad
+type I = Idx<5>
+type S = Array<Float64 like I>
+// sum of w x^2 where x > 0, of 3x where x is not: d/dx = 2 w x or 3, d/dw = the sum of x^2 over x > 0
+function f(x: S, w: Float64) -> Float64 = {
+    let y = method_for(x) <@> lambda(a) -> if a > 0.0 then w * a * a else 3.0 * a |> compute
+    reduce(y, (+))
+}
+let x0: S = [-2.0, 1.0, 0.0, 3.0, -1.0]
+let mut dx: S = [0.0, 0.0, 0.0, 0.0, 0.0]
+let (v, dw) = ad.grad(f)(x0, Float64(2.0), dx)
+// the same over a range, with a condition on the position, inside arithmetic
+function g(x: S) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) -> x(i) * (if i > 2 then x(i) else 10.0) |> compute
+    reduce(y, (+))
+}
+let mut gx: S = [0.0, 0.0, 0.0, 0.0, 0.0]
+let gv = ad.grad(g)(x0, gx)
+// an arm of the kernel with locals of its own, and one that reads a cell only it may read
+function k(x: S) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) -> if i > 0 then {
+            let d = x(i) - x(i - 1)
+            d * d
+        } else 0.0 |> compute
+    reduce(y, (+))
+}
+let mut kx: S = [0.0, 0.0, 0.0, 0.0, 0.0]
+let kv = ad.grad(k)(x0, kx)
+// EXPECT: v = 11.0
+// EXPECT: dw = 10.0
+// EXPECT: dx = [3.0, 4.0, 3.0, 12.0, 3.0]
+// EXPECT: gv = 0.0
+// EXPECT: gx = [10.0, 10.0, 10.0, 6.0, -2.0]
+// EXPECT: kv = 35.0
+// EXPECT: kx = [-6.0, 8.0, -8.0, 14.0, -8.0]

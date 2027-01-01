@@ -1,0 +1,6 @@
+// TEST: a sort key that an `if` chooses decides (aborts)
+let nought: Float64 = 0.0
+let a: Array<Float64 like Idx<3>> = [1.0, 0.0, 3.0]
+let c = sort(a, if nought == 0.0 then (lambda(x: Float64) -> x / x) else (lambda(x: Float64) -> x))
+// ABORT: BL8018
+// ABORT: a NaN would decide `a sort key`

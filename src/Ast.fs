@@ -52,11 +52,14 @@ module DegenerateFloatLiterals =
         match table.TryGetValue span with
         | true, s -> Some s
         | _ -> None
+    /// The parser re-spans a node (parentheses widen it): the mark follows.
+    let transfer (fromSpan: Span) (toSpan: Span) = record toSpan (spellingOf fromSpan)
 
 /// An integer literal past Int64's range that 64 unsigned bits hold (`18446744073709551615`),
 /// the top half of `Nat` (formalism 2.4): its LitInt carries the 64 BITS, a negative int64,
 /// and its span object is marked here, by reference as above, so every literal-fit judgment
-/// can tell it from a signed value.
+/// can tell it from a signed value. (Under a minus sign the number 2^63 is no such literal but
+/// Int64's smallest value: `negated` below.)
 module WideIntLiterals =
     let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
     let record (span: Span) = table.AddOrUpdate(span, (null: objnull))
@@ -64,6 +67,9 @@ module WideIntLiterals =
         match table.TryGetValue span with
         | true, _ -> true
         | _ -> false
+    /// As DegenerateFloatLiterals.transfer.
+    let transfer (fromSpan: Span) (toSpan: Span) =
+        if isWide fromSpan then record toSpan
 
 /// G275: the numeric CASTS A USER WROTE (`Float64(x)`, `x |> Int32`), marked
 /// on the span object of the application node the PARSER builds, keyed by
@@ -121,7 +127,7 @@ type BinOp =
     | OpDiv       // /
     | OpMod       // %
     | OpCaret     // ^ (power/exponentiation)
-    | OpMath2 of string  // BINARY scalar math intrinsic: atan2/log_base. No
+    | OpMath2 of string  // BINARY scalar math intrinsic: atan2/log_base/hypot/min/max. No
                          // surface OPERATOR spells this -- the surface form is
                          // a plain call `atan2(y, x)`, which TypeCheck rewrites
                          // to this op when the name is not user-bound (exactly
@@ -154,6 +160,14 @@ type BinOp =
     | OpComposeMeth // @>>
     | OpCompose     // >> (classic function composition)
     | OpCons        // ::
+
+/// `min(a, b)` / `max(a, b)`: a call in the source, typed by arithmetic's rules -- the operands' own width (integers
+/// too), one unit, no Bool, no String -- where the other two-argument intrinsics answer a float. Every table of the
+/// checker that lists `+` lists this beside it.
+let (|OpMinMax|_|) (op: BinOp) : bool =
+    match op with
+    | OpMath2 ("min" | "max") -> true
+    | _ -> false
 
 /// Mode for binary operations
 type BinOpMode =
@@ -921,6 +935,19 @@ let (|AstNegIntLit|_|) (kind: ExprKind) : int64 voption =
     match kind with
     | ExprKind.ExprUnaryOp (OpNeg, { Kind = ExprKind.ExprLit (LitInt n) }) -> ValueSome n
     | _ -> ValueNone
+
+/// `-operand`, as every grammar of the parser builds it. A negated literal is judged whole
+/// (formalism 2.4), and the smallest Int64 is spelled with a literal that Int64 does not
+/// hold: under the minus sign `9223372036854775808` is no literal past Int64's range
+/// (WideIntLiterals) but the 64 bits whose negation wraps to that smallest value.
+let negated (span: Span) (operand: Expr) : Expr =
+    let operand =
+        match operand.Kind with
+        | ExprLit (LitInt System.Int64.MinValue) when WideIntLiterals.isWide operand.Span ->
+            // (a span object of its own, without the mark)
+            { operand with Span = { operand.Span with StartLine = operand.Span.StartLine } }
+        | _ -> operand
+    mkExpr span (ExprUnaryOp (OpNeg, operand))
 
 /// Rewriters (Unfold/Grad/StaticEval/elaborators) synthesize nodes from an
 /// existing one: the new node inherits the source node's span.

@@ -1,0 +1,41 @@
+// TEST: The Clause Of A Static Struct Reads Unsigned Fields Signed
+// Decision G827 (27 Dec 2026): one clause is one predicate. A value built at run time is
+// accepted exactly when the domain has its cell: `a - b` over unsigned fields was computed
+// unsigned there, wrapped below zero, and stopped the program with BL8001.
+let static n: Nat = 1
+let static m: Nat32 = 4
+
+// Fields alone, and an unsigned static beside them.
+static struct Band { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a - b <= 1, b - a <= 1
+static struct Near { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a - b <= n, b - a <= n
+// Arithmetic on the static is signed too (`m - 5` is -1), in a clause with no closed form.
+static struct Table { a: Nat32<min=0, max=3>, b: Nat<min=0, max=3> } where a - b >= m - 5, (a * b) % 7 != 6
+// Fields handed to functions: one that takes the field's own type, one that takes any.
+function small(x: Nat) -> Bool = x <= 2
+function close(x, y) = x - y <= 1
+static struct Called { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where small(a), close(a, b)
+// A bound that names other fields.
+static struct Bounded { a: Nat<min=0, max=9>, b: Nat<min=0, max=9>, c: Nat<min=a - b, max=a + b> }
+// No bounds.
+static struct Free { a: Nat, b: Nat } where a - b <= 1
+
+let static card = idx_card(Band)
+let static card_n = idx_card(Near)
+let static card_t = idx_card(Table)
+// EXPECT: card = 10
+// EXPECT: card_n = 10
+// EXPECT: card_t = 11
+let static folded = Near { a = 1, b = 2 }
+// EXPECT: folded = Near { a = 1, b = 2 }
+let p = Band { a = 1, b = 2 }
+let q = Near { a = 1, b = 2 }
+let r = Table { a = 0, b = 1 }
+let s = Called { a = 0, b = 3 }
+let t = Bounded { a = 1, b = 4, c = 2 }
+let u = Free { a = 1, b = 1000 }
+// EXPECT: p = Band { a = 1, b = 2 }
+// EXPECT: q = Near { a = 1, b = 2 }
+// EXPECT: r = Table { a = 0, b = 1 }
+// EXPECT: s = Called { a = 0, b = 3 }
+// EXPECT: t = Bounded { a = 1, b = 4, c = 2 }
+// EXPECT: u = Free { a = 1, b = 1000 }

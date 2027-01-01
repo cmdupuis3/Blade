@@ -1,0 +1,5 @@
+haloadjoint (time the program reports: fills, kernel, sums; : MB: ./blade-cpp 42, ./blade-cpp-stored 50, ./blade-llvm 40, ./blade-mt1 42, ./c-gcc 33 <, ./c-clang 33 <, ./c-gcc-512 33 <, ./c-clang-512 33 <, ./gfortran 34 <, ./ifx 34 <, ./gfortran-512 34 <, ./ifx-512 34 <
+band (time the program reports: fills, kernel, sums; blade-m (small): MB: ./blade-cpp 4, ./blade-cpp-stored 4, ./blade-llvm 2, ./blade-mt1 4, ./c-gcc 2, ./c-clang 2, ./c-gcc-512 2, ./c-clang-512 2, ./gfortran 3, ./ifx 4, ./gfortran-512 3, ./ifx-512 4
+stencil (time the program reports: fills, kernel, sums; blad: MB: ./blade-cpp 50, ./blade-cpp-stored 50, ./blade-llvm 48, ./blade-mt1 50, ./c-gcc 48, ./c-clang 48, ./c-gcc-512 48, ./c-clang-512 48, ./gfortran 49, ./ifx 49, ./gfortran-512 49, ./ifx-512 49
+halofold (time the program reports: fills, kernel, sums; bla (small): MB: ./blade-cpp 5, ./blade-cpp-stored 5, ./blade-llvm 3, ./blade-mt1 5, ./c-gcc 3, ./c-clang 3, ./c-gcc-512 3, ./c-clang-512 3
+4 groups, 2 too small to judge, 8 arms under 3/4 of their group's largest peak

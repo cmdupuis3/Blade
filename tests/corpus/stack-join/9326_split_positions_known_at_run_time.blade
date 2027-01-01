@@ -1,0 +1,32 @@
+// TEST: Split At A Position Known Only At Run Time
+// Decision L2: over an axis of unknown length too. A call that gives the position runs once, and a part may be empty.
+let v = Float64([1.0, 2.0, 3.0, 4.0])
+let mut calls = 0
+function where_to(k: Int64) -> Int64 = {
+    calls = calls + 1
+    k
+}
+let (l, r) = split(v, 0, where_to(3))
+function halves(w: T^1) = {
+    let (a, b) = split(w, 0, extents(w) / 2)
+    (a, b)
+}
+let (h1, h2) = halves([1, 2, 3, 4, 5])
+function cut(w: Array<Float64 like Idx<4>>, k: Int64) -> Float64 = {
+    let (a, b) = split(w, 0, k)
+    reduce(a, (+), 0.0) * 100.0 + reduce(b, (+), 0.0)
+}
+let none = cut(v, 0)
+let all = cut(v, 4)
+let g: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let k = Int64(extents(l) - 2)
+let (west, east) = split(g, 1, k)
+// EXPECT: l = [1.0, 2.0, 3.0]
+// EXPECT: r = [4.0]
+// EXPECT: calls = 1
+// EXPECT: h1 = [1, 2]
+// EXPECT: h2 = [3, 4, 5]
+// EXPECT: none = 10.0
+// EXPECT: all = 1000.0
+// EXPECT: west = [[1], [4]]
+// EXPECT: east = [[2, 3], [5, 6]]

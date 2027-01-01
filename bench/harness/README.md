@@ -1,6 +1,6 @@
 # bench/harness -- the Blade-vs-Fortran driver
 
-`run.py` is a standard-library-only Python 3.14 driver (harness version 2.2). It
+`run.py` is a Python 3.14 driver (harness version 2.4). Smoke dump validators require numpy. It
 discovers kernels, builds every arm of a kernel/regime up front, validates BOTH checksums of
 EVERY run against independent pins, runs the interleaved timing protocol, and writes an
 immutable session bundle. The protocol's entry point is `bench/README.md` (fairness,
@@ -34,11 +34,11 @@ C:\Python314\python.exe bench\harness\run.py bench --kernels gram,dot --regimes 
 `smoke`/`check` record per (kernel, regime, arm) the status and the hashes of THAT arm's
 committed source, of `bench_support.f90` (Fortran arms), of Blade.dll (Blade arms) and of the
 build-relevant config subset (fortran_flags, fortran_twin_flags, blade_knobs, run_env,
-tolerance; comments excluded) in `bench/.build/smoke-evidence.json`. Evidence is therefore
-per kernel and per arm: editing one kernel's Blade source stales only that kernel's Blade
-arms (an `inputonly.blade` edit only its Blade twins); a Blade rebuild stales every Blade arm
-and no Fortran arm; a flag/knob/run_env change stales everything. run.py itself is NOT part
-of the key (harness edits to statistics or reporting do not require a re-smoke). `bench`
+tolerance, comments excluded) in `bench/.build/smoke-evidence.json`. The key includes the
+kernel specification, smoke pin and, where applicable, the dump, validator, numpy reference,
+generator and Blade DLL. A failed smoke session cannot issue evidence. The gate rejects old
+or unpinned records and unexpected LLVM fallbacks. An expected unavailable lane records its
+build status and contributes no timing. `bench`
 REFUSES to start unless every planned cell has passing evidence for the current hashes and
 every kernel has a pin at the bench size (`--skip-smoke-check` / `--allow-unpinned` exist and
 taint the session).
@@ -162,14 +162,15 @@ disagreed the later, driver rule is kept and marked "driver:"; the bullets witho
   shows "refused: <reason>".
   - driver: the acceptance statuses and the artifact evidence are "Build acceptance" above.
 - **Smoke first.** `--smoke` runs every arm once at smoke size and checks the contract
-  (three lines, pins agree, no unexpected fallback, no extra output), runs the cell-by-cell
-  validation, and verifies that every required twin exists and prints `checksum = 0.0`. It
-  is a precondition of a session, and the gate ENFORCES that smoke evidence is
-  re-established after every binary or configuration change (the exact source, executable
-  and config hashes are checked). Status: the runner's first all-regime sweep validated
-  448 cells with zero checksum disqualifications (`notes/run-log.md`).
-  - driver: the evidence key (per kernel, per arm; run.py itself excluded) is under "Verbs
-    and exit codes" above.
+  (three lines, pin agreement, no unexpected fallback, no extra output). Input-only twins
+  must print zero. For kernels with smoke dumps, Python must have numpy installed. The
+  independent diagnostics compare the Blade dump with the corresponding numpy reference.
+  Group A checks dense and packed cells in C++ and also LLVM when the LLVM arm runs.
+  Group B checks the C++ dump, including saxpy. Band and maskagg use order fingerprints.
+  Other kernels have pin checks only. Dumps are separate diagnostic programs and do not
+  establish cell-by-cell agreement for individual timed binaries. The session records the
+  diagnostic type and output. Production checks the evidence described under "Verbs and
+  exit codes" above, plus the pin for the selected measurement size.
 - **Pilot and sample size (M15).** A 3-round full-size pilot sets the production round
   counts against a declared precision target of ±5% on the headline ratio; the defaults
   below are minimums, enforced (a `--rounds` override below the minimum taints the session
@@ -227,24 +228,30 @@ disagreed the later, driver rule is kept and marked "driver:"; the bullets witho
     `inconclusive` (`verdict_delta` 0.10 in `config.json`).
 - **Disqualification:** pin mismatch (kernels/README.md §3.4); a missing, duplicate or malformed line; a
   nonpositive duration; a run longer than 2.5 s (charter safety rule 3; the child
-  watchdog is 3x that, 7.5 s); a thermal excursion — any run, warm-up or control included,
-  slower than 3x the block's running median aborts the block and the session pauses (M19);
-  the machine on battery (the whole session is refused). **Excursion rule (DECIDED by the
-  user, 2026-10-18; D45):** an ISOLATED single-run excursion (one run above 3x the block's
-  running median while both controls in that round are normal) is DROPPED AND RECORDED —
-  the sample stays in the bundle, marked, excluded from inference, and the planned-cell
-  manifest says so; the session ABORTS on a second excursion in the same block, on any
-  control excursion, or on AC loss. (Session 2's saxpy mt8 block was lost to a single 43
-  ms stall of a 6 ms input-only twin under the previous always-abort rule; RESULTS.md
-  §12.2.)
-  - driver: an arm run more than 3x that arm's running median in the block (once the median
-    is >= 5 ms) is an EXCURSION. The first one in a block (the round's controls necessarily in
-    bounds, since a control excursion aborts at once) is DROPPED from inference and RECORDED:
-    the sample stays in session.json with `excursion_dropped: true` and its `excursion_ratio`,
-    the block lists it under `excursions`, summary.md prints a note, the round continues; the
-    bootstrap then uses that arm's remaining rounds. A SECOND excursion in the same block, ANY
-    control run more than 3x the control's own running median, or AC power lost ABORTS the
-    session; the partial bundle is written. The run timeout is 7.5 s (3 x the 2.5 s limit).
+  watchdog is 3x that, 7.5 s); a thermal excursion of a CONTROL, one control run slower than
+  3x its running median, which ends the session (M19); the machine on battery (the whole
+  session is refused).
+- **Slow runs of an arm (decided by the user, 27 Dec 2026, G1209; it replaces the abort half
+  of D45).** Only a slow control stops a block: heat slows the controls too, and a slow run
+  of one arm beside normal controls is a stall of that process, however many there are. Such
+  a run is SET ASIDE by a threshold in milliseconds that all arms of the block share, so the
+  same loss is treated alike in a fast arm and a slow one. It stays in the bundle, marked, and
+  the count is reported.
+  - driver: when the rounds of a block are over, a run is set aside if it took more than
+    2 x M longer than its own arm's median, where M is the median of the slowest arm of the
+    block, twins included, and at least 5 ms (`STALL_FACTOR`, `_set_stalls_aside`). For the
+    slowest arm that is the old limit of 3 medians; a faster arm is no longer held to a
+    smaller one. The sample keeps `excursion_dropped: true` and its `excursion_ratio`; the
+    block records `stall_threshold_s` and lists the runs under `excursions`; summary.md and
+    the `note` of `stats.csv` give the count. The bootstrap uses the arm's other rounds; a draw
+    that holds none of them takes the arm's median, which narrows the interval a little. At
+    most half of an arm's runs can lie above its own median, so an arm always keeps half.
+  - the factor 2 is proposed, not ruled (`bench/RESULTS.md` section 12.2 has the check). With it
+    almost no run is set aside. How many runs of an arm may be set aside before the arm loses its
+    verdict was not ruled: there is no limit now, and `stats.csv` counts them in `note`.
+  - the rule for the controls is not changed by this ruling: a control is still judged by a ratio,
+    and a run over 3x its own running median ends the session, unless `--drop-control-excursions` is given.
+  - the run timeout is 7.5 s (3 x the 2.5 s limit).
 - **Host conditions (M19).** The session records at start and per block: AC state, the
   active power plan and `powercfg /q` processor settings (maximum processor state, boost
   policy), OEM thermal mode where readable. The reference configuration caps the maximum
@@ -466,9 +473,8 @@ diagnostic correctness check.
 - shared links are recorded from `objdump -p` NEEDED entries and resolved with `ldd`.
 
 Session options added with the port (both platforms): `--threads 1,2,4` overrides config.json
-`threads`; `--drop-control-excursions` (bench) applies the arms' isolated-excursion rule to the drift
-controls (one dropped and recorded per control per block, a second aborts) and flags the session --
-for shared machines where isolated 3x spikes are routine.
+`threads`; `--drop-control-excursions` (bench) tolerates one run over 3x the running median of each drift
+control in a block (dropped and recorded; a second aborts) and flags the session -- for shared machines where isolated 3x spikes are routine.
 
 ## Limits: hygiene, not safety (2026-10-18)
 
@@ -486,9 +492,8 @@ so what remains below is measurement hygiene, not crash protection.
 2. **Interleaved rounds and drift controls** (the "Protocol and statistics" section above): seeded random permutation of all arms
    per round, two controls per round, within-block and rolling drift checks; a block that
    trips them is reported as indicative.
-3. **The excursion rule** (the "Protocol and statistics" section above, D45): an isolated single-run excursion with normal controls
-   is dropped and recorded; a second excursion in the block, a control excursion, or AC
-   loss aborts the block.
+3. **Slow runs** (the "Protocol and statistics" section above, G1209): a slow control run or AC loss
+   ends the session; slow runs of an arm are set aside, recorded and counted.
 4. **AC check** (free): the harness records AC/battery and the power plan, refuses the
    suite on battery, and rechecks per block.
 5. **Cooldowns:** 0.5 s between runs, 3 s between kernels, 60 s between sessions (D46;
@@ -504,3 +509,16 @@ Cooldowns are not part of the smoke-evidence key. The resume plan after the sess
 that followed this list in the old protocol document is recorded in `bench/RESULTS.md` §12
 and `bench/notes/design-decisions.md` (D45); its two spelling facts are
 `bench/kernels/README.md` §4.10.
+
+### Eligibility in stats.csv
+
+New bundles retain checkpoint block order within a session. The first control breach
+suppresses every later comparison in that session. Session taint also covers earlier
+blocks. The exporter checks the requested rounds against distinct successful samples,
+allows recorded slow runs that were set aside, up to half of an arm's rounds, and requires
+usable statistics. Incomplete
+blocks keep their numbers and lose their verdicts. The note records any session abort.
+Completed blocks before an abort remain eligible subject to the other rules.
+Re-ingesting matching raw records refreshes their eligibility. The summary uses live
+measurements only. Older CSV bundles may be sorted alphabetically and need original
+checkpoints or the recorded harness ordering to reconstruct drift.

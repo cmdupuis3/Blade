@@ -1,0 +1,69 @@
+rocq_name	status	lean_ref	note
+kwf_Ksym	ported	Blade.Surface.kwf_Ksym	
+tab_nth_r	ported	Blade.Surface.tab_nth_r	
+as_of_cons	ported	Blade.Surface.as_of_cons	
+rd_some	ported	Blade.Surface.rd_some	
+bind_names_lookup	ported	Blade.Surface.bind_names_lookup	
+bind_arrs_as_of	ported	Blade.Surface.bind_arrs_as_of	
+binding_shapes	ported	Blade.Surface.binding_shapes	
+bind_names_length	ported	Blade.Surface.bind_names_length	
+rle_expand	ported	Blade.Surface.rle_expand	concat is List.flatten
+map_repeat'	mathlib	List.map_replicate	Lean core; repeat x n is List.replicate n x
+dense_shape_expand	ported	Blade.Surface.dense_shape_expand	
+dense_shape_groups	ported	Blade.Surface.dense_shape_groups	concat is List.flatten
+grouped_true	ported	Blade.Surface.grouped_true	
+group_shape_grouped	ported	Blade.Surface.group_shape_grouped	
+group_shape_ungrouped	ported	Blade.Surface.group_shape_ungrouped	
+comm_license_needed	ported	Blade.Surface.comm_license_needed	
+swidth_app	ported	Blade.Surface.swidth_app	
+swidth_concat_repeat	ported	Blade.Surface.swidth_concat_repeat	
+swidth_group_shape	ported	Blade.Surface.swidth_group_shape	
+swidth_concat_map	ported	Blade.Surface.swidth_concat_map	
+swidth_out_shape	ported	Blade.Surface.swidth_out_shape	
+shapes_of_as_of	ported	Blade.Surface.shapes_of_as_of	
+vals_length	ported	Blade.Surface.vals_length	
+vals_app	ported	Blade.Surface.vals_app	
+canon_loop	ported	Blade.Surface.canon_loop	
+canon_zip	ported	Blade.Surface.canon_zip	
+canon_obj	ported	Blade.Surface.canon_obj	
+ty_appM_method	ported	Blade.Surface.ty_appM_method	
+ty_appM_zip	ported	Blade.Surface.ty_appM_zip	
+ty_appO	ported	Blade.Surface.ty_appO	
+cvalue_ty	ported	Blade.Surface.cvalue_ty	
+value_arr	ported	Blade.Surface.value_arr	
+value_comp	ported	Blade.Surface.value_comp	
+bind_arrs_some	ported	Blade.Surface.bind_arrs_some	
+progress	ported	Blade.Surface.progress	the calculus is an inductive over the Lean copies of expr, ty, has_ty, step, constructor for constructor
+bind_arrs_shapes	ported	Blade.Surface.bind_arrs_shapes	
+zshape_of	ported	Blade.Surface.zshape_of	Forall in all_shape is a bounded quantifier over membership
+preservation	ported	Blade.Surface.preservation	
+step_size	ported	Blade.Surface.step_size	
+star_preservation	ported	Blade.Surface.star_preservation	
+normalizes	ported	Blade.Surface.normalizes	
+step_den	ported	Blade.Surface.step_den	
+star_den	ported	Blade.Surface.star_den	
+eval_sound	ported	Blade.Surface.eval_sound	
+eval_veval	ported	Blade.Surface.eval_veval	
+concat_repeat_single	mathlib	List.flatten_replicate_singleton	Lean core; concat is List.flatten
+enumShape_repeat1	ported	Blade.Surface.enumShape_repeat1	through the list equality enumShape (replicate m c) = box m l u
+vals_repeat1	ported	Blade.Surface.vals_repeat1	
+widths_as_of	ported	Blade.Surface.widths_as_of	
+as_of_expand	ported	Blade.Surface.as_of_expand	
+group_quotient	ported	Blade.Surface.group_quotient	repeat is List.replicate
+scanon_app	ported	Blade.Surface.scanon_app	
+shape_dense_app	ported	Blade.Surface.shape_dense_app	
+scanon_length	ported	Blade.Surface.scanon_length	
+shape_dense_length	ported	Blade.Surface.shape_dense_length	
+lsum_app	mathlib	List.sum_append_nat	Lean core; lsum is List.sum
+widths_app	ported	Blade.Surface.widths_app	
+groups_quotient	ported	Blade.Surface.groups_quotient	
+apply_kernel_canon	ported	Blade.Surface.apply_kernel_canon	
+typed_app_is_quotient	ported	Blade.Surface.typed_app_is_quotient	
+covariance_shape	ported	Blade.Surface.covariance_shape	C is Nat.choose
+covariance_cells_5	ported	Blade.Surface.covariance_cells_5	
+aba_unlicensed	ported	Blade.Surface.aba_unlicensed	by rfl, as in Rocq
+dense_shape_all	ported	Blade.Surface.dense_shape_all	Forall in all_shape is a bounded quantifier over membership
+method_vs_zip_rank	ported	Blade.Surface.method_vs_zip_rank	
+eval_local	ported	Blade.Surface.eval_local	
+perm_pair_2	ported	Blade.Surface.perm_pair_2	
+deduced_comm_is_licence	ported	Blade.Surface.deduced_comm_is_licence	

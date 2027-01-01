@@ -1,0 +1,92 @@
+== haloadjoint (time the program reports: fills, kernel, sums; blade-mt1 is the threaded build at one thread; blade-cpp-stored is built with BLADE_GATHER_ELIDE=0)
+  ./blade-cpp          checksum 982246.502219083  peak 41 MB
+  ./blade-cpp-stored   checksum 982246.502219083  peak 49 MB
+  ./blade-llvm         checksum 982246.502219083  peak 40 MB
+  ./blade-mt1          checksum 982246.502219083  peak 42 MB
+  ./c-gcc              checksum 982246.502219084  peak 33 MB
+  ./c-clang            checksum 982246.502219083  peak 32 MB
+  ./c-gcc-512          checksum 982246.502219084  peak 33 MB
+  ./c-clang-512        checksum 982246.502219082  peak 32 MB
+  ./gfortran           checksum 9.8224650221908384E+005  peak 33 MB
+  ./ifx                checksum 9.8224650221908372E+005  peak 34 MB
+  ./gfortran-512       checksum 9.8224650221908430E+005  peak 33 MB
+  ./ifx-512            checksum 9.8224650221908442E+005  peak 34 MB
+    15.126 ms median      14.804 min      16.339 max  spread  10.2%  x 1.000 of first   ./blade-cpp
+    19.102 ms median      18.449 min      20.177 max  spread   9.0%  x 1.263 of first   ./blade-cpp-stored
+    14.769 ms median      13.201 min      21.201 max  spread  54.2%  x 0.976 of first   ./blade-llvm
+    17.391 ms median      15.059 min      25.731 max  spread  61.4%  x 1.150 of first   ./blade-mt1
+    14.432 ms median      13.801 min      19.817 max  spread  41.7%  x 0.954 of first   ./c-gcc
+    13.708 ms median      12.088 min      17.686 max  spread  40.8%  x 0.906 of first   ./c-clang
+    12.707 ms median      11.417 min      17.676 max  spread  49.3%  x 0.840 of first   ./c-gcc-512
+    12.725 ms median      11.901 min      17.558 max  spread  44.5%  x 0.841 of first   ./c-clang-512
+    14.200 ms median      13.279 min      21.132 max  spread  55.3%  x 0.939 of first   ./gfortran
+    21.643 ms median      21.113 min      29.175 max  spread  37.2%  x 1.431 of first   ./ifx
+    14.094 ms median      13.595 min      18.147 max  spread  32.3%  x 0.932 of first   ./gfortran-512
+    27.014 ms median      26.248 min      33.764 max  spread  27.8%  x 1.786 of first   ./ifx-512
+== band (time the program reports: fills, kernel, sums; blade-mt1 is the threaded build at one thread; blade-cpp-stored is built with BLADE_GATHER_ELIDE=0)
+  ./blade-cpp          checksum 34804.5070206004  peak 13 MB
+  ./blade-cpp-stored   checksum 34804.5070206004  peak 13 MB
+  ./blade-llvm         checksum 34804.5070205998  peak 13 MB
+  ./blade-mt1          checksum 34804.5070206004  peak 13 MB
+  ./c-gcc              checksum 34804.5070206004  peak 13 MB
+  ./c-clang            checksum 34804.5070206004  peak 13 MB
+  ./c-gcc-512          checksum 34804.5070206004  peak 13 MB
+  ./c-clang-512        checksum 34804.5070206004  peak 13 MB
+  ./gfortran           checksum 3.4804507020600402E+004  peak 13 MB
+  ./ifx                checksum 3.4804507020600402E+004  peak 13 MB
+  ./gfortran-512       checksum 3.4804507020600438E+004  peak 13 MB
+  ./ifx-512            checksum 3.4804507020600438E+004  peak 13 MB
+     0.478 ms median       0.442 min       0.484 max  spread   8.8%  x 1.000 of first   ./blade-cpp
+     0.481 ms median       0.459 min       1.057 max  spread 124.4%  x 1.007 of first   ./blade-cpp-stored
+     0.581 ms median       0.561 min       0.592 max  spread   5.3%  x 1.215 of first   ./blade-llvm
+     0.471 ms median       0.451 min       0.562 max  spread  23.6%  x 0.984 of first   ./blade-mt1
+     0.865 ms median       0.834 min       0.925 max  spread  10.6%  x 1.809 of first   ./c-gcc
+     0.762 ms median       0.743 min       0.777 max  spread   4.4%  x 1.593 of first   ./c-clang
+     0.820 ms median       0.775 min       0.866 max  spread  11.1%  x 1.716 of first   ./c-gcc-512
+     0.714 ms median       0.684 min       0.776 max  spread  12.9%  x 1.494 of first   ./c-clang-512
+     0.857 ms median       0.837 min       0.924 max  spread  10.1%  x 1.792 of first   ./gfortran
+     1.418 ms median       1.311 min       1.561 max  spread  17.7%  x 2.966 of first   ./ifx
+     0.805 ms median       0.768 min       0.826 max  spread   7.2%  x 1.685 of first   ./gfortran-512
+     0.799 ms median       0.765 min       0.839 max  spread   9.2%  x 1.672 of first   ./ifx-512
+== stencil (time the program reports: fills, kernel, sums; blade-mt1 is the threaded build at one thread; blade-cpp-stored is built with BLADE_GATHER_ELIDE=0)
+  ./blade-cpp          checksum 4998019.7147317  peak 49 MB
+  ./blade-cpp-stored   checksum 4998019.7147317  peak 49 MB
+  ./blade-llvm         checksum 4998019.7147317  peak 47 MB
+  ./blade-mt1          checksum 4998019.7147317  peak 50 MB
+  ./c-gcc              checksum 4998019.7147317  peak 47 MB
+  ./c-clang            checksum 4998019.7147317  peak 47 MB
+  ./c-gcc-512          checksum 4998019.7147317  peak 47 MB
+  ./c-clang-512        checksum 4998019.7147317  peak 47 MB
+  ./gfortran           checksum 4.9980197147317007E+006  peak 48 MB
+  ./ifx                checksum 4.9980197147317007E+006  peak 49 MB
+  ./gfortran-512       checksum 4.9980197147317007E+006  peak 48 MB
+  ./ifx-512            checksum 4.9980197147317007E+006  peak 49 MB
+    12.872 ms median      12.262 min      15.087 max  spread  21.9%  x 1.000 of first   ./blade-cpp
+    13.052 ms median      12.134 min      13.574 max  spread  11.0%  x 1.014 of first   ./blade-cpp-stored
+    12.128 ms median      10.882 min      15.297 max  spread  36.4%  x 0.942 of first   ./blade-llvm
+    14.595 ms median      13.451 min      16.005 max  spread  17.5%  x 1.134 of first   ./blade-mt1
+    20.825 ms median      19.717 min      23.283 max  spread  17.1%  x 1.618 of first   ./c-gcc
+    18.630 ms median      17.820 min      20.942 max  spread  16.8%  x 1.447 of first   ./c-clang
+    18.116 ms median      17.037 min      18.369 max  spread   7.4%  x 1.407 of first   ./c-gcc-512
+    16.924 ms median      16.047 min      17.746 max  spread  10.0%  x 1.315 of first   ./c-clang-512
+    20.214 ms median      19.352 min      23.285 max  spread  19.5%  x 1.570 of first   ./gfortran
+    18.617 ms median      17.791 min      19.713 max  spread  10.3%  x 1.446 of first   ./ifx
+    18.647 ms median      18.086 min      19.517 max  spread   7.7%  x 1.449 of first   ./gfortran-512
+    16.221 ms median      15.792 min      22.032 max  spread  38.5%  x 1.260 of first   ./ifx-512
+== halofold (time the program reports: fills, kernel, sums; blade-mt1 is the threaded build at one thread; blade-cpp-stored is built with BLADE_GATHER_ELIDE=0)
+  ./blade-cpp          checksum -20099.9999999855  peak 13 MB
+  ./blade-cpp-stored   checksum -20099.9999999815  peak 13 MB
+  ./blade-llvm         checksum -20099.9999999855  peak 13 MB
+  ./blade-mt1          checksum -20099.9999999855  peak 13 MB
+  ./c-gcc              checksum -20099.9999999897  peak 13 MB
+  ./c-clang            checksum -20099.999999984  peak 13 MB
+  ./c-gcc-512          checksum -20099.9999999859  peak 13 MB
+  ./c-clang-512        checksum -20099.9999999855  peak 13 MB
+     3.361 ms median       3.341 min       3.435 max  spread   2.8%  x 1.000 of first   ./blade-cpp
+     6.229 ms median       6.063 min       6.422 max  spread   5.8%  x 1.853 of first   ./blade-cpp-stored
+     3.128 ms median       3.070 min       3.189 max  spread   3.8%  x 0.931 of first   ./blade-llvm
+     3.384 ms median       3.341 min       3.453 max  spread   3.3%  x 1.007 of first   ./blade-mt1
+     8.474 ms median       8.423 min       8.545 max  spread   1.4%  x 2.521 of first   ./c-gcc
+     3.427 ms median       3.377 min       3.497 max  spread   3.5%  x 1.020 of first   ./c-clang
+     5.536 ms median       5.490 min       5.643 max  spread   2.8%  x 1.647 of first   ./c-gcc-512
+     3.114 ms median       3.082 min       3.179 max  spread   3.1%  x 0.926 of first   ./c-clang-512

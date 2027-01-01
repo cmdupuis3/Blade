@@ -1,0 +1,10 @@
+// TEST: inv of a singular matrix names the line of the call that failed (aborts)
+// ABORT: error[BL8007]
+// ABORT: lu(A): the matrix is SINGULAR
+// ABORT: .blade:9
+// Two calls of one size, and the second fails: the routine behind them must not name the first call.
+import math as m
+let good: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 5.0]]
+let bad: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 4.0]]
+let first = m.inv(good)
+let second = m.inv(bad)

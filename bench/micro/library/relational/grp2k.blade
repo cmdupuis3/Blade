@@ -1,0 +1,9 @@
+// KERNEL: gk
+// PRINT: chk
+type I = Idx<3000017>
+let k1 = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 791919 + 13) % 101 |> compute
+let k2 = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 7919 + 13) % 997 |> compute
+let v = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+let gk = group_keys(k1, k2)
+let sums = method_for(group_by(v, gk)) <@> lambda(r) -> reduce(r, (+)) |> compute
+let chk = sums(0) + sums(50001) * 3.0

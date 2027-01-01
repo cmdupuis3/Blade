@@ -1,0 +1,27 @@
+// Every math function with a vector form, in maps of lengths 1003, 1002, 1001 and 7 (remainders 3, 2, 1 at four
+// lanes; all of them remainder at eight), in both arms of an `if`, at Float32, in a fold and in a repro function.
+// variants.sh looks at the vector names the executables call.
+function all1(u: Float64) -> Float64 = exp(u) + log(u) + sin(u) + cos(u) + tanh(u) + sinh(u) + cosh(u) + log10(u) + atan(u) + atan2(u, 0.7) + u ^ 1.7
+function arms(u: Float64) -> Float64 =
+    (if u > 0.6 then exp(u) else log(u)) + (if u > 0.6 then sin(u) else cos(u)) + (if u > 0.6 then tanh(u) else sinh(u))
+    + (if u > 0.6 then cosh(u) else log10(u)) + (if u > 0.6 then atan(u) else atan2(u, 0.7)) + (if u > 0.6 then u ^ 1.7 else u)
+type A = Idx<1003>
+type B = Idx<1002>
+type C = Idx<1001>
+type D = Idx<7>
+let a: Array<Float64 like A> = method_for(range<A>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute
+let b: Array<Float64 like B> = method_for(range<B>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute
+let c: Array<Float64 like C> = method_for(range<C>) <@> lambda(i) -> 0.2 + Float64(i) * 0.001 |> compute
+let d: Array<Float64 like D> = method_for(range<D>) <@> lambda(i) -> 0.2 + Float64(i) * 0.1 |> compute
+let ra = method_for(a) <@> all1 |> compute
+let rb = method_for(b) <@> all1 |> compute
+let rc = method_for(c) <@> all1 |> compute
+let rd = method_for(d) <@> all1 |> compute
+let qa = method_for(a) <@> arms |> compute
+let qb = method_for(b) <@> arms |> compute
+let qc = method_for(c) <@> arms |> compute
+let one_each = exp(a) + log(a) * sin(a) - cos(a) + tanh(a)
+let f = method_for(Float32(b)) <@> lambda(u) -> exp(u) + sin(u) + log(u) |> compute
+function strict(x: Array<Float64 like A>) where repro -> Array<Float64 like A> = method_for(x) <@> lambda(u) -> exp(u) * atan(u) |> compute
+let s = strict(a)
+let sum = reduce(method_for(c) <@> lambda(u) -> log(u) + exp(u), (+))

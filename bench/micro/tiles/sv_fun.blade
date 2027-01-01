@@ -1,0 +1,18 @@
+let static p: Int64 = 2003
+type P = Idx<p>
+type K = Idx<3>
+type S = Array<Float64 like SymIdx<2, P>>
+type V = Array<Float64 like P>
+let x = method_for(range<P>, range<K>) <@> lambda(i, j) -> Float64((Int64(i) * 7 + Int64(j) * 13) % 101) / 101.0 |> compute
+let s = gram(x, x)
+let v0 = method_for(range<P>) <@> lambda(i) -> Float64(Int64(i) % 17) / 17.0 |> compute
+function apply(a: S, v: V) -> V = { method_for(range<P>) <@> lambda(i) -> reduce(method_for(range<P>) <@> lambda(j) -> a(i, j) * v(j), (+), 0.0) |> compute }
+type Step = Idx<21>
+let r = {
+    let rec q: Array<Float64 like Step, P> =
+        match q with
+        | zero -> zero
+        | zero :: k -> zero :: v0
+        | prefix :: n -> prefix :: apply(s, prefix(n - 1)) * 0.0005
+    reduce(q(20), (+))
+}

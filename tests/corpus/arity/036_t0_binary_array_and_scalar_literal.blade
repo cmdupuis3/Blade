@@ -1,17 +1,10 @@
-// TEST: bare-T binary function broadcasts a scalar LITERAL
-// ============================================================================
-// The scalar position BROADCASTS, exactly as it does for the binary
-// intrinsics (`atan2(A, 2.0)`) and for the operators (`A * 2.0`). The call is
-// re-synthesized as `(method_for(A) <@> lambda(v) -> add0(v, 2.5)) |> compute`
-// and re-inferred, so `T` becomes the ELEMENT type and the output rank is
-// deduced from the array.
-//
-// What this used to do: `T` took the FIRST argument's type (the array) and
-// monomorphization silently discarded the second teaching, emitting
-// `Array<double,1> add0_HM_10000_arr_double__r1s0e3(Array<double,1>,
-// Array<double,1>)` against a call site handing it a bare `2.5`. That program
-// passed `blade check` and died in g++ with no BL code at all.
-// ============================================================================
+// TEST: a bare-T binary function takes an array and a scalar LITERAL
+// A bare parameter takes its value WHOLE, and the call never broadcasts (formalism 5.1; the
+// owner's ruling of 2026-12-25, gap G1143): `a` is the array, `b` the number, and they meet
+// in the body's own `a + b`, as `A + 2.5` does. The two parameters share the letter's element
+// type, which gives the literal its width; each has its own rank, and so has the result.
+// (Before that ruling the call was rebuilt as `method_for(A) <@> lambda(v) -> add0(v, 2.5)`,
+// which answers the same here and not where the body does more: functions/2146.)
 function add0(a: T, b: T) -> T = a + b
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]

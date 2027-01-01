@@ -35,7 +35,7 @@
 /// that (every level's kernel a builtin `+` with `foldReorderLicensed`, and
 /// not under BLADE_FP_REPRO=1).
 ///
-/// WHY ADDITIONS, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
+/// WHY ADDITIONS BY DEFAULT, NOT `3.0 * S`. `round(3S) = round((S + S) + S)` (doubling
 /// is exact), so without contraction the multiply form is the same number.
 /// But the user default is `-ffp-contract=fast` (and LLVM `contract`): a
 /// product the COMPILER introduced, `S1 + 3.0 * S3`, may be fused into
@@ -44,7 +44,8 @@
 /// rewrite `S + S` to `S * 2.0` (exact), and contract `(S * 2.0) + S` into
 /// `fma(S, 2.0, S)` = round(3S), the same value; its result feeds an ADD, not
 /// a multiply, so nothing further fuses. The combine is also emitted without
-/// `reassoc` in the LLVM lane, so no rewrite to `S * 3.0` is licensed there.
+/// `reassoc` in the LLVM lane. Only the stronger, explicit arithmetic
+/// licence in contractedTotal permits creating the weight product.
 ///
 /// ANTISYMMETRIC. A strict canonical cell `c` (all coordinates distinct) has
 /// r! orbit members: r!/2 even permutations read `+x`, r!/2 odd ones read
@@ -74,7 +75,13 @@ open Blade.CodeGenExprSupport
 open Blade.OrbitWalk
 
 type OrbitLevel = Blade.OrbitWalk.OrbitLevel
-let recogniseWalk = Blade.OrbitWalk.recogniseWalk
+
+/// `OrbitWalk.recogniseWalk` with this layer's answer to "may the terms of
+/// this fold change places?": a builtin `+` with a reorder licence, in a build
+/// that is not reproducible.
+let recogniseWalk =
+    Blade.OrbitWalk.recogniseWalk (fun fold ->
+        not (fpReproEnabled ()) && foldKernelBuiltinOp fold = Some IRAdd && foldReorderLicensed fold)
 
 /// The sentinel variable id the plan's kernel body reads the cell value
 /// through. Negative (ids minted by an IRBuilder are >= 0, the synthetic slot
@@ -105,6 +112,8 @@ type Combine =
     /// `rep(e, w)`: e added to itself w times, by an addition-only tree
     | CRep of Combine * int64
     | CAdd of Combine * Combine
+    /// Round once after w*x + tail. Only introduced at emission.
+    | CFma of int64 * Combine * Combine
 
 type OrbitPlan =
     { /// The compact array's binding id (the reads' `IRVar`).
@@ -140,6 +149,50 @@ type OrbitPlan =
       /// orbit class plus the repeated-coordinate zero class (strict).
       ClassCount: int }
 
+/// Contracting a written product into (+) needs only the usual contraction
+/// licence. Replacing a repetition tree by a multiplication changes the
+/// rounded expression itself, so require explicit reassociation as well.
+type Arithmetic = Separate | ProductFma | WeightFma
+
+let arithmetic allowed acc =
+    if not allowed || fpReproEnabled () || not (Blade.Knobs.fpContracting ()) ||
+       (acc <> ETFloat32 && acc <> ETFloat64) then Separate
+    elif fpReassocExplicitOptIn () then WeightFma
+    else ProductFma
+
+let cppArithmetic (p: OrbitPlan) =
+    arithmetic (not (Blade.LinAlgPatterns.reproScopeActive ())) p.AccTy
+
+/// Only a product consumed directly by the sum. Never distribute across
+/// another operation, a rounded let, an explicit FMA or an element cast.
+let productOperands mode (body: IRExpr) =
+    match body with
+    | IRBinOp (_, IRMul, a, b, _) when mode <> Separate -> Some (a,b)
+    | _ -> None
+
+/// Keep the signed pair together. In particular fma(-w, s, round(w*s))
+/// can leave a residual for an odd kernel. A large collision count must
+/// never be rounded to a nearby floating-point integer.
+let contractedTotal mode (p: OrbitPlan) =
+    let exactLimit = if p.AccTy = ETFloat32 then 16777216L else 9007199254740992L
+    let rec fuse = function
+        | CAdd (CRep (CAcc _,_), CRep ((CNeg _ | CAcc _),_)) as pair when p.Strict -> pair
+        | CAdd (x, CRep (y,w)) when w > 1L && w <= exactLimit -> CFma (w,y,fuse x)
+        | CAdd (CRep (x,w), y) when w > 1L && w <= exactLimit -> CFma (w,x,fuse y)
+        | CAdd (x,y) -> CAdd (fuse x, fuse y)
+        | other -> other
+    if mode = WeightFma then fuse p.Total else p.Total
+
+let combineForm mode (p: OrbitPlan) =
+    if contractedTotal mode p <> p.Total then "orbit-weight FMA (explicit reassociation)"
+    else "addition-only combine (licensed regrouping of the logical sum)"
+
+let arithmeticForm mode (p: OrbitPlan) =
+    let combine = combineForm mode p
+    if p.PoolCells > 0L && (productOperands mode p.Body).IsSome then
+        "product FMA in the accumulator; " + combine
+    else combine
+
 type Recognition =
     /// Not a logical walk over a compact array: say nothing.
     | NotOrbit
@@ -148,28 +201,35 @@ type Recognition =
     | Declined of reason: string
     | Orbit of OrbitPlan
 
-let private factorial (k: int) : bigint = List.fold (fun (a: bigint) (b: int) -> a * bigint b) 1I [ 1 .. k ]
+let private factorial = OrbitCardinality.factorial
 
-let private binom (n: int64) (k: int) : bigint =
+let internal binom (n: int64) (k: int) : bigint =
     if k < 0 || int64 k > n then 0I
     else List.fold (fun (a: bigint) (i: int) -> a * bigint (n - int64 i) / bigint (i + 1)) 1I [ 0 .. k - 1 ]
 
 /// The orbit size of a canonical tuple whose equal-coordinate runs have
 /// these multiplicities: r! / prod(m!).
 let orbitWeight (mults: int list) : int64 =
-    let r = List.sum mults
-    int64 (factorial r / (mults |> List.fold (fun a m -> a * factorial m) 1I))
+    int64 (OrbitCardinality.weight mults)
 
-/// Every run-length composition of r (the equality pattern of a canonical
-/// tuple, read left to right) with at most n runs: the leaves of the emitted
-/// nest.
-let rec private compositions (r: int) (maxRuns: int) : int list list =
+/// Every partition of r into parts of at most `largest`, largest part first:
+/// the run lengths of a canonical tuple with their order forgotten. The
+/// orbit weight depends on nothing else, so these are the weight classes
+/// (2^(r-1) equality patterns fall into p(r) of them: 15 at rank 7, 231 at
+/// rank 16).
+let rec partitions (r: int) (largest: int) : int list list =
     if r = 0 then [ [] ]
-    elif maxRuns = 0 then []
     else
-        [ for first in 1 .. r do
-            for rest in compositions (r - first) (maxRuns - 1) do
+        [ for first in min r largest .. -1 .. 1 do
+            for rest in partitions (r - first) first do
                 yield first :: rest ]
+
+/// The rank up to which the emitted nest is SPECIALISED BY EQUALITY PATTERN:
+/// every level after the first is split into its equal case and its greater
+/// loop, so each leaf knows its orbit weight when the program is compiled.
+/// That nest has 2^(r-1) leaves. Above this rank the lanes emit ONE nest and
+/// read the class of each run from a running product (`runTimeClasses`).
+let patternNestMaxRank = 6
 
 /// The addition-only tree for `w` copies of a value, as the steps an emitter
 /// runs on an accumulator that starts AT the value: `true` = double
@@ -186,7 +246,7 @@ let private irChildren (e: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
     | ExprShape (kids, rebuild) -> (kids, rebuild)
 
 /// Parity of `e` in the read variable (see `Parity`).
-let rec private parityOf (e: IRExpr) : Parity =
+let rec internal parityOf (e: IRExpr) : Parity =
     let mentions (x: IRExpr) =
         x |> existsIRExpr (fun n ->
             match n with
@@ -308,7 +368,9 @@ let planLicensed (shape: WalkShape) : Recognition =
     let gty = shape.SourceType
     let badFold =
         levels |> List.indexed |> List.tryPick (fun (i, l) ->
-            if foldKernelBuiltinOp l.Fold <> Some IRAdd then
+            if l.MapRepro then
+                Some $"level {i + 1}'s map requires separate rounding (`where repro`)"
+            elif foldKernelBuiltinOp l.Fold <> Some IRAdd then
                 Some $"level {i + 1} folds with a kernel that is not the builtin `+` (only a `+` fold's terms regroup)"
             elif not (foldReorderLicensed l.Fold) then
                 Some $"level {i + 1}'s fold carries no reorder licence (`where repro`)"
@@ -335,7 +397,7 @@ let planLicensed (shape: WalkShape) : Recognition =
     let parity = if strict then parityOf body' else PEven
     let weights =
         if strict then []
-        else compositions r r |> List.map orbitWeight |> List.distinct |> List.sort
+        else partitions r r |> List.map orbitWeight |> List.distinct |> List.sort
     let half = int64 (factorial r / 2I)
     let accCount, strictPart =
         if not strict then (weights.Length, None)
@@ -496,6 +558,7 @@ let rec private strictWalk (resolveCl: IRExpr -> IRCallable option) (levels: Set
     | IRParam (name, _, _) when boundNames.Contains name -> None
     | IRParam _ -> Some "reads a parameter the scatter cannot place"
     | IRBinOp (_, _, a, b, _) -> first [ a; b ]
+    | NanTested _ -> Some "the kernel holds a NaN test (BLADE_NAN_POISON)"
     | IRUnaryOp (_, a) -> go a
     | IRIf (c, a, b) -> first [ c; a; b ]
     | IRFma (a, b, c) -> first [ a; b; c ]
@@ -530,8 +593,8 @@ and private strictCallable (resolveCl: IRExpr -> IRCallable option) (levels: Set
     strictWalk resolveCl levels levelNames coordWhy bound names (visiting.Add cl.Id) free cl.Body
 
 /// Is the fold kernel exactly `p0 + p1` (accumulator first) -- the builtin
-/// `+` the emitters may render inline (`acc + z`, the same IEEE add with the
-/// same operand order, so even a NaN payload is the walk's)?
+/// `+` the emitters may render inline (`acc + z`, the same IEEE add; which of
+/// two NaN payloads it keeps stays g++'s choice, G1159)?
 let isPlainAdd (cl: IRCallable) : bool =
     match cl.Params, cl.Body with
     | [ p0; p1 ], IRBinOp (_, IRAdd, l, r, _) ->
@@ -723,7 +786,8 @@ let scatterG35Precedence = "the threaded complete-row form (G35) is taken under 
 /// interleaved rounds, blade-cpp: pairkernel 9.23 -> 7.76 ms, 0.841
 /// [0.811, 0.872]; comoment3 4.43 -> 3.74 ms, 0.843 [0.817, 0.885]). Both
 /// strict forms are bitwise the serial walk under REPRO + CONTRACT=off --
-/// PINNED as raw uint64 bits (cancellation, -0.0, distinct NaN payloads) by
+/// PINNED as raw uint64 bits (cancellation, -0.0; a sum over two NaN
+/// payloads prints one of the two, which one being g++'s choice, G1159) by
 /// `blade test omp-reduce` scatter_precedence_raw_bits_rank{2,3}, not inferred
 /// from timings. Default = the scatter where both admit;
 /// `BLADE_FOLD_ROW_SLOTS=prefer` = the row slots (the round-2 order;
@@ -878,6 +942,33 @@ let ompRequested (p: OrbitPlan) : bool = p.Levels |> List.exists _.Fold.IsOmpPar
 let threadedForm (p: OrbitPlan) : bool =
     ompRequested p && ompThreadEmissionEnabled () && p.PoolCells > 0L && p.Extent >= 2L
 
+/// RUN-TIME CLASSES (a symmetric group above `patternNestMaxRank`). The lanes
+/// emit one nest, level t walking its coordinate from the previous one up,
+/// and carry two numbers down it: the length m of the current run of equal
+/// coordinates and d, the product of the factorials of the run lengths so
+/// far (d <- d * m at every level, m having just been set to the old m + 1
+/// when the coordinate repeats and to 1 when it does not). A canonical cell's
+/// orbit weight is r! / d, so d names its class: the first cell of an
+/// innermost row (it repeats the previous coordinate) and the rest of the row
+/// (one new run of length 1, the same class for the whole row, summed as one
+/// contiguous run of the pool) are each added to the accumulator of d.
+/// The cells are visited in the same pool order and each class accumulator
+/// still sums exactly its own cells, so this is the same regrouping the
+/// pattern nest computes, with a row's partial sum formed before it joins
+/// its class: one more association of the licensed `+`.
+/// A strict group has no equal case and its nest is linear in the rank as it
+/// is, so it keeps the pattern nest at every rank.
+let runTimeClasses (p: OrbitPlan) : bool = not p.Strict && p.Rank > patternNestMaxRank
+
+/// The value of the running product that names the class of orbit weight `w`
+/// when the largest weight is `top` (r! for one group; the product of the
+/// groups' factorials for independent groups): top / w, exact.
+let classDivisor (top: bigint) (w: int64) : uint64 = uint64 (top / bigint w)
+
+/// `runTimeClasses`: the divisor of accumulator k of a single group's plan.
+let classDivisors (p: OrbitPlan) : uint64 list =
+    p.Weights |> List.map (classDivisor (factorial p.Rank))
+
 /// `blade plan`'s form and evidence for a taken orbit fold.
 let planForm (p: OrbitPlan) : string = $"orbit-class fold (rank {p.Rank}, {p.ClassCount} classes)"
 
@@ -899,10 +990,12 @@ let planEvidence (p: OrbitPlan) : string =
                 | POdd -> "odd kernel: f(-x) = -f(x), the mirrors cancel"
                 | PUnknown -> "general kernel: f(x) and f(-x) accumulated apart"
             $"strict orbits weight {orbitWeight (List.replicate p.Rank 1)} ({k}); {p.ZeroCells} repeated-coordinate cell(s) add f(+0)"
+        elif runTimeClasses p then
+            $"weights 1 to {List.last p.Weights}, each run's class read from its running product of run-length factorials (one nest, not {1L <<< (p.Rank - 1)} pattern leaves)"
         else
             let ws = p.Weights |> List.map string |> String.concat "/"
             $"weights {ws}"
-    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; addition-only combine (licensed regrouping of the logical sum)"
+    $"one pass over the {p.PoolCells}-cell {group} pool of `{p.SourceName}` instead of {p.Extent}^{p.Rank} logical reads; {classes}; {arithmeticForm (cppArithmetic p) p}"
 
 /// Record the decision for `blade plan` (rule `fold-form`; the C++ lane's
 /// form, threaded or not -- and, when threaded, the `omp` construct).

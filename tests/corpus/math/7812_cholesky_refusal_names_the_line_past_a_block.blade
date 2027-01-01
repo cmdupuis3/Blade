@@ -1,0 +1,11 @@
+// TEST: cholesky of a size with blocks names the line of a refusal (aborts)
+// ABORT: error[BL8008]
+// ABORT: cholesky: the matrix is not positive definite
+// ABORT: .blade:10
+// n = 60 is factored in blocks by the native body (blade_dense.hpp), which reports by its result: the
+// caller raises the source's own refusal, line included. The matrix has equal rows below its
+// diagonal, so a pivot past the first is not positive. math/324 is the 2 x 2 case.
+import math as m
+type N = Idx<60>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> 1.0 + Float64(Int64(i) + Int64(j)) |> compute
+let L = m.cholesky(A)

@@ -848,16 +848,16 @@ let private splitModules (modules: IRModule list) (originOf: Map<IRId, IRId>) (o
 let private bindDerivedVars (derived: Map<int, (int * DerivedKind) list>) (bindings: Map<int, IRType>) : Map<int, IRType> =
     if derived.IsEmpty then bindings
     else
-        let rec realOf (t: IRType) =
+        let rec cellsOf (kind: DerivedKind) (t: IRType) =
             match t with
-            | IRTScalar ETComplex64 -> IRTScalar ETFloat32
-            | IRTScalar ETComplex128 -> IRTScalar ETFloat64
-            | IRTUnitAnnotated (inner, u) -> IRTUnitAnnotated (realOf inner, u)
-            | ArrayElem arr -> mkArrayLike { arr with ElemType = realOf arr.ElemType; Identity = None }
+            | IRTScalar et -> IRTScalar (derivedElem kind et)
+            | IRTUnitAnnotated (inner, _) when kind = ComplexAngle -> cellsOf kind inner
+            | IRTUnitAnnotated (inner, u) -> IRTUnitAnnotated (cellsOf kind inner, u)
+            | ArrayElem arr -> mkArrayLike { arr with ElemType = cellsOf kind arr.ElemType; Identity = None }
             | t -> t
         let valueOf (kind: DerivedKind) (t: IRType) =
             match kind, stripUnits t with
-            | RealCounterpart, _ -> Some (realOf t)
+            | (RealCounterpart | ComplexPart | ComplexAngle), _ -> Some (cellsOf kind t)
             | ElementOf, ArrayElem arr -> Some (stripUnits arr.ElemType)
             | ElementOf, _ -> None
             | CellOf, ArrayElem arr -> Some (stripUnits arr.ElemType)
@@ -2062,7 +2062,7 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
         | Some (ArrayElem a) -> zeroLiteralOf a.ElemType
         | Some t -> zeroLiteralOf t
         | None -> None
-    // A `T^0` specialized at an ARRAY (the arity lift: `addz(A)` runs
+    // A `T^0` specialized at an ARRAY (`addz(A)`, whose body runs
     // elementwise): the zero bound to `T` is now array-typed, but as a binop
     // OPERAND it is the scalar that broadcasts -- the element's zero, so the
     // binop rewrite below sees (array, scalar), not a zip over a `zero`
@@ -2169,13 +2169,24 @@ let elideRealConjugatesModule (modul: IRModule) : IRModule =
 /// instances; the call judgment refused any other, GOFloatInstanceCast). Its unit is the OPERAND's (a cast converts
 /// the value type only), so a count converted at a `Float64<meters>` instance is a plain Float64. Runs right after
 /// monomorphization, before any pass that reads an IRZero: no carrier survives it. A carrier whose result is still
-/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment.
+/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment. An integer literal
+/// (`T(0)`) is the instance's number at an integer element too (GOLiteralInstanceCast).
 let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
+    // WALKER: whitelist -- admits the integer literal-only trees of the type checker (a literal, at the width it was typed, its negation and abs, a binary operator of two; TypeCheckSupport.isLiteralOnly); default false = "not a literal", safe because the two sets are equal, so an operand turned away here is one the call judgment refuses at an integer instance, and the caller refuses it with a code (BL3019)
+    let rec integerLiteral (e: IRExpr) =
+        match e with
+        | IRLit (IRLitInt _) -> true
+        | IRUnaryOp ((IRNeg | IRMath "abs"), x) -> integerLiteral x
+        // the width a literal was typed at (Lowering.lowerTypedLiteral writes it with no place; a cast the program wrote has one)
+        | IRUnaryOp (IRCast ((ETInt32 | ETInt64 | ETNat32 | ETNat64), loc), x) when isNull loc || loc.Span = Blade.Ast.noSpan -> integerLiteral x
+        | IRBinOp (_, _, l, r, _) -> integerLiteral l && integerLiteral r
+        | _ -> false
     let resolve (e: IRExpr) : IRExpr =
         match e with
         | TypeVarCast (arg, resultTy, loc) ->
             match IR.stripUnits resultTy with
             | IRTScalar ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as et) -> IRUnaryOp (IRCast (et, loc), arg)
+            | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) when integerLiteral arg -> IRUnaryOp (IRCast (et, loc), arg)
             // Still open: the generic declaration itself, which no instance runs (monomorphization replaced its uses;
             // an open carrier that reached a back end would be IRValidate's unresolved variable, BL6001).
             | other when not (collectInferIds other).IsEmpty -> e
@@ -2184,7 +2195,7 @@ let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
                 let shown = match other with IRTScalar et -> castNameOf et | _ -> "not a scalar"
                 raise (Blade.Diagnostics.BladeDiagnosticException (
                     Blade.Diagnostics.mkError "BL3019" Blade.Diagnostics.PhTypes span
-                        $"a type-variable cast converts to a floating-point instance only (Float32, Float64, Complex64, Complex128); this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
+                        $"a type-variable cast converts to a floating-point instance (Float32, Float64, Complex64, Complex128), and an integer literal to an integer one too; this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
         | _ -> e
     let has =
         let mutable hit = false
@@ -2389,7 +2400,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let refuseIn (fname: string) (span: Blade.Ast.Span) (tag: string) (what: string) =
             raise (Blade.Diagnostics.BladeDiagnosticException (
                 Blade.Diagnostics.mkError "BL4003" Blade.Diagnostics.PhConstraints span
-                    ($"'{fname}' is specialized at the EnumIdx type '{tag}' and uses its values in a way that reads "
+                    ($"'{fname}' is specialized at the EnumIdx type '{displayTagName tag}' and uses its values in a way that reads "
                      + $"their POSITIONS ({what}): a value of an EnumIdx is a KEY, represented as its position. "
                      + "Spell the keys at the call -- f(Int64(c)), or f(Int64(xs)) for an array -- or in the body.")))
         let rec hasLitPattern (p: IRPattern) =
@@ -2679,7 +2690,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         match e with
         | IRLit (IRLitInt n) when et <> ETNat64 && not (LiteralDefaults.intFits et n) -> Some (LiteralDefaults.intText n)
         | NegIntLit n ->
-            if LiteralDefaults.intFits et (-n) then None else Some ("-" + LiteralDefaults.intText n)
+            if LiteralDefaults.intFits et (-n) then None else Some (LiteralDefaults.negIntText n)
         | IRUnaryOp (IRNeg, x) -> intMisfit et x
         | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit et l |> Option.orElseWith (fun () -> intMisfit et r)
         | _ -> None
@@ -3144,7 +3155,9 @@ let rec private abOperandType e =
     // same way (BL9002).
     | IRArrayNegate x | IRArrayConjugate x when (match abOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
         abOperandType x
-    | CarriedType ty -> Some ty
+    // (Over every axis of the value, the ones a map's kernel contributed included: `a * m`
+    // with m a map of rows took a row for a cell, BL9002, gap G1146.)
+    | CarriedType ty -> Some (operandAxes ty)
     // A SCALAR operand that is a construction over known operands rather
     // than a node carrying a type -- `sqrt(lmean(v * v))` (a math
     // intrinsic over a call), `lmean(v) * lmean(u)` (a scalar binop) --
@@ -3659,7 +3672,7 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
 // floor is still the cast's direct operand.
 let private abFuseRoundedCasts (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
-    | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
+    | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath name as r), x))) when Blade.GradCommon.isRoundingIntrinsic name ->
         // (arithmetic over arrays, `Int64(floor(x * 1.5))`, is still raw here)
         (match abOperandType x |> Option.orElseWith (fun () -> rawBinOpOperandType x) with
          | Some ((ArrayElem la) as xt) ->
@@ -3735,8 +3748,11 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
 // the rewrite is bitwise and carries no licence; `BLADE_FUSION=0|off` is the
 // A/B escape hatch (read per call, like every other environment gate).
 //
-// It fires only on the plainest shapes and declines everything else
-// unchanged: dense IxKPlain/SymNone records only, kernels with no
+// A whole-array negation or conjugation is spliced the same way, as a map of
+// one operand: `-x * y`, `z * conj(z)`, `-(a * b)`.
+//
+// It fires only on the plainest shapes, at any rank, and declines everything
+// else unchanged: dense IxKPlain/SymNone records only, kernels with no
 // comm/anticomm groups and no omp/cuda/mpi strategy, no Reynolds, rank-0
 // scalar kernels, pure bodies, co-iterations only (an outer product would
 // change meaning if its operand list grew -- refused by construction via
@@ -3844,7 +3860,7 @@ let private tilePlainArrayTypes (ats: IRArrayType list) =
 
 /// A plain dense elementwise map/co-iteration with a scalar kernel and none
 /// of the structure-exploiting metadata populated.
-let internal tilePlainInfo (info: ApplyInfo) =
+let internal tilePlainInfoShape (info: ApplyInfo) =
     not info.HasReynolds
     && info.SpeedupFactor = 1L && info.ReynoldsSpeedup = 1L
     && info.KernelTDims.IsEmpty && info.KernelOutputRank = 0
@@ -3858,9 +3874,32 @@ let internal tilePlainInfo (info: ApplyInfo) =
     && info.Identities.Length = info.Arrays.Length
     && info.ArrayTypes.Length = info.Arrays.Length
     && info.SDimsPerArray.Length = info.Arrays.Length
+
+/// `tilePlainInfoShape` with one entry per array in every list, which a pass that splices or drops operands of a
+/// longer list relies on. (A map over one matrix keeps one symmetry entry per axis.)
+let internal tilePlainInfo (info: ApplyInfo) =
+    tilePlainInfoShape info
     && info.SymcomStates.Length = info.Arrays.Length
     && info.TriangularLevels.Length = info.Arrays.Length
     && info.KernelInputRanks.Length = info.Arrays.Length
+
+/// The same question for the FUSION pass and the map-to-map arm of compute
+/// elision, which fusion realizes, at any rank. `SymcomStates` and
+/// `TriangularLevels` hold one entry per iteration LEVEL, not per array, so
+/// `tilePlainInfo`'s length tests admit rank 1 alone (where the two counts are
+/// one): `a * b + c` over matrices made a stored temporary per operator (the
+/// census of maps, G1241). Every operand walks the same axes here, and every
+/// entry is the trivial one, so the pass can rebuild both lists by count.
+let internal tilePlainInfoAnyRank (info: ApplyInfo) =
+    let levels = List.sum info.SDimsPerArray
+    let perArrayOrLevel n = n = info.Arrays.Length || n = levels
+    perArrayOrLevel info.SymcomStates.Length
+    && perArrayOrLevel info.TriangularLevels.Length
+    && (info.SDimsPerArray |> List.distinct |> List.length) = 1
+    && tilePlainInfo
+        { info with
+            SymcomStates = (if info.SymcomStates |> List.forall ((=) SCNeither) then List.replicate info.Arrays.Length SCNeither else info.SymcomStates)
+            TriangularLevels = (if info.TriangularLevels |> List.forall not then List.replicate info.Arrays.Length false else info.TriangularLevels) }
 
 let internal tilePlainKernel (k: IRCallable) (arity: int) =
     not k.IsCommutative && k.CommGroups.IsEmpty && k.AntisymGroups.IsEmpty
@@ -3922,7 +3961,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // A combinator this pass may touch (as host or inner): a plain dense
     // elementwise map/co-iteration with a scalar kernel and none of the
     // structure-exploiting metadata populated.
-    let plainInfo (info: ApplyInfo) = tilePlainInfo info
+    let plainInfo (info: ApplyInfo) = tilePlainInfoAnyRank info
 
     let plainKernel (k: IRCallable) (arity: int) = tilePlainKernel k arity
 
@@ -3971,7 +4010,9 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // user would expect to fuse. A host with no such operand is not a
     // decision, just a plain map, and stays silent.
     let tryFuse (host: ApplyInfo) : Result<ApplyInfo, string> =
-        if not (plainInfo host) then Error "the host is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)" else
+        // A host over ONE array takes its operand's lists whole, whatever their length.
+        let alone = host.Arrays.Length = 1
+        if not (plainInfo host || (alone && tilePlainInfoShape host)) then Error "the host is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)" else
         match kernelOf host with
         | None -> Error "the host kernel is not a resolvable callable"
         | Some hk when not (plainKernel hk host.Arrays.Length) ->
@@ -3979,10 +4020,44 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         | Some hk when not (pureBody Set.empty hk.Body) ->
             Error "the host kernel body is not repeatable (it assigns, emits output, or calls something whose effects are unknown)"
         | Some hk ->
+        // A whole-array negation or conjugation of an operand (`-x * 2.0`, `z * conj(z)`) goes into the kernel: the
+        // operand is then the array itself, or the map under it, which the splice below takes. As written it is an
+        // array of its own, stored before the map runs. The same cells, each negated or conjugated where it is read.
+        let peelOf (a: IRExpr) =
+            match a with
+            | IRArrayNegate x -> Some (IRNeg, x)
+            | IRArrayConjugate x -> Some (IRConj, x)
+            | _ -> None
+        let mutable peeled = 0
+        let (hostArrays, peeledBody) =
+            List.zip host.Arrays hk.Params
+            |> List.mapFold (fun (body: IRExpr) (a, p: IRParam) ->
+                // the negations and conjugations around one operand, outermost first
+                let rec strip ops a =
+                    match peelOf a with
+                    | Some (op, x) -> strip (op :: ops) x
+                    | None -> (ops, a)
+                match strip [] a with
+                | [], _ -> (a, body)
+                | _ when capturedThrough p.VarId body || occurrences p.VarId body = 0 -> (a, body)
+                | ops, x ->
+                    peeled <- peeled + ops.Length
+                    let cell = ops |> List.fold (fun e op -> IRUnaryOp (op, e)) (IRVar (p.VarId, p.Type))
+                    let body' =
+                        if occurrences p.VarId body > 1 then
+                            let nid = builder.FreshId()
+                            IRLet (nid, cell, substVar p.VarId (IRVar (nid, p.Type)) body)
+                        else substVar p.VarId cell body
+                    (x, body')) hk.Body
+        let host = { host with Arrays = hostArrays }
+        let hk = { hk with Body = peeledBody }
         let mutable declineWhy = "no operand is a `compute`d inner map"
         let innerEligible (inner: ApplyInfo) : IRCallable option =
-            if not (plainInfo inner) then
+            if not (plainInfo inner || (alone && tilePlainInfoShape inner)) then
                 declineWhy <- "an inner map is not a plain dense map or co-iteration"
+                None
+            elif inner.SDimsPerArray.Head <> host.SDimsPerArray.Head then
+                declineWhy <- "an inner map walks another number of axes than the host"
                 None
             else
             match kernelOf inner with
@@ -3995,7 +4070,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                 declineWhy <- "an inner kernel is not a resolvable callable"
                 None
         let mutable total = host.Arrays.Length
-        let mutable fusedAny = false
+        let mutable fusedAny = peeled > 0
         let mutable body = hk.Body
         let mutable sharedFromInner : IRIndexType list = []
         let capts = System.Collections.Generic.List<CaptureInfo>()
@@ -4005,8 +4080,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
             List.mapi (fun i (a: IRExpr) ->
                 let keep () =
                     ([a], [host.Identities[i]], [host.ArrayTypes[i]],
-                     [host.SDimsPerArray[i]], [host.SymcomStates[i]],
-                     [host.TriangularLevels[i]], [host.KernelInputRanks[i]],
+                     [host.SDimsPerArray[i]], [host.KernelInputRanks[i]],
                      [hk.Params[i]])
                 match a with
                 | IRCompute (IRApplyCombinator inner) when
@@ -4059,20 +4133,21 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                              sharedFromInner <- inner.SharedIndexTypes
                          capts.AddRange ik.Captures
                          (inner.Arrays, inner.Identities, inner.ArrayTypes,
-                          inner.SDimsPerArray, inner.SymcomStates,
-                          inner.TriangularLevels, inner.KernelInputRanks, ps')
+                          inner.SDimsPerArray, inner.KernelInputRanks, ps')
                      | None -> keep ())
                 | _ -> keep ()) host.Arrays
         if not fusedAny then Error declineWhy else
-        let newArrays     = spliced |> List.collect (fun (x, _, _, _, _, _, _, _) -> x)
-        let newIdentities = spliced |> List.collect (fun (_, x, _, _, _, _, _, _) -> x)
-        let newArrayTypes = spliced |> List.collect (fun (_, _, x, _, _, _, _, _) -> x)
-        let newSDims      = spliced |> List.collect (fun (_, _, _, x, _, _, _, _) -> x)
-        let newSymcom     = spliced |> List.collect (fun (_, _, _, _, x, _, _, _) -> x)
-        let newTri        = spliced |> List.collect (fun (_, _, _, _, _, x, _, _) -> x)
-        let newKIR        = spliced |> List.collect (fun (_, _, _, _, _, _, x, _) -> x)
+        let newArrays     = spliced |> List.collect (fun (x, _, _, _, _, _) -> x)
+        let newIdentities = spliced |> List.collect (fun (_, x, _, _, _, _) -> x)
+        let newArrayTypes = spliced |> List.collect (fun (_, _, x, _, _, _) -> x)
+        let newSDims      = spliced |> List.collect (fun (_, _, _, x, _, _) -> x)
+        // One trivial entry per level (per array, at rank 1, the same count).
+        let entries (hostCount: int) = if hostCount = host.Arrays.Length then newArrays.Length else List.sum newSDims
+        let newSymcom     = List.replicate (entries host.SymcomStates.Length) SCNeither
+        let newTri        = List.replicate (entries host.TriangularLevels.Length) false
+        let newKIR        = spliced |> List.collect (fun (_, _, _, _, x, _) -> x)
         let newParams =
-            spliced |> List.collect (fun (_, _, _, _, _, _, _, x) -> x)
+            spliced |> List.collect (fun (_, _, _, _, _, x) -> x)
             |> List.mapi (fun idx p -> { p with Index = idx })
         // Shared iteration records for the fused node: the host's when it was
         // already a co-iteration; otherwise inherited from the first fused
@@ -4160,14 +4235,33 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                  let inner =
                      info.Arrays |> List.filter (function IRCompute (IRApplyCombinator _) -> true | _ -> false)
                                  |> List.length
+                 let signs = info.Arrays |> List.filter (function IRArrayNegate _ | IRArrayConjugate _ -> true | _ -> false) |> List.length
                  record info Blade.Effects.Applied
-                     [ $"{inner} inner map(s) spliced into the host kernel; {info.Arrays.Length} -> {fused.Arrays.Length} operand(s), one nest"
-                       "host and inner kernels are plain repeatable scalar kernels"
-                       (if fused.IsCoIteration then "shared index records inherited" else "single-operand map") ]
+                     ([ $"{inner} inner map(s) spliced into the host kernel; {info.Arrays.Length} -> {fused.Arrays.Length} operand(s), one nest"
+                        "host and inner kernels are plain repeatable scalar kernels"
+                        (if fused.IsCoIteration then "shared index records inherited" else "single-operand map") ]
+                      @ (if signs = 0 then [] else [ $"{signs} operand(s) negated or conjugated in the kernel, not stored first" ]))
                  IRApplyCombinator fused
              | Error why ->
                  if hasInnerCompute info then record info (Blade.Effects.Declined why) []
                  e)
+        // `-(a * b)`: the map's own kernel negates (or conjugates) its result.
+        | IRArrayNegate (IRCompute (IRApplyCombinator info)) | IRArrayConjugate (IRCompute (IRApplyCombinator info)) when plainInfo info ->
+            (match kernelOf info with
+             | Some k when plainKernel k info.Arrays.Length && pureBody Set.empty k.Body ->
+                 let op = match e with IRArrayNegate _ -> IRNeg | _ -> IRConj
+                 let ps, body = freshen k
+                 let lam =
+                     { mkLambdaCallable builder ps (IRUnaryOp (op, body)) k.RetType k.Captures
+                                        false [] [] false false 256 false
+                         with SourceName = k.SourceName }
+                 newLambdas.Add lam
+                 callables[lam.Id] <- lam
+                 resolver[lam.Id] <- lam
+                 let kernel = IRVar (lam.Id, IRTArrow (ps |> List.map (fun p -> SVal p.Type), k.RetType, None))
+                 let loop = match info.Loop with IRObjectFor o -> IRObjectFor { o with Kernel = kernel } | other -> other
+                 IRCompute (IRApplyCombinator { info with Kernel = kernel; Loop = loop })
+             | _ -> e)
         | _ -> e
     let rewriteExpr expr = mapIRExpr rewrite expr
     let newFunctions =
@@ -5428,6 +5522,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
           // The reproducibility demand survives specialization: the clone is
           // the same declared function at a concrete arity.
           IsRepro = func.IsRepro
+          NativeBody = func.NativeBody
           // So does the effect summary: specialization changes arity, not
           // what the body does.
           Effects = func.Effects

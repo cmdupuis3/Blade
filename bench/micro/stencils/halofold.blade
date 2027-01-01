@@ -1,0 +1,10 @@
+// The sum of a stencil: a fold over a halo map, written as a stored map and its fold.
+// 200 sweeps over n = 100003, x changes between sweeps through the scale.
+type I = Idx<100003>
+type T = Idx<200>
+function sweep(x: Array<Float64 like I>, s: Float64) -> Float64 = {
+    let d = method_for(halo<I, [-1, 0, 1]>) <@> lambda(q) -> (x(q(-1)) - 2.0 * x(q(0)) + x(q(1))) * s |> compute
+    reduce(d, (+))
+}
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919) % 1009) / 1009.0 |> compute
+let checksum = reduce(method_for(range<T>) <@> lambda(t) -> sweep(x, 1.0 + Float64(Int64(t))), (+))

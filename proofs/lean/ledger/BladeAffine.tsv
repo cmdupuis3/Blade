@@ -1,0 +1,9 @@
+rocq_name	status	lean_ref	note
+affine_arrow_correct	ported	Blade.Affine.affine_arrow_correct	
+affine_enum_NoDup	ported	Blade.Affine.affine_enum_NoDup	
+dlj_correct	ported	Blade.Affine.dlj_correct	
+dunlj_correct	ported	Blade.Affine.dunlj_correct	
+delta0_recovers_canonical	ported	Blade.Affine.delta0_recovers_canonical	
+delta1_recovers_scanonical	ported	Blade.Affine.delta1_recovers_scanonical	
+delta0_recovers_storageOK	ported	Blade.Affine.delta0_recovers_storageOK	
+delta1_recovers_astorageOK	ported	Blade.Affine.delta1_recovers_astorageOK	

@@ -1,0 +1,25 @@
+// TEST: An Open Parameter Takes A Mask Over Two Axes, A Trailing Axis And A Key Set
+// (A sparse array is read by its keys here: no lane prints one.)
+// Decision G1053: the caret counts subscripts, so a mask over two axes is a `T^2`. The key set
+// of a sparse array is taken the same way.
+type I = Idx<2>
+type J = Idx<3>
+let g: Array<Float64 like I, J> = [[4.0, 1.0, 3.0], [2.0, 5.0, 6.0]]
+let c2 = compound(g, mask(g, lambda(x) -> x > 2.5))
+let rows: Array<Bool like I> = [false, true]
+let r2 = compound(g, rows)
+let keys = [(0, 1), (1, 2)]
+let at_keys = [7.0, 8.0]
+let sp = sparse(at_keys, keys)
+function scaled(s: T^2) = s * 2.0
+function cell(s: Float64^2, i: Int64, j: Int64) = s(i, j)
+function folded(s: T^2) = reduce(s, (+))
+let d2 = scaled(c2)
+// EXPECT: d2 = [8.0, 6.0, 10.0, 12.0]
+let dr = scaled(r2)
+// EXPECT: dr = [[4.0, 10.0, 12.0]]
+let ds = scaled(sp)
+let cells = (cell(c2, 1, 2), cell(r2, 1, 0), ds((1, 2)))
+// EXPECT: cells = (6.0, 2.0, 16.0)
+let sums = (folded(c2), folded(sp))
+// EXPECT: sums = (18.0, 15.0)

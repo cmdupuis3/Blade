@@ -144,11 +144,11 @@ zero is BL4003 too.
 
 Base types: `Int32/Int64/Nat32/Nat64/Float32/Float64/Complex64/Complex128`.
 `Nat32` and `Nat64` are the UNSIGNED integers: 0 .. 2³² - 1 and 0 .. 2⁶⁴ - 1. `Nat`
-is the short spelling of `Nat64`, the same type; messages print `Nat64`. Apart from
+is `Nat64` under a shorter name wherever a type may stand (`Nat^1` is `Nat64^1`);
+messages print `Nat64`. Apart from
 the sign they follow every rule for the integer types below, units included
-(`Nat32<meters>`). `Nat<I>` over an index type is not one of them but an index value,
-an `Int64` (§3.10). An index value has that one width, so `Nat32<I>` and `Nat64<I>`
-are refused (BL4003). Conversions
+(`Nat32<meters>`). Over an index type the same names are index values, which are
+signed (§3.10): `Nat<I>`, or `Nat64<I>`, in 64 bits and `Nat32<I>` in 32. Conversions
 are EXPLICIT: a scalar type name in call position is a numeric cast —
 `Float32(x)`, `Float64(extents(a))`, `Complex128(r)` — a plain-call
 intrinsic, shadowable like `abs`/`complex`. Only bit-sized names exist in
@@ -159,7 +159,7 @@ complex↔complex, bool→any numeric (1 / 0), and the identity; units ride thro
 (BL3019): a complex source into a real/int target — which real is meant is
 exactly what the cast cannot say; project with `real`/`imag`/`abs`/`arg` —
 and a float source into an int target unless the rounding is visible at the
-cast site, `Int64(floor(x))` / `Int64(ceil(x))`, so truncation is always
+cast site, `Int64(floor(x))`, or with `ceil`, `round` or `trunc`, so truncation is always
 spelled (a rounded value bound to a name and cast later refuses on
 purpose). A cast converts the VALUE TYPE only: `VType(e)` is `e`'s type with
 its element replaced by `VType` -- shape, rank, index types (symmetry
@@ -241,6 +241,24 @@ LOCAL bound at the other width is refused with that reason (keep the
 conversion inline). Complex parameters are not differentiable at either
 width.
 
+**The derivative of a choice** (decision D2.3 AD). The derivative of an `if` or
+a `match` is the derivative of the arm the value was taken from. The condition,
+the guards and the patterns are not differentiated, also where they read a
+differentiated value. So on the boundary between two arms the derivative is that
+of the arm the condition picks there, and a jump between arms contributes
+nothing. Only that arm is differentiated: a partial derivative of another arm is
+never evaluated (`if x > 0.0 then sqrt(x) else 0.0` has derivative 0 at 0). The
+reverse sweep takes the arm the value took. A condition with floating-point
+arithmetic in a loop or a recurrence is therefore decided once and stored, not
+computed a second time, because a second computation may round differently. A
+pattern variable that names a differentiated number, alone or in a tuple written
+in place, is that number. The payload of a constructor is not differentiated.
+`guard(c, x)` follows the same rule with one exception: its condition is not
+stored, and the reverse sweep computes it again. Where the condition does
+floating-point arithmetic and its value lies within rounding of the threshold,
+the default build may skip x in the value and not in the derivative, or the
+reverse; under `where repro` it may not. An `if` has no such exception.
+
 The domain operations follow the same rule: an `ml` op works at the width of
 its array operands and returns it -- Float32 weights and features select a
 Float32 routine, whose coefficient tables are computed once in the compiler at
@@ -265,17 +283,21 @@ may differ from the other lanes where the C++ compiler fuses `a * b + c`
 | Nat32 / Nat64 `/` `%`, comparisons, `^` | on the unsigned values (`n - 7 > n` above is `true`); a zero divisor PANICS **BL8013**, and so does a negative exponent of an `Int` type |
 | Int `/` `%` | truncate toward zero. A zero divisor PANICS **BL8013** (`integer division by zero` / `integer modulo by zero`). `MIN / -1` wraps to `MIN` and `MIN % -1` is `0` (C++ UB, an x86 trap, a .NET exception — defined here) |
 | Float `%` (two floats of one width) | C's `fmod`: the remainder of the division truncated toward zero, so it has the sign of the LEFT operand (a zero one too: `-4.0 % 2.0` is `-0.0`), as Int `%` has. EXACT, never rounded, at any size of the quotient -- not `a - trunc(a / b) * b`, which rounds twice. A zero divisor or an infinite left operand gives NaN, with no panic; an infinite divisor gives the left operand. Float32 uses the float operation. An integer beside a float is refused (BL3020), and a complex operand has no remainder (BL3001) |
-| Int `^` Int | EXACT, wrapping like `*` (square-and-multiply modulo 2ʷ); `0 ^ 0 = 1`; a negative exponent PANICS **BL8013** (`integer power with a negative exponent`) — convert to Float64 first for a real power |
+| Int `^` Int | EXACT, wrapping like `*` (square-and-multiply modulo 2ʷ, `w` the width of the BASE whatever the exponent's is; a literal base has the width of its context, so `Int64(46341 ^ e)` wraps at 32 bits); `0 ^ 0 = 1`; a negative exponent PANICS **BL8013** (`integer power with a negative exponent`) — convert to Float64 first for a real power |
 | Real or complex `^` Int | the exponent is NOT converted: the power is the BASE's type, computed by repeated squaring over a 64-bit exponent in one fixed order (libgcc's `__powidf2`, libstdc++'s `pow(complex, int)`: start at `x` for an odd exponent, else 1; each later set bit multiplies in the running square). A negative exponent is the reciprocal of the positive power, `1 / x^|n|` -- no panic (`2.0 ^ -2` is `0.25`; `2.0 ^ -1074` is `1 / ∞ = 0.0`). Float32 / Complex64 evaluate in double / Complex128 and round once. Never libm `pow`, so the value is exact-order IEEE arithmetic every lane (and a compile-time fold) reproduces bit for bit |
-| Real `^` Real | `x * x` when the exponent is exactly 2.0, otherwise the platform libm's `pow` in double; a Float32 result is rounded once from the double. An integer base beside a floating exponent is refused (BL3020), whether literal or variable; write a float base or convert it explicitly |
+| Real `^` Real | `x * x` when the exponent is exactly 2.0, otherwise `pow` in double, Blade's own or the platform libm's by the rule for `exp` below; a Float32 result is rounded once from the double. An integer base beside a floating exponent is refused (BL3020), whether literal or variable; write a float base or convert it explicitly |
 | float → int cast (`Int64(floor(x))`) | truncation of a value the target can hold; NaN, ±∞, or anything outside `[-2ʷ⁻¹, 2ʷ⁻¹)` PANICS **BL8014** — never a saturated value or a platform sentinel |
 | Int64 → Int32 cast | wraps (two's complement) |
-| any integer → Nat32 cast (`Nat32(k)`) | wraps modulo 2³²: `Nat32(-1)` is 4294967295 |
-| any integer → Nat64 cast (`Nat64(k)`, `Nat(k)`) | wraps modulo 2⁶⁴: `Nat64(-1)` is 2⁶⁴ - 1 |
+| any integer → Nat32 cast (`Nat32(k)`) | wraps modulo 2³²: `Nat32(k)` with `k` = -1 is 4294967295 (a literal must fit: `Nat32(-1)` is BL3020) |
+| any integer → Nat64 cast (`Nat64(k)`, `Nat(k)`) | wraps modulo 2⁶⁴: `Nat64(k)` with `k` = -1 is 2⁶⁴ - 1 |
 | Nat32 / Nat64 → signed cast (`Int64(n)`, `Int32(n)`) | wraps: every Nat32 fits Int64, `Int64(n)` of a Nat64 from 2⁶³ up is negative, `Int32(n)` of a value from 2³¹ up wraps |
 | float → Nat32 / Nat64 cast (`Nat32(floor(x))`) | truncation of a value in `[0, 2³²)` / `[0, 2⁶⁴)`; NaN, ±∞ and anything outside PANICS **BL8014** |
-| transcendental intrinsics (`exp log log10 sin cos tan sinh cosh tanh asin acos atan atan2`, and `pow`) | the PLATFORM libm's value, computed AT RUN TIME — never folded at compile time, so a literal argument and the same value read from an array agree. A Float32 operand is evaluated by the double function and rounded once to Float32; an integer operand widens to double |
+| `exp` `log` `sin` `cos` and `pow` (a real `^` with a floating exponent), real operands | BLADE'S OWN functions: one sequence of IEEE operations each (`src/cpp/blade_math.h`, `src/BladeMath.fs`), so the same bits in every lane, on every system, at every place in an array, and in a constant the compiler folds. Off from the correctly rounded value by at most 0.65 (`exp`), 0.8 (`log`), 0.85 (`sin`, `cos`) and 0.7 (`pow`) units in the last place, and 0.85 for a subnormal result; these are bounds on measurement, not proofs (below). Exact: `exp(0)`, `log(1)`, `sin(±0)`, `cos(0)`, `x ^ 0.0`, `x ^ 1.0`; `sin` is odd and `cos` even. Under `where repro`, `BLADE_FP_REPRO=1` and `BLADE_MATH=libm`: the PLATFORM libm's value, as the next row. Float32 and integer operands as there |
+| the other transcendental intrinsics (`log10 log2 log1p expm1 erf hypot tan sinh cosh tanh asin acos atan atan2`) | the PLATFORM libm's value, computed AT RUN TIME — never folded at compile time, so a literal argument and the same value read from an array agree. A Float32 operand is evaluated by the double function and rounded once to Float32; an integer operand widens to double |
 | complex transcendental intrinsics (`exp log sqrt sin cos tan sinh cosh tanh asin acos atan` on a complex operand) and complex `^` | the PLATFORM C library's complex functions (`cexp clog csqrt csin ccos ctan csinh ccosh ctanh casin cacos catan cpow` — libmingwex's on Windows), computed AT RUN TIME under the same barrier, so a constant operand and a run-time one agree bit for bit. Complex `^` a floating or complex exponent (an integer one squares, above) is libstdc++'s algorithm over those functions: complex ^ complex is `cpow`; complex ^ real is `pow(re, y)` for a positive real base, else `polar(exp(y · log(z).re), y · log(z).im)`; real ^ complex is `polar(pow(x, w.re), w.im · log(x))` for `x > 0`, else `cpow`. A Complex64 operand is evaluated by the Complex128 function and each component rounded once to Float32 |
+| `round` `trunc` `sign` (real operand) | exact. `round` takes a half to the even neighbour; the result is a float, as for `floor`. `sign` is -1.0 or 1.0, a zero is itself, a NaN is NaN |
+| `min` `max` | typed as `+` (integers stay integers, units must agree, no conversion). IEEE 754-2019 `minimum` and `maximum`: a NaN on either side is the answer, and -0.0 is below 0.0 |
+| `pi` | the literal `3.141592653589793` by name, typed as that literal at each place; a module that binds or imports `pi` keeps its own |
 | `sqrt` `floor` `ceil` `abs` `fma` (real operand) | IEEE correctly rounded (so a compile-time fold is the run-time value); Float32 operands use the float operation |
 | Float32 `+` `-` `*` `/` (and every Float32 operation above) | ONE float32 rounding per operation in every lane -- the C++ lane's `float`, the LLVM lane's `f32`, the interpreter's float32, a `let static` fold -- never a double intermediate (`fma` of three Float32s is `fmaf`, one rounding of the exact `a * b + c`) |
 | Complex `*` `/` | Complex128: libgcc's `__muldc3` / `__divdc3` (the naive product with Annex-G NaN recovery, Smith's scaled division). Complex64: Blade's OWN float algorithms, each operation one float32 rounding -- `(ac - bd) + (ad + bc)i`, and Smith's division (no NaN recovery); a real divided by a Complex64 is the division of `(s, 0)`, while `+` `-` and a real times a complex are componentwise. (A builtin `(*)` fold over Complex64 cells is emitted as C++'s own `complex<float>` product, the same four products and two sums, which keeps libstdc++'s Annex-G recovery when both parts come out NaN -- the one recorded difference; every `/` goes through Blade's division.) `abs` / `arg` of a Complex64 evaluate over the Complex128 widening (the magnitude rounded once to Float32) |
@@ -288,6 +310,37 @@ quiet one, and none can construct one. A compiler rewrite may therefore insert
 an identity operation on a fold's chain (`-0.0 + x`, `1.0 * x`), which is
 bit-exact for every finite, infinite, signed-zero and quiet-NaN value and would
 only quiet a signalling NaN.
+
+**The NaN rule** (decision G848). A NaN is not a value a Blade program holds. A
+float operation may produce or carry one, but a NaN that would be stored, shown,
+or used to decide anything stops the program (BL8018). `inf` is a value: it may be
+stored, printed and compared. A complex number counts as a NaN when either part is.
+The rule is checked under `BLADE_NAN_POISON=on`, which is OFF by default; without it
+a NaN is stored, printed and compared like any number, as every version did before.
+The tests are written into the program once, ahead of the optimizer
+(`src/NanPoison.fs`), so the interpreter, the C++ lane and the LLVM lane agree on where
+they stand. What is not built is in [plan-nan-poison](plans/plan-nan-poison.md)
+section 11.
+
+- STORED means: the value of a module-level `let`, its tuple members and struct fields
+  included; a cell that `|> compute` fills, at module level or in a function; a cell of
+  an uncomputed map where a forcing use runs it (§10.2); an array literal's cell; a
+  recursive array's cell; `a(i) = v` and `a(i) += v`; an assignment to a module-level
+  `let mut`. SHOWN means an expression on its own line, and a number written as JSON.
+- NOT a store: a scalar `let`, a scalar argument and a scalar result inside a function,
+  a kernel or a block; a fold's result as such; the operand a map or a fold reads in
+  place, written there or named (§10.2: it forces nothing). Such a NaN may be thrown
+  away: `let r = x / y`, then `if y == 0.0 then 0.0 else r`, runs.
+- So every stored array holds no NaN, and a comparison of its cells never stops.
+- DECIDES: `==` `!=` `<` `<=` `>` `>=`, and through them every `if`, guard, `while`,
+  struct constraint and mask predicate, when the comparison runs (an untaken arm does
+  not); a sort key; the value `contains` looks for. So do the operations whose result
+  can lose a NaN: `x ^ y` unless `y` is a literal other than zero (`nan ^ 0.0` and
+  `1.0 ^ nan` are 1), `hypot` (`hypot(inf, nan)` is `inf`), and a complex `*`, `/`, `^`
+  and complex intrinsic. The operand is tested, whatever the other one is.
+- An operation with a code of its own keeps it: a cast to an integer (BL8014), `lgamma`
+  and `digamma` (BL8008). A `let static` that is a NaN, or compares one, is BL4002.
+- There is no way to accept a NaN, by design: test the operands, or use a mask.
 
 A panic is an ordinary runtime failure (`error[BL8013]: ...`, exit 1) that
 names the faulting operator's source position (`  --> file:line`) and the
@@ -305,7 +358,20 @@ fast paths are kept by construction: a nonzero literal divisor other than
 chain (`x ^ 2` is one multiply in both the integer and the real case), and
 the libm functions are declared `const` under a non-builtin name
 (`blade_libm::`, `src/cpp/blade_runtime.hpp`), so a loop-invariant call is
-still hoisted — only the fold is gone.
+still hoisted — only the fold is gone. A vectorized loop may compute `exp`,
+`log`, `log10`, `sin`, `cos`, `sinh`, `cosh`, `tanh`, `atan`, `atan2` and a real `^` several cells at a time, by bodies that give
+the scalar function's bits: Blade's own functions by their definition, the
+platform's by `src/cpp/blade_vecmath.h` (the program checks this when it
+starts, and calls the scalar functions where the platform's libm has other
+bits).
+
+**The error of Blade's own functions** is measured by `blade test vector-math`
+against libquadmath (113 bits) over 4 million random arguments in each of five
+ranges per function, any bit pattern at all among them; the worst cases of 60
+million a range are in `docs/features/math-functions.md`. Nothing here depends
+on whether the processor has a fused multiply-add: every fused operation is
+written out, and a build without the instruction computes it with integers,
+to the same bits.
 
 **Which failure a failing statement reports.** The interpreter's reading of a
 statement is the REFERENCE: operands left to right; an `if` / `match` arm, the
@@ -348,6 +414,15 @@ of bindings on a run that completes. In `let r = a((k : Row)) + 10 / z` with
 division (BL8013); in `let r = (if z > 0 then a((k : Row)) else 0) + 10 / z`
 only the division. A refusal whose only reason would be to keep one failure of
 a statement ahead of another is not part of the language.
+
+Two sentences for a NaN (BL8018, above). The statement that fails is the one whose
+store, or whose decision, would have used the NaN; the operation that made the NaN may
+stand in an earlier one. And a licence covers the NaN too: where a build may
+reassociate a fold or fuse `a * b + c`, it may meet a NaN that the written order does
+not, or miss one that the written order does. `sqrt(x * x - y * y)` with `x == y` is
+the root of 0 as written, and can be the root of a tiny negative number when fused.
+Where a build computes the cells of two statements that stand next to each other in one
+loop, and the second reads the first, a stop for a NaN may name either, or both.
 
 An array name that a whole assignment rebinds (`arr = [7]`) is read where it is
 written -- so is a scalar or function-typed `let mut` -- in every position: an
@@ -541,7 +616,8 @@ subnormal or zero: `1e40`, `3.4028236e38`, `1e-40`; `3.4028235e38` rounds to
 FLT_MAX and fits) where a Float32 or Complex64 is fixed, is refused at
 compile time (BL3020, at the literal; at a generic instance, at the call) --
 never wrapped, nor rounded to an infinity, a subnormal or zero. A negated
-literal is judged whole (`-2147483648` fits Int32), and a literal-only
+literal is judged whole (`-2147483648` fits Int32, and `-9223372036854775808`
+is an Int64), and a literal-only
 expression leaf by leaf: `2147483647 + 1` at Int32 has two fitting literals and
 wraps by the integer contract, while `5000000000 - 4000000000` at Int32 is
 refused for its first leaf. Under a `Nat32` or a `Nat64` the expression's exact VALUE
@@ -555,11 +631,14 @@ zero -- so they are refused (BL3020, at the literal) in every context: an
 annotation at any width, an unannotated binding, an operator partner, an
 array cell, a seed, a default, a field, a `let static`, a generic instance.
 A subnormal spelling that Float64 holds (`5e-324`) is a Float64 value (and,
-as above, fits no Float32). An explicit cast is a conversion, not an
-adaptation: `Int32(5000000000)` wraps and `Float32(1e40)` is an infinity, as
-the same casts of a run-time value; the cast of a degenerate literal itself
-(`Float64(1e400)`, `Float64(-1e400)`) converts the lexer's double, an infinity
-or a zero (decision D15, open). A value computed past the range is not a
+as above, fits no Float32). A CAST is such a context too: a literal under a
+cast takes the cast's width and must fit it (owner's ruling, 2026-12-27), so
+`Int32(5000000000)`, `Nat32(-1)`, `Float32(1e40)`, `Float32(1e-46)` and
+`Float64(1e400)` are refused (BL3020), in a `let static` as well. A cast to
+another class converts: `Float32(5000000000)` is 5e9. A wrap or a rounding on
+purpose is the cast of a name: with `let big: Int64 = 5000000000`, `Int32(big)`
+is 705032704, and with `let d: Float64 = 1e40`, `Float32(d)` is an infinity.
+A value computed past the range is not a
 literal: `1e308 * 10.0` is an infinity by the arithmetic contract.
 An expression made ONLY of literals (literals, unary minus, `+ - * / % ^`, the
 math intrinsics, `complex`) adapts as a whole: `let c: Float64 = 1.0 / 3.0`
@@ -643,9 +722,17 @@ another type takes one type with it, there and at run time: a Nat32 one widens t
 Nat64, and a signed one takes the unsigned type when its value fits and is refused
 (BL3020) when it does not. The `where` clause of a `static
 struct` reads its fields as coordinates, signed, also where a field is unsigned: as a
-domain and in a compile-time fold. A value of the struct built at run time is checked
-in its fields' own types, where an unsigned `a - b` wraps below zero, so a field whose
-differences can be negative is declared `Int32` or `Int64`.
+domain, in a compile-time fold and in the check of a value built at run time. One clause
+is one predicate (decision G827): with `where a - b <= 1` over `Nat` fields,
+`Band { a = 1, b = 2 }` is accepted, because `range<Band>` has that cell. The unsigned
+statics and variables that the clause names are read so too, and so is a field bound that
+names another field. What the clause names must fit Int64: a static or a declared bound
+past it is refused at the declaration (BL3043), and a value past it in a field or variable
+without a bound of its own fails the clause (BL8001). A field handed as it is to a function
+that takes the field's own type keeps that type; any other argument is an Int64, and
+nothing converts by itself: `low(a + b)` with `low(x: Nat)`, and `a <= cap(n)` with an
+unsigned `cap`, are refused at the declaration (BL4001); write `Int64(cap(n))`. Fields
+declared `Int32` keep their width in the check of a value.
 
 **A module operation works at its operands' width.** A domain module's
 operation (`import math`: `matmul`, `solve`, `lu`, `lu_solve`, `lu_solve_t`,
@@ -670,14 +757,25 @@ divides at the row's own width. The conversion is defined for floating-point
 instances only -- Float32, Float64, Complex64, Complex128 -- and the
 restriction is the cast's: an instance at an integer, Bool or String element
 is refused at the call (BL3019, naming the function and the conversion the
-caller writes, `mean(Float64(xs))`). An integer or a float of another width
+caller writes, `mean(Float64(xs))`). An integer LITERAL is the exception (owner's
+ruling, 2026-12-27): it is the instance's number at an integer instance too, so
+`T(0)` and `T(1)` are the zero and the one of every numeric `T`, and a generic
+fold writes its start once. A number computed of integer literals alone is one too
+(`T(-1)`, `T(abs(0 - 2))`, `T(7 % 4)`). Of a bare `T` it is one cell, the letter's `T^0` (§5.1): with `function one(x: T) = x + T(1)`,
+`one([1.0, 2.0])` adds one to each cell. It must fit the instance's type (`T(-1)` at a Nat32
+instance is BL3020); `T(extents(row))` at an integer instance stays BL3019, so
+`mean` of an integer row is refused and never an integer division. An integer or a float of another width
 converts as the written cast of that type would, into a complex as `(value,
 0)`; a complex operand is refused (project it first). Like every cast it
 carries its operand's unit, so a count converted at a `Float64<meters>`
 instance is a plain number. A lambda in the body whose own signature does not
 use the letter converts to the function's variable. `abs(x)` over a generic `x: T` is typed as T's
 REAL counterpart -- T itself at a real instance, the component width at a
-complex one -- and `conj` of a real value is the value, so `abs(reduce(c *
+complex one, an array of T's shape where T is an array -- and so is `abs(r)`
+over an unannotated kernel parameter `r`. `real(x)` and `imag(x)` of a value
+whose type is still open are typed the same way, and `arg(x)` as T's shape with
+Float64 cells and no unit, so `reduce(real(r), (+))` folds an unannotated row
+`r`. `conj` of a real value is the value, so `abs(reduce(c *
 conj(c), (+)))` spells |c|^2 once for real and complex rows (the stdlib's
 `variance`).
 
@@ -768,8 +866,9 @@ addition (same unit) and composes under `*`/`/` -- elementwise, outer
 (`a [*] b` is meters·seconds), in `prodsum`, and across the elements of an
 array literal (one element type, one unit). Two scales of one unit
 (`Unit km = 1000 * meter`) meet in a scalar `+`, `-` or comparison: the right
-operand is converted into the left one's scale, inside a lambda too, whether or
-not its parameters are annotated. `fma(a, b, c)` has the units of `a * b + c`,
+operand is converted into the left one's scale, inside a function or a lambda
+too. Where one of them is a parameter that writes no unit, the unit of the result
+has to be written as well (the rule for callables, below). `fma(a, b, c)` has the units of `a * b + c`,
 and the two parts of `complex(re, im)` share one unit. An annotated `let`
 converts its value into the written unit; of an `if`, a `match` or a block, it
 converts each value the expression may take. `intersect` and `union` take two
@@ -784,12 +883,7 @@ The unit of the RESULT follows the arguments in the same way: with a captured
 seconds, and so does a declaration, a lambda bound in a block and one applied
 where it stands. A bare argument is a plain number there (`2.0` gives meters),
 and a declared return unit is judged at every call. A parameter that meets a
-captured unit in `+`, `-` or a branch has the unit of the argument, and the
-captured value converts to it: over cells in km, `if far then x + h else x` with
-`h` 500 meters adds 0.5. (A `function`, or a
-lambda that is called or passed to a function by name, converts nothing: with this
-body it refuses an argument in km, BL3006. A lambda written where it is passed
-converts when the parameter it is passed for writes its unit.) A bare argument
+captured unit in `+`, `-` or a branch has the unit of the argument. A bare argument
 that meets a quantity in `+`, `-`, a comparison or a branch adopts its unit, as it
 does outside a function: `add(2.0, q)` is in meters where `q` is. The same holds
 for a lambda a function returns, for one named in a kernel's block and for an
@@ -824,7 +918,8 @@ arguments, returns, the branches of an `if` with no annotation) two values must
 share a magnitude already, or the program is refused (BL3006). A `let static`
 computes with units as the same `let` does.
 
-`exp`, `sin`, `floor` and the other intrinsics except `abs`, `sqrt` and `atan2`,
+`exp`, `sin`, `floor`, `round` and the other intrinsics except `abs`, `sqrt`, `atan2`,
+`hypot`, `min`, `max` (the operands share a unit) and `sign` (which drops it),
 the exponent of `^`, and its base under an exponent that is not a literal
 integer, read a **pure number**. A dimensionless value that carries a magnitude
 (`km / meter`, `Unit percent = 1 / 100`, `Unit degree = pi / 180`) is converted
@@ -833,6 +928,135 @@ the unit beside it: with `p` a percentage, `1.0 - p` is `1` percent minus `p`,
 and `d / l > 0.5` compares with 0.5 km per meter. To compute with the pure number
 itself, bind it under a unit of magnitude 1: `Unit one = 1`,
 `let r: Float64<one> = d / l`.
+**Two scales in a callable** (decision G769). A parameter that writes no unit has
+the unit and the scale of what each call or map gives it. Where it meets a value
+at another scale of its unit in `+`, `-`, `%` or a branch, the scale of the result
+is open, and it has to be written: by the callable's return type, or by an
+annotation the result flows into -- a `let`, a parameter, a struct's field. The
+body converts then; where nothing fixes the scale, the program is refused
+(BL3041). One rule for a `function`, for a lambda with a name and for a lambda
+written in place. With `d` of 2 km and `h` of 500 meters:
+
+```blade sketch
+function f(x) -> Float64<meter> = x + h      // f(d) is 2500 m
+function g(x) = x + h
+let r: Float64<km> = g(d)                    // 2.5 km
+let s = g(d)                                 // BL3041: kilometers or meters?
+let v: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> x + h |> compute
+```
+
+A value whose scale is open is **refused by default** (BL3041). It is open where two scales
+of one unit meet, on either side of the operator, and one of them is written by nobody. A
+scale is *written* where the program spells a concrete unit, and in what is made of such
+values alone: `mean(xs) + h` over kilometers and meters takes the left scale, as `d + h`
+does. A type letter writes none, whatever it is bound to, in a signature or in a body
+(`x: T`, `let y: T = ..`, `(e : T)`); `T<km>` does. A unit that was inferred is not written.
+
+An open value is accepted, and its scale fixed, only
+- in a place whose unit is spelled: a return type, a binding's annotation, a parameter, a
+  struct's field or a variant's payload, an ascription. A tuple is taken member by member;
+- in a place that spells a plain number, if the value has no dimension: `let r: Float64 =
+  f(d) / d`. (Claude's addition, for the owner's word.) One of another magnitude, `f(d) / h`,
+  needs a unit there (`Float64<one>`);
+- compared with another quantity. The right side is converted to the left one's scale.
+  (Claude's addition, for the owner's word.) A comparison of floats that are equal up to
+  rounding can depend on that scale: `0.1 km + 200 m == 0.3 km`;
+- in a function of a pure number (`exp(q / w)`), for its sign, and as the key of a sort.
+  (Claude's additions, for the owner's word.);
+- as what the kernel of a fold gives back over cells whose scale is written: it is one of
+  those cells. (Claude's addition, for the owner's word.) In a function over `row: T^1`
+  nothing writes it, and the result asks.
+
+It is handed on, still open, by a form that maps one physical quantity to one: to convert
+the result is then to convert the operand. These are negation, `abs`, `sqrt`, a constant
+power, `*` and `/`, a sum with a quantity, a fold by `+ - min max`, a cast between float
+widths. So do the forms that only name or pick a value: `|> compute`, a block's last
+expression, the arms of `if` and `match`, a cell, a member, a literal, `compound`, `subset`, a
+name, the result of a call and the cells of a map. A parameter that writes no unit is such a
+name: `let r: Float64<km> = g2(g(d))` reads the body of `g2` with it open, by this same rule.
+A variable that writes no unit keeps its own scale, so `s = s + h` is right and `s = h + s` is
+refused; it is open from the store on, whatever it held first, and so is an array one of
+whose cells is stored to. Where another name may share the array's storage (`let row =
+g(0)`), the store is refused. Only a unit spelled on the variable, the array or the field
+accepts the store. A function that is only called in its block may read an open value; one that leaves
+the block may not. Where a body cannot be read, or calls itself with an open value, the
+argument is refused.
+
+Everything else is refused, a form added to the language later too. Among it is a bare
+number other than zero beside an open value: `(x + h) > 3.0`, `x + h + 1.0`, `if c then x + h
+else 1.0`. Under a written result as well: name the value first, `{ let y: Float64<meter> = x
++ h; y + 1.0 }`. To make an index of a ratio, write a unit first and take the ratio then:
+`{ let y: Float64<meter> = g(d); Int64(floor(y / h)) }`; `floor` of an open value is refused.
+A place that writes no unit is refused where the value enters it: a field
+`v: Float64`, a cell of an `Array<Float64 like I>`, a seed, `join`, a statement's value.
+
+A body in which the compiler loses track of a parameter's unit is checked again at the units
+of each call, so a clash there is BL3006 at the call.
+
+The members of a tuple parameter follow the same rules one by one. With `function
+t(p: (T, Int64)) = p[0] + h`, `t((d, 1))` asks for the unit of its result, and a member in
+seconds is BL3006. A member that spells its unit fixes its own scale: `(T, Float64<km>)`
+writes one for the second. A count beside an open member is a plain number.
+
+A body that is **handed a function** converts nothing that function gives (decision G849).
+With `function plus(g, x) = g(x) + h`, `plus(same, d)` is refused (BL3006). The body is one
+for every such call, and the units of `g(x)` are each call's. This is less than the rule
+above asks: the result of such a call may be written, and it should convert then. Write the
+parameter's arrow with units, `g: Float64<km> -> Float64<km>`, and the body converts.
+
+In such a body a value that carries a unit goes only into a form that is followed at each
+call. Every other form refuses it, one added to the language later too. Followed are
+- a name, a block, `|> compute`, `pure`, the arms of `if` and `match`: the value as it was,
+  and the arms in one unit;
+- a sum, a comparison, `min`, `max`, `fma`, `complex`, a stored value, an array literal,
+  `join`, `stack`, `union`, `intersect`, a choice of two maps (`<|>`, `<|:>`): all in one
+  scale, shown at this call;
+- a product, a quotient, a constant power, a root, `gram`, `prodsum`: the units multiply;
+- a cast, a negation, a sign; a function of a pure number, at magnitude 1 only;
+- a tuple, also that of a join of maps, member by member, taken apart by a name, a pattern or a
+  callee; a struct's field, a parameter, a written type: in the unit written there, for it would
+  only rename another. A number written without a unit drops the unit (`let y: Float64 = g(x)`);
+- a call: the callee's body is read at these units, by this same rule;
+- the cells of a map, a mask, a sort, a fold, whose kernel is read at them, and a fold's
+  gives back the cells' unit. Over `range<I, J>` the kernel's parameters are indices, one for
+  each axis, and have no unit. A lambda that cannot be read at its cells is refused;
+- a cell read, `subset`, `compound`, `transpose`, `decompact`, `unique`, `guard`: cells as
+  they were. `extents` and `rank` read none.
+A unit that cannot be said is not known, not absent: it meets no quantity and does not leave
+the body.
+
+A **type written without a unit** is to refuse a quantity, and the language is to get an explicit
+way to take a unit off (the owner's ruling of 29 December). Built so far is one part of it. Such
+a type still drops the unit: `let y: Float64 = d` is 2.0, and so are a result, a field and a
+function's parameter written that way. A lambda's parameter does so where the lambda is called at
+the top of a module: with `let k = lambda(w: Float64) -> w + 1.0`, `k(d)` is 3.0. Inside a
+function or a kernel the unit comes through such a lambda, and a lambda applied in place in a
+kernel converts. What is refused (BL3006) is a parameter whose dropped unit would meet a value in
+another scale of it, if the call does not convert it: a function's or a lambda's, a tuple's
+member, that of a fold's kernel, of a predicate or of a sort key. The sum would have the number
+of one scale and the unit of the other. (A call converts for a comparison with a parameter that
+writes no type: `pm(w: Float64, z) = w > z` is true for 2 km and 500 meters, and `w + z` is
+refused.) A `let`, a result and a field do not ask yet: `y + h` is 502.0 meters. Beside another
+dimension the plain number is taken as it is, `7.0` seconds; a function may refuse that too.
+
+In **every other body** too, what a form makes of a value with a unit is not known unless a rule
+here says it (gap G1325). A function whose parameters write no unit is then checked at the
+units of each call, as if they were written. A kernel or a lambda refuses the form (BL3006).
+A join of maps gives a tuple of what each gives, `reduce(p <&!> q, (+))` too, and each member
+has its own unit.
+
+Not converted, and refused (BL3006) where two scales meet: a lambda that is one
+value (`let mut k`, a name assigned again), a function reached through a
+composition or a tuple's member, one applied in part, one a kernel passes on, and a named
+lambda in a kernel's block that is also handed a plain number (`a + h * t`).
+Nor is a whole array beside a captured quantity (`fa(xs)` with `fa(a) = a + h`): array
+operators convert nothing. An integer converts by a whole number only, and the
+annotation a call's result flows into does not reach the integers in the body: write
+the smaller unit as the function's return type. A tuple a function or a map gives back
+is not converted member by member (BL3001); the literal `(f(d), f(d))` is. Nor is a cell of an
+array whose parameter writes no type, in a tuple handed to a function that adds its members:
+`sm((a(0), c))`.
+
 **Bounded primitives** (`Float64<min=0, max=1>`) carry runtime-checked bounds
 and compose with units; the bound is checked wherever the annotation stands
 -- a `let` or a `let static`, an expression ascription `e : T`, a parameter (on
@@ -858,15 +1082,15 @@ Over `ArrayExpr` (results are `ArrayExpr`):
 
 | Combinator | Signature sketch | Semantics | Status |
 |-----------|------------------|-----------|--------|
-| `zip(A₁..Aₙ)` | → Tuple elements over the operands' ONE shared index space | `zip(A,B)(i..) = Tuple(A(i..), B(i..))`; operands of different ranks -- plain dense, packed symmetric or compound records alike -- share no index space and are refused (BL3027, gaps G99 and G113: pair a row with a cell by iterating the leading axis, `method_for(range<I>) <@> lambda(i) -> A(i) + t(i)`); output symmetry = intersection where all inputs agree; kernel receives one flat parameter per array by default (`lambda(a,b)`), or the whole `n`-tuple as one value if its parameter is written `Tuple<n>` (§2.8) | Implemented |
+| `zip(A₁..Aₙ)` | → Tuple elements over the operands' ONE shared index space | `zip(A,B)(i..) = Tuple(A(i..), B(i..))`; operands of different ranks -- plain dense, packed symmetric or compound records alike -- share no index space and are refused (BL3027, gaps G99 and G113: pair a row with a cell by iterating the leading axis, `method_for(range<I>) <@> lambda(i) -> A(i) + t(i)`); output symmetry = intersection where all inputs agree; kernel receives one flat parameter per array by default (`lambda(a,b)`), or the whole `n`-tuple as one value if its parameter is written `Tuple<n>` (§2.8). Used as a VALUE, a zip is the waiting map of its tuples, `method_for(zip(A,B)) <@> lambda(x, y) -> (x, y)`: `z \|> compute` stores them, `z(i)` is `(A(i), B(i))`, and it borrows A and B until its last use, a loop over it included (§10.2). The cell of a member `range<I, J>` is the tuple of its coordinates | Implemented |
 | `align(A₁..Aₙ, spec)` | → `AlignedExpr` | zip + stencil metadata (dims, offsets, boundary ∈ Shrink/Pad/Periodic/Reflect); kernel receives N separate arguments | **(planned)** |
 | `stencil(A, {d: offsets}, boundary)` | sugar | desugars to `align` of `shift`s | **(planned)** — neighbor access today is `halo<I, [offsets]>` (§7.3) |
 | `stack(A₁..Aₙ)` | → rank+1, fresh leading symmetry class | `stack(A,B,C)(k)` selects array k | Implemented |
 | `transpose(A, p)` | permutation p | hard transpose (data movement on materialize); `transpose(transpose(A,p),q) ≡ transpose(A, q∘p)`; on symmetric arrays with the identity-under-σ permutation it is the identity, on antisymmetric it negates per parity | Implemented |
 | `diag(A, (d₁,d₂))` | rank−1 | collapse two dims to their diagonal | **(planned)** |
-| `join(A₁..Aₙ, d)` | extents add on axis d | concatenate along d; every other axis agrees | Implemented |
-| `subset(A, d, lo..hi)` | axis d of extent hi − lo | the positions lo ≤ i < hi of axis d, `subset(A,d,lo..hi)(.., i, ..) = A(.., i + lo, ..)`; a copy. d is a literal; lo and hi fold at compile time, 0 ≤ lo < hi ≤ the extent (BL4004; an empty range is BL3039; an extent only the run knows is checked then, BL8006). Every other axis is A's; axis d becomes an unnamed one. Dense axes only ([features/subset-split.md](features/subset-split.md)) | Implemented |
-| `let (l, r) = split(A, d, i)` | | exactly `l = subset(A, d, 0..i)`, `r` = the positions from i to the end; written only so (BL4004 elsewhere), over an axis of known extent; `join(l, r, d) ≡ A` | Implemented |
+| `join(A₁..Aₙ, d)` | extents add on axis d | concatenate along d; every other axis agrees; a one-axis range (`0..n`, `range<I>`) is an operand of `join` and `stack` like any rank-1 array, any other range is BL4004 | Implemented |
+| `subset(A, d, lo..hi)` | axis d of extent hi − lo | the positions lo ≤ i < hi of axis d, `subset(A,d,lo..hi)(.., i, ..) = A(.., i + lo, ..)`; a copy. d is a literal; 0 ≤ lo < hi ≤ the extent. What folds is judged by the compiler (BL4004; an empty range is BL3039), and a bound or an extent only the run knows is checked then (BL8006): axis d then has a run-time length, and an empty range reads nothing. Every other axis is A's; axis d becomes an unnamed one. Dense axes only ([features/subset-split.md](features/subset-split.md)) | Implemented |
+| `let (l, r) = split(A, d, i)` | | exactly `l = subset(A, d, 0..i)`, `r` = the positions from i to the end, whatever the axis's length; written only so (BL4004 elsewhere); a call in i runs once; `join(l, r, d) ≡ A` | Implemented |
 | `reverse(A, d)` / `shift(A, d, k, boundary)` | | index reversal (involution) / offset with boundary handling | **(planned)** — the `reverse<I>` virtual array (§7.3) is Implemented |
 | `A <\|:> B` | fallback | `A(i)` if allocated else `B(i)`, checked per curry level; A's layout dominates iteration order; symmetric A requires symmetric allocation | Implemented |
 | `decompact(A, axis)` | compact → dense | expand a symmetric/antisymmetric compact axis to dense storage; sign-correct for antisymmetric sources; chainable to full dense; error on non-compact axes | Implemented |
@@ -1156,6 +1380,11 @@ arity, for `comm` / `anticomm` positions and for symmetry deduction. The
 annotation is checked against the cell member by member and nothing converts:
 `(Int32, Float64)` over these cells is `BL3001`, a tuple of another width
 is `BL3002`, and a member's unit has the verdict of a plain kernel parameter's.
+Over an operand whose cell type is a type variable the annotation DECIDES it, as
+`lambda(x: Float64)` does (owner's ruling, 2026-12-27): in `function firsts(ts:
+T^1) = method_for(ts) <@> lambda(p: (Int64, Float64)) -> p[0]`, `T` is
+`(Int64, Float64)` for the whole declaration, and a call with other cells is
+BL3001. `p: Tuple<2>` says a pair and not of what: each call decides its members.
 Plain operands are still never gathered: `method_for(A, B)` over
 arrays of numbers does not fill a `Tuple<2>` parameter.
 
@@ -1288,7 +1517,8 @@ proofs.md §Binomial).
   (`6 / (x - y)`) — §5.2. The one stored-zero exception is a NON-FINITE float
   diagonal (`inf - inf`, `0.0 / 0.0` = NaN): a structurally antisymmetric
   float body has f(a, a) = g(a, a) − g(a, a) = 0 exactly for every finite
-  g(a, a), and the stored 0 stands in for the NaN.
+  g(a, a), and the stored 0 stands in for the NaN. It is the one place where a
+  NaN is replaced by a number, and the NaN rule (§2.4) does not stop there.
 - Element writes mirror reads: `A(t) = v` through non-canonical coordinates
   stores `transform(v)` (negated / conjugated on odd parity) at the canonical
   cell, so `A(t)` reads back `v`; a write to an implicit zero (an antisymmetric
@@ -1308,13 +1538,66 @@ proofs.md §Binomial).
   takes k). Subscripting only through plain records BEFORE a group
   (`T(r)` of `Idx<m>, SymIdx<2, n>`) leaves every group whole and is a view
   of the same packed storage, an `Array<T like SymIdx<2, n>>` that reads,
-  maps, decompacts and passes to functions like a stored one (and is refused
-  by `reduce` the way a stored one is). A count that stops inside a group, or
+  maps, decompacts, folds and passes to functions like a stored one. A count that stops inside a group, or
   completes a group with records after it left unread, has no residual class
   and is refused (BL3026); `decompact(A, d)` first. The `S(i)` remainder above
   is the spec-level reading, not a value today.
+- A FOLD OF COMPACT STORAGE FOLDS THE LOGICAL CELLS (decision L11), whether it takes all of the axes or some:
+  `reduce(S, op)` is `reduce(decompact(S, 0), op)`. A cell that is not stored is read through its mirror (§8.3): the
+  stored one, negated for `AntisymIdx`, conjugated for `HermitianIdx`. So `reduce(S, (+))` over a
+  `SymIdx<2, n>` array is the row sums of the full matrix. Two or more axes left of the group keep its symmetry
+  where the fold commutes with the mirror: every kernel for `SymIdx`; `(+)` and `(-)` without a start for
+  `AntisymIdx`. Any other result is stored dense.
 
-**Nested/mixed symmetry** (spec level, **(planned)**): `NestedSymIdx<n>` (symmetric pairs of
+#### Orbit cardinality
+
+An index type determines how many logical coordinates address each stored
+cell. This number is independent of the value type. It is distinct from
+the extent and from the number of stored cells. For a key $I$ with
+multiplicities $m_x$, the laws on independent factors are
+
+| Factor | $w(I)$ |
+| --- | --- |
+| Plain axis | $1$ |
+| Symmetric or Hermitian group of rank $r$ | $r!/\prod_x m_x!$ |
+| Antisymmetric group of rank $r$ | $r!$ for distinct coordinates, otherwise $0$ |
+| Product | Product of the factor counts |
+
+A strict collision has no stored cell and reads as zero. Counts are
+unsigned. Mirroring still determines the sign or conjugation of a read.
+If an expression maps zero to a nonzero value, the reduction must include
+its value on the missing cells.
+
+`orbit_count(A, i, ...)` returns the count as an `Int64`. The coordinates may
+be in any order within each group. `orbit_count_at(A, a, i, ...)` restricts
+the first slot to $a$. Its first factor is $w(I)m_a/r$, with all subsequent
+factors unchanged. This also works for an ordinary first axis, where the
+factor is the indicator of equality. Both forms require a named array, all
+logical coordinates, independent static non-enum axes of the kinds above,
+and a product of factorial bounds that fits `Int64` (rank at most 20 per
+group). Coordinates obey the usual tag and bounds checks. Neither operation
+reads a cell of `A`.
+
+A partial fold fixes its surviving prefix. Within a group cut by the fold
+only the **remaining** coordinates permute. For example, fixing the first
+coordinate of `112` to `1` leaves `12` with weight two. Fixing it to `2`
+leaves `11` with weight one. Different groups never exchange positions.
+[The reduction planner](features/symmetric-arrays.md#how-blade-represents-counts)
+can exploit these laws without changing the array layout.
+
+**Rounding.** For licensed floating-point sums a product consumed directly
+by the sum may contract into its accumulator. Multiplicity normally means
+repeated addition. Explicit `BLADE_FP_REASSOC=1` also permits converting
+a multiplicity to an exactly representable weight and fusing its product
+with a sum. This extra rounding permission applies only with contraction
+enabled, outside reproducible folds. It covers the class sum and the
+fixed-prefix suffix column. See [automatic fused multiply-add](features/symmetric-arrays.md#automatic-fused-multiply-add).
+
+#### Nested and coupled symmetries (planned)
+
+Independent products already allow distinct symmetry laws on separate
+factors. The following proposed types would also exchange whole factors.
+Examples include `NestedSymIdx<n>` (symmetric pairs of
 symmetric pairs; S = n(n+1)/2, cardinality S(S+1)/2; elasticity tensors),
 `RiemannIdx<n>` (antisym pairs, symmetric between them; n=4 → 21). Users
 compose via `Sym<I,I>`, `Antisym<I,I>`, products; the `unsafe indextype`
@@ -1341,8 +1624,9 @@ rejected is the out-of-key-set read, BL8006. No hash node is built per kept
 cell (bench gap G9: that node was ~85% of a filter-and-sum's time). Both
 compiled lanes and the interpreter build this; the LLVM lane takes exactly
 these compounds (rank 1, no trailing dims) and hands every other to the C++
-lane. A **rank-k mask (k ≥ 2)** keeps the hashed index (`declined -- hashed
-SparseIdx ...`): the lex-sorted tuple table plus the tuple → rank hash.
+lane. A **rank-k mask (k ≥ 2)** is indexed by its own bits: the rank of a kept
+cell is the number of kept cells before it, a stored count per 64-cell word plus
+a popcount. The table of kept tuples is built only when something reads it.
 The kept order is the source order in every lane and at every thread count;
 compaction is sequential by construction (a parallel prefix would be a
 different algorithm).
@@ -1360,15 +1644,94 @@ appended (`B(lat, lon, t)`; omitting the trailing index yields the contiguous
 trailing row, a view as every partial index is, §2.7). With SEVERAL trailing
 dims a store takes a subscript for each (`B(lat, lon, t, z)`), and a read may
 leave any number of the last ones free: `B(lat, lon)` is then an array over
-`t, z`, again a view of the same cells. The trailing dims are plain: an array
-with a packed symmetric group behind the masked dims is refused (decompact it
-first), in `sparse(values, keys)` too. Reading an absent (mask-false) tuple is a runtime
+`t, z`, again a view of the same cells. A symmetric or antisymmetric pair behind
+the masked dims stays packed: see below. Reading an absent (mask-false) tuple is a runtime
 error; the storage-keyed fallback is `<|:>`. The historical tuple spelling
 `B((lat, lon))` and every wildcard/partial form (short prefixes, interior
 holes, residual reads) are **type errors steering to SparseIdx** — partial
 indexing over an irregular valid set is the hash-based sparse type's regime,
 where every wildcard position costs the same gather. The residual currying
 table below lives on SparseIdx.
+
+**Packed blocks** (decision G1095). A mask over the plain axes in front of a packed pair keeps the blocks of
+the kept cells as they are stored:
+
+```blade
+type I = Idx<3>
+type J = Idx<2>
+let keep: Array<Bool like I> = [true, false, true]
+let q: Array<Float64 like I, SymIdx<2, J>> = [[[0.0, 1.0], [2.0]], [[4.0, 5.0], [6.0]], [[8.0, 9.0], [10.0]]]
+let B = compound(q, keep)
+let z = (B(2, 0, 1), B(2, 1, 0))
+// EXPECT: B = [[0.0, 1.0, 2.0], [8.0, 9.0, 10.0]]
+// EXPECT: z = (9.0, 9.0)
+```
+
+A read takes every coordinate, in either order, with the sign of an `AntisymIdx` pair. A map of one such array,
+cell by cell, keeps the blocks packed, and a function may take and return one. Any other use is refused
+(BL6002, or the code the same use of a packed array has): `compound(decompact(q, d), keep)` stores the blocks
+dense. The pair's length must be known when compiling. A mask over the axes of the pair itself is refused
+(BL3007), symmetric or not: `compound(decompact(S, d), decompact(mask, d))`. So is `sparse(values, keys)` over an
+array with a packed group (BL3007). With a `let static` mask over an `EnumIdx`, the result is an array over
+the kept values and the group, with every operation such an array has.
+
+**A filtered array as an argument** (decision G1053). A parameter of open length (`Float64^1`, `T^1`,
+`T`, or no type) takes a compound or a sparse array. The function is checked again at that array's own
+type, as for a ragged one (§3.6): a fold or a map walks the kept cells, and a subscript in the body is a
+key lookup. The caret counts subscripts, so a mask over two axes is a `T^2`. A result declared as a caret
+(`-> Float64^1`, `-> T^1`) may be the filtered array the body makes, or another function's that it hands on;
+`T` is then the element the body computes, as under a dense result. A parameter of a written length refuses a
+filtered array (BL3001), and so does one letter for a filtered array and a dense one. A named lambda and a
+nested function take one as a declared function does. Not built (BL3001): a parameter pack, a call through
+a function value and a nested function that calls itself, which have one body for every call.
+
+**The index of a compound is a subset of the mask's axes** (decision G1008). It prints as that:
+`Array<Int64 like subset of P>`. Two masks keep two subsets, and neither is the whole axis, so the checker
+refuses a compound where the whole axis is declared, or where another mask is named (BL3001), an `if` or a
+`match` or `<|>` that chooses between them (BL3001), and a co-iteration of a compound with a dense array over
+a named axis (BL3016), which would pair unrelated cells. A dense array over an axis with no name pairs with
+the kept cells by position (§3.10): the filtered array stands first, `c * w`, and lengths that differ stop
+the program (BL8011). A key the mask dropped stops the program (BL8006).
+
+**Filtered arrays walk together over one index.** `c * w` or a zip of two compounds takes two arrays over one
+mask, and of two sparse arrays two over one key list, whatever the number of coordinates in a key. A map of
+such an array is over the same index. Two masks or two key lists are refused (BL3016), also when they keep as
+many cells: a cell's position says nothing about its key. Where only the run can tell, because a list or a
+mask was changed between the two arrays, the keys are compared before the walk (BL8011).
+
+Over one `EnumIdx` axis, a mask that is a `let static` gives an array over the `EnumIdx` of the kept values,
+and a dropped value is refused when compiling:
+
+```blade rejects
+type P = EnumIdx<["a", "b", "c"]>
+let static keep: Array<Bool like P> = [true, false, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, keep)      // Array<Int64 like EnumIdx<["a", "c"]>>
+let x = C("b")
+// ERROR: BL3007
+```
+
+`CompoundIdx<keep>` names that `EnumIdx`, in an array's type and in `range<CompoundIdx<keep>>`; it is its
+only spelling, since an `EnumIdx<["a", "c"]>` that the program writes is a type of its own (BL3001). A
+kept value reads an array over `P` too, and a computed value of `P` is looked up among the kept ones
+(BL8006). A mask that keeps every value gives an array over `P` itself, one that keeps none is refused
+(BL3039). A mask over two or more axes keeps a set of tuples and stays a compound index.
+
+A `compound` or `sparse` array is made anywhere an array is (decision D2.5): at the top of the program, in a
+function, which may return it, or in the middle of an expression.
+
+```blade
+function above(a: Float64^1, limit: Float64) = compound(a, mask(a, lambda(q) -> q > limit))
+let kept = above([1.0, 5.0, 3.0], 2.0)
+let total = reduce(above([4.0, 1.0], 2.0), (+))
+// EXPECT: kept = [5.0, 3.0]
+// EXPECT: total = 4.0
+```
+
+The result holds its cells and its index, and does not depend on the arrays it was made from. Each `mask(..)`
+that a call makes is a mask of its own. The C++ back end refuses one made in a block that stands inside an
+expression, such as the body of a lambda kernel or an arm of an `if` (BL7004): make it in a declared function
+and call that function there.
 
 **`SparseIdx<keys>`** — explicit enumeration of valid tuples (CG triples,
 edge lists). `keys` is a rank-1 array of Nat tuples: a `let static` tuple list
@@ -1404,8 +1767,9 @@ refused).
 An EMPTY domain is refused at its declaration, BL3040 (gap G537, ruled
 2026-12-20): a `static struct` whose field bounds and conjuncts admit no cell
 of its box is an error whether or not it is iterated or counted. The proof is
-the enumeration's own (the closed-form plan's count, or the counting layer
-over a box within the cap); a struct neither can count is not judged. A
+a contradiction between linear conjuncts and bounds, found without counting, or
+the counting layer over a box within the cap; a struct neither decides is not judged:
+one over a larger box whose linear conjuncts have a solution in fractions only may pass. A
 conjunct over one field that no value of that field's declared bounds
 satisfies (`x: Int64<min=0, max=2>` with `where x < 0`: the type already
 bounds `x`, and the two cannot both hold) is reported at that conjunct with
@@ -1520,7 +1884,10 @@ written with their own names, and ragged arrays come from literals and
 an iteration without an array, is refused (BL4003): a constrained domain, §3.5,
 gives the same pairs.) `RaggedIdx` exists in closed form (lengths visible) and opaque form (lengths
 abstract at function boundaries); both support reduce/extents/indexing, and
-ragged literals construct them directly.
+ragged literals construct them directly. Handed to a generic parameter of its
+rank (`r: T^2`, `r: T`, an unannotated one) a ragged array keeps its rows: the
+call is that of the declaration checked at the array's own type, and what that
+body cannot do over such rows (`extents(r)`) is refused as in the written one.
 
 ### 3.7 Index transforms
 
@@ -1542,7 +1909,10 @@ let t2m = era5.vars.t2m |> nc.read   // era5.index.lat : Idx<721>, ...; t2m type
 Compile-time metadata inspection instantiates index types (`era5.index.<dim>`)
 and typed variables (`era5.vars.<name>`); runtime reads values. Valid because
 file *structure* is quasi-static and structure (not values) determines types.
-NetCDF, Zarr, CSV and Icechunk providers are implemented (`blade test
+In NetCDF, Zarr and Icechunk a signed integer variable is an `Int64` at every
+stored width, and an unsigned one a `Nat32` (8, 16 and 32 bits) or a `Nat64`
+(64 bits); a fill value or valid range of an unsigned variable is compared
+unsigned. NetCDF, Zarr, CSV and Icechunk providers are implemented (`blade test
 netcdf|zarr|csv|icechunk`); HDF5 is planned. (The earlier spelling
 `type ERA5 = NetCDFProvider<"era5.nc">` is gone.)
 
@@ -1592,7 +1962,9 @@ storage, so the literal that spells a symmetric matrix out reads back as one
 and this rule hands it to the compact class, so ragged data of exactly this
 profile takes its annotation: `Array<T like Idx<n>, RaggedIdx<lens>>`. Any
 other row profile — equal lengths, or lengths that don't step down by one to a
-final 1 — is untouched and still infers rectangular or inline-ragged.
+final 1 — is untouched and still infers rectangular or inline-ragged. Rows of
+unequal lengths are stored in a literal of two levels only: a deeper nest with
+unequal rows that is no triangle is refused (BL3033).
 
 **A ragged literal's shape is the literal's.** `RaggedIdx<lens>` over a literal
 does not size anything: the row lengths and offsets are built from the nesting
@@ -1734,8 +2106,12 @@ steps are written with. The unsigned integers are `Nat32` and `Nat64`, the bare 
 (§2.4), whose arithmetic wraps at zero: they are not index values, they meet one only
 through a conversion (`Int64(n)`, `Nat64(i)`; BL3020), and as a subscript they are
 checked like any other integer. A `Nat<_>` parameter takes them and reads them as an
-`Int64`. An index value has one width, 64 bits, so it is always written `Nat<I>`:
-`Nat32<I>` and `Nat64<I>` are refused (BL4003). The
+`Int64`. An index value has 64 bits, `Nat<I>` or `Nat64<I>`, unless the program writes
+`Nat32<I>`: a position in 32 bits, as signed, for tables of positions that should be
+small. A loop, a range (over a `static struct` with such fields too) and a cast
+`(n : I)` give 64 bits. Over an integer `EnumIdx` the keys must fit 32 bits. The two widths mix as `Int32`
+and `Int64` do, not without a conversion (BL3020, BL3001): `(Int32(j) : Nat32<I>)`. An
+axis of more than 2³¹ positions has no `Nat32<I>` (BL4003). The
 verdict and the value are the same whether the operand's type is written
 (`lambda(i: Nat<I>) -> i + 1`, `(1 : I) + 1`, `let p: Nat<I> = 2`, a
 `Nat<I>` function parameter) or inferred (`lambda(i) -> i + 1` over
@@ -2043,6 +2419,29 @@ let models: Array<(Params → TimeSeries) like LatIdx, LonIdx>
 models(lat, lon)(params)(t) : Float64
 ```
 
+**A subscript by an array of positions is the read lifted over it** (decision
+L2). A range is a rank-1 array, so `v(1..3)` is the array of `v(i)` over the
+range, what `method_for(1..3) <@> lambda(i) -> v(i) |> compute` stores, and
+`v(ix)` gathers the cells an array `ix` names. Several such subscripts make one
+axis each, in order: `M(1..3, 0..2)` is a block of M, and `M(ix, iy)` pairs
+every position of `ix` with every one of `iy`. Axes after the last subscript
+stay whole. The result is a COPY, also of one row; `let t = G(0)`, one index,
+stays a view (§2.7). So a store into one (`v(1..3) = w`) is refused (BL4005).
+The positions are checked as any subscript's are: known bounds against a known
+length by the compiler (BL4004), the rest when the program runs (BL8006); plain
+integers from `ix` into a named axis are BL4003, as with `v(i)`.
+
+```blade
+let v = [1.0, 2.0, 3.0, 4.0]
+let m = [[1, 2, 3], [4, 5, 6]]
+let middle = v(1..3)
+let picked = v([3, 0])
+let corner = m(0..2, 1..3)
+// EXPECT: middle = [2.0, 3.0]
+// EXPECT: picked = [4.0, 1.0]
+// EXPECT: corner = [[2, 3], [5, 6]]
+```
+
 **Applied unannotated parameters.** Applying a parameter the program never
 annotated (`c(0)`) says only that it is an ARROW; whether it is an array or a
 function is decided by what is passed to it. An application to integer-valued
@@ -2293,6 +2692,15 @@ argument (BL3001). A parameter declared with a bare variable `T` takes any
 value WHOLE, a scalar or an array of any rank, and the instance's result rank
 is whatever the body computes at that instance (an elementwise body over array
 arguments answers an array of their rank; a body that folds answers a scalar).
+So does a value a kernel of the body captures: with
+`function k(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y`, a scalar `y`
+gives a cell per cell of `x` and an array `y` a whole row, as the kernel written
+over that array gives.
+Two bare parameters handed a scalar and an array take each whole too, one letter
+or two: the scalar meets the array where the body computes with both, once, so
+`function tagged(a: T, y: U) = { let q = a * y; (q, 1) }` called with 2.0 and a
+row is ONE tuple, of a row and 1. One letter then gives the two one element type
+and each its own rank, and a result declared `T` the rank the body computes.
 A caret counts dimensions, so every written caret is exact: `T^0` is one
 cell of `T`, a scalar, wherever it is written -- a parameter
 or return, a tuple component, a pack's element, a function type's parameter or
@@ -2318,7 +2726,20 @@ scalar-array arithmetic does, without the call expanding it. Arrays
 passed at one variable may differ in LENGTH: `T^k` fixes the element type, the rank and the symmetry, so each
 parameter has the length of its own argument, static or known only at run
 time, and no call requires two arguments to agree. A result returned at the
-variable has the length of the array the body returns. A LITERAL length a
+variable has the length of the array the body returns.
+The NAMES of the axes are no part of the letter either (owner's ruling, 2026-12-26):
+two arrays over differently named axes may meet at one `T^k`. With
+`function pick(a: T^1, b: T^1) -> T^1 = b`, `pick(xl, yl)` over `LI` and `LJ` is
+`yl`; the result has no name for an axis on which the arguments differ. What
+needs one axis is walking the two TOGETHER, and the refusal is that operation's:
+where the body computes `a * b`, a zip, `prodsum(a, b)`, `gram(a, b)` or `gram_apply(a, b, x)` (the
+axes these contract: owner's ruling, 2026-12-26), or a call of a function that does, the call is
+refused as `xl * yl` is, with BL3027 for two names and BL3016 for two literal lengths,
+and so is a map whose kernel does it (`lambda(b: T^1) -> mul(xl, b)` over rows of
+`LJ`). An array of one name twice passes. Two cases keep BL3001 at the call: an
+axis of labels (an `EnumIdx`: without its name it would be read by position), and a
+body in which what is done with the two cannot be read, as where it hands both to a
+function parameter. A LITERAL length a
 parameter's written type states (`v: Array<Float64 like Idx<3>>`) is a claim: an
 argument of another literal length is BL3016 at compile time, and one whose
 length only the run knows is compared at the call, or at a kernel's row, and
@@ -2416,8 +2837,15 @@ let e = pw(2, 3)
 `lambda(a, b) -> expr`, optional type/rank annotations, `where` clauses
 (`comm`, return type) as on functions, block bodies in braces. Lambdas are
 values that may capture; they are NOT required to be pure. Array captures are
-unit-checked (§3.10). Parameter types infer from context; array-typed
-parameters need explicit rank annotations.
+unit-checked (§3.10). Parameter types infer from context. An unannotated
+parameter is a CELL until the body asks for a row -- a fold, a loop,
+arithmetic with a parameter that is a row. Handing it to a bare parameter of a
+function beside an array asks for nothing (§5.1): with `function mul(a, b) =
+a * b`, `lambda(z) -> mul(ys, z)` reads `z` as `lambda(z) -> ys * z` does, so
+`method_for(m) <@> lambda(z) -> mul(ys, z)` has a row for every cell of `m`,
+whatever the rank of `m`. A cast asks for nothing either and has the shape of
+what it casts: `lambda(r) -> reduce(Float64(r), (+))` folds rows. A row the body
+hands on whole is written, `lambda(r: T^1)`.
 
 The one purity rule the checker enforces is about races: a PARALLEL kernel body
 (`where omp(...)` / `cuda`, and anything nested in one) may not write a
@@ -2969,13 +3397,13 @@ decides (`rank(x)` over `x: T^k`; over `x: T^2` it is 2). A static that reads a 
 has its value from its own declaration on, unlike the others, which may be used ahead of
 it: a type or another static that names it earlier is refused. (The operations of the domain
 modules, `sp.fft(z)`, are expanded before any type is known. An axis `Idx<m>`
-over such a static is static to them when the shape of what it reads is written: an
-annotated array, a literal, another operation's result.)
+over such a static is static to them all the same: where the shape of what it reads is not
+written, the declarations up to the static are checked first.)
 
 A static array is an array: the literal of its cells, with the type the same `let`
 has. A nest of unequal depth (`[leaf, [leaf, leaf]]`, a tree's shape) has no array
-type and is a tuple. A program prints a static tuple or array only when `--print` names
-it, or when its value reads a type (`extents(xs)`).
+type and is a tuple. A static tuple, array or text prints as the same `let` without
+`static` does: a top-level binding with a printed form prints. A tuple of functions has none.
 
 ```blade
 let static offsets = [10, 20, 30]
@@ -2993,9 +3421,13 @@ first binding that reads it.
 
 `static function` may capture only `let static`/static values and is callable
 at compile time; `let static` values close over statically evaluable expressions. Static functions reach type positions through a
-`let static` (`let static m = triangle(n)` then `Idx<m>`; an index type's
-argument is a static expression over names and literals, plus `arity(p)`, not
-a general call, so `Idx<triangle(n)>` itself does not parse). An imported
+`let static` (`let static m = triangle(n)` then `Idx<m>`), or are called there:
+an index type's argument is a static expression, so `Idx<triangle(n)>`,
+`Idx<rank(xs)>`, `Idx<extents(xs)[1]>` and `Idx<arity(p)>` are written directly.
+A bare comparison is not read inside `Idx<..>`, where `>` closes the type; in
+parentheses, a call's among them, comparisons and `if c then a else b` stand
+too (`Idx<n > 2>` ends the type at `n`, and what follows is BL1001). A call there that does not fold is refused, BL3028, with the evaluator's
+reason. An imported
 static function folds in its importer (`from Lib import f`, or `Lib.f(3)`), its
 body over the statics of the module that declares it. An imported static is
 read in every place a static is: an extent, a `replicate` count, the parts of a
@@ -3044,14 +3476,17 @@ infers `comm`/`anticomm` for kernels built from them (`a + b` ⇒ comm(a, b)).
 
 **(planned)** as core names: `norm` (equivariant → invariant), `dot`
 (symmetric; invariant result), `cross` (antisymmetric; representation per
-domain library), `sum`/`mean` (rank-reducing, equivariance-preserving),
-`min`/`max` (invariant-only — ordering requires invariance; today `min`/`max`
-exist only in static evaluation). What exists today: `reduce` (§6.4),
-`prodsum(a, b)` (the fused dot product), `gram`/`gram_apply`, the standard
-library's `stats.mean`/`variance`/`stddev` and `arrays.any`/`all`/`argmax`/
-`argmin`/`cumsum`, and `import math as m` for `m.matmul`, `m.solve`,
+domain library), `sum`/`mean` (rank-reducing, equivariance-preserving). What
+exists today: `reduce` (§6.4), `min`/`max` of two scalars, cell by cell over
+arrays (§2.4; `reduce(xs, max)` is the largest cell),
+`prodsum(a, b)` (the fused dot product), `gram`/`gram_apply` -- two
+differently named axes that one of these three contracts are BL3027, as in
+`a * b` (§7.3) --, the standard
+library's `stats.mean`/`variance`/`stddev`/`median`/`covariance`/`correlation`
+and `arrays.any`/`all`/`argmax`/`argmin`/`cumsum`/`sum`, and `import math as m` for `m.matmul`, `m.solve`,
 `m.lu`/`m.lu_solve`, `m.det`, `m.inv`, `m.cholesky`, `m.qr`, `m.svd`, `m.eigh`, `m.eig`,
-`m.hosvd`. Equivariance signatures live in the ML module
+`m.hosvd`, `m.expm` (scaling-and-squaring Taylor-18, synthesized as plain Blade;
+corpus `math/217`–`219`). Equivariance signatures live in the ML module
 ([features/equivariant-nn.md](features/equivariant-nn.md)); the core carries
 the annotation hook only.
 
@@ -3071,6 +3506,21 @@ floating-point numbers has an eigenvector with an exact component ratio of
 routine in each lane, LAPACK's `?syev` / `?spev` / `?heev` / `?hpev`, the
 interpreter. What no rule can fix is the BASIS a repeated value's vectors
 form: any rotation of them is as good an answer, and routes may differ there.
+
+`let (RE, IM) = m.eig(A)` returns the eigenvalues by descending modulus. Different
+eigenvalues can have one modulus (0.7 and -0.7, or a conjugate pair), and rounding
+must not order them, so moduli that agree within a tolerance are a TIE: inside a tie
+the larger real part comes first, then the larger imaginary part. So two eigenvalues
+whose moduli differ by less than the tolerance are ordered by real part, not by
+modulus. The tolerance is
+`4 n ε` times the largest modulus of the n x n matrix, with ε = 1e-12 at Float64 and
+1e-6 at Float32 (the size at which the iteration drops a subdiagonal cell, which is
+what decides the last digits of a modulus). Being a tie is not transitive, so the
+rule is about RUNS: the moduli in descending order are cut wherever one lies more
+than the tolerance below the one before it, and each piece is one tie. The rule moves
+the cliff and does not remove it: two moduli that differ by about the tolerance, and
+the eigenvalues of an ill-conditioned matrix, whose error is larger, are still ordered
+by rounding.
 
 ```blade
 import math as m
@@ -3249,10 +3699,39 @@ A plain dense range — `m..n` or single-slot `range<I>` — is an ordinary
 rank-1 array value: it lifts elementwise (`(0..5) + 10`,
 `x0 + dx * Float64(0..n)` — the coordinate-axis idiom), folds
 (`reduce(0..n, (+))`), and materializes when bound bare or forced
-(`let xs = 0..n`, `|> compute`). Inside a loop nest it never materializes —
-the nest peels it as induction values. Compound/sparse/halo ranges and
+(`let xs = 0..n`, `|> compute`), and wherever a value is kept: an arm of an
+`if` or a `match`, a side of `<|>` beside a stored array, a member of a tuple, a
+struct or an array literal, an assignment, a declared array type (`let r:
+Array<Int64 like Idx<3>> = 0..3`). There it is the array of its positions.
+Inside a loop nest it never materializes — the nest peels it as induction values. Compound/sparse/halo ranges and
 multi-slot `range<I, J>` enumerate coordinate *sets*, not element values, and
-exist only as nest inputs.
+exist only as nest inputs: as an arm or against a declared array type such a
+range is BL4004.
+
+**Which axes pair.** An elementwise operator and a zip walk their operands
+together, and pair their axes BY POSITION, at every rank (owner's ruling,
+2026-12-27). On each position two names must be the same name (BL3027
+otherwise, also where the lengths agree); a name beside no name pairs, and the
+result's axis has the name; no name beside no name pairs. The lengths must
+agree: two literal ones that differ are BL3016, and a length only the run knows
+is compared before the walk starts (BL8011). A range, a map over a range, and
+what `sort` and `unique` return have no name on their axes. Nothing is
+reordered to make names meet: `t + u` with `t` over `Lat, Lon` and `u` over
+`Lon, Lat` is refused, and `t + transpose(u, [0, 1])` is the sum meant. An
+unnamed square operand that is transposed by mistake is caught by nothing: it
+makes no claim. (Packed symmetric records pair with records of the same class
+only, and shapes that mix dense and packed axes are refused, BL3027.)
+
+```blade
+type Lat = Idx<2>
+type Lon = Idx<3>
+let t: Array<Float64 like Lat, Lon> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let w = method_for(0..2, 0..3) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let s = w + t                       // over Lat, Lon
+let r = method_for(range<Lon, Lat>) <@> lambda(j, i) -> s(i, j) |> compute
+// EXPECT: s = [[1.0, 3.0, 5.0], [14.0, 16.0, 18.0]]
+// EXPECT: r = [[1.0, 14.0], [3.0, 16.0], [5.0, 18.0]]
+```
 
 **`range<SymIdx<r,N>>` / `range<AntisymIdx<r,N>>` hand the kernel the cell's
 CANONICAL INDEX TUPLE.** A multi-rank slot contributes one param per rank
@@ -3390,6 +3869,11 @@ refuses a foreign index value).
 
 Rules, all checked syntactically:
 
+- **The number of steps is static, the length of a step need not be.** The
+  recursion axis has an extent known at compile time (BL3030); a slice axis may
+  be `Idx<n>` with a length only the run knows, a field whose size comes from a
+  file. The whole trajectory is kept then: a ring is sized at compile time. Each
+  row must have that length: one that differs stops the program (BL8011).
 - **Recursion axis = the leading axis, always.** Match destructuring is
   co-currying: application `A(i)` peels the first dimension going down, the
   pattern `prefix :: slice` peels it going up. No axis annotation exists.
@@ -4166,14 +4650,22 @@ class fixed by the characters, not by the operands' class names:
 
 | op | operand characters | result |
 |----|--------------------|--------|
-| `*`, `/` | multiply: (−1)(−1) = +1, (−1)(+1) = −1 | `A * A`, `A / A`, `S * S` symmetric; `A * S`, `S * A`, `A / S` antisymmetric |
+| `*` | multiply | `A * A`, `S * S` symmetric and `A * S`, `S * A` antisymmetric |
+| `/` | equal characters | `A / A`, `S / S` symmetric, including the evaluated diagonal |
+| `/` | mixed characters | `S / A` dense. `A / S` antisymmetric only for known floating or complex elements, otherwise dense |
 | `+`, `-` | equal characters keep theirs | `A ± A` antisymmetric, `S ± S` symmetric |
 | `+`, `-` | mixed | `A ± S` has no mirror law: DENSE |
 | `%`, `^`, comparisons, logicals | respect no sign law | DENSE |
 
-One exception keeps the diagonal honest: `S / A` is sign-odd, but its diagonal
+`S / A` is sign-odd, but its diagonal
 is `s / 0` (inf/NaN, BL8013 for integers), which a strict class would store as
 0 — it is DENSE, so the diagonal is computed.
+
+Integer `A / S` also needs every cell. At the minimum signed integer, negating
+before division by two and negating afterwards give opposite answers. For
+unsigned integers the negation wraps before division. And a zero divisor
+on the diagonal must still raise BL8013. An unresolved element type takes
+the dense route because it may later be instantiated with an integer.
 
 Only `A ± A` and `S ∘ S` keep the operands' record, so only they co-iterate
 the stored cells (§6.1's zip). Every class CHANGE is a gather over the
@@ -4372,6 +4864,29 @@ a 1-tuple); zero legs has no index space and is refused. Both spellings are
 pinned in `tests/corpus/`; note that `object_for(<&!>) <@> (c₁, …, c_k)`
 over deferred MAPS keeps its existing reading (n-ary map fusion answering k
 arrays) — the legs, not the operator, say which join is meant.
+
+**What a join evaluates before its cells (decision G601).** The legs are taken left to right. For each leg its
+range bounds are evaluated, the start before the end, and then its seed. A range that several legs share, under the
+name of the map over it, is read once, at the first of them. The traversal comes after all bounds and all seeds.
+A bound or a seed may write, and its writes keep that order; a leg whose kernel writes stays refused. The one seed
+of a fold over a fused tree, `reduce(p <&!> q, op, s)`, is an argument after the tree and follows all bounds; there
+the seed may write and a bound may not (BL4005). A map that only joins read, bound in a function or lambda body, or
+one at module level whose bounds write, waits for the join only where that cannot be seen. Where a bound, a seed or a
+statement before the join writes what the map reads, the map is evaluated at its binding, as it is when anything else
+reads it. A map of module level that writes nothing waits by the borrow rule below, so such a write is refused (BL4005).
+Lengths only the run knows are compared before the first cell (BL8011).
+
+```blade
+let mut order: Int64 = 0
+function note(v: Int64) -> Int64 = { order = order * 10 + v; v }
+function sums() -> (Int64, Int64) =
+    object_for(<&!>) <@> (reduce(method_for(0..note(3)) <@> lambda(k) -> k, (+), note(1)),
+                          reduce(method_for(0..note(3)) <@> lambda(k) -> k * k, (+), note(2)))
+let s = sums()
+let seen = order
+// EXPECT: s = (4, 7)
+// EXPECT: seen = 3132
+```
 
 **Effectful named computations (gap G45).** A `let` bound to a map
 (`L <@> k`, an `object_for` application) whose evaluation WRITES observable
@@ -4639,7 +5154,8 @@ case (`private-memo/219`-`221`). An arm or a case that COMPUTES an array where i
 stands (`if k > 2 then a * 2.0 else a`, `| 3 -> guard(p, m)`) is evaluated when
 it is taken, in a function body, a kernel and a loop step as at top level: the
 compiler makes it a function of its own, whose result has an owner
-(`private-memo/222`, `231`, `232`). Such an arm that also assigns a variable of the
+(`private-memo/222`, `231`, `232`). So is the arm of an `if` or a `match` that is an operand of a top-level statement
+(`reduce(if c then a * 2.0 else b, (+))`, `private-memo/9700`). Such an arm that also assigns a variable of the
 enclosing scope is refused (BL6002). Two shapes of an `if` with computed members are
 REFUSED (BL6002, at lowering, every lane): one that selects between TUPLES of
 computed arrays inside a function body, a lambda or a loop body (the compiled
@@ -4705,7 +5221,9 @@ a copy (`g |> compute`) evaluates g's computation without forcing it or making
 it print, and a fold or a map over a deferred map fuses and forces nothing, so
 in an arm it is admitted. REGIONS: a top-level statement is one region; each
 let of a top-level block, and the block's final value, is a region of its own,
-so a later let does not admit an arm of an earlier one; a binding's tuple value
+so a later let does not admit an arm of an earlier one; the range check the
+compiler puts before a read belongs to that read, not to a region of its own (the check of `m(1, 2)` over uneven rows
+reads the length of the row `m(1)`); a binding's tuple value
 whose members are evaluated one by one is one region per member, left to right
 (an earlier member admits a later member's arm, not the reverse); and a user
 block nested in an expression or in a block's let contributes no unconditional
@@ -4774,6 +5292,12 @@ value, print or failure can show where.
 ```
 
 Both associative, with `object_for(id)` / `M <@> id` as identities.
+
+`c₁ @>> c₂` takes two applications of ONE method loop: the same operands walked
+the same way, under one name or written twice, each side with any `<$>` stages.
+Anything else -- a guard, a choice or a computed value on either side, or two
+different loops -- is refused, BL3045: to apply k to each cell of a computation
+c, write `k <$> c`.
 **Compose-Apply duality** (proved; the mechanized proof is literally map
 fusion):
 
@@ -4818,7 +5342,8 @@ the base case; together they characterize when the two entry points coincide.
     `zero` at a sum type -- or at a composite with such a part, or with an
     array part whose shape is not static -- is refused (BL7004 in code
     generation, the same refusal in the interpreter).
-- `guard(p, c)` — `c` if p, else zeros of c's shape. `p` is one `Bool`, as the
+- `guard(p, c)` — `c` if p, else zeros of c's shape, each the zero VALUE of the cell's type above: a
+  String `""`, a tuple or struct member by member, and a sum type, which has none, is refused. `p` is one `Bool`, as the
   condition of an `if` is: a number, a String, a tuple, a function or an array (a
   mask included) is BL3001. `p` is read once, before `c`, whatever `c`'s
   kernel writes. `c` runs only where `p` holds: where it does not, no cell of a
@@ -5290,6 +5815,11 @@ keyword fences -- an `if` condition and then-branch, a match scrutinee, a
 non-final match arm -- and anything inside parentheses keep the full grammar.
 A `for <kernel>` former binds its kernel the same way.
 
+A lambda piped into `compute` where it is a value, `let k = lambda(a) -> E |>
+compute`, is the lambda that computes its result, `lambda(a) -> (E |>
+compute)`: `k` is the declaration it abbreviates (§4.3), as `function k(a) = E
+|> compute` is.
+
 **Numeric literals.** Decimal integers and floats (`12`, `1.5`, `2e-3`) take
 `_` digit separators between two digits (`1_000_000`, `0.000_1`). `0x` / `0b`
 introduce hexadecimal / binary integers (`0xFF_FF`, `0b1010`), read as 64-bit
@@ -5346,6 +5876,10 @@ library concern.
   records (field bounds referencing earlier fields), constrained records
   (struct-level `where`), mutually constrained records (`type A = S and B = S
   where ...`, joint assignment) — all checked at construction.
+  A struct value is checked where it is made, whatever expression it stands in
+  (`P { a = n }.a`, an argument, a kernel's result), and a field write checks the
+  struct written to and the structs that hold it (BL8001). The names of a clause
+  mean what they mean at the declaration.
 - Interfaces: signatures only; `impl I for S { ... }`. Interface composition
   (`interface P : M, T { ... }`) is not built.
 - Modules: `module Name` groups declarations; `import M [as a]` / `from M

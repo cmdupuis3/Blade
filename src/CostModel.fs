@@ -3,7 +3,7 @@
 //
 // A small, pure, lane-neutral pricing of a dense map, fold or co-iteration
 // over known extents, mirroring the `cost` record of
-// proofs/BladeCompositionalOptimization.v field for field:
+// the model (proof link cost-model) field for field:
 //
 //   Record cost := { work : nat; traffic : nat; peak : nat }
 //   compose a b := { work a + work b; traffic a + traffic b;
@@ -118,7 +118,7 @@ module Poly =
             |> String.concat ""
 
 // ---------------------------------------------------------------------------
-// The cost record (BladeCompositionalOptimization.v `cost`, `compose`,
+// The cost record (proof link cost-model: `cost`, `compose`,
 // `cost_le`). PEAK is a max of polynomials, kept as an antichain under
 // `Poly.leq` (a max the model cannot simplify stays a max).
 // ---------------------------------------------------------------------------
@@ -294,6 +294,7 @@ let rec private exprOps (resolve: IRExpr -> IRCallable option) (visiting: Set<IR
             | IRDiv -> opsOne divisionOps [ "division `/`" ]
             | IRMod -> opsOne divisionOps [ "division `%`" ]
             | IRCaret -> opsOne transcendentalOps [ "transcendental `^`" ]
+            | IRMath2 ("min" | "max") -> opsOne 1L []
             | IRMath2 f -> opsOne transcendentalOps [ $"transcendental `{f}`" ]
             | _ -> opsOne 1L []
         all [ a; b ] own
@@ -302,9 +303,9 @@ let rec private exprOps (resolve: IRExpr -> IRCallable option) (visiting: Set<IR
         else
         match op with
         | IRNeg | IRNot | IRCast _ -> all [ a ] (opsOne 1L [])
-        | IRMath ("abs" | "floor" | "ceil") -> all [ a ] (opsOne 1L [])
+        | IRMath ("abs" | "floor" | "ceil" | "round" | "trunc" | "sign") -> all [ a ] (opsOne 1L [])
         | IRMath "sqrt" -> all [ a ] (opsOne divisionOps [ "division-class `sqrt`" ])
-        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{f}`" ])
+        | IRMath f -> all [ a ] (opsOne transcendentalOps [ $"transcendental `{mathBaseName f}`" ])
         | _ -> Error "a complex accessor (model v1 prices real scalar arithmetic only)"
     | IRFma (a, b, c) -> all [ a; b; c ] (opsOne 2L [])
     | IRIf (c, a, b) ->
@@ -577,8 +578,8 @@ let aliasCopyLine (nameOf: IRId -> string) (aliasTy: IRType) (src: string) (alia
 /// extent), and keeps v1's 1:1 otherwise -- a pool that may fit in cache, a
 /// named extent the model cannot size, an element of no plain width. The
 /// weighted objective `work + w * traffic` is monotone in `cost_le`, so it is
-/// an instance of the `objective` the Rocq frontier theorem quantifies over
-/// (proofs/BladeCompositionalOptimization.v); optimality is still claimed
+/// an instance of the `objective` the frontier theorem quantifies over
+/// (proof link cost-model); optimality is still claimed
 /// only for the enumerated family under this model.
 let cacheBudgetBytes = 262144L
 

@@ -1,0 +1,25 @@
+rocq_name	status	lean_ref	note
+tan_is_dual	ported	Blade.ReductionAD.tan_is_dual	at Mathlib's DualNumber
+pevD_is_tan	ported	Blade.ReductionAD.pevD_is_tan	at Mathlib's DualNumber
+tan_below	ported	Blade.ReductionAD.tan_below	
+pbelow_mono	ported	Blade.ReductionAD.pbelow_mono	
+dot_accum	ported	Blade.ReductionAD.dot_accum	
+dot_consume	ported	Blade.ReductionAD.dot_consume	
+adj_pairing	ported	Blade.ReductionAD.adj_pairing	
+exec_below	ported	Blade.ReductionAD.exec_below	
+sweep_pairing	ported	Blade.ReductionAD.sweep_pairing	
+dot_zero	ported	Blade.ReductionAD.dot_zero	
+vacc_pairing	ported	Blade.ReductionAD.vacc_pairing	
+vadj_pairing	ported	Blade.ReductionAD.vadj_pairing	
+carry_pairing	ported	Blade.ReductionAD.carry_pairing	
+dual_env	ported	Blade.ReductionAD.dual_env	
+cert_value	ported	Blade.ReductionAD.cert_value	
+cert_tangent	ported	Blade.ReductionAD.cert_tangent	
+reduction_commutes_forward	ported	Blade.ReductionAD.reduction_commutes_forward	
+dot_ext	ported	Blade.ReductionAD.dot_ext	
+dot_unit	ported	Blade.ReductionAD.dot_unit	
+reduction_commutes_reverse	ported	Blade.ReductionAD.reduction_commutes_reverse	
+compile_sound_dual	ported	Blade.ReductionAD.compile_sound_dual	at Mathlib's DualNumber
+ex_Gs_cases	ported	Blade.ReductionAD.ex_Gs_cases	ex_G0 and ex_G1 are written out; this theorem checks them against the output of compile
+ex_certificate_dual	ported	Blade.ReductionAD.ex_certificate_dual	
+ex_affine_reverse_commutes	ported	Blade.ReductionAD.ex_affine_reverse_commutes	

@@ -876,6 +876,7 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
             else (applyFunctorWrappers st info0 allWrappers, [])
         let zeroForReturnType (retTy: IRType) =
             match retTy with
+            | t when (Core.guardZero st t).IsSome -> (Core.guardZero st t).Value
             | IRTScalar ETBool -> IRLit (IRLitBool false)
             | IRTScalar ETInt64 | IRTScalar ETInt32 -> IRLit (IRLitInt 0L)
             | IRTScalar ETNat32 -> IRUnaryOp (IRCast (ETNat32, SrcLoc.Nowhere), IRLit (IRLitInt 0L))
@@ -924,11 +925,11 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
         let bodyVal = forceExpr st renv staged
         if isNonZero (Core.evalExpr st env cond) then bodyVal
         else
+            match bodyVal, resultType |> Option.bind (Core.guardZero st) with
+            | (VArray _ | VCompound _ | VSparse _), _ -> Core.guardZeroCells st renv bodyVal
+            | _, Some z -> Core.evalExpr st renv z
+            | _ ->
             match bodyVal with
-            | VArray ({ Data = SRagged _ } as a) -> VArray { a with Data = zeroedStore a.Data }
-            | VArray a -> VArray (A.allocDense a.ElemType a.IndexTypes a.Extents)
-            | VCompound cv -> VCompound { cv with Data = zeroedStore cv.Data }
-            | VSparse sv -> VSparse { sv with Data = zeroedStore sv.Data }
             | VFloat _ -> VFloat 0.0
             | VFloat32 _ -> VFloat32 0.0f
             | VInt _ -> VInt 0L
@@ -1527,19 +1528,22 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
         // `operandAxisCarrying`; evaluating the bare `?` was unsupported.
         let operandAxisExtent (extent: IRExpr) : int64 option =
             match extent with
-            | IRParam (pn, _, _) when (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent ->
+            | IRParam (pn, _, _) ->
+                // (an index name a signature takes as it comes tags its axis: `like J, K`)
+                let minted = (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent
                 info.ArrayTypes
                 |> List.mapi (fun i at -> (i, at))
                 |> List.tryPick (fun (i, at) ->
                     if at.IndexTypes |> List.exists (fun ix -> ix.Rank <> 1) then None
                     else
                         at.IndexTypes
-                        |> List.tryFindIndex (fun ix -> ix.Extent = extent)
+                        |> List.tryFindIndex (fun ix -> ix.Extent = extent && (minted || ix.Tag = Some pn))
                         |> Option.bind (fun d ->
                             match inputs.TryGetValue i with
                             | true, SReal a when d < a.Extents.Length -> Some (a.Extents[d])
                             | _ -> None))
                 |> Option.orElseWith (fun () ->
+                    if not minted then None else
                     resolveKernel info.Kernel |> Option.bind (fun rk ->
                         capturedAxisCarrying rk.Callable extent |> Option.map (fun read -> toI64 (Core.evalExpr st env read))))
             | _ -> None
@@ -2273,14 +2277,18 @@ and private materializeGroupedZipPeel (st: InterpState) (env: Env) (info: ApplyI
 /// anything wider keeps the gate.
 and private tryCompoundValueMap (info: ApplyInfo) : bool =
     let isCompoundIx (ix: IRIndexType) =
-        ix.IxKind = IxKCompound || ix.IxKind = IxKCompoundDynamic
+        ix.IxKind = IxKCompound || ix.IxKind = IxKCompoundDynamic || ix.IxKind = IxKSparse
     // One operand (`method_for(y) <@> f`) or several co-iterated over the
     // same compound (`y * y`, an elementwise binop over compounds): every
     // operand a named compound with no trailing dims, the output the same.
+    // Sparse arrays are taken alike: their keys, in their order, are the cells.
     // The compiled lanes key the output on the FIRST operand's index and
     // read cell r of each operand (CodeGen's shared-idx output; EmitLlvm's
     // compound value map, which refuses operands of different compounds);
     // materializeCompoundValueMap checks the masks agree at run time.
+    // Behind a compound a named dense operand of one plain axis pairs with its
+    // cells by position (decision G1091; the checker admits an unnamed axis only).
+    let plain (ix: IRIndexType) = ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
     match info.OutputType with
     | ArrayElem outAt when not info.Arrays.IsEmpty
                            && info.Arrays.Length = info.ArrayTypes.Length ->
@@ -2288,20 +2296,22 @@ and private tryCompoundValueMap (info: ApplyInfo) : bool =
          | [ oix ] when isCompoundIx oix ->
              List.forall2 (fun a (at: IRArrayType) ->
                  (match a with IRVar _ -> true | _ -> false)
-                 && (match at.IndexTypes with [ ix ] -> isCompoundIx ix | _ -> false))
+                 && (match at.IndexTypes with [ ix ] -> isCompoundIx ix || (plain ix && not at.IsVirtual) | _ -> false))
                  info.Arrays info.ArrayTypes
+             && (match info.ArrayTypes.Head.IndexTypes with [ ix ] -> isCompoundIx ix | _ -> false)
          | _ -> false)
     | _ -> false
 
 /// A map over ONE compound or sparse value with trailing axes, whose kernel takes
 /// a cell or the innermost axes as a row (`method_for(B) <@> lambda(row) -> ..`):
-/// the axes it leaves are the output's, over the operand's index.
+/// the axes it leaves are the output's, over the operand's index. A sparse value without
+/// trailing axes is taken here too, cell by cell (a compound's is tryCompoundValueMap).
 and private tryTabulatedBlockMap (info: ApplyInfo) : bool =
     let plain (ix: IRIndexType) = ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone
     let tabulated (ix: IRIndexType) = ix.IxKind = IxKCompound || ix.IxKind = IxKCompoundDynamic || ix.IxKind = IxKSparse
     match info.Arrays, info.ArrayTypes, stripUnits info.OutputType with
-    | [ IRVar _ ], [ { IndexTypes = head :: (_ :: _ as tail) } ], ArrayElem { IndexTypes = outHead :: outTail } ->
-        tabulated head && outHead.IxKind = head.IxKind && List.forall plain tail && List.forall plain outTail
+    | [ IRVar _ | IRApp _ ], [ { IndexTypes = head :: tail } ], ArrayElem { IndexTypes = outHead :: outTail } ->
+        tabulated head && (not tail.IsEmpty || head.IxKind = IxKSparse) && outHead.IxKind = head.IxKind && List.forall plain tail && List.forall plain outTail
         && outTail.Length <= tail.Length && info.KernelOutputRank = 0
         && not (snd (peelReynolds info.Kernel)).HasReynolds
         && (match resolveKernel info.Kernel with
@@ -2335,7 +2345,10 @@ and private materializeTabulatedBlockMap (st: InterpState) (env: Env) (info0: Ap
         match v with
         | VArray a when depth < kept.Length -> for i in 0L .. kept[depth] - 1L do walk (depth + 1) (A.peelDim a i)
         | v -> results.Add (force st env (Core.evalCall st callable caps [ v ]))
-    for r in 0 .. count - 1 do walk 0 (VArray (block r))
+    for r in 0 .. count - 1 do
+        match source with
+        | VSparse sv when trailing.Length = 0 -> walk 0 (A.sparseCompactCell sv r)
+        | _ -> walk 0 (VArray (block r))
     st.Cells <- st.Cells + int64 results.Count
     let data = A.storeOfValues outAt.ElemType (results.ToArray()) |> A.tabulatedStore kept
     match source with
@@ -2422,30 +2435,45 @@ and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: App
 and private materializeCompoundValueMap (st: InterpState) (env: Env) (info: ApplyInfo) (wrappers: IRExpr list) : Value =
     if not (List.isEmpty wrappers) then
         raise (InterpUnsupported "functor-map wrapper over a compound-value map")
-    let operands =
-        info.Arrays |> List.map (fun a ->
-            match force st env (Core.evalExpr st env a) with
-            | VCompound cv -> cv
-            | _ -> raise (InterpUnsupported "compound-value map: operand did not evaluate to a Compound value"))
-    let cv = List.head operands
-    for o in operands do
-        if o.TrailingStride <> 1L then
+    let values = info.Arrays |> List.map (fun a -> force st env (Core.evalExpr st env a))
+    let cardinality, trailingStride =
+        let part (ofCompound: CompoundValue -> int64) (ofSparse: SparseValue -> int64) (v: Value) =
+            match v with
+            | VCompound cv -> ofCompound cv
+            | VSparse sv -> ofSparse sv
+            | _ -> raise (InterpUnsupported "compound-value map: operand did not evaluate to a compound or sparse value")
+        part _.Cardinality _.Cardinality, part _.TrailingStride _.TrailingStride
+    let first =
+        match values with
+        | (VCompound _ | VSparse _ as v) :: _ -> v
+        | _ -> raise (InterpUnsupported "compound-value map: the first operand did not evaluate to a compound or sparse value")
+    let n = int (cardinality first)
+    let isFiltered (v: Value) = match v with VCompound _ | VSparse _ -> true | _ -> false
+    for o in values do
+        if isFiltered o && trailingStride o <> 1L then
             raise (InterpUnsupported "compound-value map with trailing dims (only the rank-1 compact view is interpreted)")
-    // G249: co-iterated compounds of DIFFERENT cardinality are the
-    // co-iteration extent mismatch (BL8011), the compiled lanes' guard over
-    // `idx->cardinality`, checked after the kernel captures (forced by the
-    // compiled genComputeBinding before the map) and before the first cell
-    for o in operands do
-        if o.Cardinality <> cv.Cardinality then
+    // Co-iterated filtered operands must be cells of ONE index: the same present tuples in the
+    // same order (a shared table, an equal mask, an equal key list). Anything else is the
+    // co-iteration mismatch (BL8011), the compiled lanes' `same_cells`, checked after the
+    // kernel captures (forced by the compiled genComputeBinding before the map) and before
+    // the first cell (gaps G249, G1467). A dense array of one axis beside a compound has a
+    // cell for each kept one, or it is the same mismatch.
+    let sameCells (a: Value) (b: Value) =
+        match a, b with
+        | VCompound x, VCompound y -> obj.ReferenceEquals (x.Table, y.Table) || (x.LeadExtents = y.LeadExtents && x.Mask = y.Mask)
+        | VSparse x, VSparse y -> obj.ReferenceEquals (x.Keys, y.Keys) || x.Keys = y.Keys
+        | _ -> false
+    for o in values do
+        let agrees =
+            match first, o with
+            | VCompound _, VArray d when d.Extents.Length = 1 -> d.Extents[0] = cardinality first
+            | _, (VCompound _ | VSparse _) -> sameCells first o
+            | _ -> raise (InterpUnsupported "compound-value map: an operand is neither a filtered array nor a dense array of one axis beside a compound")
+        if not agrees then
             raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
-    for o in operands do
-        // Co-iterated operands must be cells of ONE compound: the same
-        // present tuples in the same order (a shared index, or an equal mask).
-        if not (obj.ReferenceEquals(o.Table, cv.Table)) && o.Mask <> cv.Mask then
-            raise (InterpUnsupported "compound-value map over operands of different compounds")
     let callable =
         match resolveKernel info.Kernel with
-        | Some rk when rk.Callable.Params.Length = operands.Length -> rk.Callable
+        | Some rk when rk.Callable.Params.Length = values.Length -> rk.Callable
         | _ -> raise (InterpUnsupported "compound-value map: kernel arity differs from the operand count")
     let outAt =
         match info.OutputType with
@@ -2454,16 +2482,26 @@ and private materializeCompoundValueMap (st: InterpState) (env: Env) (info: Appl
     // G173 (2): the kernel's deferred captures, after the inputs, before the
     // first cell -- forced above, ahead of the G249 cardinality guard
     let caps = bindCallCaptures st env callable
-    let denses = operands |> List.map A.compoundToDense
-    let n = int cv.Cardinality
+    let denses =
+        values |> List.map (function
+            | VSparse sv -> A.sparseToDense sv
+            | VCompound cv -> A.compoundToDense cv
+            | VArray d -> d
+            | _ -> raise (InterpUnsupported "compound-value map: operand"))
     st.Cells <- st.Cells + int64 n
     let results =
         Array.init n (fun r ->
             let args = denses |> List.map (fun d -> A.readCell d [ int64 r ])
             force st env (Core.evalCall st callable caps args))
-    VCompound { cv with ElemType = outAt.ElemType
-                        IndexTypes = outAt.IndexTypes
-                        Data = A.storeOfValues outAt.ElemType results }
+    let data = A.storeOfValues outAt.ElemType results
+    match first with
+    | VSparse sv -> VSparse { sv with ElemType = outAt.ElemType; IndexTypes = outAt.IndexTypes; Data = data }
+    | VCompound cv -> VCompound { cv with ElemType = outAt.ElemType; IndexTypes = outAt.IndexTypes; Data = data }
+    | v -> v
+
+/// The binding an IRFiltered node stands for.
+and private filteredBinding (ty: IRType) : IRBinding =
+    { Id = 0; Name = ""; Type = ty; Value = IRLit IRLitUnit; IsConst = true; IsMutable = false }
 
 /// Build a Compound VALUE for a `let B = compound(dense, mask)` binding (recorded
 /// in IRModule.CompoundInits). Run.fs intercepts the binding at its position in
@@ -3478,7 +3516,13 @@ and private forceReduceComputeBody (st: InterpState) (env: Env) (comp: IRExpr) (
                     (match stored.TryGetValue e0.ArrayPosition with
                      | true, SReal a when e0.DimIndex < a.Extents.Length -> Some (a.Extents[e0.DimIndex])
                      | _ -> None)
-                | None -> (match b.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
+                | None ->
+                    match b.Extent with
+                    | IRLit (IRLitInt n) -> Some n
+                    // (a bound of a run-time range: the lift gave it a name, decision G601)
+                    | bound when units.Length > 1 && not (existsIRExpr (function IRApp _ | IRAssign _ -> true | _ -> false) bound) ->
+                        Some (max 0L (toI64 (Core.evalExpr st env bound)))
+                    | _ -> None
              for (cg, stored, uinfo) in units do
                  coIterationGuard cg.Bindings stored (fun b ->
                      match b.Elements with
@@ -3873,6 +3917,10 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      sort  = stable ascending by key; unique/intersect/union =
     //              first-occurrence order; transpose = hard swap of two
     //              arity-1 axes into a fresh pool.
+    | IRFiltered (source, selector, ty) ->
+        (match Blade.IR.filteredBuild ty selector with
+         | Blade.IR.BuildsCompound ty -> materializeCompoundBinding st env (filteredBinding ty) source selector
+         | Blade.IR.BuildsSparse ty -> materializeSparseBinding st env (filteredBinding ty) source)
     | IRMask (arrExpr, predExpr) ->
         // A mask over an ALL-DIMS compound (`mask(J, p)`, G128) keeps J's
         // compound index: a Bool compound over J's present cells in lex
@@ -3939,8 +3987,11 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //    along dim d. Pinned to CodeGen's materialize{Stack,Join}Form.
     | IRStack arrs ->
         VArray (A.stackArrays (arrs |> List.map (forceInputArray st env)))
-    | IRSubset (arrExpr, dim, start, length) ->
-        VArray (A.subsetArray (forceInputArray st env arrExpr) dim start length)
+    | IRSubset (arrExpr, dim, lo, hi) ->
+        let arr = forceInputArray st env arrExpr
+        let bound (e: IRExpr) = A.toI64v (Core.evalExpr st env e)
+        let l = bound lo
+        VArray (A.subsetArray arr dim l (bound hi) (subsetRange lo hi))
     | IRJoin (arrs, dim) ->
         VArray (A.joinArrays (arrs |> List.map (forceInputArray st env)) dim)
 
@@ -4018,6 +4069,9 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
 /// Structural value equality for `contains` (numeric-aware).
 and private valuesEqual (a: Value) (b: Value) : bool =
     match a, b with
+    | VTuple xs, VTuple ys ->
+        Blade.StackGuard.check "tuple membership" Blade.Ast.noSpan
+        xs.Length = ys.Length && Array.forall2 valuesEqual xs ys
     | VInt x, VInt y -> x = y
     | VFloat x, VFloat y -> x = y
     | VInt x, VFloat y | VFloat y, VInt x -> float x = y

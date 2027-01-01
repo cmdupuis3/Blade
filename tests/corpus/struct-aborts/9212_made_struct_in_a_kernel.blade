@@ -1,0 +1,6 @@
+// TEST: A Struct Made In A Kernel Is Checked (aborts)
+// Gap G1340: only a struct bound to a name was checked.
+// ABORT: error[BL8001]: Constraint violation in P
+struct P { a: Int64, b: Int64 } where a <= b
+let n = extents([1, 2, 3])
+let xs = method_for(0..3) <@> lambda(i) -> P { a = i, b = 1 }.a |> compute

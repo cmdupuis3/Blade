@@ -58,6 +58,29 @@ let zerosIntLit (n: int) =
     syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (iLit n) ]) ]),
                                       syn (ExprLambda (ps, None, iLit 0))))))
+/// An axis length of a generated routine: baked when the operand declares it, or an Int64 name the routine binds from
+/// its operand at entry (`eighRuntimeDecl`). The baked spelling is the one the static routines always had.
+type Extent =
+    | Baked of int
+    | Bound of string
+
+let extentE (n: Extent) = match n with Baked k -> iLit k | Bound nm -> v nm
+/// n - 1
+let extentPred (n: Extent) = match n with Baked k -> iLit (k - 1) | Bound nm -> sub (v nm) (iLit 1)
+/// a * b
+let extentMul (a: Extent) (b: Extent) =
+    match a, b with
+    | Baked x, Baked y -> iLit (x * y)
+    | _ -> mul (extentE a) (extentE b)
+/// The iteration space 0 .. n - 1: a virtual range has no run-time extent (BL3028), so a bound length is an ordinal span.
+let private extentSpace (n: Expr) (baked: bool) =
+    if baked then syn (ExprRange [ TyIdx n ]) else syn (ExprDotDot (iLit 0, n))
+let private isBaked (n: Extent) = match n with Baked _ -> true | Bound _ -> false
+let private fillE (n: Expr) (baked: bool) (cell: Expr) =
+    let ps : LambdaParam list = [ { Name = "__zi"; Type = None; Default = None; NameSpan = noSpan } ]
+    syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
+                                      syn (ExprMethodFor [ extentSpace n baked ]),
+                                      syn (ExprLambda (ps, None, cell))))))
 let tyFloat = TyNamed ("Float64", [])
 let tyFloatArr (n: int) = TyArray (tyFloat, [ TyIdx (iLit n) ])
 
@@ -115,6 +138,12 @@ let mkFunc name (ps: (string * TypeExpr) list) retTy body : FunctionDecl =
       IsStatic = false
       NameSpan = noSpan }
 
+/// mkFunc for a kernel with a native body (blade_dense.hpp, blade_fft.hpp): the source stays the definition.
+let mkNativeFunc (kernel: string) name ps retTy body : FunctionDecl =
+    { mkFunc name ps retTy body with
+        WhereClause = Some { Commutativity = []; Antisymmetry = []; Parallel = []; Repro = false; TDims = []
+                             Custom = [ (Blade.Constraints.nativeBodyConjunct, [ kernel ]) ] } }
+
 let absE e = syn (ExprApp (v "abs", [e]))
 let sqrtE e = syn (ExprApp (v "sqrt", [e]))
 let negOne = syn (ExprUnaryOp (OpNeg, fLit 1.0))
@@ -139,6 +168,15 @@ let reshapeFlat (arr: string) (dims: int list) : Expr =
 
 /// Rank-2 reshape of a flat work array (corpus math/005).
 let nestedFromFlat (arr: string) (rows: int) (cols: int) : Expr = reshapeFlat arr [ rows; cols ]
+/// `nestedFromFlat` for an n x n work array of either kind of extent.
+let squareFromFlat (arr: string) (n: Extent) : Expr =
+    match n with
+    | Baked k -> nestedFromFlat arr k k
+    | Bound _ ->
+        let ps : LambdaParam list = [ "__rs0"; "__rs1" ] |> List.map (fun nm -> { Name = nm; Type = None; Default = None; NameSpan = noSpan })
+        let space = extentSpace (extentE n) false
+        syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply, syn (ExprMethodFor [ space; space ]),
+                                          syn (ExprLambda (ps, None, idx arr (add (mul (v "__rs0") (extentE n)) (v "__rs1"))))))))
 let tyFloatMat (rows: int) (cols: int) =
     TyArray (tyFloat, [ TyIdx (iLit rows); TyIdx (iLit cols) ])
 
@@ -163,12 +201,37 @@ let sBudgetSpent (cond: Expr) (msg: string) =
 // aim for (a converged factorization is many orders inside it), far below any residual that would make the result
 // wrong in print.
 
-/// `cond`, but false when `x` is not finite: `x - x` is 0.0 exactly for a
-/// finite x and NaN for an infinite or NaN one, so an Inf operand -- whose
-/// norms are Inf, against which every relative test passes (inf <= tol * inf)
-/// -- is refused too.
+/// Is `x` finite: `|x|` is at most the width's largest number. False for an
+/// infinity and for a NaN, and no NaN is made to find out (`x - x == 0.0`, the
+/// usual spelling, makes one out of an infinity).
+let isFiniteP (p: Prec) (x: Expr) =
+    let largest = match p.Width with
+                  | Blade.ElabShapes.W32 -> float System.Single.MaxValue
+                  | Blade.ElabShapes.W64 -> System.Double.MaxValue
+    cmp OpLe (absE x) (fLitP p largest)
+
+/// `cond`, but false when `x` is not finite: an Inf operand -- whose norms are
+/// Inf, against which every relative test passes (inf <= tol * inf) -- is
+/// refused too.
 let finiteAndP (p: Prec) (x: Expr) (cond: Expr) =
-    syn (ExprIf (cmp OpEq (sub x x) (fLitP p 0.0), cond, syn (ExprLit (LitBool false))))
+    syn (ExprIf (isFiniteP p x, cond, syn (ExprLit (LitBool false))))
+
+let private svdRefused = "svd: the one-sided Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+let private eighRefused = "eigh: the Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+let private eigRefused = "eig: the operand holds NaN/Inf -- the Francis QR iteration did not converge"
+
+/// Under the NaN rule (BLADE_NAN_POISON), the refusal of an operand with an infinity BEFORE the iteration: its first
+/// rotation makes NaNs of the infinities and stores them, which would stop with the rule's BL8018 instead of the
+/// routine's own BL8008. With the rule off there is nothing here, and the verdict behind the iteration says it.
+let finiteOperandOf (p: Prec) (rows: Extent) (cols: Extent) (msg: string) : Stmt list =
+    if not (Blade.Knobs.nanPoisonOn ()) then [] else
+    [ sLetMut "unbounded" (fLitP p 0.0)
+      sForE "i" (iLit 0) (extentE rows)
+        [ sForE "j" (iLit 0) (extentE cols)
+            [ sLet "cell" (idx2 "a" (v "i") (v "j"))
+              sAccum (v "unbounded") (syn (ExprIf (isFiniteP p (v "cell"), fLitP p 0.0, fLitP p 1.0))) ] ]
+      sConverged (cmp OpEq (v "unbounded") (fLitP p 0.0)) msg ]
+let finiteOperand (p: Prec) (rows: int) (cols: int) msg = finiteOperandOf p (Baked rows) (Baked cols) msg
 
 /// Statements setting the mut `amaxName` to max |cell| over the flat work
 /// array cells `cellAt i j` (i < rows, j < cols), and `invName` (a fresh let)
@@ -176,14 +239,15 @@ let finiteAndP (p: Prec) (x: Expr) (cond: Expr) =
 /// array SCALED by inv: squaring raw entries overflows at scales the solvers
 /// themselves handle (math/091's 1e160 eigh), which would read as "not
 /// converged". A NaN cell is skipped by the max but poisons every scaled sum.
-let maxAbsScaleP (p: Prec) (amaxName: string) (invName: string) (rows: int) (cols: int) (cellAt: Expr -> Expr -> Expr) : Stmt list =
+let maxAbsScaleOf (p: Prec) (amaxName: string) (invName: string) (rows: Extent) (cols: Extent) (cellAt: Expr -> Expr -> Expr) : Stmt list =
     let fLit = fLitP p
     [ sAssign (v amaxName) (fLit 0.0)
-      sFor "i" 0 rows
-        [ sFor "j" 0 cols
+      sForE "i" (iLit 0) (extentE rows)
+        [ sForE "j" (iLit 0) (extentE cols)
             [ sLet "mag" (absE (cellAt (v "i") (v "j")))
               sAssign (v amaxName) (syn (ExprIf (cmp OpGt (v "mag") (v amaxName), v "mag", v amaxName))) ] ]
       sLet invName (syn (ExprIf (cmp OpGt (v amaxName) (fLit 0.0), divE (fLit 1.0) (v amaxName), fLit 0.0))) ]
+let maxAbsScaleP (p: Prec) amaxName invName (rows: int) (cols: int) cellAt = maxAbsScaleOf p amaxName invName (Baked rows) (Baked cols) cellAt
 
 let prodInts (xs: int list) = List.fold (*) 1 xs
 /// Rank-N dense tensor type: Array<Float like Idx<d0>, Idx<d1>, ...>.
@@ -221,18 +285,35 @@ let leadingFraction = 0.36787944117144233
 /// Statements binding `flip` (a fresh let) to the factor, 1 or -1, that makes the vector `cellAt i` (i < n) follow the
 /// convention: one scan for the largest magnitude, one down to the leading component. `bigv` (float) and `best` (Int64)
 /// are the caller's hoisted scratch muts. An all-zero vector keeps its sign.
-let leadingSignFlip (p: Prec) (flip: string) (n: int) (cellAt: Expr -> Expr) : Stmt list =
+let leadingSignFlipOf (p: Prec) (flip: string) (n: Extent) (cellAt: Expr -> Expr) : Stmt list =
     let fLit = fLitP p
     [ sAssign (v "bigv") (fLit 0.0)
-      sFor "i" 0 n
+      sForE "i" (iLit 0) (extentE n)
         [ sLet "mag" (absE (cellAt (v "i")))
           sAssign (v "bigv") (ifE (cmp OpGt (v "mag") (v "bigv"), v "mag", v "bigv")) ]
       sLet "lead" (mul (fLit leadingFraction) (v "bigv"))
       sAssign (v "best") (iLit 0)
-      sFor "ii" 0 n
-        [ sLet "i" (sub (iLit (n - 1)) (v "ii"))
+      sForE "ii" (iLit 0) (extentE n)
+        [ sLet "i" (sub (extentPred n) (v "ii"))
           sAssign (v "best") (ifE (cmp OpGe (absE (cellAt (v "i"))) (v "lead"), v "i", v "best")) ]
       sLet flip (ifE (cmp OpLt (cellAt (v "best")) (fLit 0.0), syn (ExprUnaryOp (OpNeg, fLit 1.0)), fLit 1.0)) ]
+let leadingSignFlip (p: Prec) flip (n: int) cellAt = leadingSignFlipOf p flip (Baked n) cellAt
+
+/// One insertion sort of the index array `perm` (declared and filled by the caller): the entry at kk moves down past
+/// every entry it belongs before, by adjacent compare-swaps. `before later earlier` is the integer 1 where the later of
+/// two neighbours belongs first and 0 where it does not, so entries that are equal keep their order.
+let private permPassOf (perm: string) (n: Extent) (before: Expr -> Expr -> Expr) : Stmt =
+    sForE "kk" (iLit 1) (extentE n)
+        [ sForE "jj" (iLit 0) (v "kk")
+            [ sLet "pj" (sub (sub (v "kk") (iLit 1)) (v "jj"))
+              sLet "pa" (idx perm (v "pj"))
+              sLet "pb" (idx perm (add (v "pj") (iLit 1)))
+              // d = (pb - pa) * before(pb, pa), exact integer arithmetic (no if-values: the write rules' cost is per `if`)
+              sLet "pd" (mul (sub (v "pb") (v "pa")) (before (v "pb") (v "pa")))
+              sAssign (idx perm (v "pj")) (add (v "pa") (v "pd"))
+              sAssign (idx perm (add (v "pj") (iLit 1))) (sub (v "pb") (v "pd")) ] ]
+
+let private permPass perm (n: int) before = permPassOf perm (Baked n) before
 
 /// The descending order svd / eigh / eig return their values (and value-carrying columns) in: STABLE -- descending by
 /// the key, equal keys in EXTRACTION order (the order the algorithm produced them before the sort; R26). Fills the mut
@@ -243,19 +324,10 @@ let leadingSignFlip (p: Prec) (flip: string) (n: int) (cellAt: Expr -> Expr) : S
 /// of perm entries (an equal key never swaps, so ties keep their order) -- O(n^2) scalar steps, the selection sort's
 /// count, and no column moves. Each pass runs to position 0 (no statement-level control flow): once the new index stops,
 /// the prefix is already sorted and the rest of the pass swaps nothing. Always a permutation, whatever the keys hold.
-let stableDescPerm (perm: string) (n: int) (keyAt: Expr -> Expr) : Stmt list =
-    [ sFor "j" 0 n [ sAssign (idx perm (v "j")) (v "j") ]
-      sFor "kk" 1 n
-        [ sForE "jj" (iLit 0) (v "kk")
-            [ sLet "pj" (sub (sub (v "kk") (iLit 1)) (v "jj"))
-              sLet "pa" (idx perm (v "pj"))
-              sLet "pb" (idx perm (add (v "pj") (iLit 1)))
-              // swap iff the later key is strictly larger: d = (pb - pa) * Int64(key(pb) > key(pa)), exact integer
-              // arithmetic (no if-values: the write rules' cost is per `if`)
-              sLet "pd" (mul (sub (v "pb") (v "pa"))
-                             (syn (ExprApp (v "Int64", [ cmp OpGt (keyAt (v "pb")) (keyAt (v "pa")) ]))))
-              sAssign (idx perm (v "pj")) (add (v "pa") (v "pd"))
-              sAssign (idx perm (add (v "pj") (iLit 1))) (sub (v "pb") (v "pd")) ] ] ]
+let stableDescPermOf (perm: string) (n: Extent) (keyAt: Expr -> Expr) : Stmt list =
+    [ sForE "j" (iLit 0) (extentE n) [ sAssign (idx perm (v "j")) (v "j") ]
+      permPassOf perm n (fun later earlier -> syn (ExprApp (v "Int64", [ cmp OpGt (keyAt later) (keyAt earlier) ]))) ]
+let stableDescPerm perm (n: int) keyAt = stableDescPermOf perm (Baked n) keyAt
 
 // matmul is NOT synthesized here: `math.matmul` is a first-class codegen intrinsic (MathElaborate rewrites the call to the
 // `__math_matmul` marker, TypeCheck.inferMatmul types it, codegen emits one `blade_linalg::blade_matmul` call). The native
@@ -291,7 +363,8 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
     let uAt = flat "u" n
     let body =
         blockE (
-            [ // working copy of a (row-major flat, stride n)
+            finiteOperand p m n svdRefused
+            @ [ // working copy of a (row-major flat, stride n)
               sLetMut "w" (zerosLit (m * n))
               sFor "i" 0 m
                 [ sFor "j" 0 n [ sAssign (wAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
@@ -358,7 +431,7 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
                                                           (mul (wAt (v "i") (v "q")) (v "winv"))) ]
                       sAccum (v "offc") (mul (v "cc") (v "cc")) ] ]
               sConverged (finiteAnd (v "wmax") (cmp OpLe (sqrtE (v "offc")) (mul (fLit p.ConvTol) (v "nrm2"))))
-                  "svd: the one-sided Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+                  svdRefused
               // singular values, in extraction order = column norms of w
               sLetMut "sraw" (zerosLit n)
               sFor "j" 0 n
@@ -409,32 +482,35 @@ let svdDecl (p: Prec) (name: string) (m: int) (n: int) (sweeps: int) : FunctionD
 /// columns AND rows (AW <- R^T AW R) and accumulates the column rotation into QM. Post: eigenvalues = diagonal,
 /// ordered by `stableDescPerm` and gathered into LAM / Q, sign fix on Q's columns (`leadingSignFlip`).
 /// Mirrors math/Jacobi.fs `eigh` operation-for-operation, so values agree to the ulp.
-let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
+let private eighBody (p: Prec) (n: Extent) (sweeps: int) (entry: Stmt list) : Expr =
     let fLit = fLitP p
     let negOne = syn (ExprUnaryOp (OpNeg, fLit 1.0))
-    let zerosLit = zerosLitP p
-    let maxAbsScale = maxAbsScaleP p
+    let nE = extentE n
+    let square = extentMul n n
+    let zeros (cells: Expr) = fillE cells (isBaked n) (fLit 0.0)
+    let maxAbsScale = maxAbsScaleOf p
     let finiteAnd = finiteAndP p
-    let tyFloatMat (r: int) (c: int) = tyArrP p [ r; c ]
-    let tyFloatArr (k: int) = tyArrP p [ k ]
-    let aAt = flat "aw" n
-    let qAt = flat "qm" n
-    let body =
-        blockE (
-            [ // working copy of the symmetric input
-              sLetMut "aw" (zerosLit (n * n))
-              sFor "i" 0 n
-                [ sFor "j" 0 n [ sAssign (aAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
+    let cell (arr: string) (i: Expr) (j: Expr) = idx arr (add (mul i nE) j)
+    let aAt = cell "aw"
+    let qAt = cell "qm"
+    let sAll var body = sForE var (iLit 0) nE body
+    blockE (
+            entry
+            @ finiteOperandOf p n n eighRefused
+            @ [ // working copy of the symmetric input
+              sLetMut "aw" (zeros square)
+              sAll "i"
+                [ sAll "j" [ sAssign (aAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
               // eigenvector accumulator = identity
-              sLetMut "qm" (zerosLit (n * n))
-              sFor "i" 0 n [ sAssign (qAt (v "i") (v "i")) (fLit 1.0) ]
+              sLetMut "qm" (zeros square)
+              sAll "i" [ sAssign (qAt (v "i") (v "i")) (fLit 1.0) ]
               // hoisted scratch
               sLetMut "best" (iLit 0)
               sLetMut "bigv" (fLit 0.0)
               // cyclic two-sided Jacobi sweeps
               sFor "sweep" 0 sweeps
-                [ sFor "p" 0 (n - 1)
-                    [ sForE "qq" (add (v "p") (iLit 1)) (iLit n)
+                [ sForE "p" (iLit 0) (extentPred n)
+                    [ sForE "qq" (add (v "p") (iLit 1)) nE
                         [ sLet "apq" (aAt (v "p") (v "qq"))
                           sLet "app" (aAt (v "p") (v "p"))
                           sLet "aqq" (aAt (v "qq") (v "qq"))
@@ -450,19 +526,19 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
                                              divE (fLit 1.0) (sqrtE (add (fLit 1.0) (mul (v "tt") (v "tt"))))))
                           sLet "sn" (ifE (v "conv", fLit 0.0, mul (v "cs") (v "tt")))
                           // AW <- AW*R (columns p, qq), scalar-buffered
-                          sFor "i" 0 n
+                          sAll "i"
                             [ sLet "tp" (aAt (v "i") (v "p"))
                               sLet "tq" (aAt (v "i") (v "qq"))
                               sAssign (aAt (v "i") (v "p")) (sub (mul (v "cs") (v "tp")) (mul (v "sn") (v "tq")))
                               sAssign (aAt (v "i") (v "qq")) (add (mul (v "sn") (v "tp")) (mul (v "cs") (v "tq"))) ]
                           // AW <- R^T*AW (rows p, qq)
-                          sFor "i" 0 n
+                          sAll "i"
                             [ sLet "tp" (aAt (v "p") (v "i"))
                               sLet "tq" (aAt (v "qq") (v "i"))
                               sAssign (aAt (v "p") (v "i")) (sub (mul (v "cs") (v "tp")) (mul (v "sn") (v "tq")))
                               sAssign (aAt (v "qq") (v "i")) (add (mul (v "sn") (v "tp")) (mul (v "cs") (v "tq"))) ]
                           // accumulate the column rotation into QM
-                          sFor "i" 0 n
+                          sAll "i"
                             [ sLet "tp" (qAt (v "i") (v "p"))
                               sLet "tq" (qAt (v "i") (v "qq"))
                               sAssign (qAt (v "i") (v "p")) (sub (mul (v "cs") (v "tp")) (mul (v "sn") (v "tq")))
@@ -474,41 +550,133 @@ let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
             @ [
               sLetMut "offa" (fLit 0.0)
               sLetMut "nrma" (fLit 0.0)
-              sFor "i" 0 n
-                [ sFor "j" 0 n
+              sAll "i"
+                [ sAll "j"
                     [ sLet "aij" (mul (aAt (v "i") (v "j")) (v "ainv"))
                       sAccum (v "nrma") (mul (v "aij") (v "aij")) ] ]
-              sFor "p" 0 (n - 1)
-                [ sForE "qq" (add (v "p") (iLit 1)) (iLit n)
+              sForE "p" (iLit 0) (extentPred n)
+                [ sForE "qq" (add (v "p") (iLit 1)) nE
                     [ sLet "apq" (mul (aAt (v "p") (v "qq")) (v "ainv"))
                       sAccum (v "offa") (mul (v "apq") (v "apq")) ] ]
               sConverged (finiteAnd (v "amx") (cmp OpLe (sqrtE (v "offa")) (mul (fLit p.ConvTol) (sqrtE (v "nrma")))))
-                  "eigh: the Jacobi iteration did not converge within its sweep budget -- the operand holds NaN/Inf or the budget is too small for it"
+                  eighRefused
               // eigenvalues, in extraction order = diagonal
-              sLetMut "ld" (zerosLit n)
-              sFor "j" 0 n [ sAssign (idx "ld" (v "j")) (aAt (v "j") (v "j")) ]
+              sLetMut "ld" (zeros nE)
+              sAll "j" [ sAssign (idx "ld" (v "j")) (aAt (v "j") (v "j")) ]
               // the stable descending order (ties keep diagonal order), applied by one gather per output below
-              sLetMut "perm" (zerosIntLit n) ]
-            @ stableDescPerm "perm" n (idx "ld")
+              sLetMut "perm" (fillE nE (isBaked n) (iLit 0)) ]
+            @ stableDescPermOf "perm" n (idx "ld")
             @ [
-              sLetMut "lam" (zerosLit n)
-              sFor "j" 0 n [ sAssign (idx "lam" (v "j")) (idx "ld" (idx "perm" (v "j"))) ]
+              sLetMut "lam" (zeros nE)
+              sAll "j" [ sAssign (idx "lam" (v "j")) (idx "ld" (idx "perm" (v "j"))) ]
               // sign fix on the eigenvector columns: Q's column j is QM's column perm(j), gathered as it is flipped
-              sLetMut "qs" (zerosLit (n * n))
-              sFor "j" 0 n
+              sLetMut "qs" (zeros square)
+              sAll "j"
                 ([ sLet "pc" (idx "perm" (v "j")) ]
-                 @ leadingSignFlip p "flip" n (fun i -> qAt i (v "pc"))
-                 @ [ sFor "i" 0 n [ sAssign (flat "qs" n (v "i") (v "j")) (mul (qAt (v "i") (v "pc")) (v "flip")) ] ])
+                 @ leadingSignFlipOf p "flip" n (fun i -> qAt i (v "pc"))
+                 @ [ sAll "i" [ sAssign (cell "qs" (v "i") (v "j")) (mul (qAt (v "i") (v "pc")) (v "flip")) ] ])
               // tuple-of-variables boundary (IRArrayLit-in-tuple gap)
-              sLet "qo" (nestedFromFlat "qs" n n) ],
+              sLet "qo" (squareFromFlat "qs" n) ],
             Some (tupleE [ v "qo"; v "lam" ]))
-    mkFunc name [ ("a", tyFloatMat n n) ]
-        (TyTuple [ tyFloatMat n n; tyFloatArr n ]) body
+
+let eighDecl (p: Prec) (name: string) (n: int) (sweeps: int) : FunctionDecl =
+    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (TyTuple [ tyArrP p [ n; n ]; tyArrP p [ n ] ]) (eighBody p (Baked n) sweeps [])
+
+/// `eighDecl` for an operand whose lengths are known only when the program runs: one routine per (sweeps, width), its
+/// n read from the operand at entry and checked square (BL8001). Same steps, so the same values as the baked routine.
+let eighRuntimeDecl (p: Prec) (name: string) (sweeps: int) : FunctionDecl =
+    let lengthOf k = syn (ExprTupleIndex (syn (ExprExtents (v "a")), syn (ExprLit (LitInt (int64 k)))))
+    let square = cmp OpEq (v "n") (v "ncols")
+    let notSquare = syn (ExprLit (LitString "eigh: the argument must be square; symmetry is assumed, not checked"))
+    let entry =
+        [ sLet "n" (lengthOf 0)
+          sLet "ncols" (lengthOf 1)
+          StmtExpr (syn (ExprApp (v "__math_converged", [ square; notSquare; syn (ExprLit (LitString "BL8001")) ]))) ]
+    let ty = TyArray (p.Ty, [ TyIdx (v "__rows"); TyIdx (v "__cols") ])
+    { mkFunc name [ ("a", ty) ] ty (eighBody p (Bound "n") sweeps entry) with ReturnType = None }
+
+// expm (scaling and squaring over the degree-18 Taylor polynomial)
+
+/// Matrix exponential e^A for a fixed n, solve-free: scale X = 2^-s A so that ||X||_1 <= theta_18 = 1.0909, evaluate
+/// the degree-18 Taylor polynomial by Horner (Y <- I + X Y / k, k = 18 .. 1), square s times. In exact arithmetic
+/// T_18(2^-s A)^(2^s) = e^(A + dA) with ||dA||_1 <= u ||A||_1 (Higham 2005's backward-error argument transplanted to
+/// Taylor; theta_18 computed with exact rational coefficients -- docs/research/latent-symmetry/RIGOR.md B6.2). s is the
+/// smallest s >= 0 with ||A||_1 / 2^s <= theta, found by a 64-step bounded halving loop with if-EXPRESSION updates
+/// (no statement-level control flow in generated bodies; 64 halvings cover ||A||_1 up to theta * 2^64) and drives a
+/// runtime-bounded squaring loop. The squaring phase can lose accuracy for highly non-normal A (Al-Mohy & Higham
+/// 2010); it is benign for the near-antisymmetric generators the symmetry-discovery lane exponentiates. Plain products
+/// throughout, so forward mode / a later reverse rule differentiate the algorithm itself -- the Fréchet derivative of
+/// the computed approximant (B6.3). theta_18 is the Float64 bound; at Float32 it is stricter than needed (a larger u
+/// admits a larger theta), so one constant serves both widths.
+let expmDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
+    let fLit = fLitP p
+    let zerosLit = zerosLitP p
+    let tyFloatMat (r: int) (c: int) = tyArrP p [ r; c ]
+    let xAt = flat "x" n
+    let yAt = flat "y" n
+    let tAt = flat "t" n
+    let theta = 1.0909
+    // t <- lhs * rhs (flat n x n operands; one accumulator seeded at +0.0, ascending kk -- the matmul convention)
+    let product (lhs: Expr -> Expr -> Expr) (rhs: Expr -> Expr -> Expr) =
+        sFor "i" 0 n
+            [ sFor "j" 0 n
+                [ sAssign (v "acc") (fLit 0.0)
+                  sFor "kk" 0 n [ sAccum (v "acc") (mul (lhs (v "i") (v "kk")) (rhs (v "kk") (v "j"))) ]
+                  sAssign (tAt (v "i") (v "j")) (v "acc") ] ]
+    let copyTToY = sFor "i" 0 n [ sFor "j" 0 n [ sAssign (yAt (v "i") (v "j")) (tAt (v "i") (v "j")) ] ]
+    // one Horner step: y <- I + (x y) / k
+    let hornerStep (k: int) =
+        [ product xAt yAt
+          sFor "i" 0 n
+            [ sFor "j" 0 n
+                [ sAssign (yAt (v "i") (v "j"))
+                          (add (ifE (cmp OpEq (v "i") (v "j"), fLit 1.0, fLit 0.0))
+                               (divE (tAt (v "i") (v "j")) (fLit (float k)))) ] ] ]
+    let body =
+        blockE (
+            [ sLetMut "x" (zerosLit (n * n))
+              sFor "i" 0 n [ sFor "j" 0 n [ sAssign (xAt (v "i") (v "j")) (idx2 "a" (v "i") (v "j")) ] ]
+              // ||A||_1 = the largest column sum of |entries|
+              sLetMut "nrm" (fLit 0.0)
+              sLetMut "cs" (fLit 0.0)
+              sFor "j" 0 n
+                [ sAssign (v "cs") (fLit 0.0)
+                  sFor "i" 0 n [ sAccum (v "cs") (absE (xAt (v "i") (v "j"))) ]
+                  sAssign (v "nrm") (ifE (cmp OpGt (v "cs") (v "nrm"), v "cs", v "nrm")) ]
+              // s squarings and the scale 2^-s, by bounded halving
+              sLetMut "s" (iLit 0)
+              sLetMut "scale" (fLit 1.0)
+              sFor "h" 0 64
+                [ sLet "need" (cmp OpGt (mul (v "nrm") (v "scale")) (fLit theta))
+                  sAssign (v "scale") (ifE (v "need", mul (v "scale") (fLit 0.5), v "scale"))
+                  sAssign (v "s") (ifE (v "need", add (v "s") (iLit 1), v "s")) ]
+              sFor "i" 0 n [ sFor "j" 0 n [ sAssign (xAt (v "i") (v "j")) (mul (xAt (v "i") (v "j")) (v "scale")) ] ]
+              // Horner from y = I
+              sLetMut "y" (zerosLit (n * n))
+              sFor "i" 0 n [ sAssign (yAt (v "i") (v "i")) (fLit 1.0) ]
+              sLetMut "t" (zerosLit (n * n))
+              sLetMut "acc" (fLit 0.0) ]
+            @ (List.concat [ for k in 18 .. -1 .. 1 -> hornerStep k ])
+            @ [ // s squarings: y <- y y
+                sForE "q" (iLit 0) (v "s") [ product yAt yAt; copyTToY ]
+                sLet "r" (nestedFromFlat "y" n n) ],
+            Some (v "r"))
+    mkFunc name [ ("a", tyFloatMat n n) ] (tyFloatMat n n) body
 
 // eig (general non-symmetric: Hessenberg + Francis double-shift QR)
 
-/// General real eigenvalues for a fixed (n, maxIter): (LRE, LIM) sorted by DESCENDING modulus, STABLY (equal moduli
-/// keep their extraction order, `stableDescPerm`), so a conjugate pair comes out adjacent with +im first, as extracted.
+/// The moduli of two eigenvalues of `m.eig` are a TIE when they differ by at most this many times n * EigEps, relative
+/// to the largest modulus (decision G570): 4e-12 n at Float64, 4e-6 n at Float32. EigEps, the size of a subdiagonal the
+/// iteration drops, sets the scale and not machine epsilon, because that is what decides the last digits of a modulus.
+/// Measured on `oracles/math/Eig.fs` with matrices Q T Q^T of known moduli, 2,000 for each size: for a normal matrix
+/// (n = 3 .. 12) the largest error was 30 eps; with an upper triangle of size 0.1 it was 1.5e4 eps (3.4e-12), and with
+/// one of size 1 it was over the tolerance in under 1% of the matrices up to n = 8.
+let eigTieFactor = 4.0
+
+/// General real eigenvalues for a fixed (n, maxIter): (LRE, LIM) sorted by DESCENDING modulus. Moduli that are a tie
+/// (`eigTieFactor`) are ordered by the larger real part, then by the larger imaginary part, so 0.7 comes before -0.7 and
+/// a conjugate pair is adjacent with +im first. A tie is not transitive, so it is a RUN that is ordered: the sorted
+/// moduli are cut where one is more than the tolerance below the one before it.
 /// A non-finite operand panics BL8008; a budget the iteration does not converge within panics BL8010.
 /// Mirrors math/Eig.fs operation-for-operation (Householder Hessenberg, windowed Francis double-shift QR with a
 /// fixed budget, quasi-triangular extraction), so values agree with the oracle to the ulp.
@@ -530,6 +698,8 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
     let bint c = ifE (c, iLit 1, iLit 0)
     let isOne e = cmp OpEq e (iLit 1)
     let one_ = iLit 1
+    /// A comparison as the integer 0 or 1.
+    let flag (op: BinOp) a b = syn (ExprApp (v "Int64", [ cmp op a b ]))
     let epsE = fLit p.EigEps
     let tinyE = fLit p.Tiny
     let kp1 = add (v "k") one_
@@ -676,15 +846,14 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
     //      a budget too small for the operand leaves one open: BL8010, the language's "budget ran out" code ----
     let converged =
         if n < 3 then [] else
-        // one scan of the operand (as the max scan it replaces): |x| - |x| is +0.0 for a finite cell and NaN for a NaN
-        // or infinite one, so the sum is exactly 0.0 iff every cell is finite
+        // one scan of the operand: the number of cells that are not finite
         [ sLetMut "fin" (fLit 0.0)
           sFor "i" 0 n
             [ sFor "j" 0 n
-                [ sLet "mag" (absE (idx2 "a" (v "i") (v "j")))
-                  sAccum (v "fin") (sub (v "mag") (v "mag")) ] ]
+                [ sLet "cell" (idx2 "a" (v "i") (v "j"))
+                  sAccum (v "fin") (ifE (isFiniteP p (v "cell"), fLit 0.0, fLit 1.0)) ] ]
           sConverged (cmp OpEq (v "fin") (fLit 0.0))
-              "eig: the operand holds NaN/Inf -- the Francis QR iteration did not converge"
+              eigRefused
           sBudgetSpent (cmp OpLe (v "hi") (iLit 1))
               $"eig: the Francis QR iteration did not converge within its budget (MAXITER = {maxIter}) -- its spectrum stalls the shift strategy (e.g. equal-modulus roots of unity) or the budget is too small for it: raise it with m.eig(A, MAXITER)" ]
     // ---- extraction: 1x1 blocks real, 2x2 blocks via the quadratic ----
@@ -728,15 +897,32 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
                                ifE (isOne (v "fdpos"), fLit 0.0, syn (ExprUnaryOp (OpNeg, v "rt"))),
                                idx "lim" (v "k2")))
               sAssign (v "skip") (v "fpair") ]
-          // sort keys: modulus^2, computed once per eigenvalue (a conjugate pair's two keys are the same bits)
-          sLetMut "mk" (zerosLit n)
+          // the moduli, over the largest component: no square overflows or underflows
+          sLetMut "big" (fLit 0.0)
           sFor "j" 0 n
-            [ sAssign (idx "mk" (v "j")) (add (mul (idx "lre" (v "j")) (idx "lre" (v "j")))
-                                             (mul (idx "lim" (v "j")) (idx "lim" (v "j")))) ]
-          // the stable descending order by modulus (ties keep extraction order, so a conjugate pair stays adjacent and
-          // +im first), applied by one gather per output
+            [ sAssign (v "big") (ifE (cmp OpGt (absE (idx "lre" (v "j"))) (v "big"), absE (idx "lre" (v "j")), v "big"))
+              sAssign (v "big") (ifE (cmp OpGt (absE (idx "lim" (v "j"))) (v "big"), absE (idx "lim" (v "j")), v "big")) ]
+          sLet "scale" (ifE (cmp OpGt (v "big") (fLit 0.0), v "big", fLit 1.0))
+          sLetMut "mk" (zerosLit n)
+          sLetMut "top" (fLit 0.0)
+          sFor "j" 0 n
+            [ sLet "xr" (divE (idx "lre" (v "j")) (v "scale"))
+              sLet "xi" (divE (idx "lim" (v "j")) (v "scale"))
+              sAssign (idx "mk" (v "j")) (sqrtE (add (mul (v "xr") (v "xr")) (mul (v "xi") (v "xi"))))
+              sAssign (v "top") (ifE (cmp OpGt (idx "mk" (v "j")) (v "top"), idx "mk" (v "j"), v "top")) ]
           sLetMut "perm" (zerosIntLit n) ]
+        // descending modulus; then the runs of moduli that are a tie, and the tie rule inside each run
         @ stableDescPerm "perm" n (idx "mk")
+        @ [ sLet "tie" (mul (fLit (eigTieFactor * float n * p.EigEps)) (v "top"))
+            sLetMut "run" (zerosIntLit n)
+            sFor "kk" 1 n
+              [ sLet "pa" (idx "perm" (sub (v "kk") one_))
+                sLet "pb" (idx "perm" (v "kk"))
+                sAssign (idx "run" (v "pb"))
+                        (add (idx "run" (v "pa")) (flag OpGt (sub (idx "mk" (v "pa")) (idx "mk" (v "pb"))) (v "tie"))) ]
+            permPass "perm" n (fun later earlier ->
+                let at (arr: string) (op: BinOp) = flag op (idx arr later) (idx arr earlier)
+                mul (at "run" OpEq) (add (at "lre" OpGt) (mul (at "lre" OpEq) (at "lim" OpGt)))) ]
         @ [ sLetMut "sre" (zerosLit n)
             sLetMut "sim" (zerosLit n)
             sFor "j" 0 n
@@ -744,7 +930,7 @@ let eigDecl (p: Prec) (name: string) (n: int) (maxIter: int) : FunctionDecl =
                 sAssign (idx "sre" (v "j")) (idx "lre" (v "pc"))
                 sAssign (idx "sim" (v "j")) (idx "lim" (v "pc")) ] ]
     let body =
-        blockE (copyIn @ scratch @ hess @ francis @ converged @ extract,
+        blockE ((if n < 3 then [] else finiteOperand p n n eigRefused) @ copyIn @ scratch @ hess @ francis @ converged @ extract,
                    Some (tupleE [ v "sre"; v "sim" ]))
     mkFunc name [ ("a", tyFloatMat n n) ] (TyTuple [ tyFloatArr n; tyFloatArr n ]) body
 
@@ -777,26 +963,6 @@ let unfoldDecl (p: Prec) (name: string) (dims: int list) (mode: int) : FunctionD
             Some (nestedFromFlat "o" rows cols))
     mkFunc name [ ("x", tyFloatTensor dims) ] (tyFloatMat rows cols) body
 
-/// BLADE_MODE_PRODUCT_DEST (rule `mode-product-dest v1`, PM31), an OPT-IN arm:
-/// `1`/`on` = the mode product fills its rank-N result in place; unset/`0`/`off` = the
-/// flat work array plus its rank-N reshape copy (the default). Measured on bench
-/// tensorop (full, 89 x 97 x 101; 11 interleaved runs): peak 39.5 -> 32.9 MB but wall
-/// 172 -> 189 ms (the nested-pointer cell store is slower than the flat one), so the
-/// flat form stays the default. Read per call.
-let modeProductDestEnabled () = Blade.Toolchain.envFlag Blade.Knobs.modeProductDest false
-
-/// The decision record (one per generated mode-product instance).
-let recordModeProductDest (name: string) (applied: bool) (dims: int list) (mode: int) (jOut: int) =
-    let shape = dims |> List.map string |> String.concat " x "
-    let cells = dims |> List.mapi (fun k d -> if k = mode then jOut else d) |> List.fold (*) 1
-    Blade.Effects.Decisions.record
-        { Blade.Effects.Rule = "mode-product-dest"; Version = 1
-          Span = noSpan; Subject = name
-          Outcome = (if applied then Blade.Effects.Applied else Blade.Effects.Declined "opt-in (BLADE_MODE_PRODUCT_DEST=1): the in-place fill measured slower than the flat work array on bench tensorop (wall 172 -> 189 ms) while saving one tensor of peak (39.5 -> 32.9 MB)")
-          Evidence =
-            [ sprintf "mode-%d product of a %s tensor: the rank-%d result (%d cells) is filled in place, each cell one ascending chain from +0.0 over the mode index" mode shape dims.Length cells
-              sprintf "cost: peak -%d cells (no flat work array beside the result) and one copy pass fewer; the contraction order is unchanged" cells ] }
-
 /// The forced rank-N map over static ranges: `method_for(range<Idx<d0>>, .., range<Idx<dk>>) <@> lambda(n0, .., nk)
 /// -> cell |> compute`. The declarative form of a loop nest whose every iteration writes its own output cell once
 /// (class P of the P3-24 census): the cell is computed straight into the result's pool, no flat work array, no reshape.
@@ -815,52 +981,17 @@ let sumRange (n: int) (var: string) (term: Expr) (seed: Expr) : Expr =
                             syn (ExprLambda (ps, None, term))))
     syn (ExprReduce (m, syn (ExprSection OpAdd), Some seed, None))
 
-/// A rank-N zero tensor: `method_for(range<Idx<d0>>, .., range<Idx<dk>>) <@> lambda(..) -> 0.0 |> compute`.
-let zerosN (p: Prec) (dims: int list) : Expr =
-    let fLit = fLitP p
-    let names = dims |> List.mapi (fun k _ -> sprintf "__zn%d" k)
-    let ops = dims |> List.map (fun d -> syn (ExprRange [ TyIdx (iLit d) ]))
-    let ps : LambdaParam list = names |> List.map (fun nm -> { Name = nm; Type = None; Default = None; NameSpan = noSpan })
-    syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply, syn (ExprMethodFor ops), syn (ExprLambda (ps, None, fLit 0.0))))))
-
 /// Mode-n product for a fixed shape: Y = X x_mode U with U: jOut x I_mode -- Y(..., r, ...) = Sum_t U(r,t)*X(..., t, ...).
-/// Output shape = dims with dims[mode] := jOut. The nest runs over the OUTPUT multi-index; `acc` is hoisted.
+/// Output shape = dims with dims[mode] := jOut. The declarative form, one map over the output's multi-index whose cell
+/// is a sum over t: a contraction of two dense operands, which the C++ lane runs on matmul's register tile
+/// (CodeGenLoopNest.tryGenContraction). No work array, no reshape: the map writes the result.
 let modeProductDecl (p: Prec) (name: string) (dims: int list) (mode: int) (jOut: int) : FunctionDecl =
-    let fLit = fLitP p
-    let zerosLit = zerosLitP p
-    let tyFloatMat (r: int) (c: int) = tyArrP p [ r; c ]
-    let tyFloatTensor (dims: int list) = tyArrP p dims
-    let nRank = dims.Length
-    let iMode = dims[mode]
     let outDims = dims |> List.mapi (fun k d -> if k = mode then jOut else d)
-    let outStrides = [ for k in 0 .. nRank - 1 -> prodInts (List.skip (k + 1) outDims) ]
-    let ovars = [ for k in 0 .. nRank - 1 -> $"o{k}" ]
-    let flatOut =
-        [ for k in 0 .. nRank - 1 -> mul (v ovars[k]) (iLit outStrides[k]) ]
-        |> List.reduce add
-    let readX =
-        syn (ExprApp (v "x", [ for k in 0 .. nRank - 1 -> if k = mode then v "t" else v ovars[k] ]))
-    // DESTINATION FORM (PM31, round 4 wave 4 lane F item F3; BLADE_MODE_PRODUCT_DEST,
-    // rule `mode-product-dest v1`): the product used to fill a FLAT work array and
-    // return its rank-N reshape -- a second tensor-sized pool and a copy pass. It now
-    // fills the rank-N result in place (`o(o0, .., oN) = acc`) and returns it: the
-    // same cells, each the same ascending chain from the same +0.0 seed, one pool.
-    // OPT-IN (`1`): measured slower, see modeProductDestEnabled.
-    let dest = modeProductDestEnabled ()
-    recordModeProductDest name dest dims mode jOut
-    let inner =
-        [ sAssign (v "acc") (fLit 0.0)
-          sFor "t" 0 iMode [ sAccum (v "acc") (mul (idx2 "u" (v ovars[mode]) (v "t")) readX) ]
-          (if dest then sAssign (syn (ExprApp (v "o", ovars |> List.map v))) (v "acc")
-           else sAssign (idx "o" flatOut) (v "acc")) ]
-    let body =
-        blockE (
-            sLetMut "o" (if dest then zerosN p outDims else zerosLit (prodInts outDims))
-            :: sLetMut "acc" (fLit 0.0)
-            :: loopNest ovars outDims inner,
-            Some (if dest then v "o" else nestedFromFlatN "o" outDims 0))
-    mkFunc name [ ("x", tyFloatTensor dims); ("u", tyFloatMat jOut iMode) ]
-        (tyFloatTensor outDims) body
+    let ovars = dims |> List.mapi (fun k _ -> $"o{k}")
+    let readX = syn (ExprApp (v "x", ovars |> List.mapi (fun k o -> if k = mode then v "t" else v o)))
+    let cell = sumRange dims[mode] "t" (mul (idx2 "u" (v ovars[mode]) (v "t")) readX) (fLitP p 0.0)
+    mkFunc name [ ("x", tyArrP p dims); ("u", tyArrP p [ jOut; dims[mode] ]) ] (tyArrP p outDims)
+        (mapRanges outDims ovars cell)
 
 // det / inv / cholesky / qr -- the direct (one-pass, no iteration budget) dense kernels
 
@@ -907,7 +1038,7 @@ let detDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                         [ sAssign (wAt (v "i") (v "j")) (sub (wAt (v "i") (v "j")) (mul (v "factor") (wAt (v "k") (v "j")))) ] ] ] ],
             // (`+ 0.0`: a zero determinant is +0.0 whatever the exchanges did to its sign)
             Some (add (v "d") (fLit 0.0)))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
+    mkNativeFunc "det" name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
 
 /// The inverse of an n x n matrix, row by row from one LU factorization: row j of A^-1 is the x with A^T x = e_j, so each
 /// row is written in place by one `lu_solve_t`. A singular matrix is BL8007, raised by the factorization.
@@ -925,7 +1056,7 @@ let invDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                     (blockE (
                         [ sLet "e" (over "i" (ifE (cmp OpEq (v "i") (v "j"), fLitP p 1.0, fLitP p 0.0))) ],
                         Some (syn (ExprApp (v "__math_lu_solve_t", [ half 0L; half 1L; v "e" ])))))))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "inv" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The Cholesky factor of a symmetric positive-definite n x n matrix: lower-triangular L with A = L L^T and a positive
 /// diagonal. Row by row (Cholesky-Banachiewicz): every inner sum runs along two rows of the row-major factor. Only the
@@ -945,7 +1076,7 @@ let choleskyDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                   sConverged (cmp OpGt (v "d") (fLitP p 0.0)) "cholesky: the matrix is not positive definite"
                   sAssign (lAt (v "i") (v "i")) (sqrtE (v "d")) ] ],
             Some (nestedFromFlat "l" n n))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "cholesky" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The thin QR factorization of an m x n matrix, r = min(m, n): A = Q R with Q m x r (orthonormal columns) and R r x n,
 /// upper triangular with a diagonal that is not negative -- which makes the factors unique when A has full rank.
@@ -1005,7 +1136,7 @@ let qrDecl (p: Prec) (name: string) (m: int) (n: int) : FunctionDecl =
                                   ifE (cmp OpEq (v "i") (v "j"), absE (idx "diag" (v "i")),
                                        ifE (cmp OpLt (idx "diag" (v "i")) (fLit 0.0), flip (cAt (v "j") (v "i")), cAt (v "j") (v "i")))))) ],
             Some (tupleE [ v "qm"; v "rm" ]))
-    mkFunc name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
+    mkNativeFunc "qr" name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
 
 // hosvd -- orchestration over generated helpers (never inlined: the body only chains calls, respecting the g++ compile budget)
 

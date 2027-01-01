@@ -1,0 +1,17 @@
+== halofold (time the program reports: fills, kernel, sums; blade-mt1 is the threaded build at one thread; blade-cpp-stored is built with BLADE_GATHER_ELIDE=0)
+  ./blade-cpp          checksum -20099.9999999816  peak 13 MB
+  ./blade-cpp-stored   checksum -20099.9999999816  peak 13 MB
+  ./blade-llvm         checksum -20099.9999999752  peak 13 MB
+  ./blade-mt1          checksum -20099.9999999816  peak 13 MB
+  ./c-gcc              checksum -20099.9999999897  peak 13 MB
+  ./c-clang            checksum -20099.999999984  peak 13 MB
+  ./c-gcc-512          checksum -20099.9999999859  peak 13 MB
+  ./c-clang-512        checksum -20099.9999999855  peak 13 MB
+     7.723 ms median       7.648 min       7.936 max  spread   3.7%  x 1.000 of first   ./blade-cpp
+     7.768 ms median       7.624 min       7.966 max  spread   4.4%  x 1.006 of first   ./blade-cpp-stored
+     7.141 ms median       7.065 min       7.328 max  spread   3.7%  x 0.925 of first   ./blade-llvm
+     7.718 ms median       7.634 min       7.948 max  spread   4.1%  x 0.999 of first   ./blade-mt1
+     8.477 ms median       8.412 min       8.589 max  spread   2.1%  x 1.098 of first   ./c-gcc
+     3.398 ms median       3.363 min       3.461 max  spread   2.9%  x 0.440 of first   ./c-clang
+     5.544 ms median       5.495 min       5.736 max  spread   4.3%  x 0.718 of first   ./c-gcc-512
+     3.117 ms median       3.098 min       3.133 max  spread   1.1%  x 0.404 of first   ./c-clang-512

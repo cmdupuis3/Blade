@@ -1,9 +1,7 @@
-// TEST: Reduce Deferred Packed Output (rejects)
-// ERROR: BL3026
-// reduce() over a deferred computation whose output is compact symmetric
-// storage is rejected with the same canonical-vs-logical guidance as the
-// array form: folding canonical cells and folding logical (mirrored)
-// cells differ.
+// TEST: Reduce Deferred Packed Output
+// Refused (BL3026) until decision L11: a partial fold over a computation whose output is compact
+// symmetric folds the LOGICAL cells, as over the stored array: the row sums of the full matrix.
 let A = Float64([1.0, 2.0, 3.0])
 let k = lambda(x, y) where comm(x, y) -> x * y
 let s = reduce(method_for(A, A) <@> k, (+))
+// EXPECT: s = [6.0, 12.0, 18.0]

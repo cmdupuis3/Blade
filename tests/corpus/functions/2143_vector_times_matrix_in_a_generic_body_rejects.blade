@@ -1,0 +1,7 @@
+// TEST: A vector times a matrix in a generic body is refused as the written one is (rejects)
+// Gap G1119's elementwise form: BL9002 ("invalid types for array subscript").
+// ERROR: BL3027
+function k(x: T^1, y: U) = x * y
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ms: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let r = k(xs, ms)

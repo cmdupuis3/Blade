@@ -17,6 +17,12 @@ type VirtualKind =
     | VirtualRange of offset: IRExpr option  // range<I>: elem = i + offset
     | VirtualReverse      // reverse<I>: elem = (n - 1 - i)
 
+/// An ordinary rectangular axis: one coordinate, no symmetry, no dependence on another axis, no halo window. An array
+/// of such axes, and every block that leading subscripts select from it, is one run of its pool in row-major order.
+let isPlainDenseAxis (ix: IRIndexType) : bool =
+    ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone && ix.Dependencies.IsEmpty
+    && (match ix.Tag with Some t -> not (t.StartsWith "__halowin") | None -> true)
+
 /// Per-array element peeling info at a loop level
 type ElementBinding = {
     /// Which input array this element comes from (0-based)
@@ -43,6 +49,11 @@ type ElementBinding = {
     /// distinguish a halo window over a compound domain (ordinal + cidx
     /// alias) from a plain compound coordinate binding.
     SlotTag: string option
+    /// The peel of this level leaves ONE plain dense axis of a literal length,
+    /// under a plain dense axis: consecutive rows are consecutive runs of the
+    /// array's pool, so the row may be addressed without the row table
+    /// (CodeGenLoopNest.directRowPeel, rule `direct-rows`).
+    RowsAreRuns: bool
 }
 
 /// A single loop level: how to iterate + what to peel
@@ -290,6 +301,12 @@ type FlatEpilogue = {
     ChainStep: string -> string
     /// Called when the flat emitter placed the form (publishes to the plan).
     OnEmitted: unit -> unit
+    /// The same for the sibling maps' shared walk, which folds in a form of its
+    /// own (the argument: the walk opens a team).
+    OnCarried: bool -> unit
+    /// Called with the reason when an emitter that took the producer's loop
+    /// over (the sibling maps' shared sweep) did not place the form.
+    OnDeclined: string -> unit
     /// A7c: the producer-input legs riding the same sweep (empty = none).
     /// Only the serial forms (FlatChain, FlatLanesSerial) carry them; when
     /// the form is placed the legs are placed with it (OnEmitted publishes
@@ -553,52 +570,8 @@ let hasRealSymmetry (symmVec: int list) : bool =
     |> List.pairwise
     |> List.exists (fun (a, b) -> a = b)
 
-/// Build symmetry vector from output type: consecutive equal values
-/// indicate symmetric dimensions.
-let buildSymmVec (outputType: IRType) : int list =
-    match outputType with
-    | ArrayElem arr ->
-        let mutable symmVec = []
-        let mutable groupNum = 1
-        let mutable prevSymm = None
-        
-        for idx in arr.IndexTypes do
-            // A wreath group has no (SYMM) encoding: the vector says "these
-            // adjacent axes form ONE shrinking simplex", and a wreath's axes
-            // shrink per level, not uniformly. The alternative to refusing is a
-            // symmVec that describes a different array than the one the type
-            // names, so refuse.
-            if idx.Symmetry = SymWreath then
-                Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
-            for compIdx in 0 .. idx.Rank - 1 do
-                // Hermitian shares the symmetric storage layout: the upper
-                // triangle is stored compactly (same {1,1,..} mask as SymIdx),
-                // and the lower triangle is recovered by conjugation at read
-                // time. So Hermitian groups identically to symmetric here; only
-                // the READ path differs (std::conj on lower-triangle access).
-                let isSymmetric =
-                    (idx.Symmetry = SymSymmetric || idx.Symmetry = SymHermitian) && idx.Rank > 1
-                if isSymmetric && compIdx > 0 then
-                    // Continue same group
-                    symmVec <- symmVec @ [groupNum]
-                else
-                    // Start new group
-                    if prevSymm = Some true && compIdx = 0 then
-                        groupNum <- groupNum + 1
-                    symmVec <- symmVec @ [groupNum]
-                    if not isSymmetric then
-                        groupNum <- groupNum + 1
-                prevSymm <- Some isSymmetric
-        symmVec
-    | _ -> []
-
-/// Like buildSymmVec, but groups ALL compact classes (symmetric, Hermitian, AND
-/// antisymmetric) into shared storage groups, and returns a parallel per-group
-/// STRICT mask. buildSymmVec deliberately treats antisym as non-symmetric (one
-/// singleton group per dim) because plain antisym storage uses a SEPARATE
-/// all-spanning allocate_antisym. For the PER-GROUP-STRICT path we instead want
-/// an antisym group to be one compact SYMM group (so storage shrinks) with its
-/// strictness carried in STRICT. Returns (symmVec, strictVec) of equal length:
+/// The storage group and strictness masks must agree on every boundary.
+/// Returns (symmVec, strictVec) of equal length:
 ///   symmVec[d]   = storage group number at dim d (adjacent-equal = same group)
 ///   strictVec[d] = 1 if that group drops its diagonal (antisym), else 0
 /// A dense/freed axis (arity-1 SymNone) is its own group with strict 0.
@@ -639,6 +612,15 @@ let buildSymmVecWithStrict (outputType: IRType) : (int list * int list) =
                 prevCompact <- Some isCompact
         (symmVec, strictVec)
     | _ -> ([], [])
+
+/// A single all-strict block has its own allocator, which supplies the
+/// all-ones group mask itself. In a product, use the very same groups as
+/// allocate_strict. Splitting a strict block into singleton dimensions
+/// allocates dense rows with gaps between the values written by the nest.
+let buildSymmVec (outputType: IRType) : int list =
+    match outputType with
+    | ArrayElem { IndexTypes = [ix] } when ix.Symmetry = SymAntisymmetric -> [1 .. ix.Rank]
+    | _ -> fst (buildSymmVecWithStrict outputType)
 
 // Index-type behavior interface (the storage-class abstraction).
 //
@@ -1180,6 +1162,16 @@ let buildLoopNestCodeGen
             ArrayRank = arrRank
             Virtual = virtualKind
             SlotTag = slotTag
+            RowsAreRuns =
+                virtualKind.IsRealArray && arrRank = rankComponent + 2
+                && (match arrType with
+                    | Some t when not t.IsVirtual ->
+                        (match slotAt t.IndexTypes rankComponent, slotAt t.IndexTypes (rankComponent + 1) with
+                         | Some here, Some row ->
+                             isPlainDenseAxis here && isPlainDenseAxis row
+                             && (match row.Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false)
+                         | _ -> false)
+                    | _ -> false)
         }
     
     let bindings =
@@ -1197,17 +1189,22 @@ let buildLoopNestCodeGen
             let sharedRecords = info.SharedIndexTypes
             // Reference first real array for extent lookups
             let refArrayName = if not (List.isEmpty arrayNames) then arrayNames[0] else "arr0"
+            // The loop levels of a record: its axes, but ONE for a record of kept
+            // cells (compound, sparse), whatever the number of coordinates in a key --
+            // the nest walks the cells (buildRawLoopLevels' rule; gap G1466: a level for
+            // each coordinate read `.data` of a cell).
+            let levelsOf (sr: IRIndexType) = match sr with IxCompound -> 1 | _ -> sr.Rank
             // Base dim in refArray's extents for each record = cumulative prior
-            // rank; also equals the record's base global loop level.
+            // levels; also equals the record's base global loop level.
             let baseDims =
                 sharedRecords
-                |> List.scan (fun acc sr -> acc + sr.Rank) 0
+                |> List.scan (fun acc sr -> acc + levelsOf sr) 0
                 |> List.take sharedRecords.Length
             List.zip sharedRecords baseDims
             |> List.collect (fun (sr, baseDim) ->
                 let isAntisymmetric = sr.Symmetry = SymAntisymmetric
                 let isTriangular = sr.Symmetry = SymSymmetric || isAntisymmetric
-                [0 .. sr.Rank - 1] |> List.map (fun k ->
+                [0 .. levelsOf sr - 1] |> List.map (fun k ->
                     let level = baseDim + k
                     let indexName = $"__i{level}"
                     // Triangular bounds chain within the RECORD's own levels only.

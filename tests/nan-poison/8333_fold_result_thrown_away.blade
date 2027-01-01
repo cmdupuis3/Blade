@@ -1,0 +1,10 @@
+// TEST: the result of a fold as such is not a store
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function f(b: Array<Float64 like I>, d: Float64) -> Float64 = {
+    let s = reduce(method_for(b) <@> lambda(x) -> d / (x - x), (+), 0.0)
+    if d == 0.0 then 5.0 else s
+}
+let y = f(a, z)
+// EXPECT: y = 5.0

@@ -1,0 +1,10 @@
+// TEST: A Reduction Join Over A Shared Producer Of A Run-Time Range
+// Gap G209, the rest of it: the two legs fold one map over `0..n`, whose bound is read once, at the first leg
+// (decision G601). The C++ lane refused it (BL7004) while no order was defined.
+// EXPECT: r = 25
+function h(n: Int64) -> Int64 = {
+    let p = method_for(0..n) <@> lambda(k) -> k * 2
+    let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(p, (+), 1))
+    s + t
+}
+let r = h(4)

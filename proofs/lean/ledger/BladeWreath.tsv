@@ -1,0 +1,86 @@
+rocq_name	status	lean_ref	note
+permutes_id	ported	Blade.Wreath.permutes_id	
+permutes_compose	ported	Blade.Wreath.permutes_compose	
+NoDup_map_injective	mathlib	List.Nodup.map_on	the same statement
+perm_map_seq	ported	Blade.Wreath.perm_map_seq	Permutation is List.Perm; seq 0 r is List.range' 0 r
+sum_perm	mathlib	List.Perm.sum_eq	fold_right Nat.add 0 is List.sum; Permutation is List.Perm
+symsum_symmetric	ported	Blade.Wreath.symsum_symmetric	
+block_product_symmetry_soundness	ported	Blade.Wreath.block_product_symmetry_soundness	
+left_block_symmetry	ported	Blade.Wreath.left_block_symmetry	
+right_block_symmetry	ported	Blade.Wreath.right_block_symmetry	
+block_canonical_access_general	ported	Blade.Wreath.block_canonical_access_general	
+block_product_symmetry_nonvacuous	ported	Blade.Wreath.block_product_symmetry_nonvacuous	
+wreath_block_swap	ported	Blade.Wreath.wreath_block_swap	
+wreath_block_product	ported	Blade.Wreath.wreath_block_product	
+wreath_full_invariance	ported	Blade.Wreath.wreath_full_invariance	
+tab_sym	ported	Blade.Wreath.tab_sym	
+evalT_is_kernel	ported	Blade.Wreath.evalT_is_kernel	
+perms4_card	ported	Blade.Wreath.perms4_card	
+cells4_card	ported	Blade.Wreath.cells4_card	
+perms4_are_bijections	ported	Blade.Wreath.perms4_are_bijections	
+perms4_distinct	ported	Blade.Wreath.perms4_distinct	nodup is List.dedup
+block_group_is_group	ported	Blade.Wreath.block_group_is_group	
+wreath_group_is_group	ported	Blade.Wreath.wreath_group_is_group	
+block_subgroup_of_wreath	ported	Blade.Wreath.block_subgroup_of_wreath	
+groups_are_permutations	ported	Blade.Wreath.groups_are_permutations	
+mult_is_commutative	mathlib	Nat.mul_comm	the same statement
+Adist_sym	ported	Blade.Wreath.Adist_sym	
+Bdist_sym	ported	Blade.Wreath.Bdist_sym	
+dist_block_product_holds	ported	Blade.Wreath.dist_block_product_holds	
+block_swap_not_licensed	ported	Blade.Wreath.block_swap_not_licensed	
+block_swap_absent_distinct	ported	Blade.Wreath.block_swap_absent_distinct	
+Aidm_sym	ported	Blade.Wreath.Aidm_sym	
+s4_orbit_not_licensed	ported	Blade.Wreath.s4_orbit_not_licensed	
+same_s4_orbit	ported	Blade.Wreath.same_s4_orbit	
+s4_orbit_witness	ported	Blade.Wreath.s4_orbit_witness	
+cross_block_swap_absent_repeated	ported	Blade.Wreath.cross_block_swap_absent_repeated	
+distinct_stabilizer_count	ported	Blade.Wreath.distinct_stabilizer_count	
+distinct_stabilizer_is_block_group	ported	Blade.Wreath.distinct_stabilizer_is_block_group	
+repeated_stabilizer_count	ported	Blade.Wreath.repeated_stabilizer_count	
+repeated_stabilizer_is_wreath	ported	Blade.Wreath.repeated_stabilizer_is_wreath	
+idm_stabilizer_is_wreath	ported	Blade.Wreath.idm_stabilizer_is_wreath	
+block_lt_wreath_lt_s4	ported	Blade.Wreath.block_lt_wreath_lt_s4	
+degeneracy_criterion	ported	Blade.Wreath.degeneracy_criterion	lst_eqb and grp_eqb are structural Boolean equalities, not built from list_eq_dec; the destructuring let is a match
+degenerate_witness_is_full_s4	ported	Blade.Wreath.degenerate_witness_is_full_s4	
+block_group_always_licensed	ported	Blade.Wreath.block_group_always_licensed	
+first_block_swap	ported	Blade.Wreath.first_block_swap	
+second_block_swap	ported	Blade.Wreath.second_block_swap	
+both_blocks_swap	ported	Blade.Wreath.both_blocks_swap	
+canon2_sorted	ported	Blade.Wreath.canon2_sorted	the destructuring let is written with projections; le_dec is a decidable if
+block_canonical_access	ported	Blade.Wreath.block_canonical_access	the destructuring lets are written with projections
+symtab_sym	ported	Blade.Wreath.symtab_sym	
+U6_sym	ported	Blade.Wreath.U6_sym	
+V6_sym	ported	Blade.Wreath.V6_sym	
+evalTf_is_kernel	ported	Blade.Wreath.evalTf_is_kernel	
+cells6_card	ported	Blade.Wreath.cells6_card	
+distinct6_stabilizer_is_block_group	ported	Blade.Wreath.distinct6_stabilizer_is_block_group	
+distinct6_stabilizer_count	ported	Blade.Wreath.distinct6_stabilizer_count	
+repeated6_stabilizer_is_wreath	ported	Blade.Wreath.repeated6_stabilizer_is_wreath	
+repeated6_add_stabilizer_is_wreath	ported	Blade.Wreath.repeated6_add_stabilizer_is_wreath	
+rank1_6_degenerates_to_s4	ported	Blade.Wreath.rank1_6_degenerates_to_s4	
+additive_rank1_6_degenerates_to_s4	ported	Blade.Wreath.additive_rank1_6_degenerates_to_s4	
+additive_locus_is_kernel_relative	ported	Blade.Wreath.additive_locus_is_kernel_relative	
+perms720_card	ported	Blade.Wreath.perms720_card	
+perms720_are_bijections	ported	Blade.Wreath.perms720_are_bijections	
+perms720_distinct	ported	Blade.Wreath.perms720_distinct	nodup is List.dedup; kernel computation
+block36_card	ported	Blade.Wreath.block36_card	
+wreath72_card	ported	Blade.Wreath.wreath72_card	
+block36_is_group	ported	Blade.Wreath.block36_is_group	
+wreath72_is_group	ported	Blade.Wreath.wreath72_is_group	
+block36_subgroup_of_wreath72	ported	Blade.Wreath.block36_subgroup_of_wreath72	
+symtab3_perm	ported	Blade.Wreath.symtab3_perm	
+symtab3_S3	ported	Blade.Wreath.symtab3_S3	
+cells_r3_card	ported	Blade.Wreath.cells_r3_card	
+evalT3_is_kernel	ported	Blade.Wreath.evalT3_is_kernel	
+repeated_r3_stabilizer_is_wreath	ported	Blade.Wreath.repeated_r3_stabilizer_is_wreath	kernel computation (decide +kernel, about 30 s): the Boolean conjunction over the 729 tuples stops at the first failing tuple, so only the 72 stabilizing permutations are checked in full
+repeated_r3_stabilizer_count	ported	Blade.Wreath.repeated_r3_stabilizer_count	
+repeated_r3_add_stabilizer_is_wreath	ported	Blade.Wreath.repeated_r3_add_stabilizer_is_wreath	kernel computation
+distinct_r3_stabilizer_is_block_group	ported	Blade.Wreath.distinct_r3_stabilizer_is_block_group	kernel computation
+distinct_r3_stabilizer_count	ported	Blade.Wreath.distinct_r3_stabilizer_count	
+noncomm_r3_loses_the_swap	ported	Blade.Wreath.noncomm_r3_loses_the_swap	kernel computation
+block36_lt_wreath72_lt_s6	ported	Blade.Wreath.block36_lt_wreath72_lt_s6	
+r3_pinned_are_not_wreath	ported	Blade.Wreath.r3_pinned_are_not_wreath	
+r3_cross_one_violates	ported	Blade.Wreath.r3_cross_one_violates	
+r3_interleave_violates	ported	Blade.Wreath.r3_interleave_violates	
+r3_sixcycle_violates	ported	Blade.Wreath.r3_sixcycle_violates	
+rank1_r3_admits_the_pinned_refutations	ported	Blade.Wreath.rank1_r3_admits_the_pinned_refutations	

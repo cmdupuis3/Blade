@@ -58,7 +58,7 @@ let private placedFields : (Type * string list) list =
       typeof<IRCallable>,
           [ "Id"; "Name"; "SourceName"; "Params"; "RetType"; "Body"; "IsStatic"; "IsCommutative"; "CommGroups"; "AntisymGroups"
             "FoldAssoc"; "Parallelism"; "IsOmpParallel"; "IsCudaKernel"; "CudaBlockSize"; "IsMpiParallel"; "IsArityPoly"
-            "ArityParam"; "IsRepro"; "Captures"; "SignParities"; "Effects"; "HoistFrame" ] ]
+            "ArityParam"; "IsRepro"; "NativeBody"; "Captures"; "SignParities"; "Effects"; "HoistFrame" ] ]
 
 /// The fields of the records above that nobody has placed, `Record.Field`: a
 /// task is not keyed while there is one. Empty in a compiler whose tests pass.
@@ -133,6 +133,8 @@ let private unaryOp (p: Printer) (op: IRUnaryOp) =
     | IRMath name -> p.Out ("math:" + quote name)
     // the cast's location is a panic's report position, not its meaning
     | IRCast (et, _) -> p.Out ("cast:" + Blade.StableKey.text et)
+    | IRNanTest (site, _) -> p.Out ("nan-test:" + quote (nanSiteMessage site))
+    | IRIsNan -> p.Out "isnan"
 
 let rec private ty (p: Printer) (t: IRType) : unit =
     match t with
@@ -268,7 +270,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRBeginPoolScope _ | IRReleasePools _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _
     | IRComposeApply _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
     | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _
-    | IRGuard _ | IRSequence _ | IRReplicate _ | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _
+    | IRGuard _ | IRSequence _ | IRReplicate _ | IRMask _ | IRFiltered _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRContains _
     | IRDisplayEmit _ | IRDisplayJson _ | IRDisplayNum _ | IRDisplayStr _ | IRGroupBy _ | IRGroupKeys _
     | IRGroupBucket _ | IRSegments _ | IRSegmentsGrid _ | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
@@ -292,6 +294,10 @@ let private callable (p: Printer) (n: int) (c: IRCallable) : unit =
     p.Out ")"
     // `where repro` fixes the operations of the body: its bits may differ from the same body's without it
     if c.IsRepro then p.Out " repro"
+    // a library kernel run from its native body agrees with its source to rounding only
+    match c.NativeBody with
+    | Some kernel when not c.IsRepro && Blade.CodeGenState.nativeBodiesEnabled () -> p.Out (" native " + kernel)
+    | _ -> ()
     p.Out " -> "; ty p c.RetType; p.Out " = "; expr p c.Body
 
 /// The exact text of a tiled task, or why it cannot be keyed exactly.

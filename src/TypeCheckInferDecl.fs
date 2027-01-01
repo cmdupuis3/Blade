@@ -45,13 +45,48 @@ type FunctionDeclSig =
       SigVarLo: int
       ShownName: string }
 
+/// The names a module's binding makes (SharedTables.ModuleNames).
+let private noteModuleNames (env: TypeEnv) (b: TypedBinding) : unit =
+    if not (Map.isEmpty env.Units) then
+        env.Shared.ModuleNames.Add b.VarId |> ignore
+        for _, id, _ in b.SubBindings do env.Shared.ModuleNames.Add id |> ignore
+
+/// The initializer of a `let static`, judged for a scale nobody wrote (decision G769) where it is checked: the folded
+/// value replaces it, so the judgment of the finished module (TypeCheckUnitSettle) sees a number.
+let private judgedStatic (env: TypeEnv) (binding: Binding) (value: TypedExpr) : TypeResult<TypedExpr> =
+    if Map.isEmpty env.Units then Ok value
+    else
+        let found = ResizeArray<struct (Span * UnitSig * UnitSig * string option)>()
+        let before = env.Shared.BareMeetings
+        env.Shared.BareMeetings <- Some found
+        let choice =
+            try scaleChoice env Map.empty Map.empty [] value
+            finally
+                env.Shared.BareMeetings <- before
+                env.Shared.JudgedScales.Clear ()
+        let writes = binding.Type |> Option.exists (fun t -> fixesScale env Map.empty Map.empty [] (lowerTypeExpr env t) value)
+        match Seq.tryHead found, choice with
+        | Some (struct (at, param, other, place)), _ ->
+            if at.StartLine > 0 then setCurrentExprSpan at
+            Error (match place with
+                   | Some place -> UnitlessPlace (ppUnitSig param, ppUnitSig other, place)
+                   | None -> BareNumberUnscaled (ppUnitSig param, ppUnitSig other))
+        | None, Some c when not writes && not (holdsFunction env value.Type) ->
+            if binding.Value.Span.StartLine > 0 then setCurrentExprSpan binding.Value.Span
+            let shown = match binding.Pattern.Kind with PatternKind.PatVar n -> $"'{n}'" | _ -> "this value"
+            Error (ResultUnitUnwritten (ppUnitSig c.Param, ppUnitSig c.Other, shown))
+        | _ -> Ok value
+
 /// The initializer of a `let static`, checked as the same `let` would be. Any refusal is an Error.
 let private checkedAsLet (env: TypeEnv) (binding: Binding) : TypeResult<TypedExpr> =
     // TAILCALLS-OFF: the stack guard's BL7006 is no answer about the initializer; it passes through.
-    try inferLetBindingValue env binding
+    try inferLetBindingValue env binding |> Result.bind (judgedStatic env binding)
     with ex when not (Blade.Failure.mustSurface ex) -> Error (StaticEvalErr "")
 
-let private isUnitClash (e: TypeError) = match e with UnitMismatch _ | UnitMagnitudeErr _ -> true | _ -> false
+let private isUnitClash (e: TypeError) =
+    match e with
+    | UnitMismatch _ | UnitMagnitudeErr _ | ResultUnitUnwritten _ | BareNumberUnscaled _ | UnitlessPlace _ -> true
+    | _ -> false
 
 /// The typed literal of a folded value, each number at the width and the unit it was folded with.
 /// An array is the literal of its cells, typed by the rules of one. A nest of unequal depth (a
@@ -224,6 +259,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
     // TypedBinding rather than recursing into a body expression.
     inferLetBindingValue env binding |> Result.bind (fun tValue ->
         let tValue, lengthChecksOf = if binding.Pattern.Kind.IsPatVar then takeLengthChecks env tValue else tValue, (fun _ _ -> [])
+        let tValue, madeInPlace = if binding.Pattern.Kind.IsPatVar then unwrapMadeStruct tValue else tValue, false
         // A destructuring binding's own name is synthesized from its leaves,
         // `_(a,b)`: the interpreter's session memo is keyed by binding NAME,
         // and the old placeholder `_` made every top-level destructure in a
@@ -343,6 +379,9 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
         (match binding.Pattern.Kind with
          | PatternKind.PatVar _ ->
              env.Shared.ModuleLetBinders.Add varId |> ignore
+             (match tValue.Kind with
+              | TExprLambda info when binding.Mutability = BindLet -> noteOpenLambda env binding varId info
+              | _ -> ())
              let surfaceVar =
                  match tValue.Kind with
                  | TExprVar (n, _, _) when not tValue.IdentityBoundary -> Some n
@@ -371,6 +410,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
               | rs -> env.Shared.FuncOuterReads[varId] <- rs)
              // D12: a pure, non-recursive module-level lambda is a body
              // the comm witness may evaluate through.
+             recordCoIterations env varId (info.Params |> List.map (_.VarId)) info.Body
              recordWitnessBody env name varId (info.Params |> List.map (_.VarId)) false
                                (effectsOfBody env (Some varId) info.Body) info.Body
          | _ -> ())
@@ -485,7 +525,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
                 // surface type, never on tValue.Type.
                 let subject = mkExpr binding.Pattern.Span (ExprVar n)
                 noteBoundedBinder env' n varId binding.Type
-                synthesizeStructChecks env' tValue.Type subject
+                if madeInPlace then synthesizeStructChecks env' tValue.Type subject else Ok []
             | _ -> Ok []
             |> Result.bind (fun sc -> bindingBoundChecks env' binding.Pattern binding.Type |> Result.map (fun bc -> sc @ bc))
         structChecksR |> Result.map (fun structChecks ->
@@ -516,6 +556,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
             PostChecks = postChecks
             ErasedType = (if isDeferredFormer then Some (env.Shared.Subst.Resolve tValue.Type) else None)
         }
+        noteModuleNames env tb
         (TDeclLet tb, env')))))
 
 and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * TypeEnv> =
@@ -560,8 +601,10 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
             (match clash with
              | Some e -> Error e
              | None -> Ok (typedStatic env binding.Value.Span sv))
-        | _ -> inferLetBindingValue env binding
+        | _ -> inferLetBindingValue env binding |> Result.bind (judgedStatic env binding)
     inferred |> Result.bind (fun tValue ->
+        // (the static fold has checked a struct it accepts)
+        let tValue, _ = unwrapMadeStruct tValue
         // A destructuring binding's own name is synthesized from its leaves,
         // `_(a,b)`: the interpreter's session memo is keyed by binding NAME,
         // and the old placeholder `_` made every top-level destructure in a
@@ -691,7 +734,24 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
             Destructure = destructure
             PostChecks = postChecks; ErasedType = None
         }
+        noteModuleNames env tb
         Ok (TDeclStatic tb, env'')))
+
+/// The EnumIdx of the values a `let static` mask over one EnumIdx axis keeps, declared behind the mask
+/// (TypeLower.keptEnumOf). It prints as it would be written, `EnumIdx<["a", "c"]>`.
+and keptEnumDecl (env: TypeEnv) (mask: string) : (TypedDecl * TypeEnv) option =
+    match keptEnumOf env mask with
+    | Some (Keeps (identity, parent, values)) when not (env.TypeDefs.ContainsKey identity) ->
+        let written = values |> List.map (function EVString s -> $"\"{s}\"" | EVInt n -> string n) |> String.concat ", "
+        Blade.Types.TypeOrigins.record identity "" $"EnumIdx<[{written}]>"
+        env.Shared.KeptEnums[identity] <- parent
+        let idx =
+            { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = IRLit (IRLitInt (int64 values.Length)); Symmetry = SymNone
+              Tag = Some identity; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
+        let literal v = mkExpr noSpan (ExprKind.ExprLit (match v with EVString s -> LitString s | EVInt n -> LitInt n))
+        let body = TyEnumIdx (mkExpr noSpan (ExprKind.ExprArrayLit (List.map literal values)))
+        Some (TDeclType (TTDEnumIdx (identity, idx, values)), registerTypeDef identity (TDIEnumIdx (identity, idx, values, body)) env)
+    | _ -> None
 
 and checkTypeDeclItem (env: TypeEnv) (typeDecl: TypeDecl) : TypeResult<TypedDecl * TypeEnv> =
     registerTypeDecl env typeDecl |> Result.bind (fun env' ->
@@ -1022,7 +1082,116 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
     Ok (TDeclImport (qname, style), env')
 
 and checkFunctionDecl (env: TypeEnv) (funcDecl: FunctionDecl) : TypeResult<TypedDecl * TypeEnv> =
-    checkFunctionDeclWith Map.empty (fun _ _ -> ()) None None env funcDecl
+    // (a caret result met by a filtered array, checkOpenResult, at every check of the declaration)
+    let check (decl: FunctionDecl) = checkOpenResult Set.empty decl env (fun decl -> checkFunctionDeclWith Map.empty (fun _ _ -> ()) None None env decl)
+    let unwritten = funcDecl.Params |> List.choose (fun p -> if p.Type.IsNone then Some p.Name else None)
+    match (if funcDecl.IsStatic then [] else handedToBareParams env unwritten funcDecl.Body) with
+    | [] -> check funcDecl
+    // (as a lambda's body, inferLambdaFullHinted: `function k(z) = mul(ys, z) + reduce(z, (+))`)
+    | handed ->
+        let from = env.Shared.OpenRankArgs.Count
+        let rollback = trialRestorePoint env
+        let first = check funcDecl
+        let typed =
+            match first with
+            | Ok (TDeclFunction f, _) -> Some (f.Params |> List.map (fun p -> (p.Name, p.Type)))
+            | _ -> None
+        match ranksAskedFor env from handed typed with
+        | [] -> first
+        | ranks ->
+            rollback ()
+            let ranked =
+                { funcDecl with
+                    Params = funcDecl.Params |> List.map (fun p ->
+                        match List.tryFind (fst >> (=) p.Name) ranks with
+                        | Some (_, k) -> { p with Type = Some (TyVar ($"T_{p.Name}", Some k)) }
+                        | None -> p) }
+            match check ranked, first with
+            | Error _, Error e -> Error e
+            | second, _ -> second
+
+/// The written scalar result of an instance whose fixed parameters have a unit their declaration does not write (a unit
+/// instance, TypeCheckSupport.unitInstanceOf), without its unit, and that unit. None for every other check.
+and private convertedResult (env: TypeEnv) (funcDecl: FunctionDecl) (fixedParams: Map<int, IRType>) (retType: IRType) : (IRType * UnitSig) option =
+    let measured =
+        funcDecl.Params |> List.indexed |> List.exists (fun (i, p) ->
+            match Map.tryFind i fixedParams with
+            | Some t -> ((carriedUnits env t).IsSome || spellsUnit (env.Shared.Subst.Resolve t)) && not (parameterWritesUnit env p.Type)
+            | None -> false)
+    match env.Shared.Subst.Resolve retType with
+    | IRTUnitAnnotated (IRTScalar et, u) when measured && u.Nominal.IsNone -> Some (IRTScalar et, u)
+    | _ -> None
+
+/// `check` of a declaration whose declared result is a caret (`T^1`, `Float64^1`). A caret states a rank
+/// and an element and no length, so a FILTERED result meets it: where the declaration fails under the
+/// caret's dense axes and its own result is a filtered array of that rank and element, that array's
+/// type is the result's (decisions G1053, D2.5). A letter's element is settled by the result, as under a
+/// dense one: `T` becomes the element that the body computes. `given`: the parameters whose types a
+/// call fixed (an array instance's). Another open parameter is never filtered by the declaration, so a
+/// check that made it so (`T^1` twice, and a filtered result) is no check.
+and private checkOpenResult (given: Set<int>) (funcDecl: FunctionDecl) (env: TypeEnv) (check: FunctionDecl -> TypeResult<TypedDecl * TypeEnv>) : TypeResult<TypedDecl * TypeEnv> =
+    match funcDecl.ReturnType with
+    | Some (OpenCaret (elem, rank)) ->
+        let undo = trialRestorePoint env
+        let filtersParameter (checkedDecl: TypedDecl) =
+            match checkedDecl with
+            | TDeclFunction f when f.Params.Length = funcDecl.Params.Length ->
+                List.zip funcDecl.Params f.Params |> List.exists (fun (written, p) ->
+                    not (given.Contains p.Index)
+                    && (match written.Type with None | Some (TyVar _) | Some (OpenCaret _) -> true | _ -> false)
+                    && (match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with ArrayElem at -> isFilteredArray at | _ -> false))
+            | _ -> false
+        (match check funcDecl with
+         | Ok (checkedDecl, env') when not (filtersParameter checkedDecl) -> Ok (checkedDecl, env')
+         | _ ->
+            let subst = env.Shared.Subst
+            // The declaration without its written result, where that is a filtered array of the declared rank and
+            // element. A written element is compared; a letter takes what the body computes, where its first
+            // parameter does. (Never a type that is still open: the calls of a generic function do not share one.)
+            let unwritten (decl: FunctionDecl) =
+                undo ()
+                match check { decl with ReturnType = None } with
+                | Ok (TDeclFunction f, env') ->
+                    let settles (result: IRType) =
+                        let agrees (own: IRType) =
+                            own = result
+                            || Set.isEmpty (freeInferVars subst result) && not (Set.isEmpty (freeInferVars subst own))
+                               && Result.isOk (unify subst own result)
+                        match elem with
+                        | TyVar (letter, _) ->
+                            List.zip (List.truncate f.Params.Length decl.Params) (List.truncate decl.Params.Length f.Params)
+                            |> List.tryPick (fun (written, p) ->
+                                match written.Type with
+                                | Some (OpenCaret ((TyVar (l, _) | TyNamed (l, [])), _)) when l = letter -> Some (true, subst.Resolve p.Type)
+                                | Some (TyVar (l, _)) when l = letter -> Some (false, subst.Resolve p.Type)
+                                | _ -> None)
+                            |> Option.forall (fun (caret, t) ->
+                                match IR.stripUnits t with
+                                | ArrayElem at -> agrees (subst.Resolve at.ElemType)
+                                | _ -> not caret && agrees t)
+                        | _ -> subst.Resolve (lowerTypeExpr env elem) = result
+                    (match IR.stripUnits (subst.Resolve f.ReturnType) with
+                     | ArrayElem at when isFilteredArray at && subscriptsOf at = rank
+                                         && not (filtersParameter (TDeclFunction f))
+                                         && settles (subst.Resolve at.ElemType) ->
+                        // (the unit the caret writes, which the cells have, is written still: BL3041, decision G769)
+                        (if writtenWithUnit env (Some elem) then env.Shared.WrittenResultUnits.Add f.FuncId |> ignore)
+                        Some (TDeclFunction f, env')
+                     | _ -> None)
+                | _ -> None
+            // A parameter `T^1` that the body only hands on is one unknown, and says nothing of its element: it is
+            // read again as the array it is, `T` its element and its lengths open, as `Float64^1` is read.
+            let spelledOut =
+                { funcDecl with
+                    Params = funcDecl.Params |> List.map (fun p ->
+                        match p.Type with
+                        | Some (TyVar (letter, Some k)) when k >= 1 ->
+                            { p with Type = Some (TyAbstractArray (TyNamed (letter, []), mkExpr noSpan (ExprKind.ExprLit (LitInt (int64 k))), None)) }
+                        | _ -> p) }
+            match unwritten funcDecl |> Option.orElseWith (fun () -> unwritten spelledOut) with
+            | Some met -> Ok met
+            | None -> undo (); check funcDecl)
+    | _ -> check funcDecl
 
 /// checkFunctionDecl, with some parameters' types FIXED (`fixedParams`,
 /// position -> type) -- an ARRAY INSTANCE of an arrow-parameter declaration
@@ -1062,8 +1231,61 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // So `function inc(x) = x + 1` is `inc(6) = 7` (Int64) and
     // `inc(2.5) = 3.5`; a body demand an instance would truncate (`x + 1.0`
     // at an Int64 argument) is refused at that call, as for `x: T`.
-    let paramTypes = funcDecl.Params |> List.map (fun p ->
+    // An instance at values of two ranks under one bare letter (`a: T, b: T` over an array
+    // and a number, TypeCheckSupport.wholeArrayInstanceOf): the letter is their one ELEMENT
+    // type (formalism 5.1), so each such parameter, and a result declared `T`, has a rank of
+    // its own (checkArrowVariant compares the result's element).
+    let twoRankLetters = lettersOfTwoRanks funcDecl fixedParams
+    for KeyValue (letter, element) in twoRankLetters do
+        unify env.Shared.Subst (env.Shared.Subst.LookupOrCreateTypeVar(letter, 0, env.Shared.Builder)) element |> ignore
+    let ownRank (t: TypeExpr) =
+        match lowerTypeExpr env t with
+        | IRTUnitAnnotated (_, u) -> IRTUnitAnnotated (env.Shared.Subst.Fresh(), u)
+        | _ -> env.Shared.Subst.Fresh()
+    // ...and one at arrays over differently named axes under one `T^k`: each parameter has its own array's axes, and the
+    // letter stays their element type.
+    let axesOfFixed (i: int) =
+        match IR.stripUnits (env.Shared.Subst.Resolve fixedParams[i]) with ArrayElem at -> Some at | _ -> None
+    let twoNameLetters =
+        funcDecl.Params |> List.indexed
+        |> List.choose (fun (i, p) ->
+            match p.Type with
+            | Some (TyVar (letter, Some k)) when k >= 1 && fixedParams.ContainsKey i -> axesOfFixed i |> Option.map (fun at -> ((letter, k), at))
+            | _ -> None)
+        |> List.groupBy fst
+        |> List.filter (fun (_, arrays) -> (arrays |> List.map (fun (_, at) -> at.IndexTypes) |> axesOfTwoNames env).IsSome)
+        |> List.map (fun (letter, arrays) -> (letter, arrays |> List.map snd))
+        |> Map.ofList
+    let twoNameErr =
+        twoNameLetters |> Map.toList |> List.tryPick (fun ((letter, _), arrays) ->
+            let cell = env.Shared.Subst.LookupOrCreateTypeVar(letter, 0, env.Shared.Builder)
+            arrays |> List.filter (fun at -> (freeInferVars env.Shared.Subst at.ElemType).IsEmpty) |> List.tryPick (fun at ->
+                match unify env.Shared.Subst cell (stripUnitsDeep env.Shared.Subst at.ElemType) with
+                | Error e -> Some e
+                | Ok () -> None))
+    // ...and one at a FILTERED array under a caret (decision G1053): the parameter is that array, whose
+    // mask over two axes is one slot, and the caret's element meets the array's.
+    let elementErrs = ResizeArray<TypeError>()
+    let filteredFixed (i: int) =
+        if not (fixedParams.ContainsKey i) then None
+        else match IR.stripUnits (env.Shared.Subst.Resolve fixedParams[i]) with ArrayElem at when isFilteredArray at -> Some at | _ -> None
+    let paramTypes = funcDecl.Params |> List.mapi (fun i p ->
         match p.Type with
+        | Some (OpenCaret (elem, _)) when (filteredFixed i).IsSome ->
+            let at = (filteredFixed i).Value
+            let cell =
+                match elem with
+                | TyVar (letter, _) -> env.Shared.Subst.LookupOrCreateTypeVar(letter, 0, env.Shared.Builder)
+                | _ -> lowerTypeExpr env elem
+            (match unify env.Shared.Subst cell (match elem with TyVar _ -> stripUnitsDeep env.Shared.Subst at.ElemType | _ -> at.ElemType) with
+             | Error e -> elementErrs.Add e
+             | Ok () -> ())
+            env.Shared.Subst.Resolve fixedParams[i]
+        | Some t when fixedParams.ContainsKey i && bareLetterOf t |> Option.exists twoRankLetters.ContainsKey -> ownRank t
+        | Some (TyVar (letter, Some k)) when fixedParams.ContainsKey i && twoNameLetters.ContainsKey (letter, k) ->
+            let own = env.Shared.Subst.Fresh()
+            (match own with IRTInfer v -> env.Shared.Subst.ConstrainArity(v, k) | _ -> ())
+            own
         | Some t -> lowerTypeExpr env t
         | None ->
             let v = env.Shared.Subst.Fresh()
@@ -1086,6 +1308,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                     | _ -> ()
             | _ -> ())
     let retType = match funcDecl.ReturnType with
+                  | Some t when bareLetterOf t |> Option.exists twoRankLetters.ContainsKey -> ownRank t
                   | Some t -> lowerTypeExpr env t
                   | None -> env.Shared.Subst.Fresh()
     // A declared result that shares a FIXED parameter's `T^k` keeps the rank and
@@ -1107,6 +1330,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // parameter is.
     let fixedInst = System.Collections.Generic.Dictionary<int, IRType>()
     let fixedErr =
+        twoNameErr |> Option.orElse (Seq.tryHead elementErrs) |> Option.orElseWith (fun () ->
         fixedParams |> Map.toList |> List.tryPick (fun (i, t) ->
             if i >= paramTypes.Length then None
             else
@@ -1136,7 +1360,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                 | Ok () ->
                     fixedInst[i] <- inst
                     None
-                | Error e -> Some e)
+                | Error e -> Some e))
     // The fixed parameter IS the array: a declared array type with an
     // unnamed axis (`m: Float64^1`) unifies with the argument's named one
     // without becoming it, and the instance exists to read the NAMED axis.
@@ -1145,7 +1369,9 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
             match fixedInst.TryGetValue i with
             | true, inst ->
                 (match p with
-                 | IRTInfer _ -> p          // bound to the array by the unify
+                 // Bound to the array by the unify. (A unit instance's parameter has its type as if it were written: a
+                 // parameter that is a variable is open in its unit, whatever the variable is bound to.)
+                 | IRTInfer _ when fixedInst.Values |> Seq.forall (fun t -> (carriedUnits env t).IsNone) -> p
                  | _ -> inst)
             | _ -> p)
     if fixedErr.IsSome then
@@ -1245,6 +1471,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // first) starts from no recorded facts.
     env.Shared.MutParamPositions.Remove funcVarId |> ignore
     env.Shared.FuncCoIterObligations.Remove funcVarId |> ignore
+    env.Shared.FuncCoIterRead.Remove funcVarId |> ignore
     env.Shared.FuncUnitSchemes.Remove funcVarId |> ignore
     env.Shared.FuncUnitBodies.Remove funcVarId |> ignore
     // A signature that writes `T^0` declares those positions scalar (note 5),
@@ -1362,7 +1589,11 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
          | IRTDist _ ->
              env.Shared.Provenance[varId] <- Set.singleton (Blade.Constraints.paramProvenanceToken (declIdentity env funcDecl.Name) p.Name)
          | _ -> ())
+        if not (parameterWritesUnit env p.Type) then
+            env.Shared.UnwrittenUnitParams.Add varId |> ignore
+        noteWrittenType env varId p.Type
         { Name = p.Name; Type = paramTypes[i]; Index = i; VarId = varId; Default = None; Stated = []; NameSpan = p.NameSpan } : TypedParam)
+    noteWrittenResult env funcVarId funcDecl.ReturnType
     // A SHARING INSTANCE (checkSharingVariant): each relevant parameter is
     // its partition class's array for every identity question of the body
     // (TypeCheckSupport.loopOperandIdentity), spelled as written for records.
@@ -1539,6 +1770,11 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
     // there's no expectation to push.
     let bodyResult =
         match funcDecl.ReturnType with
+        // An instance at the unit of an argument its parameter does not write: a written result converts, as an annotated
+        // `let` does (decision G769).
+        | Some _ when (convertedResult env funcDecl fixedParams retType).IsSome ->
+            let bare, unit = (convertedResult env funcDecl fixedParams retType).Value
+            checkIntoUnit bodyEnv bare unit funcDecl.Body
         // A declared DENSE array return fixes the body's elaboration too
         // (plan 2.3; checkUnderDeclaredLayout).
         | Some _ -> checkUnderDeclaredLayout bodyEnv retType funcDecl.Body
@@ -1627,6 +1863,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                     else None)
             if not decided.IsEmpty then env.Shared.FuncRankGenericParams[funcVarId] <- Map.ofList decided)
         env.Shared.ArrowDeclSources.Remove funcVarId |> ignore
+        env.Shared.OpenLengthSources.Remove funcVarId |> ignore
         (if not funcDecl.IsStatic then
             noteTupleInstanceParams env funcVarId (typedParams |> List.map (fun tp -> (tp.Index, tp.Type))) tBody)
         if env.Shared.FuncArrowObligations.ContainsKey funcVarId
@@ -1708,10 +1945,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // has no extents to compare in the body, so the agreement it
         // needs can only be checked where the arguments are concrete.
         // Consumed by the call-site ladder's coIterClash.
-        let coIterObs =
-            coIterObligations env (typedParams |> List.map (_.VarId)) tBody
-        if not (List.isEmpty coIterObs) then
-            env.Shared.FuncCoIterObligations[funcVarId] <- coIterObs
+        recordCoIterations env funcVarId (typedParams |> List.map (_.VarId)) tBody
         // Register the function's parallel strategies for the same reason,
         // paired with its param NAMES: an `omp(a: n)` var is resolved by
         // name against the callable's params (Lowering.extractParallelism),
@@ -2033,7 +2267,9 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         recordUnitScheme bodyEnv funcVarId funcDecl.ReturnType.IsNone typedParams retType tBody
         // (An open parameter may be handed a function at any call.)
         let mayTakeFunction (t: IRType) = (env.Shared.Subst.Resolve t).IsIRTInfer || holdsFunction env t
-        if not (Map.isEmpty env.Units) || holdsFunction env resolvedRet || resolvedParams |> List.exists (fun p -> mayTakeFunction p.Type) then
+        // (and a parameter without a written unit a value of an open scale, in a program that names units where this module does not)
+        if not (Map.isEmpty env.Units) || holdsFunction env resolvedRet
+           || resolvedParams |> List.exists (fun p -> mayTakeFunction p.Type || env.Shared.UnwrittenUnitParams.Contains p.VarId) then
             env.Shared.FuncUnitBodies[funcVarId] <- (bodyEnv, typedParams, tBody)
         // A unit judgment left to the calls (DeferredUnitErrors) that no call
         // will make, the scheme having stated no demand for it, is the body's own.
@@ -2101,6 +2337,27 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
             if not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
                && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly)) then
                 env.Shared.ArrowDeclSources[funcVarId] <- ({ funcDecl with IsStatic = false }, envWithFunc, fixedParams, funcVarId)
+        // What a generic body does not follow at a call (G1119), and a ragged
+        // array handed to a generic parameter (G1080): the call is that of the
+        // instance at its arrays (TypeCheckSupport.wholeArrayInstanceOf). The
+        // source is recorded for every generic declaration but a pack's and a
+        // static one, after the sharing judgment, which it does not change.
+        noteMixedRankParams env funcVarId (funcDecl.Params |> List.map _.Type) (typedParams |> List.map (fun tp -> (tp.Index, tp.Type))) tBody
+        (if not funcDecl.IsStatic && not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+            && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly))
+            && typedParams |> List.exists (fun tp -> not (Set.isEmpty (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve tp.Type)))) then
+            env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId))
+        env.Shared.UnitDeclSources.Remove funcVarId |> ignore
+        (if not (Map.isEmpty env.Units) && not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+            && typedParams |> List.exists (fun tp -> env.Shared.UnwrittenUnitParams.Contains tp.VarId) then
+            env.Shared.UnitDeclSources[funcVarId] <- ({ funcDecl with IsStatic = false }, envWithFunc, fixedParams, funcVarId))
+        // A parameter of open length takes a filtered array: the call is that of the
+        // instance at the array's own type (decision G1053). An instance of a static
+        // function serves its calls at run time, as an ordinary declaration (G533).
+        (if not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+            && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly))
+            && typedParams |> List.exists (fun tp -> takesOpenLength env (List.item tp.Index funcDecl.Params).Type tp.Type) then
+            env.Shared.OpenLengthSources[funcVarId] <- ({ funcDecl with IsStatic = false }, envWithFunc, fixedParams, funcVarId))
         // Bounded PARAMETERS and RETURN (`x: Sal`, `-> Float64<min=0.0>`,
         // through aliases too): runtime guards at entry and at the return,
         // the same BL8001 guards a bounded `let` gets. Wrapped LAST, after
@@ -2134,11 +2391,19 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
 /// names it -- spelled with the origin's name, so diagnostics read as the
 /// source does.
 and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : TypeResult<TypedExpr> =
-    match env.Shared.ArrowDeclSources.TryGetValue fid with
-    | false, _ -> Error (InternalErr "internal: an arrow-parameter declaration's array instance was asked for, but its source was not recorded")
-    | true, (srcDecl, srcEnv, baseFixed, _) when env.Shared.NestedInstanceSources.Contains fid ->
+    // (an arrow or open-length declaration, TypeEnv.instanceSourceOf, or one with a unit instance, G769)
+    let source =
+        match instanceSourceOf env fid with
+        | Some found -> Some found
+        | None ->
+            match env.Shared.UnitDeclSources.TryGetValue fid with
+            | true, found -> Some found
+            | _ -> None
+    match source with
+    | None -> Error (InternalErr "internal: an arrow-parameter declaration's array instance was asked for, but its source was not recorded")
+    | Some (srcDecl, srcEnv, baseFixed, _) when env.Shared.NestedInstanceSources.Contains fid ->
         checkNestedVariant srcDecl srcEnv (arrays |> Map.fold (fun acc i t -> Map.add i (env.Shared.Subst.Resolve t) acc) baseFixed)
-    | true, (srcDecl, srcEnv, baseFixed, origin) ->
+    | Some (srcDecl, srcEnv, baseFixed, origin) ->
     let fixedTys =
         arrays |> Map.fold (fun acc i t ->
             Map.add i (arrowInstanceParamType (fun () -> env.Shared.Builder.FreshId()) (env.Shared.Subst.Resolve t)) acc) baseFixed
@@ -2167,11 +2432,11 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
     // is the origin's declaration: its messages and its SourceName say the
     // origin's name (TypedFunctionDecl.SourceName).
     let checkedR =
-        checkFunctionDeclWith fixedTys
-            (fun vid fty ->
-                env.Shared.ArrowVariants[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = origin })
-            (Some srcDecl.Name) None
-            srcEnv { srcDecl with Name = declName }
+        checkOpenResult (fixedTys |> Map.toList |> List.map fst |> Set.ofList) { srcDecl with Name = declName; WhereClause = instanceClause srcDecl fixedTys } srcEnv
+            (checkFunctionDeclWith fixedTys
+                (fun vid fty ->
+                    env.Shared.ArrowVariants[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = origin })
+                (Some srcDecl.Name) None srcEnv)
     env.Shared.Warnings.RemoveRange(warnings0, env.Shared.Warnings.Count - warnings0)
     Blade.TypeEnv.WarningLog.reset ()
     for d in warningLog0 do Blade.TypeEnv.WarningLog.add d
@@ -2188,10 +2453,31 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
         Error e
     | Ok (decl, _) ->
         restoreSpanCells spans0
+        // (A result declared `T`, where the call's values at `T` have two ranks: T's element.)
+        let resultElement =
+            let elementOf (t: IRType) =
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                | ArrayElem at -> IR.stripUnits (env.Shared.Subst.Resolve at.ElemType)
+                | t -> t
+            match decl, srcDecl.ReturnType |> Option.bind bareLetterOf |> Option.bind (fun l -> Map.tryFind l (lettersOfTwoRanks srcDecl fixedTys)) with
+            | TDeclFunction f, Some wanted ->
+                (match elementOf f.ReturnType, elementOf wanted with
+                 | IRTInfer _, _ | _, IRTInfer _ -> None
+                 | got, want when got = want -> None
+                 | got, want -> Some (got, want))
+            | _ -> None
+        match resultElement with
+        | Some (got, want) ->
+            env.Shared.ArrowVariants.Remove key |> ignore
+            Error (TypeMismatchErr $"'{srcDecl.Name}' declares its result `T`, whose element is {ppIRType want} at this call, and its body computes {ppIRType got} there")
+        | None ->
         let v = env.Shared.ArrowVariants[key]
         (match env.Shared.ArrowDeclSources.TryGetValue v.VarId with
          | true, _ -> env.Shared.ArrowDeclSources[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin)
          | _ -> ())
+        (if env.Shared.UnitDeclSources.ContainsKey v.VarId then env.Shared.UnitDeclSources[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin))
+        (if env.Shared.OpenLengthSources.ContainsKey v.VarId then
+            env.Shared.OpenLengthSources[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin))
         env.Shared.ArrowVariantDecls.Add((origin, decl))
         Ok (head v)
 
@@ -2206,7 +2492,7 @@ and private checkNestedVariant (srcDecl: FunctionDecl) (srcEnv: TypeEnv) (fixedT
         srcDecl.Params |> List.mapi (fun i p ->
             { Name = p.Name; Type = (if fixedTys.ContainsKey i then None else p.Type); Default = p.Default; NameSpan = p.NameSpan } : LambdaParam)
     let seeds = srcDecl.Params |> List.mapi (fun i _ -> Map.tryFind i fixedTys)
-    let checkedR = inferLambdaFull srcEnv parms srcDecl.WhereClause srcDecl.Body seeds srcDecl.ReturnType
+    let checkedR = inferLambdaFull srcEnv parms (instanceClause srcDecl fixedTys) srcDecl.Body seeds srcDecl.ReturnType
     restoreWarnings ()
     checkedR |> Result.map (fun te -> restoreSpanCells spans0; te)
 
@@ -2908,6 +3194,8 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
         // Int32 field is refused (BL4001) with the fix -- widen the fields
         // to Int64<...>. Field names shadow statics.
         let staticOverflow : string option ref = ref None
+        // What the clause of a `static struct` reads and Int64 does not hold (BL3043).
+        let pastInt64 : string option ref = ref None
         let allConstraints =
             let fieldNames = fields |> List.map (_.Name) |> Set.ofList
             let hasInt32Field =
@@ -2926,10 +3214,11 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                 // folds whole: `n - 1` as two literals would still default
                 // to Int64 under the arithmetic.
                 let free = StaticEval.collectFreeNames e
-                // Only an Int32-field struct needs it: elsewhere the static's
-                // own Int64 already matches, and nothing else changes.
+                // An Int32-field struct needs it, and the clause of a `static
+                // struct`, where an unsigned static is read as Int64: elsewhere
+                // the static's own Int64 already matches.
                 let namesStatic =
-                    hasInt32Field
+                    (hasInt32Field || isStatic)
                     && not (Set.isEmpty free)
                     && free |> Set.forall (fun n -> not (fieldNames.Contains n))
                     && free |> Set.exists (fun n -> env.StaticValues.ContainsKey n)
@@ -2957,9 +3246,40 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                 | ExprKind.ExprTuple es -> inheritSpan e (ExprTuple (es |> List.map inlineStatics))
                 | ExprKind.ExprTyped (i, ty) -> inheritSpan e (ExprTyped (inlineStatics i, ty))
                 | _ -> e
-            structConjuncts fields constraints |> List.map inlineStatics
+            // One clause is one predicate (formalism 2.4, decision G827): the
+            // clause of a `static struct`, and a field bound that names another
+            // field, reads the unsigned fields and statics it names as signed
+            // Int64 here too, as the domain and the fold do.
+            let toCheck = ResizeArray<string>()
+            let namesOthers (f: FieldDecl) (e: Expr) =
+                not (Set.intersect (StaticEval.collectFreeNames e) (Set.remove f.Name fieldNames)).IsEmpty
+            let signedClause (c: Expr) =
+                let past what v = if pastInt64.Value.IsNone then pastInt64.Value <- Some $"{what} holds {v}"
+                c
+                |> StaticEval.signedStatics senv.Value false (fun n v -> past $"the static '{n}'" (StaticEval.ppStaticValue v)) fieldNames
+                |> signedReads env fieldTypes (fun name ->
+                    match fields |> List.tryFind (fun f -> f.Name = name) with
+                    // (a maximum of its own, checked on the unsigned value, keeps it in range)
+                    | Some ({ Bound = Some { Hi = Some hi } } as f) when not (namesOthers f hi) ->
+                        (match StaticEval.evalExpr senv.Value StaticEval.maxSteps hi with
+                         | Ok (StaticEval.SVNat64 n) -> past $"field '{f.Name}'" $"values up to {n}"
+                         | _ -> ())
+                    | _ -> if not (toCheck.Contains name) then toCheck.Add name)
+            if not isStatic then structConjuncts fields constraints |> List.map inlineStatics
+            else
+                let clause = structConjuncts [] constraints |> List.map (signedClause >> inlineStatics)
+                let bounds =
+                    fields |> List.collect (fun f ->
+                        structConjuncts [ f ] [] |> List.map (fun c -> inlineStatics (if namesOthers f c then signedClause c else c)))
+                let all = clause @ bounds
+                all @ (match all with first :: _ -> [ for n in toCheck -> int64RangeCheck first n ] | [] -> [])
         match staticOverflow.Value with
         | Some why -> Error (StructWhereError (name, why))
+        | None ->
+        match pastInt64.Value with
+        | Some what ->
+            Error (UnsignedPastInt64Err ($"the where clause of the static struct {name} reads the unsigned fields and statics it names as signed Int64 (formalism 2.4), "
+                                         + $"and {what}, which Int64 does not hold (its largest value is {System.Int64.MaxValue}). Give it a smaller value or bound, or leave it out of the clause."))
         | None ->
         // Validate all conjuncts at declaration: fields bound, each
         // conjunct must typecheck to Bool. Hard errors -- a malformed
@@ -2978,11 +3298,21 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
                         | Error _ ->
                             Error (StructWhereNotBool (name, ppIRType tC.Type))
                     | Error e ->
-                        Error (StructWhereError (name, formatTypeError e))))
+                        let signed =
+                            match e with
+                            | ImplicitNumericMix _ when isStatic && allConstraints <> structConjuncts fields constraints ->
+                                " (The clause of a static struct reads the unsigned fields and variables it names as signed Int64, formalism 2.4. Write `Int64(..)` around the unsigned result of a function, and give a function that takes the clause's arithmetic an Int64 parameter.)"
+                            | _ -> ""
+                        Error (StructWhereError (name, formatTypeError e + signed))))
                 (Ok ())
         wherePredicateAnnotationCheck env name allConstraints |> Result.bind (fun () ->
         conjCheck |> Result.bind (fun () ->
             let env' = registerDeclaredTypeDef srcName name (TDIStruct (name, typeParams, fieldTypes, allConstraints)) env
+            env.Shared.StructClauseNames[name] <-
+                Set.difference (allConstraints |> List.map StaticEval.collectFreeNames |> Set.unionMany) (fields |> List.map _.Name |> Set.ofList)
+                |> Set.toList
+                |> List.choose (fun n -> lookupVar n env |> Option.map (fun info -> (n, (info, Map.tryFind n env.StaticValues, Map.tryFind n env.StaticQuantities))))
+                |> Map.ofList
             // BL3040 is HELD (SharedTables.HeldDeclErrors): the struct stays
             // registered so its `range<R>` / `idx_card(R)` uses resolve instead
             // of cascading into "not a declared index type".
@@ -2994,8 +3324,8 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
 /// G537 (the owner's ruling of 2026-12-20): a `static struct` whose
 /// constraints admit NO cell of its box is an error, BL3040, at its
 /// declaration -- a struct never used as a range is refused too. The proof is
-/// the one the domain enumeration already makes (StructIdxSpec.domainRoute:
-/// the closed-form plan's count, or the counting layer's table); a domain it
+/// a contradiction of linear conjuncts (StructIdxFence.linearDomainIsEmpty), or
+/// the counting layer's table over a box under the cap; a domain it
 /// cannot decide (not enumerable, over the table cap) is left alone, and a
 /// conjunct that only NARROWS a field and leaves cells is legal. When ONE
 /// declared conjunct over ONE field already contradicts that field's declared
@@ -3004,8 +3334,8 @@ and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) 
 /// conjunct.
 and private emptyStaticDomainErr (env: TypeEnv) (srcName: Ident) (name: string) (fields: FieldDecl list) (constraints: Expr list) : TypeError option =
     let senv = Blade.TypeLower.staticEnvOf env
-    // The closed-form plan's count when the conjuncts have one (no
-    // enumeration); else the counting layer over a box under the table cap,
+    // Linear conjuncts are decided without a count (its cost would grow with the
+    // box: G1341); else the counting layer over a box under the table cap,
     // exactly what `range<R>` enumerates. A struct neither can count (an
     // unbounded field, a box over the cap) is not proved empty and passes.
     let card =
@@ -3013,13 +3343,14 @@ and private emptyStaticDomainErr (env: TypeEnv) (srcName: Ident) (name: string) 
             match Blade.StructIdxFence.structStaticFence senv srcName with
             | Error _ -> None
             | Ok spec ->
-                match Blade.StructIdxFence.domainPlanOf senv spec with
-                | Ok plan -> Some plan.Card
-                | Error _ when Blade.StructIdxSpec.boxVolume spec.Fields <= int64 Blade.StructIdxSpec.maxBoxCells ->
+                match Blade.StructIdxFence.linearDomainIsEmpty senv spec with
+                | Ok (Some none) -> Some (if none then 0L else 1L)
+                // (not linear, or not decided within the budget)
+                | Ok None | Error _ when Blade.StructIdxSpec.boxVolume spec.Fields <= int64 Blade.StructIdxSpec.maxBoxCells ->
                     (match Blade.StructIdxSpec.enumerateBox spec.Name spec.Fields (Blade.StructIdxSpec.cellPredicateOf senv spec) with
                      | Ok counted -> Some (int64 counted.Card)
                      | Error _ -> None)
-                | Error _ -> None
+                | Ok None | Error _ -> None
         with ex when not (Blade.Failure.mustSurface ex) -> None
     match card with
     | Some 0L ->
@@ -3049,7 +3380,7 @@ and private emptyStaticDomainErr (env: TypeEnv) (srcName: Ident) (name: string) 
                      | Some (l, h) when h >= l && h - l < 100000L ->
                          let holds (v: int64) =
                              let c' = Blade.Unfold.substFree (Map.ofList [ (fname, literal c v) ]) c
-                             match StaticEval.evalExpr senv StaticEval.maxSteps c' with
+                             match StaticEval.evalExpr senv StaticEval.maxSteps (StaticEval.signedStatics senv true (fun _ _ -> ()) fieldNames c') with
                              | Ok (StaticEval.SVBool b) -> Some b
                              | _ -> None
                          let verdicts = [ for v in l .. h -> holds v ]

@@ -1,0 +1,40 @@
+// TEST: A bare number meets a value whose scale nobody wrote (rejects)
+// Decision G769 (27 Dec), point 3. `(x + h) > 3.0` over 2 km and 500 meters was false in kilometers
+// and is true in meters: a Bool has no unit to write, so nothing further up can say which. The same
+// where the number is added to such a value or chosen instead of it.
+// ERROR: BL3041 @ 21:20
+// ERROR: BL3041 @ 22:24
+// ERROR: BL3041 @ 23:26
+// ERROR: BL3041 @ 24:20
+// ERROR: BL3041 @ 25:22
+// ERROR: BL3041 @ 27:9
+// ERROR: BL3041 @ 31:31
+// ERROR: BL3041 @ 32:44
+// ERROR: BL3041 @ 36:16
+// ERROR: BL3041 @ 37:21
+// ERROR: BL3041 @ 39:9
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function near(x) = (x + h) > 3.0
+function count(x) = if x + h > 3.0 then 1.0 else 0.0
+function arms(x) = match x + h > 3.0 with | true -> 1.0 | false -> 0.0
+function more(x) = x + h + 1.0
+function either(x) = if x > d then x + h else 1.0
+let a = near(d)
+let b = f(d) > 3.0
+let c = count(d)
+let e = arms(d)
+let g = mask(xs, near)
+let i = mask(xs, lambda(x) -> x + h > 2.0)
+let j = method_for(xs) <@> lambda(x) -> if x + h > 2.0 then 1.0 else 0.0 |> compute
+let k: Float64<meter> = more(d)
+let l: Float64<meter> = either(d)
+function inside(y: Float64<km>) -> Bool = near(y)
+let m = reduce([f(d), 1.0], (+)) > d
+function under(y) = y > 3.0
+let n = under(f(d))
+let o = reduce(method_for(xs) <@> lambda(x) -> x + h, (+), 1.0) > d

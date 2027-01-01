@@ -1,0 +1,192 @@
+// Can an encoder invent a symmetry that the data do not have?
+//
+// Yes. The spindle of example 12 has one symmetry: turns about its axis. Here
+// an encoder is trained on spindle points with one aim, that every rotation of
+// its output should look like a symmetry. It has no other task. The encoder is
+// invertible, so it cannot cheat by throwing the data away.
+//
+// `lie.discover` then counts three symmetries in the output, on points the
+// encoder never saw. The count is right about the output, and says nothing new
+// about the law: almost any smooth cloud can be bent into a round one. A
+// symmetry found behind a trained encoder needs a second witness.
+//
+// The witness here is a fact known about the law: its symmetry keeps the height
+// and the radius of every point. The spindle's own symmetry does. No invented
+// one does, once it is carried back through the encoder.
+//
+// Not every start ends at three: some end at -1, "cannot tell". The rates are in
+// Build note 5 of docs/plans/plan-latent-symmetry-learning.md.
+
+import ad
+import lie
+import math as m
+import rand as r
+
+type Batch = Idx<256>
+type Test = Idx<2000>
+type Space = Idx<3>
+type Hidden = Idx<16>
+type Weight = Idx<492>
+type State = Idx<1476>          // the weights, then Adam's two averages
+type Steps = Idx<701>
+let static last = 700
+
+// ---- the law: near and far points, spread only across the axis ----
+/// Point number a of a stream.
+function spindle(stream: Int64, a: Int64) -> Array<Float64 like Idx<3>> = {
+    let g = r.normal_at(5, stream, 3 * a, 3)
+    let u = r.uniform_at(5, stream + 1, a, 1)
+    let size = if u(0) < 0.5 then Float64(0.5) else Float64(1.5)
+    method_for(range<Idx<3>>) <@> lambda(i) -> if Int64(i) == 2 then g(i) else size * g(i) |> compute
+}
+
+// ---- the encoder: six layers ----
+// A layer rescales and shifts one coordinate by functions of the other two, so
+// it can be undone. Layer k holds weights 82 k to 82 k + 81: five for each
+// hidden unit, then two offsets. j = 0 is the log scale, j = 1 the shift.
+function net(s: Array<Float64 like Idx<492>>, k: Int64, j: Int64, p: Float64, q: Float64) -> Float64 =
+    reduce(method_for(range<Hidden>) <@> lambda(u) -> s(82 * k + 5 * Int64(u) + 3 + j) * tanh(s(82 * k + 5 * Int64(u)) * p + s(82 * k + 5 * Int64(u) + 1) * q + s(82 * k + 5 * Int64(u) + 2)), (+)) + s(82 * k + 80 + j)
+
+function layer(s: Array<Float64 like Idx<492>>, k: Int64, x: Array<Float64 like Batch>, p: Array<Float64 like Batch>, q: Array<Float64 like Batch>) -> Array<Float64 like Batch> = {
+    let y = method_for(range<Batch>) <@> lambda(a: Batch) -> x(a) * exp(net(s, k, 0, p(a), q(a))) + net(s, k, 1, p(a), q(a)) |> compute
+    y
+}
+
+// ---- the aim ----
+// The Hessian form of `lie.gauss_hessian_pair`, summed over the three rotations,
+// has a closed form in inner products. The other terms hold the output at mean
+// zero and unit covariance.
+function objective(s: Array<Float64 like Idx<492>>, x: Array<Float64 like Batch>, y: Array<Float64 like Batch>, z: Array<Float64 like Batch>) -> Float64 = {
+    let x1 = layer(s, 0, x, y, z)
+    let y1 = layer(s, 1, y, z, x1)
+    let z1 = layer(s, 2, z, x1, y1)
+    let x2 = layer(s, 3, x1, y1, z1)
+    let y2 = layer(s, 4, y1, z1, x2)
+    let z2 = layer(s, 5, z1, x2, y2)
+    let sq = method_for(range<Batch>) <@> lambda(a: Batch) -> x2(a) * x2(a) + y2(a) * y2(a) + z2(a) * z2(a) |> compute
+    let d = method_for(range<Batch>, range<Batch>) <@> lambda(a: Batch, b: Batch) -> x2(a) * x2(b) + y2(a) * y2(b) + z2(a) * z2(b) |> compute
+    let pairs = method_for(range<Batch>, range<Batch>) <@> lambda(a: Batch, b: Batch) -> exp(d(a, b) - (sq(a) + sq(b)) / 2.0) * (d(a, b) - (sq(a) * sq(b) - d(a, b) * d(a, b)) / 2.0) |> compute
+    let rows = reduce(pairs, (+))
+    let broken = (reduce(rows, (+)) - reduce(sq, (+))) / (256.0 * 255.0)
+    let mx = reduce(x2, (+)) / 256.0
+    let my = reduce(y2, (+)) / 256.0
+    let mz = reduce(z2, (+)) / 256.0
+    let xx = reduce(x2 * x2, (+)) / 256.0 - mx * mx - 1.0
+    let yy = reduce(y2 * y2, (+)) / 256.0 - my * my - 1.0
+    let zz = reduce(z2 * z2, (+)) / 256.0 - mz * mz - 1.0
+    let xy = reduce(x2 * y2, (+)) / 256.0 - mx * my
+    let xz = reduce(x2 * z2, (+)) / 256.0 - mx * mz
+    let yz = reduce(y2 * z2, (+)) / 256.0 - my * mz
+    let total = 100.0 * broken + mx * mx + my * my + mz * mz + xx * xx + yy * yy + zz * zz + 2.0 * (xy * xy + xz * xz + yz * yz)
+    total
+}
+
+// ---- training: Adam, four fresh batches a step ----
+function slope(s: Array<Float64 like Idx<492>>, b: Int64) -> Array<Float64 like Weight> = {
+    let xs: Array<Float64 like Batch, Space> = method_for(range<Batch>) <@> lambda(a) -> spindle(1, 256 * b + Int64(a)) |> compute
+    let c = transpose(xs, [0, 1])
+    let x: Array<Float64 like Batch> = c(0)
+    let y: Array<Float64 like Batch> = c(1)
+    let z: Array<Float64 like Batch> = c(2)
+    let mut ds: Array<Float64 like Weight> = method_for(range<Weight>) <@> lambda(i) -> 0.0 * s(Int64(i)) |> compute
+    let mut dx: Array<Float64 like Batch> = x * 0.0
+    let mut dy: Array<Float64 like Batch> = x * 0.0
+    let mut dz: Array<Float64 like Batch> = x * 0.0
+    let v = ad.grad(objective)(s, x, y, z, ds, dx, dy, dz)
+    ds
+}
+function weights_of(s: Array<Float64 like Idx<1476>>) -> Array<Float64 like Idx<492>> =
+    method_for(range<Idx<492>>) <@> lambda(i) -> s(i) |> compute
+function step(s: Array<Float64 like Idx<1476>>, n: Int64) -> Array<Float64 like State> = {
+    let w = weights_of(s)
+    let g: Array<Float64 like Idx<492>> = (slope(w, 4 * n) + slope(w, 4 * n + 1) + slope(w, 4 * n + 2) + slope(w, 4 * n + 3)) / 4.0
+    let t = Float64(n)
+    let decay = 2.0 * (1.0 - t / Float64(last)) + 0.02
+    let rate = 0.01 * (if decay < 1.0 then decay else 1.0)
+    let first = 1.0 - 0.9 ^ t
+    let second = 1.0 - 0.999 ^ t
+    method_for(range<State>) <@> lambda(c) -> {
+        let i = Int64(c) % 492
+        let a = 0.9 * s(492 + i) + 0.1 * g(i)
+        let b = 0.999 * s(984 + i) + 0.001 * g(i) * g(i)
+        if Int64(c) < 492 then s(i) - rate * (a / first) / (sqrt(b / second) + 1e-8) else if Int64(c) < 984 then a else b
+    } |> compute
+}
+// The first encoder does nothing: every output weight is zero.
+let noise = r.normal_at(5, 7, 0, 492)
+let start: Array<Float64 like State> = method_for(range<State>) <@> lambda(c) -> {
+    let i = Int64(c)
+    if i < 492 && i % 82 < 80 && (i % 82) % 5 < 3 then 0.7 * noise(i % 492) else 0.0
+} |> compute
+function train(s0: Array<Float64 like Idx<1476>>) -> Array<Float64 like Idx<492>> = {
+    let rec path: Array<Float64 like Steps, State> =
+        match path with
+        | zero -> zero
+        | zero :: n -> zero :: s0
+        | prefix :: n -> prefix :: step(prefix(n - 1), Int64(n))
+    weights_of(path(last))
+}
+let trained = train(start)
+
+// ---- the same encoder, forwards and backwards, on any number of points ----
+function forward(s: Array<Float64 like Idx<492>>, k: Int64, x: T^1, p: T^1, q: T^1) =
+    method_for(zip(x, p, q)) <@> lambda(c, u, v) -> c * exp(net(s, k, 0, u, v)) + net(s, k, 1, u, v) |> compute
+function backward(s: Array<Float64 like Idx<492>>, k: Int64, x: T^1, p: T^1, q: T^1) =
+    method_for(zip(x, p, q)) <@> lambda(c, u, v) -> (c - net(s, k, 1, u, v)) * exp(-net(s, k, 0, u, v)) |> compute
+function encode(s: Array<Float64 like Idx<492>>, x: Array<Float64 like Test, Space>) -> Array<Float64 like Test, Space> = {
+    let c = transpose(x, [0, 1])
+    let x1 = forward(s, 0, c(0), c(1), c(2))
+    let y1 = forward(s, 1, c(1), c(2), x1)
+    let z1 = forward(s, 2, c(2), x1, y1)
+    let x2 = forward(s, 3, x1, y1, z1)
+    let y2 = forward(s, 4, y1, z1, x2)
+    let z2 = forward(s, 5, z1, x2, y2)
+    method_for(range<Test>, range<Space>) <@> lambda(a, i) -> if Int64(i) == 0 then x2(a) else if Int64(i) == 1 then y2(a) else z2(a) |> compute
+}
+/// Height and squared radius of the law's points, given encoded ones.
+function facts(s: Array<Float64 like Idx<492>>, z: Array<Float64 like Test, Space>) -> Array<Float64 like Idx<2>, Test> = {
+    let c = transpose(z, [0, 1])
+    let z1 = backward(s, 5, c(2), c(0), c(1))
+    let y1 = backward(s, 4, c(1), z1, c(0))
+    let x1 = backward(s, 3, c(0), y1, z1)
+    let z0 = backward(s, 2, z1, x1, y1)
+    let y0 = backward(s, 1, y1, z0, x1)
+    let x0 = backward(s, 0, x1, y0, z0)
+    method_for(range<Idx<2>>, range<Test>) <@> lambda(f, a) -> if Int64(f) == 0 then z0(a) else x0(a) * x0(a) + y0(a) * y0(a) |> compute
+}
+
+// ---- the witness ----
+/// How fast the found symmetries move the two facts: mean square speed, in units
+/// of each fact's variance. One value for each found symmetry, for the best
+/// combinations of them, largest first.
+function speeds(s: Array<Float64 like Idx<492>>, x: Array<Float64 like Test, Space>, gens: T^3) = {
+    let z = encode(s, x)
+    let (w, wr, wi) = lie.whiten(z)
+    let here = facts(s, z)
+    let size = method_for(here) <@> lambda(v: T^1) -> lie.spread(v) |> compute
+    let h: Float64 = 1e-4
+    let count = extents(gens)[0]
+    let moved = method_for(0..count) <@> lambda(g) -> {
+        let field: Array<Float64 like Test, Space> = gram(gram(w, gens(g)), wi)
+        let up = facts(s, z + h * field)
+        let down = facts(s, z - h * field)
+        method_for(0..4000) <@> lambda(c) -> (up(c / 2000, (c % 2000 : Test)) - down(c / 2000, (c % 2000 : Test))) / (2.0 * h * size(c / 2000)) |> compute
+    } |> compute
+    let form: Array<Float64 like Idx<count>, Idx<count>> = gram(moved, moved) / 2000.0
+    let (axes, speed) = m.eigh(form)
+    speed
+}
+
+let fresh: Array<Float64 like Test, Space> = method_for(range<Test>) <@> lambda(a) -> spindle(3, Int64(a)) |> compute
+let untrained = weights_of(start)
+let (count_before, gens_before, evidence_before) = lie.discover(fresh, 1)
+let (count_after, gens_after, evidence_after) = lie.discover(encode(trained, fresh), 1)
+let speed_before = speeds(untrained, fresh, gens_before)
+let speed_after = speeds(trained, fresh, gens_after)
+let kept_before = reduce(Int64(speed_before < 0.03), (+))
+let kept_after = reduce(Int64(speed_after < 0.03), (+))
+
+// EXPECT: count_before = 1
+// EXPECT: kept_before = 1
+// EXPECT: count_after = 3
+// EXPECT: kept_after = 0

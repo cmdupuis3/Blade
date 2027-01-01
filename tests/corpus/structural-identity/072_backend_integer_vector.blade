@@ -1,0 +1,6 @@
+// TEST: Integer ranges and arithmetic on a vector
+type Axis = Idx<257>
+let a = method_for(range<Axis>) <@> lambda(i) -> Int64(i) * 3 + 1 |> compute
+let b = method_for(a) <@> lambda(x) -> x * x - x |> compute
+let last = b(256)
+// EXPECT: last = 590592

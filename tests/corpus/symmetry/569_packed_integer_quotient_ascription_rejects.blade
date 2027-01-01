@@ -1,0 +1,6 @@
+// TEST: Dense integer quotient cannot be ascribed to a strict index (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: got Array<Int32 like Idx<2>, Idx<2>>
+let A: Array<Int32 like AntisymIdx<2, 2>> = [[-2147483647 - 1], []]
+let S: Array<Int32 like SymIdx<2, 2>> = [[2, 2], [2]]
+let Q: Array<Int32 like AntisymIdx<2, 2>> = A / S

@@ -1,0 +1,9 @@
+// TEST: A Recursive Array Whose Number Of Steps Only The Run Knows (rejects)
+// ERROR: BL3030
+// ERROR-CONTAINS: the leading (recursion) axis must have a static extent
+let n = Int64(4)
+let rec x: Array<Float64 like Idx<n>> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: k -> prefix :: prefix(k - 1) * 0.5

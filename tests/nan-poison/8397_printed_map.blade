@@ -1,0 +1,5 @@
+// TEST: a computed map on its own line is printed (aborts)
+let a: Array<Float64 like Idx<3>> = [1.0, 0.0, 4.0]
+method_for(a) <@> lambda(x) -> x / x |> compute
+// ABORT: BL8018
+// ABORT: a NaN would be printed

@@ -120,7 +120,8 @@ let runFactoryFlattenTests () : BlockResult =
 // CALLABLES (CodeGen.settleCallables). A closure the program only ever CALLS is a
 // plain C++ lambda (`auto`), whose call g++ inlines; one used as a value, one
 // that names itself and one of a `where repro` function keep their declared
-// std::function type. A function nothing names is not written, and a written
+// std::function type. Handing one by name to a function that only calls it is a
+// call: the parameter's type is a template's (functions/1935, gap G1152). A function nothing names is not written, and a written
 // file-scope one is `static`. The corpus pins the values (functions/1341-1347,
 // multifile/254, structs/070); both spellings print the same numbers.
 let private callableEmissionChecks (check: string -> bool -> string -> unit) : unit =
@@ -142,10 +143,35 @@ let private callableEmissionChecks (check: string -> bool -> string -> unit) : u
               (closureLine "scaled" lines).StartsWith "auto scaled = [&](double x) -> double {", closureLine "scaled" lines
               "a program of plain calls has no std::function",
               not (lines |> Array.exists (fun l -> l.Contains "std::function")), "" ])
-    expect "callable_value"
+    let hasLine (start: string) (lines: string[]) = lines |> Array.exists (fun l -> l.StartsWith start)
+    expect "callable_handed"
         (data
          + "function shifted(x: Float64) -> Float64 = x + k\n"
          + "function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x) * 2.0\n"
+         + "function through(f: Float64 -> Float64, x: Float64) -> Float64 = ap(f, x) + 1.0\n"
+         + "let r = through(shifted, 1.0) + ap(shifted, 2.0)\n")
+        (fun lines ->
+            [ "a capturing function handed to functions that only call it is a plain lambda",
+              (closureLine "shifted" lines).StartsWith "auto shifted = [&](double x) -> double {", closureLine "shifted" lines
+              "the functions it is handed to take its own type",
+              hasLine "template <class __Fn0> static double ap(__Fn0 f, double x) {" lines
+              && hasLine "template <class __Fn0> static double through(__Fn0 f, double x) {" lines
+              && not (lines |> Array.exists (fun l -> l.Contains "std::function")),
+              lines |> Array.filter (fun l -> l.Contains " ap(" || l.Contains " through(") |> String.concat " | " ])
+    expect "callable_step"
+        (System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "functions", "1935_closures_handed_to_functions_are_called_directly.blade")))
+        (fun lines ->
+            let steps = lines |> Array.filter (fun l -> l.Contains "__lambda_" && l.Contains "& side" && l.EndsWith "{")
+            [ "a recursion's step takes the block's closure under its own type",
+              steps.Length > 0 && steps |> Array.forall (fun l -> l.StartsWith "template <class __Fn"), String.concat " | " steps
+              "a function also handed a declared function, or that picks between two, keeps std::function",
+              hasLine "static double mixed(std::function<double(double)> f, double x) {" lines
+              && hasLine "static double chosen(std::function<double(double)> f, double x) {" lines,
+              lines |> Array.filter (fun l -> l.Contains " mixed(" || l.Contains " chosen(") |> String.concat " | " ])
+    expect "callable_value"
+        (data
+         + "function shifted(x: Float64) -> Float64 = x + k\n"
+         + "function ap(f: Float64 -> Float64, x: Float64) -> Float64 = {\n    let g = if x > 0.0 then f else f\n    g(x) * 2.0\n}\n"
          + "let ys = method_for(xs) <@> lambda(x) -> shifted(x) * 3.0 |> compute\n"
          + "let r = ap(shifted, 1.0)\n")
         (fun lines ->
@@ -170,10 +196,11 @@ let private callableEmissionChecks (check: string -> bool -> string -> unit) : u
               (closureLine "kept" lines).StartsWith "std::function<double(double)> kept = [&](double x) -> double {", closureLine "kept" lines) ])
     expect "callable_let_lambda"
         (data
+         + "function neg(x: Float64) -> Float64 = -x\n"
          + "function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x)\n"
          + "let called = lambda(x: Float64) -> x * k\n"
          + "let handed = lambda(x: Float64) -> x - k\n"
-         + "let r = called(3.0) + handed(1.0) + ap(handed, 5.0)\n")
+         + "let r = called(3.0) + handed(1.0) + ap(handed, 5.0) + ap(neg, 1.0)\n")
         (fun lines ->
             [ "a let-bound lambda only called is a plain lambda copying its captures",
               (closureLine "called" lines).StartsWith "auto called = [=](double x) mutable {", closureLine "called" lines

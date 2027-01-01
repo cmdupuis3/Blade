@@ -1,0 +1,9 @@
+// TEST: A Replayed Block Divides By Zero (aborts)
+// The same loop with the division alone at fault, in the last, short block (check-replay v1).
+type L = Idx<1009>
+let x = method_for(range<L>) <@> lambda(i) -> Float64(Int64(i)) |> compute
+let d = method_for(range<L>) <@> lambda(i) -> Int64(i) - 1007 |> compute
+let q = method_for(zip(x, d)) <@> lambda(u, v) -> Int64(floor(u)) / v |> compute
+let s = reduce(q, (+))
+// ABORT: BL8013
+// ABORT: integer division by zero

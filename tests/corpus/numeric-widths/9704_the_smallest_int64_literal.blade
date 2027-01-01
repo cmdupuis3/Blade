@@ -1,0 +1,36 @@
+// TEST: The Smallest Int64 Is Written As A Literal
+// A negated literal is judged whole (formalism 2.4): -9223372036854775808 is an Int64, though
+// 9223372036854775808 without the sign is not. It was BL3020 with a message whose own range holds it.
+let a: Int64 = -9223372036854775808
+let b = -9223372036854775808
+let c = Int64(-9223372036854775808)
+let d = [-9223372036854775808, 1]
+let static s: Int64 = -9223372036854775808
+let e = s
+let one: Int64 = 1
+let f = one + -9223372036854775808
+function up(x: Int64) -> Int64 = x + 1
+let g = up(-9223372036854775808)
+function least(xs: Int64^1) -> Int64 = reduce(xs, lambda(p, q) -> if p < q then p else q, -(9223372036854775808))
+let h = least(d)
+let i = -9223372036854775808 + 1
+let j = a == -9223372036854775808
+let k = Float64(a)
+let l: Int32 = -2147483648
+// without the sign, and in parentheses, it is the Nat64 it was
+let m: Nat64 = (9223372036854775808)
+let n = (18446744073709551615)
+// EXPECT: a = -9223372036854775808
+// EXPECT: b = -9223372036854775808
+// EXPECT: c = -9223372036854775808
+// EXPECT: d = [-9223372036854775808, 1]
+// EXPECT: e = -9223372036854775808
+// EXPECT: f = -9223372036854775807
+// EXPECT: g = -9223372036854775807
+// EXPECT: h = -9223372036854775808
+// EXPECT: i = -9223372036854775807
+// EXPECT: j = true
+// EXPECT: k = -9.22337203685478e+18
+// EXPECT: l = -2147483648
+// EXPECT: m = 9223372036854775808
+// EXPECT: n = 18446744073709551615

@@ -1,0 +1,92 @@
+// TEST: arrays of struct fields that somebody else holds stay
+// The neighbours of 2300: a field that takes the caller's array, two fields that hold one array, a second name of the
+// field's old array, and a struct another member of the return shares.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+struct Hold { a: A }
+struct Two { a: A, b: A }
+let glob: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function holding(k: Float64) -> Hold = Hold { a = make(k) }
+function outerf(u: A, k: Float64) -> Hold = {
+    let mut h = holding(1.0)
+    h.a = u
+    h
+}
+function outer(k: Float64) -> Float64 = {
+    let h = outerf(glob, k)
+    h.a(1) + glob(1) + k
+}
+function outerfield(u: A, k: Float64) -> A = {
+    let mut h = Hold { a = make(1.0) }
+    let s = h.a(1)
+    h.a = u
+    h.a
+}
+function outer_one(k: Float64) -> Float64 = reduce(outerfield(glob, k), (+)) + glob(2)
+function samef(k: Float64) -> Two = {
+    let w = make(k)
+    let mut h = Two { a = make(1.0), b = make(2.0) }
+    h.a = w
+    h.b = w
+    h
+}
+function same(k: Float64) -> Float64 = {
+    let h = samef(k)
+    let g = make(7.0)
+    h.a(1) + h.b(1) + g(0)
+}
+function swapf(k: Float64) -> Two = {
+    let mut h = Two { a = make(k), b = make(2.0) }
+    let t = h.a
+    h.a = h.b
+    h.b = t
+    h
+}
+function swap(k: Float64) -> Float64 = {
+    let h = swapf(k)
+    let g = make(7.0)
+    h.a(1) + 2.0 * h.b(1) + g(0)
+}
+function secondf(k: Float64) -> Hold = {
+    let mut h = Hold { a = make(1.0) }
+    let g = h
+    h.a = make(k)
+    let s = g.a(1)
+    h.a(0) = s
+    h
+}
+function second(k: Float64) -> Float64 = {
+    let h = secondf(k)
+    h.a(0) + h.a(1)
+}
+function besidef(k: Float64) -> (Hold, A) = {
+    let w = make(k)
+    let mut h = Hold { a = make(1.0) }
+    h.a = w
+    (h, w)
+}
+function beside(k: Float64) -> Float64 = {
+    let t = besidef(k)
+    let h = t[0]
+    let g = make(7.0)
+    h.a(1) + t[1](1) + g(0)
+}
+function mixedf(u: A, k: Float64) -> Two = {
+    let mut h = Two { a = make(1.0), b = make(2.0) }
+    h.a = u
+    h
+}
+function mixed(k: Float64) -> Float64 = {
+    let h = mixedf(glob, k)
+    h.a(1) + h.b(1) + glob(2) + k
+}
+let each = [outer(3.0), outer_one(3.0), same(3.0), swap(3.0), second(3.0), beside(3.0), mixed(3.0)]
+let outer_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> outer(Float64(t)) + outer_one(Float64(t)) + mixed(Float64(t)), (+))
+let shared_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> same(Float64(t)) + swap(Float64(t)) + second(Float64(t)) + beside(Float64(t)), (+))
+let still_there = reduce(glob, (+))
+// EXPECT: each = [7.0, 9.0, 15.0, 18.0, 6.0, 15.0, 11.0]
+// EXPECT: outer_sum = 2400.0
+// EXPECT: shared_sum = 6780.0
+// EXPECT: still_there = 6.0

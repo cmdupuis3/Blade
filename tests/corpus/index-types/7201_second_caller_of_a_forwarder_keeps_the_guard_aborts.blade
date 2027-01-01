@@ -1,0 +1,9 @@
+// TEST: A Second Caller Of A Forwarding Function Keeps The Guard (aborts)
+// The read stands in g, its position comes through h: 7 reaches g by way of h's own parameter.
+// ABORT: BL8006
+type L = Idx<3>
+let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
+function g(m: T^1, k: Int64) = m(k)
+function h(m: T^1, k: Int64) = g(m, k)
+let inside = h(A, 1)
+let outside = h(A, 7)

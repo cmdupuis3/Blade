@@ -1,0 +1,13 @@
+// TEST: A Static Struct With A Large Box Is Checked Without Walking It
+// Gap G1341: the check for an empty struct counted the cells of a linear clause by walking the outer
+// field, and `blade check` did not come back. None of these is used as a range.
+static struct Wide { a: Int32<min=0, max=2000000000>, b: Int32<min=0, max=2000000000> } where a + b <= 2000000000
+static struct Skew { a: Int64<min=0, max=1000000000000>, b: Int64<min=0, max=1000000000000>, c: Int64<min=-1000000000000, max=0> } where 3 * a + 5 * b + 7 * c == 1, a <= b
+static struct Far { a: Int64<min=-9000000000000000000, max=9000000000000000000>, b: Int64<min=0, max=9> } where a >= 8999999999999999999 - b
+static struct Three { a: Int64<min=0, max=4294967295>, b: Int64<min=0, max=4294967295>, c: Int64<min=0, max=4294967295> } where (a * b) % 7 == c
+let w = Wide { a = 1000000000, b = 5 }
+// EXPECT: w = Wide { a = 1000000000, b = 5 }
+let s = Skew { a = 0, b = 3, c = -2 }
+// EXPECT: s = Skew { a = 0, b = 3, c = -2 }
+let t = Three { a = 3, b = 4, c = 5 }
+// EXPECT: t = Three { a = 3, b = 4, c = 5 }

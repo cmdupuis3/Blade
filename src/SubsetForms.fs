@@ -1,9 +1,7 @@
 /// The surface of `subset` and `split` (formalism 2.6; docs/features/subset-split.md).
 ///
-/// Neither word is reserved. The parser reads `subset(A, d, lo..hi)` and `split(A, d, i)` as calls, and this
-/// pass, the FIRST after the program is parsed, gives them their meaning wherever the program itself binds no
-/// such name (a declaration, an import, a parameter, a local): there the program's own name wins, as for any
-/// builtin that is not a keyword.
+/// Both words are reserved. The parser reads `subset(A, d, lo..hi)` and `split(A, d, i)` as calls, and this
+/// pass, the FIRST after the program is parsed, gives them their meaning.
 ///   * `subset(A, d, lo..hi)` becomes the node `ExprSubset`.
 ///   * `let (l, r) = split(A, d, i)` becomes two bindings, `l = subset(A, d, 0..i)` and `r` = the positions
 ///     from i to the end. A split is nothing else, so no later pass knows the word; and it stands only as the
@@ -31,7 +29,7 @@ let private axisOf (e: Expr) : int option =
 
 /// Rewrite the uses of the two words in one module. `statics` are the module's `let static` values, folded when
 /// a bound first names one. `errors` receives (where, message).
-let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.StaticEval.StaticEnv option>) (errors: ResizeArray<Span * string>) (m: ModuleDecl) : ModuleDecl =
+let private rewriteModule (freshName: unit -> string) (staticFunctions: Set<string>) (statics: Lazy<Blade.StaticEval.StaticEnv option>) (errors: ResizeArray<Span * string>) (m: ModuleDecl) : ModuleDecl =
     let refuse (at: Span) (msg: string) = errors.Add ((at, msg))
     let hide (names: Set<string>) (bound: Set<string>) = Set.union bound names
     // A bound over numbers and `let static` names becomes its value here, where the scopes are known: the derivative passes
@@ -49,7 +47,7 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
     let rec rw (bound: Set<string>) (e: Expr) : Expr = Blade.Unfold.mapExprPre (visit bound) e
     and visit (bound: Set<string>) (x: Expr) : Expr option =
         match x.Kind with
-        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "subset" }, args) when not (bound.Contains "subset") ->
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "subset" }, args) ->
             (match args with
              | [ _; _; { Kind = ExprKind.ExprDotDot (lo, hi) } ] when lo.Kind.IsExprWildcard || hi.Kind.IsExprWildcard ->
                  refuse x.Span (subsetUsage + "Both bounds are written.")
@@ -66,12 +64,19 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
              | _ ->
                  refuse x.Span (subsetUsage + axisRule)
                  Some x)
-        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "split" }, args) when not (bound.Contains "split") ->
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "split" }, args) ->
             refuse x.Span
                 (match args with
                  | [ _; _; _ ] -> "split gives two arrays, so it stands only as the whole value of a `let` that names both: `let (l, r) = split(A, d, i)`. One part alone is `subset(A, d, 0..i)` or `subset(A, d, i..n)`."
                  | _ -> splitUsage + axisRule)
             Some x
+        // `v(0..N)`: a subscript's bounds likewise, for the derivative passes
+        | ExprKind.ExprApp (head, args) when args |> List.exists _.Kind.IsExprDotDot ->
+            let arg (a: Expr) =
+                match a.Kind with
+                | ExprKind.ExprDotDot (lo, hi) -> inheritSpan a (ExprKind.ExprDotDot (bound' bound (rw bound lo), bound' bound (rw bound hi)))
+                | _ -> rw bound a
+            Some (inheritSpan x (ExprKind.ExprApp (rw bound head, List.map arg args)))
         | ExprKind.ExprBlock (stmts, fin) ->
             let stmts', bound' = rwStmts bound stmts
             Some (inheritSpan x (ExprKind.ExprBlock (stmts', Option.map (rw bound') fin)))
@@ -102,7 +107,7 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
         let rec call (e: Expr) =
             match e.Kind with
             | ExprKind.ExprCompute inner -> call inner   // `split(..) |> compute`: both parts are stored already
-            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "split" }, args) when not (bound.Contains "split") -> Some (e, args)
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "split" }, args) -> Some (e, args)
             | _ -> None
         match call b.Value with
         | None -> plain ()
@@ -119,7 +124,7 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
             | [ a; d; i ], Some ((l, tl), (r, tr)) when (axisOf d).IsSome ->
                 let d = (axisOf d).Value
                 let a = rw bound a
-                let i = bound' bound (rw bound i)
+                let at0 = bound' bound (rw bound i)
                 // (a part thrown away is bound all the same, to a name nothing reads: its bounds are judged, and
                 // the derivative passes take named bindings only)
                 let bind (p: Pattern) (t: TypeExpr option) (v: Expr) =
@@ -128,6 +133,16 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
                 let hidden (v: Expr) =
                     let n = freshName ()
                     ({ Mutability = BindLet; Pattern = inheritPatSpan l (PatternKind.PatVar n); Type = None; Value = v }, inheritSpan a (ExprKind.ExprVar n))
+                // The position stands in both parts, so a call in it is given a name and runs once. (Not a call of a
+                // `static function`, which may fold in the checker: a name would hide that.)
+                let mutable runs = false
+                Blade.Unfold.mapExprPre (fun x ->
+                    (match x.Kind with
+                     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) when staticFunctions.Contains f && not (bound.Contains f) -> ()
+                     | ExprKind.ExprApp _ | ExprKind.ExprAssign _ -> runs <- true
+                     | _ -> ())
+                    None) at0 |> ignore
+                let posB, i = if runs then (let (b', name) = hidden at0 in [ b' ], name) else [], at0
                 let left (src: Expr) = subsetOf at src d (inheritSpan at (ExprKind.ExprLit (LitInt 0L))) i
                 let right (src: Expr) = subsetOf at src d i (inheritSpan at ExprKind.ExprWildcard)
                 // `let (a, b) = split(a, 0, i)`: the first binding hides a name the second part still reads
@@ -135,14 +150,14 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
                 if not (Set.isEmpty (Set.intersect reads (Blade.Unfold.patternBinders l))) then
                     let (srcB, src) = hidden a
                     let (rightB, rest) = hidden (right src)
-                    [ srcB; rightB; bind l tl (left src); bind r tr rest ]
+                    srcB :: posB @ [ rightB; bind l tl (left src); bind r tr rest ]
                 else
                     // the array is evaluated once: anything but a name is given one
                     let pre, src =
                         match a.Kind with
                         | ExprKind.ExprVar _ -> [], a
                         | _ -> let (srcB, src) = hidden a in [ srcB ], src
-                    pre @ [ bind l tl (left src); bind r tr (right src) ]
+                    pre @ posB @ [ bind l tl (left src); bind r tr (right src) ]
             | _ ->
                 refuse at.Span (splitUsage + axisRule)
                 []
@@ -162,34 +177,27 @@ let private rewriteModule (freshName: unit -> string) (statics: Lazy<Blade.Stati
             (ss :: acc, bound')
         let groups, bound' = List.fold step ([], bound) stmts
         (List.concat (List.rev groups), bound')
-    let moduleNames =
-        m.Decls |> List.map (fun d ->
-            match d.Value with
-            | DeclLet b | DeclStatic b -> Blade.Unfold.patternBinders b.Pattern
-            | DeclFunction f -> Set.singleton f.Name
-            | DeclImport (_, ImportSelective names) -> Set.ofList names
-            | _ -> Set.empty)
-        |> Set.unionMany
-        |> Set.intersect words
     let rwFunction (f: FunctionDecl) =
-        let inner = hide (Set.ofList (f.TypeParams @ (f.Params |> List.map _.Name))) moduleNames
+        let inner = hide (Set.ofList (f.TypeParams @ (f.Params |> List.map _.Name))) Set.empty
         { f with Body = rw inner f.Body
-                 Params = f.Params |> List.map (fun p -> { p with Default = Option.map (rw moduleNames) p.Default }) }
+                 Params = f.Params |> List.map (fun p -> { p with Default = Option.map (rw Set.empty) p.Default }) }
     let decls =
         m.Decls |> List.collect (fun d ->
             let same v = [ { d with Value = v } ]
             match d.Value with
-            | DeclLet b -> rwBinding moduleNames b |> List.map (fun b' -> { d with Value = DeclLet b' })
-            | DeclStatic b -> rwBinding moduleNames b |> List.map (fun b' -> { d with Value = DeclStatic b' })
+            | DeclLet b -> rwBinding Set.empty b |> List.map (fun b' -> { d with Value = DeclLet b' })
+            | DeclStatic b -> rwBinding Set.empty b |> List.map (fun b' -> { d with Value = DeclStatic b' })
             | DeclFunction f -> same (DeclFunction (rwFunction f))
             | DeclImpl impl -> same (DeclImpl { impl with Methods = impl.Methods |> List.map rwFunction })
             | _ -> [ d ])
     { m with Decls = decls }
 
 /// The program with both forms rewritten, or the places where one is misspelled. A module that names neither
-/// word is returned as it is.
+/// word and imports no derivatives is returned as it is.
 let expand (written: System.Collections.Generic.HashSet<string>) (program: Program) : Result<Program, (Span * string) list> =
-    let names (m: ModuleDecl) = words |> Set.exists (Blade.Unfold.referencedIn m.Decls)
+    let names (m: ModuleDecl) =
+        words |> Set.exists (Blade.Unfold.referencedIn m.Decls)
+        || m.Decls |> List.exists (fun d -> match d.Value with DeclImport ([ "ad" ], _) -> true | _ -> false)
     if not (program.Modules |> List.exists names) then Ok program
     else
         let errors = ResizeArray<Span * string>()
@@ -205,9 +213,11 @@ let expand (written: System.Collections.Generic.HashSet<string>) (program: Progr
             lazy (
                 let imported, _ = Blade.StaticEval.importedStatics (fun n -> Map.tryFind n before) m.Decls
                 Blade.StaticEval.resolveExactStatics imported m.Decls)
+        let staticFunctionsOf (m: ModuleDecl) =
+            m.Decls |> List.choose (fun d -> match d.Value with DeclFunction f when f.IsStatic -> Some f.Name | _ -> None) |> Set.ofList
         let modules =
             program.Modules |> List.map (fun m ->
                 let folded = foldStatics m
                 staticsOf[String.concat "." m.Name] <- folded
-                if names m then rewriteModule freshName (lazy (folded.Value |> Option.map fst)) errors m else m)
+                if names m then rewriteModule freshName (staticFunctionsOf m) (lazy (folded.Value |> Option.map fst)) errors m else m)
         if errors.Count = 0 then Ok { program with Modules = modules } else Error (List.ofSeq errors)

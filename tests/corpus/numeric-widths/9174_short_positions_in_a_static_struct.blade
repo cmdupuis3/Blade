@@ -1,0 +1,8 @@
+// TEST: `Nat32<I>` fields of a static struct are positions of I
+// Decision G825 (27 Dec). Their coordinates are 64 bits wide, as all a range hands out, and proved:
+// the reads gave two BL4003 warnings that `Nat<I>` fields do not give.
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+static struct Pair { p: Nat32<I>, q: Nat32<I> } where p < q
+let s = reduce(method_for(range<Pair>) <@> lambda(p, q) -> a(p) * a(q), (+))
+// EXPECT: s = 35.0

@@ -1,0 +1,88 @@
+// Which symmetries can a law of motion have, and which does it have?
+//
+// Each sample is a state and the state one step later. A symmetry of the motion
+// turns both together. Two questions, neither needing a trained encoder:
+//
+//   lie.allowed(now, next, key)     the most symmetries the motion can have, in ANY
+//                                   smooth coordinates; -1 is "no answer"
+//   lie.discover_steps(pairs, key)  with pairs = stack(now, next):
+//                                   how many rotations it has in THESE coordinates
+//
+// Three motions in three dimensions, 2000 samples each, all heading for the origin:
+//
+//   swirl    turns about the third axis while it shrinks        1 symmetry
+//   apart    shrinks at three different rates                   0
+//   shrink   next = 0.6 now, on points with no symmetry         0, but the motion allows 3
+//
+// We watch them through a distorting lens that hides every rotation. `allowed`
+// sees through the lens. Example 13 shows why it is needed: an encoder trained to
+// undo a lens can also invent a symmetry, and only a cap can refute it.
+//
+// `shrink` shows the limit of a cap: the motion allows what the points do not have.
+
+import lie
+import rand as r
+
+type Sample = Idx<2000>
+type Space = Idx<3>
+
+let g: Array<Float64 like Sample, Space> = r.normal_at(14, 1, 0, [2000, 3])
+let u = r.uniform_at(14, 2, 0, 2000)
+let coin = r.uniform_at(14, 3, 0, 2000)
+let size: Array<Float64 like Sample> = method_for(range<Sample>) <@> lambda(a) -> if u(a) < 0.5 then Float64(0.5) else Float64(1.5) |> compute
+
+// ---- states and next states ----
+let spindle: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> if Int64(i) == 2 then g(a, i) else size(a) * g(a, i) |> compute
+let side: Array<Float64 like Sample> = method_for(range<Sample>) <@> lambda(a) -> if coin(a) < 0.5 then Float64(-1.0) else Float64(1.0) |> compute
+let lumps: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> if Int64(i) == 0 then size(a) * g(a, i) else if Int64(i) == 1 then side(a) * (1.0 + 0.4 * g(a, i)) else g(a, i) |> compute
+
+function swirl(x: Float64, y: Float64, h: Float64, i: Int64) -> Float64 = {
+    let q = x * x + y * y
+    let angle = 0.9 + 0.5 * tanh(h)
+    let pull = 1.0 / sqrt(1.3 + 0.2 * q)
+    if i == 0 then pull * (cos(angle) * x - sin(angle) * y)
+    else if i == 1 then pull * (sin(angle) * x + cos(angle) * y)
+    else 0.6 * h + 0.2 * tanh(q)
+}
+function rates(x: Float64, y: Float64, h: Float64, i: Int64) -> Float64 = {
+    if i == 0 then 0.85 * x + 0.2 * tanh(y) * tanh(y)
+    else if i == 1 then 0.55 * y + 0.2 * tanh(h) * tanh(h)
+    else 0.25 * h + 0.2 * tanh(x) * tanh(x)
+}
+
+let swirl_next: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> swirl(spindle(a, 0), spindle(a, 1), spindle(a, 2), Int64(i)) |> compute
+let apart_next: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> rates(lumps(a, 0), lumps(a, 1), lumps(a, 2), Int64(i)) |> compute
+let shrink_next: Array<Float64 like Sample, Space> = 0.6 * lumps
+
+// ---- the lens: smooth, and it can be undone ----
+function lens(x: Float64, y: Float64, h: Float64, i: Int64) -> Float64 = {
+    let a = x + 0.5 * y * tanh(y)
+    let c = h * exp(0.4 * tanh(a)) + 0.5 * sin(y)
+    let b = y + 0.5 * tanh(c - 0.5 * a)
+    if i == 0 then a else if i == 1 then b else c
+}
+function watch(z: Array<Float64 like Sample, Space>) -> Array<Float64 like Sample, Space> =
+    method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> lens(z(a, 0), z(a, 1), z(a, 2), Int64(i)) |> compute
+
+let seen = watch(spindle)
+let seen_next = watch(swirl_next)
+let (swirl_cap, swirl_evidence) = lie.allowed(seen, seen_next, 1)
+let (apart_cap, apart_evidence) = lie.allowed(watch(lumps), watch(apart_next), 1)
+let (shrink_cap, shrink_evidence) = lie.allowed(watch(lumps), watch(shrink_next), 1)
+
+let swirl_pairs = stack(spindle, swirl_next)
+let (swirl_count, swirl_gens, swirl_rungs) = lie.discover_steps(swirl_pairs, 1)
+let apart_pairs = stack(lumps, apart_next)
+let (apart_count, apart_gens, apart_rungs) = lie.discover_steps(apart_pairs, 1)
+let shrink_pairs = stack(lumps, shrink_next)
+let (shrink_count, shrink_gens, shrink_rungs) = lie.discover_steps(shrink_pairs, 1)
+let lens_pairs = stack(seen, seen_next)
+let (lens_count, lens_gens, lens_rungs) = lie.discover_steps(lens_pairs, 1)
+
+// EXPECT: swirl_cap = 1
+// EXPECT: apart_cap = 0
+// EXPECT: shrink_cap = 3
+// EXPECT: swirl_count = 1
+// EXPECT: apart_count = 0
+// EXPECT: shrink_count = 0
+// EXPECT: lens_count = 0

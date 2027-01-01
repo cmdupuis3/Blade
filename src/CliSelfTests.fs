@@ -85,16 +85,16 @@ let internal suiteClearedKnobs =
       "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
       "BLADE_LAPACK_LINK"; "BLADE_LAPACK_INCLUDE"
       "BLADE_PRINT"; "BLADE_PRINT_BITS"; "BLADE_MEMBER_VERBOSE"; "BLADE_JOIN_REPORT"
-      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_GCC_PERM_GUARD"
+      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_MATH"; "BLADE_FP_CONTRACT"; "BLADE_NAN_POISON"; "BLADE_MARCH"; "BLADE_VECTOR_WIDTH"; "BLADE_GCC_PERM_GUARD"
       "BLADE_OMP_THREADS"
       "BLADE_REC_BAND_ROWS"; "BLADE_REC_BAND_FRONTS"
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
       "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
-      "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
+      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_NATIVE_BODIES"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_SHORT_FUSE"; "BLADE_FLAT_ROWS"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
-      "BLADE_POOL_RETAIN"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
+      "BLADE_POOL_RETAIN"; "BLADE_POOL_HUGE"; "BLADE_POOL_ALIGN"; "BLADE_POOL_MID"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
       "BLADE_SESSION_INTERP_STEPS" ]
     @ Blade.Optimize.optimizerGates
 
@@ -590,6 +590,21 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
         (match parses "compile" [ "f.blade"; "--verbose"; "-o"; "out.exe" ] with
          | Ok o -> o.Output = Some "out.exe" && o.Verbose
          | Error _ -> false) ""
+    recordCase "flags: only plan accepts mandatory transpose replay"
+        (match parses "plan" [ "--verify-transposes"; "f.blade"; "--json" ], parses "run" [ "f.blade"; "--verify-transposes" ] with
+         | Ok o, Error _ -> o.VerifyTransposes && o.Json && o.File = Some "f.blade"
+         | _ -> false) ""
+    recordCase "flags: whole-program verbs opt into Lean or explicitly turn it off"
+        ([ "check"; "plan"; "emit"; "compile"; "run" ] |> List.forall (fun verb ->
+            match parses verb [ "--verify-lean"; "f.blade" ], parses verb [ "f.blade"; "--no-verify-lean" ], parses verb [ "f.blade" ] with
+            | Ok on, Ok off, Ok unset -> on.VerifyLean = Some true && off.VerifyLean = Some false && unset.VerifyLean = None
+            | _ -> false)) ""
+    recordCase "flags: conflicting Lean options and IDE verification are refused"
+        ([ "plan", [ "--no-verify-lean"; "--verify-transposes" ]
+           "plan", [ "--verify-transposes"; "--no-verify-lean" ]
+           "compile", [ "--verify-lean"; "--no-verify-lean" ]
+           "ide check", [ "--verify-lean" ] ]
+         |> List.forall (fun (verb, flags) -> Result.isError (parses verb ("f.blade" :: flags)))) ""
     recordCase "flags: ide check takes --json on either side of the file"
         (match parses "ide check" [ "f.blade"; "--json" ], parses "ide check" [ "--json"; "f.blade" ] with
          | Ok a, Ok b -> a.File = Some "f.blade" && b.File = Some "f.blade"
@@ -617,7 +632,7 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
     recordCase "help: speaks .blade, not the pre-rename .edgi" (not (help.Contains ".edgi") && help.Contains ".blade") ""
     recordCase "help: documents --print, --run-record and test <key>"
         (help.Contains "--print" && help.Contains "--run-record" && help.Contains "test <key>"
-         && help.Contains "multifile" && help.Contains "opt-diff") ""
+         && help.Contains "multifile" && help.Contains "opt-diff" && help.Contains "Unavailable on `blade test`") ""
 
     // --- BL9002: generated code the C++ back end rejects is a Blade bug ---
     let cppPath = Path.Combine(Path.GetTempPath(), "blade-build", "prog-1-2-3", "prog.cpp")
@@ -652,6 +667,54 @@ let private cliVerbsUsageCases : CliCase list =
           Args = [ "check"; "v.blade"; "--verbose" ]
           Expect = [ ExitIs 0; OutHas "OK" ] }
       { cliCase with
+          Name = "cli: a missing timing path is refused before the suite starts"
+          Args = [ "test"; "corpus-wiring"; "--timings" ]
+          Expect = [ ExitIs 2; ErrHas "--timings requires"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: a flag is not a timing path"
+          Args = [ "test"; "corpus-wiring"; "--timings"; "--verbose" ]
+          Expect = [ ExitIs 2; ErrHas "--timings requires"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: a C++ test block cannot be reported as an LLVM corpus category"
+          Args = [ "test"; "--llvm-backend"; "multifile" ]
+          Expect = [ ExitIs 1; ErrHas "single-file corpus category"; OutLacks "Corpus back end: LLVM" ] }
+      { cliCase with
+          Name = "cli: test refuses --print"
+          Args = [ "test"; "corpus-wiring"; "--print"; "x" ]
+          Expect = [ ExitIs 2; ErrHas "--print is not valid"; OutLacks "TOTAL" ] }
+      { cliCase with
+          Name = "cli: emit rejects an unknown print binding"
+          Args = [ "emit"; "v.blade"; "--print"; "nonexistent" ]
+          Expect = [ ExitIs 1; ErrHas "BL7004" ] }
+      { cliCase with
+          Name = "cli: a refused plan returns the emission diagnostic in JSON without decisions"
+          Args = [ "plan"; "v.blade"; "--json"; "--print"; "nonexistent" ]
+          Expect = [ ExitIs 1; ErrHas "BL7004"; OutHas "\"ok\":false"; OutHas "\"code\":\"BL7004\""; OutLacks "\"decisions\"" ] }
+      { cliCase with
+          Name = "cli: plan accepts a known print binding"
+          Args = [ "plan"; "v.blade"; "--json"; "--print"; "x" ]
+          Expect = [ ExitIs 0; OutHas "\"decisions\":"; ErrLacks "BL7004" ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a run record before building"
+          Env = [ ("BLADE_LLVM", "1") ]
+          Args = [ "run"; "v.blade"; "--run-record"; "unsupported.json" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --run-record"; OutLacks "x = " ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a memcheck run before building"
+          Env = [ ("BLADE_LLVM", "1") ]
+          Args = [ "run"; "v.blade"; "--memcheck" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --memcheck"; OutLacks "x = " ] }
+      { cliCase with
+          Name = "cli: LLVM refuses a memcheck build under the equivalent environment pin"
+          Env = [ "BLADE_LLVM", "1"; "BLADE_MEMCHECK", "1" ]
+          Args = [ "compile"; "v.blade" ]
+          Expect = [ ExitIs 1; ErrHas "LLVM does not support --memcheck" ] }
+      { cliCase with
+          Name = "cli: split CUDA cannot silently lose a translation unit on stdout"
+          Files = [ ("cuda.blade", "let A = Float64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])\nlet R = method_for(A) <@> lambda(x) where cuda(block: 64) -> x * 2.0 + 1.0 |> compute\n") ]
+          Args = [ "emit"; "cuda.blade"; "--cuda" ]
+          Expect = [ ExitIs 1; ErrHas "Split CUDA emission requires -o"; OutLacks "__launch_" ] }
+      { cliCase with
           Name = "cli: `test interp <typo>` is a clean usage error, not BL9001"
           Args = [ "test"; "interp"; "no-such-category" ]
           Expect = [ ExitIs 1; ErrHas "unknown corpus category 'no-such-category'"; ErrLacks "BL9001" ]
@@ -662,17 +725,18 @@ let private cliVerbsUsageLaterCases : CliCase list =
     [ // `check` LOWERS: a construct that typechecks but has no lowering
       // rule where it sits is refused by check itself -- coded BL6002 and
       // spanned at the expression -- not first by `emit`, spanless.
+      // The subject is diagnostics/091's: a sequenced rand draw is a top-level
+      // `let` value by definition (a function uses the addressed family).
       { cliCase with
           Name = "cli: `check` reports a lowering refusal as spanned BL6002"
           Files =
             [ ("cf.blade",
-              "function f(x: Array<Float64 like Idx<5>>) -> Float64 = {\n"
-              + "    let m = mask(x, lambda(q) -> q > 2.0)\n"
-              + "    let c = compound(x, m)\n"
-              + "    reduce(c, (+))\n"
+              "import rand as r\n"
+              + "function f(k: Int64) -> Float64 = {\n"
+              + "    let u = r.uniform(k, 5)\n"
+              + "    reduce(u, (+))\n"
               + "}\n"
-              + "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\n"
-              + "let s = f(a)\n") ]
+              + "let s = f(3)\n") ]
           Args = [ "check"; "cf.blade" ]
           Expect = [ ExitIsNot 0; ErrHas "BL6002"; ErrHas "cf.blade:3:13"; OutLacks "OK" ] }
       // `plan` records the decisions only code generation makes (here the
@@ -1456,7 +1520,7 @@ let private cliVerbsSimplexDeclineCases (rowEnv: string -> (string | null) -> (s
               OutHas "declined -- BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest"
               OutLacks "fold form: simplex tile (shared C core)" ] } ]
 
-let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (hashedLine: string) : CliCase list =
+let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (rankedLine: string) : CliCase list =
     [ for llvm in ([ null; "1" ]: (string | null) list) do
           let lane = if isNull llvm then "C++ lane" else "BLADE_LLVM=1"
           yield
@@ -1472,10 +1536,10 @@ let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (st
           // which is the executable that will run).
           yield
               { cliCase with
-                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as the hashed index"
+                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as mask bits"
                   Args = [ "plan"; "compound2.blade" ]
                   Env = compoundEnv llvm
-                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas hashedLine; OutLacks compactionLine ] } ]
+                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas rankedLine; OutLacks compactionLine ] } ]
 
 let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
     let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
@@ -1487,6 +1551,15 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
         try
             let runCases = runCliCases spawnWith record dir
             runCases cliVerbsUsageCases
+            let splitDir = Directory.CreateDirectory(Path.Combine(dir, "split")).FullName
+            let host = Path.Combine(splitDir, "renamed.cpp")
+            let device = Path.Combine(splitDir, "renamed_kernels.cu")
+            let code, out, err = spawnWith [] dir [ "emit"; "cuda.blade"; "--cuda"; "-o"; host ]
+            recordCase "cli: emit --cuda writes the host and the companion beside the requested output"
+                (code = 0 && File.Exists host && File.Exists device
+                 && (File.ReadAllText host).Contains "__launch_"
+                 && (File.ReadAllText device).Contains "__launch_"
+                 && (File.ReadAllText device).Contains "__global__ void __cuda_") (out + err)
             // ...but the guard must not refuse a lane's RESERVED words: it once
             // knew only `all` / `corpus` for llvm, and CI's `test llvm goldens`
             // step died on it. The goldens themselves are CI's step; this pins
@@ -1610,7 +1683,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // THE COMPOUND REPRESENTATION (G9): a rank-1 `compound(dense,
                 // mask)` is the compaction in both lanes (the plan line passes
                 // through unchanged under BLADE_LLVM=1, which emits exactly
-                // these compounds); a rank-2 mask keeps the hashed index.
+                // these compounds); a rank-2 mask is indexed by its bits.
                 File.WriteAllText(Path.Combine(dir, "compound1.blade"),
                     "type I = Idx<9>\n"
                     + "let a: Array<Int64 like I> = [5, -1, 4, -2, 3, -3, 2, -4, 1]\n"
@@ -1629,9 +1702,9 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // positions elided (v2, T4b's demand census).
                 let compactionLine =
                     ": applied [representation: rank-1 compaction (counted in the mask pass, gathered in one pass -- compaction fusion; no hash table; positions elided: the demand census found no consumer that reads them)"
-                let hashedLine =
-                    "declined -- hashed SparseIdx: a rank-2 mask has no closed-form rank, so compound_index_t<2> keeps one tuple->rank hash entry per present cell"
-                runCases (cliVerbsCompoundCases compoundEnv compactionLine hashedLine)
+                let rankedLine =
+                    "applied [representation: mask bits with a kept-cell count per word (compound_index_t<2>; a keyed read is two loads and a popcount; no hash table;"
+                runCases (cliVerbsCompoundCases compoundEnv compactionLine rankedLine)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 
@@ -2714,14 +2787,16 @@ type private CancelArm =
 // gives 2 for the first group (5.0 in all); today's C++ K-lane
 // form gives 0 (1.0); the LLVM lane's flagged recurrence gives 2.
 let private cancelFive = "checksum = 5.0 #4014000000000000"
-let private cancelOne = "checksum = 1.0 #3ff0000000000000"
+/// The C++ lane's value with the gate off in a default build: the CSR form reorders the
+/// licensed sum, so this is the value of ONE reordering, not a contract. It was 1.0 until
+/// the fold took 32 chains (perf review, lane b2, 6e910f4a) and is 2.0 since.
+let private cancelTwo = "checksum = 2.0 #4000000000000000"
 
 let private cancelArms : CancelArm list =
     [ { Arm = "strict, gate on"; Gate = null; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
       { Arm = "strict, gate off"; Gate = "0"; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "disabled" }
-      { Arm = "default build, gate on (declined)"; Gate = null; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "licensed arm"; Gate = "licensed"; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" } ]
+      { Arm = "default build, gate on"; Gate = null; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
+      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelTwo; WantLlvm = cancelFive; Plan = "disabled" } ]
 
 /// THE CANCELLATION FIXTURE, every arm (review finding 6): exit 0,
 /// the route, and the exact expected value with its bits.
@@ -2749,7 +2824,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
     // 3a+b fold, an empty group, the three failure orders (066 / 073 / 074),
     // the review's failing count-only / unused producers and its mixed-type
     // fold; and every arm of the CANCELLATION fixture with its exact expected
-    // value (the licensed arm's chain changes today's C++ K-lane result).
+    // value (the pass keeps the written order in every build: gap G71).
     if not capabilities.Value.HasGpp || selfExe.IsNone then
         record "group aggregate: the C core and the knob at run time" TH.Skip "requires g++ and the Blade executable"
     else
@@ -3408,9 +3483,30 @@ let private cliSmokeBuildDir (ctx: CliSmokeContext) : unit =
                 (o3 + e3 + " | " + String.concat ", " (beside dir))
             // Flags after the file still work from a scratch build, and the
             // run record lands where it was asked for (not in the scratch dir).
+            let rr = Path.Combine(dir, "rr.json")
+            File.WriteAllText(rr, "{\"program\":\"stale\"}")
             let (c4, o4, e4) = spawn dir [ "run"; "a.blade"; "--run-record"; "rr.json" ]
-            recordCase "build dir: run --run-record writes the record where asked"
-                (c4 = 0 && File.Exists(Path.Combine(dir, "rr.json"))) (o4 + e4)
+            let fresh =
+                try
+                    use doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText rr)
+                    doc.RootElement.GetProperty("program").GetString() = "a"
+                    && doc.RootElement.GetProperty("status").GetProperty("ok").GetBoolean()
+                with ex when not (Blade.Failure.mustSurface ex) -> false
+            recordCase "build dir: run --run-record replaces a stale file with a fresh JSON record"
+                (c4 = 0 && fresh) (o4 + e4)
+            let (c5, o5, e5) = spawn dir [ "run"; "a.blade"; "--run-record"; "." ]
+            recordCase "build dir: an unwritable record destination fails the run"
+                (c5 = 1 && e5.Contains "Failed to write run record") (o5 + e5)
+            // The rename must fail while this handle denies delete sharing on
+            // Windows. A failed publication leaves neither a partial file nor
+            // a temporary sibling behind.
+            if OperatingSystem.IsWindows() then
+                File.WriteAllText(rr, "prior record")
+                use held = File.Open(rr, FileMode.Open, FileAccess.Read, FileShare.Read)
+                let c6, o6, e6 = spawn dir [ "run"; "a.blade"; "--run-record"; "rr.json" ]
+                recordCase "build dir: a failed record replacement preserves the previous file"
+                    (c6 = 1 && e6.Contains "Failed to write run record" && File.ReadAllText rr = "prior record"
+                     && Directory.GetFiles(dir, ".blade-record-*.tmp").Length = 0) (o6 + e6)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 
@@ -3707,9 +3803,28 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
            + "let g = divide(4)\n"
            + "let r = g(0)\n",
            [ "  at divide"; "  at g" ]) ]
+    // Frames pushed at the failure site (gap G1157). `pick` can fail only at
+    // its own checked subscript, so the C++ lane opens no frame for it on the
+    // way in: the site pushes it, under the frames its callers keep. `down`
+    // has the same one site and calls itself, so each level keeps its frame.
+    let siteFrameAborts =
+        [ ("site-frame",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function pick(i: Int64) -> Float64 = A(i)\n"
+           + "function twice(i: Int64) -> Float64 = pick(i) + pick(i + 1)\n"
+           + "function top(i: Int64) -> Float64 = twice(i) * 2.0\n"
+           + "let v = top(7)\n",
+           [ "  at pick"; "  at twice"; "  at top" ])
+          ("site-frame-recursion",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function down(n: Int64, k: Int64) -> Float64 = if n == 0 then A(k) else down(n - 1, k) + 1.0\n"
+           + "let v = down(2, 7)\n",
+           [ "  at down"; "  at down"; "  at down" ]) ]
     let expectedFrames =
         [ ("arrow", arrowAbort, [ "  at walk"; "  at outer" ]); ("hm", hmAbort, [ "  at divide" ]) ]
-        @ lambdaAborts
+        @ lambdaAborts @ siteFrameAborts
     for (tag, src, frames) in expectedFrames do
         let shown = frames |> List.map _.Trim() |> String.concat "; "
         let label = $"names: the interpreter's {tag} panic frames name the declaration ({shown})"
@@ -3731,6 +3846,16 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 expectCase $"names: the compiled {tag} panic frames name the declaration ({shown})"
                     // `run` relays the program's stderr on its own stdout.
                     (code <> 0 && frameLines (out + err) = frames && not (internalName (out + err))) (out + err)
+            // The emission those two traces come from: `pick` has no BLADE_FRAME
+            // and its site carries the frame; its callers and the recursion keep
+            // the statement.
+            let (code, out, err) = spawn dir [ "emit"; "site-frame.blade" ]
+            expectCase "frames: a body that fails only at its own sites pushes its frame there, its callers on the way in"
+                (code = 0 && out.Contains "blade_rt::panic_in(\"pick\", \"BL8006\"" && not (out.Contains "BLADE_FRAME(\"pick\"")
+                 && out.Contains "BLADE_FRAME(\"twice\"" && out.Contains "BLADE_FRAME(\"top\"") (out + err)
+            let (code, out, err) = spawn dir [ "emit"; "site-frame-recursion.blade" ]
+            expectCase "frames: a body that calls itself keeps its frame on the way in"
+                (code = 0 && out.Contains "BLADE_FRAME(\"down\"" && not (out.Contains "panic_in(")) (out + err)
         finally
             try Directory.Delete(dir, true) with _ -> ()
     // `blade plan`: a decision made inside an array instance is the origin's.
@@ -4490,16 +4615,16 @@ let private ideServeRenderAndPayloadCases : ServeCase list =
       // it away: the CLI pointed at the expression, the editor at 1:1.
       // This is also the file that TYPECHECKS but will not lower: the fast
       // half of the payload survives intact beside the lowering diagnostic.
+      // The subject is diagnostics/091's, as in the `check` case of the CLI.
       { Name = "tier=full reports a lowering refusal (BL6002) at ITS span, not 1:1, bindings intact"
         Requests =
           [ Check (1, "full", "lower.blade",
-                   "function f(x: Array<Float64 like Idx<5>>) -> Float64 = {\n"
-                   + "    let m = mask(x, lambda(q) -> q > 2.0)\n"
-                   + "    let c = compound(x, m)\n"
-                   + "    reduce(c, (+))\n"
+                   "import rand as r\n"
+                   + "function f(k: Int64) -> Float64 = {\n"
+                   + "    let u = r.uniform(k, 5)\n"
+                   + "    reduce(u, (+))\n"
                    + "}\n"
-                   + "let a = Float64([1.0, 2.0, 3.0, 4.0, 5.0])\n"
-                   + "let s = f(a)\n")
+                   + "let s = f(3)\n")
             Shutdown ]
         Expect =
           [ OneHas "\"tier\":\"full\""; OneHas "\"code\":\"BL6002\""; OneHas "\"line\":3,\"col\":13"
@@ -4841,7 +4966,7 @@ let private ideServeCameraRelations (record: string -> TH.Outcome -> string -> u
 
 /// The camera crosses as text, so it has to cross EXACTLY: a lens moved
 /// by one ulp at a 1e-13 half-span is a different picture.
-let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) : unit =
+let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) (tmpDir: string) : unit =
     let name = "a camera row round-trips its Float64s exactly"
     let camVals = [ -0.743643887037151; 0.131825904205330; 0.004 ]
     let camBack =
@@ -4849,6 +4974,16 @@ let private ideServeCameraCsv (record: string -> TH.Outcome -> string -> unit) :
         |> Array.map float |> List.ofArray
     if camBack = camVals then record name TH.Pass ""
     else record name TH.Fail (sprintf "%A" camBack)
+
+    // (1e20 has a row of its own: it prints with an exponent, which already makes the table a Float64 one)
+    for (name, file, whole) in [ ("a camera row of whole numbers is read back as Float64", "whole_camera.csv", [ 1.0; 0.0; -2.0 ])
+                                 ("a camera row past the integers is read back as Float64", "far_camera.csv", [ 1e20; 3.0 ]) ] do
+        let path = Path.Combine(tmpDir, file)
+        File.WriteAllText(path, Blade.IdeServe.cameraCsvText whole)
+        match Blade.CsvProvider.readVarData path Blade.CsvProvider.DataVarName with
+        | Ok { Payload = Blade.ProviderRegistry.PFloats back } when List.ofArray back = whole -> record name TH.Pass ""
+        | Ok _ -> record name TH.Fail "the table is not one of Float64, or holds other numbers"
+        | Error e -> record name TH.Fail e
 
 /// ---- Session directories of dead processes -------------------------
 /// A killed daemon cannot remove its sessions' temp directories; the
@@ -4921,7 +5056,7 @@ let private runIdeServeTests () : TH.BlockResult =
         runCameraCases record ideServeCameraCases
         ideServeCameraRelations record
         runCameraCases record ideServeCameraRefusalCases
-        ideServeCameraCsv record
+        ideServeCameraCsv record tmpDir
         runFrameCases record ideServeFrameCases
         runServe ideServeRenderAndPayloadCases
         ideServeSessionSweep record tmpDir entryDir
@@ -5036,6 +5171,7 @@ let private runSurfaceTests () : TH.BlockResult =
         [ "exp"; "log"; "log10"; "sqrt"; "sin"; "cos"; "tan"
           "sinh"; "cosh"; "tanh"; "asin"; "acos"; "atan"
           "floor"; "ceil"; "atan2"; "log_base"; "fma"
+          "round"; "trunc"; "sign"; "erf"; "log2"; "log1p"; "expm1"; "hypot"
           "abs"; "min"; "max"; "length"; "prodsum" ]
     let name = "every list is present, ordered from its source of truth, and complete"
     let failures =
@@ -5046,7 +5182,7 @@ let private runSurfaceTests () : TH.BlockResult =
           if not (List.contains "<@>" operators) then yield "operators lacks <@>"
           if operators.Length <> Blade.Lexer.operatorEntries.Length then
             yield $"{operators.Length} operators, {Blade.Lexer.operatorEntries.Length} entries"
-          if mathIntrinsic "binary" <> ["atan2"; "log_base"] then
+          if mathIntrinsic "binary" <> [ "atan2"; "hypot"; "log_base"; "max"; "min" ] then
             yield sprintf "binary intrinsics = %A" (mathIntrinsic "binary")
           if mathIntrinsic "ternary" <> ["fma"] then
             yield sprintf "ternary intrinsics = %A" (mathIntrinsic "ternary")
@@ -5061,9 +5197,9 @@ let private runSurfaceTests () : TH.BlockResult =
           for b in coreBuiltins do
             if not (Set.contains b builtins) then yield $"builtins lacks {b}"
           let staticOnly = strArray "staticOnlyBuiltins" |> Set.ofList
-          for b in [ "min"; "max"; "length" ] do
+          for b in [ "length" ] do
             if not (Set.contains b staticOnly) then yield $"staticOnlyBuiltins lacks {b}"
-          for b in [ "exp"; "abs"; "fma"; "atan2"; "prodsum" ] do
+          for b in [ "exp"; "abs"; "fma"; "atan2"; "min"; "max"; "prodsum" ] do
             if Set.contains b staticOnly then yield $"staticOnlyBuiltins lists run-time {b}"
           if not (Set.isSubset staticOnly builtins) then yield "staticOnlyBuiltins is not a subset of builtins"
           if not (List.contains "hermitian" builtinCalls) then yield "builtinCalls lacks hermitian"
@@ -5279,6 +5415,37 @@ let private runIdeEvalTests () : TH.BlockResult =
         let name = "a stored array's `|> compute` is a copy in a session"
         match responses with
         | [_; probe] when code = 0 && probe.Contains "\"value\":\"19" -> record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 2c. A caller that arrives in a LATER cell. Cell 1 alone proves g's read in range (rule
+        // `range-proof`, src/OptimizeRanges.fs, THE CLOSED WORLD), so g has no check there. The session
+        // lowers every cell again, the later call counts, and the read stops. A session that kept g's
+        // code, or a value holding it (the waiting map, the lambda), would read past A here.
+        let axis = "type L = Idx<3>\nlet A: Array<Float64 like L> = [1.0, 2.0, 3.0]\nfunction g(m: T^1, k: Int64) = m(k)\n"
+        let laterCalls =
+            [ "a function", "let s = g(A, 1)", "g(A, 2)", "let z = g(A, 7)"
+              "a forwarding function", "function h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)", "h(A, 2)", "let z = h(A, 7)"
+              "a waiting map", "let r = method_for(range<L>) <@> lambda(i) -> g(A, Int64(i))", "r(2)", "let q: Int64 = 7\nlet z = r(q)"
+              "a lambda", "let f = lambda(k: Int64) -> g(A, k)\nlet s = f(1)", "f(2)", "let z = f(7)"
+              "a function that nothing called", "function never() = g(A, 7)\nlet s = g(A, 1)", "g(A, 2)", "let z = never()" ]
+        for (what, first, inRange, outOfRange) in laterCalls do
+            let (code, responses, _) =
+                drive [ evalReq 1 "late" (axis + first); evalReq 2 "late" inRange; evalReq 3 "late" outOfRange
+                        evalReq 4 "late" "z"; evalReq 5 "late" inRange; shutdownReq ]
+            let name = $"{what} from an earlier cell, called out of range later, stops with BL8006"
+            match responses with
+            | [ defined; inside; outside; unbound; again ]
+                when code = 0 && defined.Contains "\"kept\":true" && inside.Contains "\"value\":\"3.0\""
+                     && outside.Contains "\"kept\":false" && outside.Contains "BL8006"
+                     && unbound.Contains "\"kept\":false" && again.Contains "\"value\":\"3.0\"" -> record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+        // ... and one whose argument a later cell assigns
+        let (code, responses, _) =
+            drive [ evalReq 1 "late2" (axis + "let mut k: Int64 = 1\nlet s = g(A, k)"); evalReq 2 "late2" "k = 7\nlet z = g(A, k)"; shutdownReq ]
+        let name = "a position that a later cell assigns is checked again"
+        match responses with
+        | [ first; later ] when code = 0 && first.Contains "\"kept\":true" && later.Contains "\"kept\":false" && later.Contains "BL8006" ->
+            record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
         // 3. THE session test. Rebinding `x` replaces the earlier snippet IN
@@ -5901,6 +6068,35 @@ let (a, b) = pair(7.0)
         | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %A"
                                         code adopted evaluated responses)
 
+        // ...and a spec nobody reads costs the cells after it nothing either: both
+        // stored bindings are adopted, and only the new one runs. It prints since
+        // G865, so a program keeps it; a session prints what a cell asks for, and
+        // asked for here it is lowered and has its value.
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "import ml as ml"
+                    evalReq 2 "nb" "let base_a = Float64([1.0, 2.0, 3.0])"
+                    evalReq 3 "nb" mlCell
+                    evalReq 4 "nb" "let later: Int64 = 7"
+                    shutdownReq ]
+        let adopted = Blade.Interp.Run.lastMemoAdopted
+        let evaluated = Blade.Interp.Run.lastMemoEvaluated
+        let name = "a static spec nobody reads costs a later cell no evaluation"
+        match responses with
+        | [_; _; _; later] when code = 0 && later.Contains "\"kept\":true" && adopted = 2 && evaluated = 1 ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %s"
+                                        code adopted evaluated (String.concat " | " responses))
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "let static s2 = [(0, 0, 2)]\nlet static label = \"odd\""
+                    evalReq 2 "nb" "s2"
+                    evalReq 3 "nb" "label"
+                    shutdownReq ]
+        let name = "a cell that asks for a static table gets its value"
+        match responses with
+        | [_; spec; label] when code = 0 && spec.Contains "\"value\":\"[(0, 0, 2)]\"" && label.Contains "\"value\":\"odd\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
         // ...and the value it kept is still the right one. Adoption is only
         // worth anything if the skipped initializer would have produced this.
         let (code, responses, _) =
@@ -6128,9 +6324,10 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             [ "function sq(x: Int64) -> Int64 = { let mut t = x; t = t * x; t }", ""; "sq(3)", "9"; "let it = 5", ""; "sq(4)", "16"; "it", "5" ]
         keeps "session: a subscript that is a call is still an assignment" "interp"
             [ dense + "\nfunction at(i: Int64) -> Int64 = i + 1", ""; "a(at(0)) = 5", ""; "a", "[1, 5, 3]" ]
-        // (the interpreter has no `s * 2` over a sparse array: the compiled lane runs the session)
+        // (the interpreter declines `fill_random(mod)`, whose cells are C's `rand() % mod`: the
+        // compiled lane runs the session. InterpDiff.interpExpectedUnsupported pins the decline.)
         keeps "session, compiled lane: writes stay, an assignment's and a call's" "gpp"
-            [ sparseCell + "\nlet d = s * 2\n" + dense + "\nfunction put(k: Int64) -> Int64 = { s((0, 1)) = k; s((0, 1)) }", ""
+            [ sparseCell + "\nlet d: Array<Int64 like Idx<3>> = fill_random(10)\n" + dense + "\nfunction put(k: Int64) -> Int64 = { s((0, 1)) = k; s((0, 1)) }", ""
               "s((0, 1)) = 5", ""; "s((0, 1))", "5"; "put(50)", "50"; "s((0, 1))", "50"; "a", "[1, 2, 3]" ]
         // An array of more cells than the interpreter holds is refused, so the session
         // runs it compiled: its length was cut to 32 bits instead (gap G736).
@@ -7429,6 +7626,8 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "emitter-names"; "emitternames" ]; Run = Blocks [ Blade.Tests.EmitterNameTests.runEmitterNameTests ] }
       { Keys = [ "stack-guard"; "stackguard" ]; Run = Blocks [ Blade.Tests.StackGuardTests.runStackGuardTests ] }
       { Keys = [ "ring-prover"; "ringprover" ]; Run = Blocks [ Blade.Tests.RingProverTests.runRingProverTests ] }
+      { Keys = [ "proof-links"; "prooflinks" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksTests ] }
+      { Keys = [ "proof-bridge"; "proofbridge" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksTests; Blade.Tests.ProofBridgeTests.runProofBridgeTests ] }
       // Every tests/corpus directory is consumed by the default suite, the
       // interpreter differential and a `blade test <dir>` key. In-process,
       // no toolchain; also part of the full suite.
@@ -7477,6 +7676,8 @@ let internal testKeyTable : TestKeyRow list =
       // the scalar model of the lane tree in both contraction modes, the
       // Path B partition threaded vs serial-within-chunk, vfmadd census.
       { Keys = [ "fold-lanes"; "foldlanes" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runFoldLanesTests ] }
+      // The vector bodies of exp, log, pow, sin and cos: raw bits vs the scalar libm, and the includes.
+      { Keys = [ "vector-math" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runVectorMathTests ] }
       // Structural pins for the doctor's rows and JSON shape; the probes
       // run for real but machine-dependent statuses are not asserted.
       { Keys = [ "doctor" ]; Run = Blocks [ Blade.Tests.DoctorTests.runDoctorTests ] }
@@ -7524,10 +7725,16 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "build-lines" ]; Run = Blocks [ Blade.Tests.BuildLineTests.runBuildLineTests ] }
       // Gap G92: a reassigned array frees its previous pool (owned move).
       { Keys = [ "owned-move"; "ownedmove" ]; Run = Blocks [ Blade.Tests.OwnedMoveTests.runOwnedMoveTests ] }
+      // Decision G1285: the C++ lane's dense arrays without a row table (BLADE_FLAT_ROWS=1).
+      { Keys = [ "flat-rows"; "flatrows" ]; Run = Blocks [ Blade.Tests.FlatRowsTests.runFlatRowsTests ] }
+      // Gap G685: the storage decision of small arrays, the IR's half, the emitter's, and the two over the corpus.
+      { Keys = [ "small-storage"; "smallstorage" ]; Run = Blocks [ Blade.Tests.SmallStorageTests.runSmallStorageTests ] }
       // The private memo v1's plan (decision-6 round, L13): each witness of
       // tests/corpus/private-memo's record, a cuda decline, an escaping use,
       // the gate. Pure lowering. (The corpus directory is `private-memo`.)
       { Keys = [ "private-memo-plan"; "privatememoplan" ]; Run = Blocks [ Blade.Tests.PrivateMemoTests.runPrivateMemoTests ] }
+      // Decision G848: the NaN rule, on (off by default), over tests/nan-poison.
+      { Keys = [ "nan-poison"; "nanpoison" ]; Run = Blocks [ Blade.Tests.NanPoisonTests.runNanPoisonTests ] }
       // Round-2 cell epilogues (B1 / B2r): the licensed and threaded forms
       // by raw bits, NEW vs BLADE_CELL_EPILOGUE=0, both contraction modes,
       // fixed team sizes; the LLVM lane's parity under the identity regime.
@@ -7582,7 +7789,7 @@ let internal testKeyTable : TestKeyRow list =
       // Differential gate: this binary vs the pinned ./oracle build over
       // the dense corpus slice -- identical printed VALUES required.
       { Keys = [ "diff-oracle" ]
-        Run = Blocks [ (fun () -> Blade.Tests.DiffOracle.runDiffOracleTests "./oracle/Blade.exe" Blade.Tests.DiffOracle.denseSlice) ] }
+        Run = Blocks [ (fun () -> Blade.Tests.DiffOracle.runDiffOracleTests true Blade.Tests.DiffOracle.denseSlice) ] }
       // Optimizer differential: every corpus program (single-file
       // categories + multifile) with every Blade.Optimize gate OFF vs ON.
       // Emission-only for programs the optimizer leaves untouched; the
@@ -7775,6 +7982,7 @@ let internal testKeyTable : TestKeyRow list =
       // Input manifests + run records (plan-fortran-killer-2 section 7).
       // Also in the default suite (RunAll.fs yields `runRecord`).
       { Keys = [ "run-record"; "runrecord" ]; Run = Blocks [ Blade.Tests.RunRecordTests.runRunRecordTests ] }
+      { Keys = [ "harness-integrity" ]; Run = Blocks [ Blade.Tests.RunAll.runHarnessIntegrityTests ] }
       // The icechunk checkout desugar (src/ProviderDesugar.fs). Pure
       // in-process AST rewrite; no toolchain, no fixtures, never skips.
       // Also in the default suite (RunAll.fs yields `providerDesugar`),
@@ -7885,6 +8093,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     | [ key ] when (testKeyRow key).IsSome -> Key (testKeyRow key).Value
     | "knobs" :: kargs -> Knobs kargs
     | [ ("ir-traversal" | "irtraversal"); "--write" ] -> Key { Keys = [ "ir-traversal" ]; Run = Blocks [ Blade.Tests.IRWalkerCensus.runIrWalkerCensusWrite ] }
+    | [ ("proof-bridge" | "proofbridge" | "proof-links" | "prooflinks"); "--write" ] -> Key { Keys = [ "proof-links" ]; Run = Blocks [ Blade.Tests.ProofBridgeTests.runProofLinksWrite ] }
     | "program-gen" :: gargs -> Key { Keys = [ "program-gen" ]; Run = Exits (fun () -> Blade.Tests.ProgramGen.dispatchProgramGen gargs) }
     | (("borrow-oracle" | "borrow-gen") as bkey) :: bargs -> Key { Keys = [ bkey ]; Run = Exits (fun () -> if bkey = "borrow-gen" then Blade.Tests.BorrowGen.dispatchBorrowGen bargs else Blade.Tests.BorrowOracle.dispatchBorrowOracle bargs) }
     // Only the pages whose repo-relative path contains `page`.
@@ -7945,20 +8154,27 @@ let rec internal dispatchTest (rest: string list) : int =
     else
     // `--timings <path>`: write the timing record (TestHarness.Timings) as
     // JSON. The table itself is printed after every run.
-    let (timingsPath, rest) =
+    let parsed =
         match rest |> List.tryFindIndex (fun a -> a = "--timings") with
-        | Some i when i + 1 < rest.Length ->
-            (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
-        | Some i -> (None, rest |> List.take i)
-        | None -> (None, rest)
-    let code =
-        TH.InternalLines.watching (fun () ->
-            let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
-            // (a full run's total has them already)
-            TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
-            if TH.InternalLines.reportedStrays () then 1 else code)
-    TH.Timings.report timingsPath
-    code
+        | Some i when i + 1 < rest.Length && not (String.IsNullOrWhiteSpace rest[i + 1] || rest[i + 1].StartsWith "-") ->
+            let remaining = (rest |> List.take i) @ (rest |> List.skip (i + 2))
+            if List.contains "--timings" remaining then Error "test takes at most one --timings"
+            else Ok (Some rest[i + 1], remaining)
+        | Some _ -> Error "--timings requires a destination path (e.g. test basic --timings times.json)"
+        | None -> Ok (None, rest)
+    match parsed with
+    | Error why ->
+        eprintfn "Error: %s" why
+        2
+    | Ok (timingsPath, rest) ->
+        let code =
+            TH.InternalLines.watching (fun () ->
+                let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
+                // (a full run's total has them already)
+                TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
+                if TH.InternalLines.reportedStrays () then 1 else code)
+        TH.Timings.report timingsPath
+        code
 
 /// `dispatchTest` after the environment is made pristine: run what the words
 /// resolve to (`resolveTestInvocation`).
@@ -7992,7 +8208,7 @@ and internal dispatchTestClean (rest: string list) : int =
         match lane with
         | "diff-oracle" ->
             // Single corpus category against the pinned oracle.
-            let failed = (Blade.Tests.DiffOracle.runDiffOracleTests "./oracle/Blade.exe" [cat]).Failed
+            let failed = (Blade.Tests.DiffOracle.runDiffOracleTests true [cat]).Failed
             if failed = 0 then 0 else 1
         | "opt-diff" | "optdiff" ->
             // One corpus category (the LITERAL tests/corpus/<dir> name).
@@ -8019,16 +8235,25 @@ and internal dispatchTestClean (rest: string list) : int =
         // growing the lane -- the whole suite is a long way to find out that a
         // single category still refuses everything -- and the form CI wants,
         // since a scoped lane fails fast and names what it covered.
-        match resolveClang () with
+        // Only corpus categories honour setCorpusBackend. Dispatching a test
+        // block recursively here can run a C++-only block under an LLVM banner.
+        match resolveCategoryKey cat with
         | None ->
-            eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
+            eprintfn "test --llvm-backend requires a single-file corpus category, got '%s'." cat
             1
-        | Some clang ->
-            printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat
-            printfn ""
-            setCorpusBackend LlvmBackend
-            try dispatchTestClean [ cat ]
-            finally setCorpusBackend CppBackend
+        | Some (name, tests) ->
+            match resolveClang () with
+            | None ->
+                eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
+                1
+            | Some clang ->
+                printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat
+                printfn ""
+                setCorpusBackend LlvmBackend
+                try
+                    let r = runTestCategoryFull name tests "./generated_cpp_tests"
+                    if r.Failed = 0 then 0 else 1
+                finally setCorpusBackend CppBackend
     | Category (name, tests) ->
         let r = runTestCategoryFull name tests "./generated_cpp_tests"
         if r.Failed = 0 then 0 else 1

@@ -43,6 +43,20 @@ let private linalgElemRule (what: string) (spelled: string) (operands: (string *
             | None -> Ok ()
         | [] -> Ok ()
 
+/// The axes a contraction walks together, each with what it is in the call: two of them with different names are refused,
+/// as `a * b` over them is (BL3027; decision G1121 prodsum). An unnamed axis goes beside any.
+let internal contractedNamesAgree (what: string) (axes: (string * IRIndexType) list) : Result<unit, TypeError> =
+    let clash =
+        List.allPairs (List.indexed axes) (List.indexed axes)
+        |> List.tryFind (fun ((i, (_, a)), (j, (_, b))) -> i < j && not (indexNamesCoIterable a b))
+    match clash with
+    | None -> Ok ()
+    | Some ((_, (ra, a)), (_, (rb, b))) ->
+        let name (ix: IRIndexType) = displayTagName (defaultArg ix.Tag "?")
+        Error (IndexSpaceErr ($"{what} walks {ra} and {rb} together, and they are over DIFFERENT index types: '{name a}' and '{name b}'. "
+                              + "Two names are two axes, whatever their lengths: index one operand through the other's axis, or drop "
+                              + "the name on one of them if they really are the same axis (an UNNAMED index goes beside any name)."))
+
 let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEnv) (args: Expr list) : TypeResult<TypedExpr> =
     args |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tArgs ->
         // R13: an operand in storage prodsum has no loop for is refused first,
@@ -238,7 +252,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                     Error (ReductionFormErr "prodsum() supports only rank-1 arrays (fibers); pass each operand's innermost slice")
                 | _ ->
                     Error (ReductionFormErr "prodsum() requires array arguments"))
-        go None None tArgs |> Result.map (fun elemTy ->
+        go None None tArgs |> Result.bind (fun elemTy ->
             // WIDEST OPERAND LEADS. `IRProdSum` carries no result type of its
             // own: codegen sizes the accumulator from the FIRST operand
             // (`inferExprType (List.head args)`, CodeGen.fs's IRProdSum arm),
@@ -280,7 +294,12 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                                               |> List.filter (fun (j, _) -> j <> idx)
                                               |> List.map snd)
                     | _ -> tArgs
-            mkTyped (TExprProdSum ordered) elemTy))
+            contractedNamesAgree "prodsum"
+                (tArgs |> List.indexed |> List.choose (fun (i, t) ->
+                    match env.Shared.Subst.Resolve t.Type with
+                    | ArrayElem a -> List.tryHead a.IndexTypes |> Option.map (fun ix -> ($"operand {i + 1}", ix))
+                    | _ -> None))
+            |> Result.map (fun () -> mkTyped (TExprProdSum ordered) elemTy)))
 
 /// __dist_pack(kappa1, ..., kappar): construct a Dist<r, tau like axes> value from
 /// its cumulant component arrays. Compiler-internal -- the PPL elaboration
@@ -501,6 +520,9 @@ and inferGram ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE righ
                 if innerMismatch then
                     Error (ExtentErr "gram(A, B): the contracted (trailing) dimensions of A and B must match.")
                 else
+                match contractedNamesAgree "gram(A, B)" [ ("A's trailing axis", lTy.IndexTypes[1]); ("B's trailing axis", rTy.IndexTypes[1]) ] with
+                | Error e -> Error e
+                | Ok () ->
                 // ONE element type, both operands, and the operands must
                 // ALREADY agree on it. The old rule picked "the complex one,
                 // else the left one", which chose a RESULT width and
@@ -603,6 +625,11 @@ and inferGramApply ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) leftE
                 elif staticDisagree rOuter xExt then
                     Error (ExtentErr "gram_apply(A, B, x): x must have B's leading extent (B is p x n, so x has p cells).")
                 else
+                match contractedNamesAgree "gram_apply(A, B, x)" [ ("A's trailing axis", lTy.IndexTypes[1]); ("B's trailing axis", rTy.IndexTypes[1]) ]
+                      |> Result.bind (fun () ->
+                          contractedNamesAgree "gram_apply(A, B, x)" [ ("B's leading axis", rTy.IndexTypes[0]); ("x's axis", xTy.IndexTypes[0]) ]) with
+                | Error e -> Error e
+                | Ok () ->
                 let sameElem (a: IRType) (b: IRType) = unify env.Shared.Subst (stripUnits a) (stripUnits b)
                 match sameElem lTy.ElemType rTy.ElemType |> Result.bind (fun () -> sameElem lTy.ElemType xTy.ElemType) with
                 | Error _ ->
@@ -965,6 +992,10 @@ and stackJoinOperandTypes
             | ArrayElem at ->
                 match at.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
                 | Some bad -> Error (StackJoinCompactSlot (opName, bad))
+                // A range of one axis is stored where it stands (IRLift.bindRangeOperand); a reversed one, or one over
+                // several axes, has no form as an array (G1100).
+                | None when at.IsVirtual && (at.IndexTypes.Length > 1 || te.Kind.IsTExprReverse) ->
+                    Error (StackJoinVirtual (opName, i, te.Kind.IsTExprReverse))
                 | None -> go (i + 1) (at :: acc) tl
             | other -> Error (mkNeedsArrays i (ppIRType other))
     go 1 [] tExprs
@@ -1065,9 +1096,10 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                 mkTyped (TExprJoin (tExprs, dim)) resultType)))
 
 /// subset(A, d, lo..hi): a copy of the positions lo..hi of axis d. The range is judged as any `lo..hi` is (an
-/// integer range that folds, BL3039 when it holds nothing), and its bounds must fold: they are the length of the
-/// result's axis, which is a new unnamed one, as a join's is. An axis whose length only the run knows is checked
-/// then (BL8006, in every lane).
+/// integer range, BL3039 when it is written empty). Its length is that of the result's axis, a new unnamed one, as a
+/// join's is: a literal when both bounds fold, else one only the run knows, as `lo..hi`'s own is (decision L2). What
+/// the compiler cannot compare is checked then (BL8006, in every lane), where an empty range is legal and reads
+/// nothing. A split's second part runs to the end of the axis, whatever its length.
 and inferSubset ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (array: Expr) (dim: int) (range: Expr) : TypeResult<TypedExpr> =
     typed {
         let! tArr = inferExpr env array
@@ -1082,32 +1114,46 @@ and inferSubset ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (array: 
         else
         let slot = arrTy.IndexTypes[dim]
         let extent = tryEvalIntIR slot.Extent
-        let toEnd, lo, hi =
-            match range.Kind with
-            | ExprKind.ExprDotDot (lo, { Kind = ExprKind.ExprWildcard }) -> true, lo, lo
-            | ExprKind.ExprDotDot (lo, hi) -> false, lo, hi
-            | _ -> false, range, range
-        let folded (r: Expr) =
-            inferExpr env r |> Result.map (fun t ->
-                match t.Kind with
-                | TExprDotDot ({ Kind = TExprLit (LitInt a) }, { Kind = TExprLit (LitInt b) }) -> Some (a, b)
-                | _ -> None)
-        // (a split's second part: its start is the end of the first part, `0..i`, already judged there)
-        let! bounds =
-            if toEnd then folded (inheritSpan range (ExprKind.ExprDotDot (inheritSpan lo (ExprKind.ExprLit (LitInt 0L)), lo)))
-            else folded (inheritSpan range (ExprKind.ExprDotDot (lo, hi)))
         let! (lo, hi) =
-            match bounds, toEnd, extent with
-            | None, _, _ -> Error (SubsetBoundsNotStatic false)
-            | Some (_, i), true, Some n -> Ok (i, n)
-            | Some _, true, None -> Error (SubsetBoundsNotStatic true)
-            | Some b, false, _ -> Ok b
-        if lo < 0L || hi <= lo || (match extent with Some n -> hi > n | None -> false) then
-            return! Error (SubsetOutOfRange (lo, hi, dim, extent))
+            match range.Kind with
+            | ExprKind.ExprDotDot (lo, { Kind = ExprKind.ExprWildcard }) ->
+                (match extent with
+                 | Some n -> Ok (lo, inheritSpan range (ExprKind.ExprLit (LitInt n)))
+                 | None ->
+                    // (a split's source is a name: SubsetForms gives it one)
+                    let extents = inheritSpan range (ExprKind.ExprExtents array)
+                    Ok (lo, (if arrTy.IndexTypes.Length = 1 then extents
+                             else inheritSpan range (ExprKind.ExprTupleIndex (extents, inheritSpan range (ExprKind.ExprLit (LitInt (int64 dim))))))))
+            | ExprKind.ExprDotDot (lo, hi) -> Ok (lo, hi)
+            | _ -> Error (SubsetForm "subset takes its bounds as a range, `subset(A, d, lo..hi)`.")
+        // (a split at the axis's own end: its first part is judged first, and fits)
+        let atEnd = match lo.Kind, hi.Kind with ExprKind.ExprLit (LitInt a), ExprKind.ExprLit (LitInt b) -> a >= b && Some b = extent | _ -> false
+        if atEnd then
+            let a = match lo.Kind with ExprKind.ExprLit (LitInt a) -> a | _ -> 0L
+            if lo.Span.StartLine > 0 then setCurrentExprSpan lo.Span
+            return! Error (SubsetOutOfRange (a, extent.Value, dim, extent))
         else
-        let shaped = subsetArrayType arrTy dim (hi - lo)
+        let! tRange = inferExpr env (inheritSpan range (ExprKind.ExprDotDot (lo, hi)))
+        let (tLo, tHi) =
+            match tRange.Kind with
+            | TExprDotDot (a, b) -> (a, b)
+            | _ -> Blade.Failure.unreachable "type checker" "a subset's `lo..hi` typed as no range"
+        let literal (t: TypedExpr) = match t.Kind with TExprLit (LitInt n) -> Some n | _ -> None
+        let clash =
+            match literal tLo, literal tHi with
+            | Some a, Some b -> a < 0L || b <= a || (match extent with Some n -> b > n | None -> false)
+            | Some a, None -> a < 0L
+            | _ -> false
+        if clash then
+            return! Error (SubsetOutOfRange (defaultArg (literal tLo) 0L, defaultArg (literal tHi) (defaultArg extent 0L), dim, extent))
+        else
+        let length =
+            match literal tLo, literal tHi with
+            | Some a, Some b -> IRLit (IRLitInt (b - a))
+            | _ -> IRParam ("?", 0, IRTNat None)
+        let shaped = subsetArrayType arrTy dim length
         let slots = shaped.IndexTypes |> List.mapi (fun d ix -> if d = dim then { ix with Id = env.Shared.Builder.FreshId() } else ix)
-        return mkTyped (TExprSubset (tArr, dim, lo, hi - lo)) (mkArrayArrow slots arrTy.ElemType None)
+        return mkTyped (TExprSubset (tArr, dim, tLo, tHi)) (mkArrayArrow slots arrTy.ElemType None)
     }
 
 and inferTranspose ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array d1 d2 : TypeResult<TypedExpr> =

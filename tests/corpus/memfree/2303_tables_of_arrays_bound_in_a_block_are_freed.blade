@@ -1,0 +1,37 @@
+// TEST: run time lengths of arrays bound inside a block go with their arrays
+// Gap G1050: an array of a length only the run knows, bound inside a block that is part of an expression and assigned
+// over there, gave up its table of lengths or its cells. The block as an arm, an operand, an argument, a fold's
+// operand, inside a kernel, inside another block; the assignment straight, in an arm, to another length; a copy and a
+// computed map as the array and as what it takes. The owned-move test counts the blocks at 40 and at 4 trips.
+type C = Idx<3>
+type Trips = Idx<40>
+let ks = Float64(0..100) |> compute
+let nn = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let rt = Float64(0..nn) |> compute
+function halfg(u: T^1) -> T^1 = u * 0.5
+function scaled(k: Float64) -> Float64^1 = rt * k |> compute
+function longer(k: Float64) -> Float64^1 = Float64(0..nn + 2) * k |> compute
+function in_arm(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = scaled(k); x = halfg(x); x(1) } else 0.5)
+function to_other(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = scaled(k); x = longer(k); reduce(x, (+)) + x(5) } else 0.5)
+function nested_arm(k: Float64) -> Float64 =
+    1.0 + (if k > 0.0 then { let mut x = scaled(k); if k > 3.0 then { x = longer(k + 1.0) } else { x = halfg(x) }; x = halfg(x); reduce(x, (+)) + x(1) } else 0.5)
+function handed_over(k: Float64) -> Float64 = {
+    let mut y = scaled(k)
+    if k > 0.0 then { let mut x = scaled(k); x = halfg(x); y = x } else { y = halfg(y) }
+    y = halfg(y)
+    reduce(y, (+))
+}
+function argument(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then reduce(halfg({ let mut x = scaled(k); x = halfg(x); x }), (+)) else 0.5)
+function computed_map(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = rt * k |> compute; x = halfg(x); x = x * 3.0 |> compute; x(1) } else 0.5)
+function copied(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = rt; x(0) = k; x = halfg(x); x = longer(x(0)); x(1) } else 0.5)
+function borrower(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = scaled(k); let y = x + 1.0 |> compute; x = longer(k); x = halfg(x); y(1) + Float64(extents(y)) + x(1) } else 0.5)
+function block_in_block(k: Float64) -> Float64 = 1.0 + (if k > 0.0 then { let mut x = { let mut z = scaled(k); z = halfg(z); z }; x = halfg(x); x(1) } else 0.5)
+function in_kernel(k: Float64) -> Float64 = reduce(method_for(range<C>) <@> lambda(i) -> { let mut x = scaled(k + Float64(i)); x = longer(k); x = halfg(x); x(1) + x(5) }, (+))
+function let_value(k: Float64) -> Float64 = { let y = { let mut x = scaled(k); x = halfg(x); x }; let z = { let mut x = scaled(k); let r = x; x = longer(k); x(0) = r(1); x }; y(1) + z(0) }
+function by_match(k: Float64) -> Float64 = 1.0 + (match k > 0.0 with | true -> { let mut x = scaled(k); x = halfg(x); x(1) } | false -> 0.5)
+function step(k: Float64) -> Float64 =
+    in_arm(k) + to_other(k) + nested_arm(k) + handed_over(k) + argument(k) + computed_map(k) + copied(k) + borrower(k) + block_in_block(k) + in_kernel(k) + let_value(k) + by_match(k)
+let each = [in_arm(4.0), to_other(4.0), nested_arm(4.0), nested_arm(2.0), handed_over(4.0), argument(4.0), computed_map(4.0), copied(4.0), borrower(4.0), block_in_block(4.0), in_kernel(4.0), let_value(4.0), by_match(4.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> step(Float64(t)), (+))
+// EXPECT: each = [3.0, 81.0, 41.0, 4.5, 6.0, 7.0, 7.0, 3.0, 12.0, 2.0, 36.0, 6.0, 3.0]
+// EXPECT: total = 36885.0

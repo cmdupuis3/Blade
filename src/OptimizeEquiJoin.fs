@@ -20,10 +20,9 @@ open Blade.OptimizeStorage
 //
 // with a0 / a1 over the LEFT nominal axis and b0 / b1 over the RIGHT one,
 // keys a0 / b0 Int64 (plain, or a positional Idx<K> tag), is the equijoin of
-// a0 and b0 with payload pk(a1[i], b1[j]). As written it runs SIX passes over
+// a0 and b0 with payload pk(a1[i], b1[j]). As written it runs FIVE passes over
 // all N x M pairs (the `==` Bool pool, the identity mask through a wrapper,
-// the std::vector<bool> copy, compound_index_t<2>'s hashed enumeration, the
-// payload pool, the branchless scatter) and keeps ~20 B per pair live.
+// compound_index_t<2>'s bits, the payload pool, the branchless scatter) and keeps ~20 B per pair live.
 //
 // THE PHYSICAL FORM (C++ lane, CodeGenBinding.genEquiJoinBinding; the C core
 // blade_join_* in blade_member.h): a CSR over the RIGHT keys b0 -- a counting
@@ -33,7 +32,7 @@ open Blade.OptimizeStorage
 // pass over the left keys sizes J; then the probe walks i ascending and, for
 // each, EVERY right row of its bucket ascending, storing pk(a1[i], b1[j]) at
 // compact[q++]. Left-major / right-minor IS the compound's lex storage order
-// (BladeLex), so J's cells and their order are the as-written ones: bags
+// (proof link compound-arrow-heads), so J's cells and their order are the as-written ones: bags
 // survive (duplicates on both sides kept), an out-of-domain or negative left
 // key matches exactly the right rows equal to it (none, for a key no right row
 // holds -- never BL8006: equality has no domain check). J stays STORED (its
@@ -363,9 +362,11 @@ let private ejDemand (census: Result<'a, string>) : Result<'a, string> =
     | Ok x -> Ok x
 
 /// Plan the hash equijoin over the module's top-level rank-2 compounds
-/// (`compound` is top-level only, BL6002). Records into `EquiJoinTable` and
-/// the decision collector (`hash-join`); the IR is untouched. Every rank >= 2
-/// compound gets one record (applied, or the first failed condition).
+/// (`CompoundInits`). One made inside a function or inside an expression is an
+/// `IRFiltered` node, which is not planned and gets no record. Records into
+/// `EquiJoinTable` and the decision collector (`hash-join`); the IR is
+/// untouched. Every planned-over compound of rank >= 2 gets one record
+/// (applied, or the first failed condition).
 let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let facts = cseFactsOf funcs
@@ -641,7 +642,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
                   (match ec.Body with
                    | IRBinOp (_, IRAnd, _, _, _) -> "residual (D3, ST15): the conjunctive key kernel is re-evaluated on each MATCHED pair, in the counting pass and the probe (its equality conjunct holds there; every residual conjunct is a pure total scalar of the key cells, so its skipped evaluations on non-matching pairs have no effect); a pair it rejects is not in the relation"
                    | _ -> "residual: none (the key kernel is the plain `l == r`)")
-                  $"probe `{nameOfVar a0}` i ascending, EVERY right row of the bucket ascending: left-major / right-minor = the compound's lex order (BladeLex); bags survive (duplicates on both sides kept); negative keys match like any other; a left key no right row holds matches nothing (no BL8006: equality has no domain check)"
+                  $"probe `{nameOfVar a0}` i ascending, EVERY right row of the bucket ascending: left-major / right-minor = the compound's lex order (proof link compound-arrow-heads); bags survive (duplicates on both sides kept); negative keys match like any other; a left key no right row holds matches nothing (no BL8006: equality has no domain check)"
                   $"a COUNTING pass sizes `{jName}` before any store (|J| = the sum over i of the bucket size of `{nameOfVar a0}`[i]; worst case, every key equal, |J| = N x M -- never more than the as-written N x M payload pool); pk evaluated once per match, in that order"
                   $"never built: the N x M payload pool, the N x M Bool `==` pool, the identity-mask pool, its bit vector, the tuple table and the reverse hash (compiler temporaries of the inline spelling); `{jName}` is STORED -- its compact buffer in lex order, with a cardinality-only compound_index_t<2> (dense extents N x M, cardinality |J|; a lookup through the absent table is BL9002)"
                   ("uses of `" + jName + "` (census: every one reads the compact buffer or the cardinality alone): " + String.concat ", " uses)

@@ -1,0 +1,42 @@
+// TEST: folds over the axes of row kernels
+// A map whose kernel answers a row has two axes: its own and the row's. A fold over both walks both, whether the map is
+// stored or waits, whatever the fold's kernel; so do the folds of its rows and columns.
+from arrays import any
+from stats import mean
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let waits = method_for(m) <@> lambda(row: T^1) -> row + 1.0
+let stored = method_for(m) <@> lambda(row: T^1) -> row * 2.0 |> compute
+let both = method_for(stored, stored) <@> lambda(a: T^1, b: T^1) -> a + b * 2.0 |> compute
+let sum_waits = reduce(waits, (+), axes = 2)
+let sum_stored = reduce(stored, (+), axes = 2)
+let sum_seeded = reduce(stored, (+), 100.0, axes = 2)
+let product = reduce(stored, (*), axes = 2)
+let top_waits = reduce(waits, lambda(a, b) -> if a > b then a else b, 0.0, axes = 2)
+let top_stored = reduce(stored, lambda(a, b) -> if a > b then a else b, 0.0, axes = 2)
+let sum_three = reduce(both, (+), axes = 3)
+let squares = reduce(stored * stored, (+), axes = 2)
+let sum_named = reduce(waits + stored, (+), axes = 2)
+let rows = reduce(stored, (+))
+let columns = reduce(transpose(stored, [0, 1]), (+))
+let row_mean = mean(stored(1) * 0.5)
+let found = any(stored(1) > 11.0)
+function inside(a: Array<Float64 like Idx<2>, Idx<3>>) -> Float64 = {
+    let w = method_for(a) <@> lambda(row: T^1) -> row - 1.0
+    let c = method_for(a) <@> lambda(row: T^1) -> row * 3.0 |> compute
+    reduce(w, (+), axes = 2) + reduce(c, (+), axes = 2)
+}
+let within = inside(m)
+// EXPECT: sum_waits = 27.0
+// EXPECT: sum_stored = 42.0
+// EXPECT: sum_seeded = 142.0
+// EXPECT: product = 46080.0
+// EXPECT: top_waits = 7.0
+// EXPECT: top_stored = 12.0
+// EXPECT: sum_three = 252.0
+// EXPECT: squares = 364.0
+// EXPECT: sum_named = 69.0
+// EXPECT: rows = [12.0, 30.0]
+// EXPECT: columns = [10.0, 14.0, 18.0]
+// EXPECT: row_mean = 5.0
+// EXPECT: found = true
+// EXPECT: within = 78.0

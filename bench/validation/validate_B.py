@@ -42,15 +42,17 @@ import ref_haloadjoint  # noqa: E402
 import ref_hashjoin  # noqa: E402
 import ref_maskagg  # noqa: E402
 import ref_recur  # noqa: E402
+import ref_saxpy
 import ref_stencil  # noqa: E402
 import ref_tensorop  # noqa: E402
 import ref_twofir  # noqa: E402
 
-DEFAULT_BLADE = os.path.normpath(os.path.join(HERE, "..", "..", "bin", "Release", "net10.0", "Blade.exe"))
+DEFAULT_BLADE = os.path.normpath(os.path.join(HERE, "..", "..", "bin", "Release", "net10.0", "Blade.exe" if os.name == "nt" else "Blade"))
 UCRT = r"C:\msys64\ucrt64\bin"
 TOL = 1e-12
 
 DUMPS = {
+    "saxpy": ["y2", "checksum", "input_checksum"],
     "stencil": ["lap", "checksum", "input_checksum"],
     "recur": ["traj", "checksum", "input_checksum"],
     "maskagg": ["m", "y_first", "y_last", "horner_a", "horner_b", "sum_y", "checksum", "input_checksum"],
@@ -100,11 +102,19 @@ class Report:
 
     def cmp_scalar(self, what, got, ref):
         err = abs(got - ref) / max(1.0, abs(ref))
-        good = err <= TOL
+        good = math.isfinite(err) and err <= TOL
         self.ok &= good
         self.lines.append(f"  {what}: blade {got!r} ref {ref!r} rel err {err:.2e} {'ok' if good else 'FAIL'}")
 
     def cmp_array(self, what, got, ref):
+        if ref.ndim == 2 and (len(got) != ref.shape[0] or any(not isinstance(r, list) or len(r) != ref.shape[1] for r in got)):
+            self.ok = False
+            self.lines.append(f"  {what}: SHAPE MISMATCH, expected {ref.shape}")
+            return
+        if ref.ndim != 2 and any(isinstance(v, list) for v in got):
+            self.ok = False
+            self.lines.append(f"  {what}: expected a flat vector")
+            return
         flat_g = [float(v) for row in got for v in (row if isinstance(row, list) else [row])]
         flat_r = [float(v) for v in ref.ravel()]
         if len(flat_g) != len(flat_r):
@@ -114,6 +124,9 @@ class Report:
         worst, at = 0.0, -1
         for i, (a, b) in enumerate(zip(flat_g, flat_r)):
             e = abs(a - b) / max(1.0, abs(b))
+            if not math.isfinite(e):
+                worst, at = math.inf, i
+                break
             if e > worst:
                 worst, at = e, i
         good = worst <= TOL
@@ -131,6 +144,7 @@ def horner(y, c):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--kernel", choices=DUMPS)
     ap.add_argument("--blade", default=DEFAULT_BLADE)
     ap.add_argument("--saved", default=None, help="directory of saved <kernel>_dump.out files")
     ap.add_argument("--regime", choices=("licensed", "repro"), default="licensed",
@@ -138,10 +152,13 @@ def main():
     args = ap.parse_args()
     rep = Report()
     rep.lines.append(f"regime: {args.regime}")
-    for kernel in DUMPS:
+    for kernel in ([args.kernel] if args.kernel else DUMPS):
         rep.lines.append(f"{kernel}:")
         v = parse(run_dump(args.blade, kernel, args.saved, args.regime))
-        if kernel == "stencil":
+        if kernel == "saxpy":
+            r = ref_saxpy.compute("smoke")
+            rep.cmp_array("y2", v["y2"], r["output"])
+        elif kernel == "stencil":
             r = ref_stencil.compute("smoke")
             rep.cmp_array("lap", v["lap"], r["output"])
         elif kernel == "recur":

@@ -24,7 +24,7 @@ function second(b: A) -> Float64 = {
     let s = u |> compute
     keep(s) + reduce(t[1], (+))
 }
-function split(b: A) -> Float64 = {
+function apart(b: A) -> Float64 = {
     let f = lambda(x) -> x + 1.0
     let (p, q) = (method_for(b) <@> f, method_for(b) <@> f)
     let s = q |> compute
@@ -34,7 +34,7 @@ let r1 = first([1.0, 2.0, 3.0])
 let s1 = saved
 let r2 = second([1.0, 2.0, 3.0])
 let s2 = saved
-let r3 = split([4.0, 2.0, 3.0])
+let r3 = apart([4.0, 2.0, 3.0])
 let s3 = saved
 // at the top level too, written by its own name
 let b: A = [1.0, 2.0, 3.0]

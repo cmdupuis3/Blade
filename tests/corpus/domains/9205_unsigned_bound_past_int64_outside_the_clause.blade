@@ -1,0 +1,6 @@
+// TEST: An Unsigned Field Past Int64 That No Clause Names
+// It keeps its own type, and the struct is no domain and not an empty one: `max + 1` wrapped
+// to 0 there, and the declaration was refused as having no cell (BL3040).
+static struct Wide { a: Nat<min=1, max=18446744073709551615>, b: Nat<min=0, max=3> } where b <= 2
+let w = Wide { a = 18446744073709551615, b = 1 }
+// EXPECT: w = Wide { a = 18446744073709551615, b = 1 }

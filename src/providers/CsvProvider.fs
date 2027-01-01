@@ -434,7 +434,7 @@ module CppCsv =
             [ $"size_t {v}_extent_0 = {rows};"
               $"size_t {v}_extent_1 = {cols};"
               $"size_t {v}_extents[] = {{ {v}_extent_0, {v}_extent_1 }};"
-              $"Array<{elemCpp}, 2> {v} = {{ allocate<typename promote<{elemCpp}, 2>::type, nullptr>({v}_extents), {v}_extents }};"
+              Blade.EmitCpp.denseDeclAs false "" elemCpp 2 v ($"{v}_extents")
               $"for (size_t {v}_i0 = 0; {v}_i0 < {v}_extent_0; {v}_i0++) {{"
               $"    for (size_t {v}_i1 = 0; {v}_i1 < {v}_extent_1; {v}_i1++) {{"
               $"        {v}[{v}_i0][{v}_i1] = {v}_flat[{v}_i0 * {v}_extent_1 + {v}_i1];"
@@ -511,13 +511,16 @@ module CsvWrite =
     let writeTable (path: string) (header: string list) (rows: string list list) : unit =
         writeRaw path ((String.concat "," header) :: (rows |> List.map (String.concat ",")))
 
-    /// Headerless float matrix; round-trip ("R") formatting with a forced decimal point.
+    /// One Float64 as a cell: round-trip ("R") digits, with a decimal point forced on a whole
+    /// number. Without it the reader takes a table of whole numbers for Int64 (`isIntCell`).
+    let floatCell (x: float) : string =
+        let s = x.ToString("R", Globalization.CultureInfo.InvariantCulture)
+        if s.Contains "." || s.Contains "e" || s.Contains "E" || s.Contains "N" || s.Contains "I" then s
+        else s + ".0"
+
+    /// Headerless float matrix, each cell as `floatCell` writes it.
     let writeMatrix (path: string) (data: float[][]) : unit =
-        let cell (x: float) =
-            let s = x.ToString("R", Globalization.CultureInfo.InvariantCulture)
-            if s.Contains "." || s.Contains "e" || s.Contains "E" || s.Contains "N" || s.Contains "I" then s
-            else s + ".0"
-        writeRaw path (data |> Array.toList |> List.map (fun row -> row |> Array.map cell |> String.concat ","))
+        writeRaw path (data |> Array.toList |> List.map (fun row -> row |> Array.map floatCell |> String.concat ","))
 
 /// The csv ProviderSpec (surface module name "csv").
 let spec : Blade.ProviderRegistry.ProviderSpec = {

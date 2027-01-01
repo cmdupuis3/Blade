@@ -1,0 +1,10 @@
+// TEST: a maximum over computed cells that are numbers
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let b: Array<Float64 like I> = [4.0, 1.0, 0.5, 2.0]
+let m = reduce(method_for(zip(a, b)) <@> lambda(x, y) -> x / y, lambda(p, q) -> if p > q then p else q, 0.0)
+let r: Array<Float64 like I, I> = method_for(a, b) <@> lambda(x, y) -> x / y - y |> compute
+let s = reduce(a - b, (+))
+// EXPECT: m = 6.0
+// EXPECT: r = [[-3.75, 0.0, 1.5, -1.5], [-3.5, 1.0, 3.5, -1.0], [-3.25, 2.0, 5.5, -0.5], [-3.0, 3.0, 7.5, 0.0]]
+// EXPECT: s = 2.5

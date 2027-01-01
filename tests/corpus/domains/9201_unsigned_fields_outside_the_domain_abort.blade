@@ -1,0 +1,8 @@
+// TEST: An Unsigned Pair Outside The Domain Stops The Program (aborts)
+// The other side of 9200 (decision G827): the clause still refuses what the domain lacks.
+let static n: Nat = 1
+static struct Near { a: Nat<min=0, max=3>, b: Nat<min=0, max=3> } where a - b <= n, b - a <= n
+let two = extents([1, 2])
+let ok = Near { a = 2, b = 3 }
+let bad = Near { a = 1, b = Nat(two + 1) }
+// ABORT: BL8001

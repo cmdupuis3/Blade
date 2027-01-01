@@ -1,0 +1,216 @@
+# bench: baseline against final
+
+| kernel | regime | n | C++ base | C++ now | base/now | LLVM base | LLVM now | base/now | gfortran | 512 | ifx | 512 | rival/now | rival 512/now | store audit |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| antisym* | serial | 21 | 38.5 | 24.4 | 1.58 [1.44, 1.85] | 38 | 32.1 | 1.18 [1.07, 1.34] | 49 | 47 | 47.1 | 45.8 | 1.93 [1.75, 1.98] | 1.88 [1.69, 2.28] | fair |
+| antisym* | mt1 | 7 | 32.2 | 24.5 | 1.31 [1.28, 1.34] |  |  |  | 52 | 47.7 | 50.8 | 50.5 | 2.07 [1.90, 2.16] | 1.94 [1.84, 2.32] | fair |
+| antisym* | mt2 | 21 | 26.9 | 18 | 1.49 [1.10, 1.59] |  |  |  | 40.4 | 29.2 | 36.1 | 33.2 | 2.01 [1.58, 2.43] | 1.62 [1.33, 1.70] | fair |
+| antisym* | mt4 | 21 | 13.1 | 11.6 | 1.13 [1.04, 1.23] |  |  |  | 18.1 | 16.4 | 20 | 18.1 | 1.56 [1.44, 1.67] | 1.42 [1.31, 1.54] | fair |
+| band* | serial | 21 | 2.99 | 0.617 | 4.84 [4.35, 7.44] | 5.55 | 0.693 | 8.02 [7.66, 9.01] | 0.946 | 0.829 | 1.47 | 0.946 | 1.53 [1.32, 2.06] | 1.34 [1.22, 1.84] | not audited |
+| band* | mt1 | 21 | 2.84 | 0.521 | 5.44 [4.69, 8.70] |  |  |  | 0.894 | 0.834 | 2.47 | 1.82 | 1.71 [1.46, 1.80] | 1.60 [1.38, 1.79] | not audited |
+| band* | mt2 | 21 | 2.92 | 0.521 | 5.61 [5.28, 6.44] |  |  |  | 0.802 | 0.694 | 1.92 | 1.71 | 1.54 [1.25, 1.83] | 1.33 [1.15, 1.52] | not audited |
+| band* | mt4 | 21 | 1.65 | 0.464 | 3.55 [3.35, 3.83] |  |  |  | 0.586 | 0.53 | 1.7 | 1.54 | 1.26 [1.18, 1.30] | 1.14 [1.07, 1.22] | not audited |
+| comoment3* | serial | 21 | 10.1 | 8.42 | 1.20 [1.15, 1.22] | 9.91 | 8.4 | 1.18 [1.15, 1.22] | 14 | 11.7 | 15.3 | 12 | 1.66 [1.60, 1.71] | 1.39 [1.32, 1.46] | not audited |
+| comoment3* | mt1 | 21 | 10.1 | 8.32 | 1.21 [1.15, 1.24] |  |  |  | 26.3 | 22.9 | 16.2 | 13.8 | 1.95 [1.86, 1.98] | 1.66 [1.60, 1.73] | not audited |
+| comoment3* | mt2 | 21 | 5.49 | 4.74 | 1.16 [0.85, 1.22] |  |  |  | 14.6 | 12.8 | 10.6 | 7.89 | 2.25 [1.63, 3.07] | 1.67 [1.23, 1.71] | not audited |
+| comoment3* | mt4 | 21 | 3.69 | 4.28 | 0.86 [0.84, 1.02] |  |  |  | 9.14 | 8.84 | 7.35 | 5.51 | 1.72 [1.45, 2.06] | 1.29 [1.24, 1.49] | not audited |
+| dot | serial | 21 | 21.8 | 12.5 | 1.74 [1.69, 1.79] | 19.2 | 13.8 | 1.39 [1.35, 1.42] | 22.8 | 22.1 | 24.5 | 23.2 | 1.82 [1.77, 1.88] | 1.76 [1.72, 1.82] | not audited |
+| dot | mt1 | 21 | 33 | 13.2 | 2.50 [2.43, 2.54] |  |  |  | 23.1 | 22.5 | 28.3 | 24.6 | 1.75 [1.70, 1.78] | 1.70 [1.66, 1.75] | not audited |
+| dot | mt2 | 21 | 17.2 | 7.18 | 2.40 [2.33, 2.45] |  |  |  | 13.9 | 13.6 | 17.7 | 15.4 | 1.93 [1.87, 1.97] | 1.90 [1.80, 1.94] | not audited |
+| dot* | mt4 | 21 | 13 | 5.32 | 2.44 [2.29, 2.57] |  |  |  | 11.3 | 10.7 | 14 | 12.4 | 2.13 [1.81, 2.23] | 2.01 [1.80, 2.11] | not audited |
+| fusedchain | serial | 21 | 8.72 | 5.76 | 1.51 [1.48, 1.56] | 8.06 | 6.41 | 1.26 [1.21, 1.29] | 9.53 | 9.15 | 10 | 9.23 | 1.65 [1.61, 1.68] | 1.59 [1.55, 1.61] | not audited |
+| fusedchain | mt1 | 21 | 12.4 | 5.8 | 2.13 [2.05, 2.22] |  |  |  | 9.57 | 9.06 | 11.1 | 10.6 | 1.65 [1.59, 1.72] | 1.56 [1.50, 1.62] | not audited |
+| fusedchain* | mt2 | 21 | 6.46 | 3.29 | 1.96 [1.61, 2.06] |  |  |  | 5.68 | 5.36 | 8.39 | 6.86 | 1.73 [1.40, 2.24] | 1.63 [1.34, 1.99] | not audited |
+| fusedchain* | mt4 | 21 | 4.9 | 2.49 | 1.97 [1.74, 2.04] |  |  |  | 4.77 | 4.38 | 5.92 | 5.41 | 1.92 [1.71, 2.01] | 1.76 [1.57, 2.00] | not audited |
+| gram | serial | 11 | 57.5 | 43.1 | 1.33 [1.31, 1.35] | 51.3 | 45.6 | 1.13 [1.09, 1.13] | 102 | 88.9 | 96.5 | 90.5 | 2.24 [2.22, 2.28] | 2.06 [2.05, 2.14] | fair |
+| gram | mt1 | 7 | 60.8 | 44.6 | 1.36 [1.34, 1.40] |  |  |  | 106 | 93.5 | 105 | 89.9 | 2.35 [2.32, 2.44] | 2.01 [1.99, 2.05] | fair |
+| gram* | mt2 | 21 | 31.2 | 23.6 | 1.32 [1.29, 1.65] |  |  |  | 53.6 | 46.4 | 53.5 | 46.5 | 2.27 [2.22, 2.32] | 1.97 [1.94, 2.03] | fair |
+| gram* | mt4 | 21 | 22.8 | 21.8 | 1.04 [0.98, 1.19] |  |  |  | 41 | 34.5 | 40.3 | 36.7 | 1.85 [1.75, 2.10] | 1.59 [1.48, 1.73] | fair |
+| groupagg* | serial | 21 | 25.7 | 7.98 | 3.22 [3.14, 3.36] | 25.1 | 7.8 | 3.22 [3.10, 3.28] | 10.6 | 10.5 | 10.7 | 10.1 | 1.33 [1.28, 1.39] | 1.27 [1.19, 1.41] | fair, note: the baseline build gathers the rows, which is its own cost |
+| groupagg_dyn* | serial | 21 | 35.8 | 13 | 2.76 [2.18, 2.86] | 42.9 | 13 | 3.29 [3.08, 3.53] | 24.9 | 24.7 | 27.2 | 27.1 | 1.91 [1.53, 2.02] | 1.90 [1.52, 2.15] | fair, note: the baseline build gathers the rows, which is its own cost |
+| haloadjoint* | serial | 21 | 70.3 | 18.2 | 3.87 [3.80, 3.93] | 66.1 | 17.8 | 3.71 [3.67, 3.78] | 15.1 | 14.4 | 22.5 | 27.5 | -- | -- | NOT COMPARABLE (final build): y and dx are stored, but the loss tape d, which the spec forbids removing, is not |
+| haloadjoint, STORED* | serial | 21 | 69.7 | 22.1 | 3.15 [3.05, 3.21] | 66.6 | 21.8 | 3.06 [3.00, 3.22] | 15.1 | 14.4 | 22.5 | 27.5 | 0.68 [0.66, 0.70] | 0.65 [0.63, 0.66] | fair, note: Blade stores two arrays (d, dw) more than Fortran, by the spec |
+| haloadjoint | mt1 | 21 | 73 | 18.3 | 3.99 [3.93, 4.07] |  |  |  | 14.7 | 14.2 | 23.6 | 28.6 | -- | -- | NOT COMPARABLE (final build): y and dx are stored, but the loss tape d, which the spec forbids removing, is not |
+| haloadjoint, STORED | mt1 | 21 | 73.6 | 21.9 | 3.36 [3.30, 3.38] |  |  |  | 14.7 | 14.2 | 23.6 | 28.6 | 0.67 [0.66, 0.69] | 0.65 [0.64, 0.66] | fair, note: Blade stores two arrays (d, dw) more than Fortran, by the spec |
+| haloadjoint | mt2 | 21 | 60.2 | 12.6 | 4.77 [4.59, 4.81] |  |  |  | 7.82 | 7.66 | 13 | 15.6 | -- | -- | NOT COMPARABLE (final build): y and dx are stored, but the loss tape d, which the spec forbids removing, is not |
+| haloadjoint, STORED | mt2 | 21 | 60.3 | 16 | 3.77 [3.65, 3.81] |  |  |  | 7.82 | 7.66 | 13 | 15.6 | 0.49 [0.47, 0.51] | 0.48 [0.46, 0.49] | fair, note: Blade stores two arrays (d, dw) more than Fortran, by the spec |
+| haloadjoint* | mt4 | 21 | 54.4 | 10.6 | 5.13 [4.70, 5.47] |  |  |  | 4.18 | 5.34 | 10 | 11.9 | -- | -- | NOT COMPARABLE (final build): y and dx are stored, but the loss tape d, which the spec forbids removing, is not |
+| haloadjoint, STORED* | mt4 | 21 | 53 | 14.4 | 3.67 [3.54, 4.00] |  |  |  | 4.18 | 5.34 | 10 | 11.9 | 0.29 [0.27, 0.39] | 0.29 [0.27, 0.39] | fair, note: Blade stores two arrays (d, dw) more than Fortran, by the spec |
+| hashjoin* | serial | 21 | 0.138 | 0.095 | 1.46 [1.11, 1.63] |  |  |  | 0.0875 | 0.0776 | 0.0961 | 0.0953 | -- | -- | NOT COMPARABLE: the relation `matched` is not stored (both builds) |
+| hashjoin, STORED* | serial | 21 | 0.112 | 0.121 | 0.93 [0.86, 1.22] |  |  |  | 0.0875 | 0.0776 | 0.0961 | 0.0953 | 0.72 [0.61, 0.86] | 0.64 [0.60, 0.84] | fair, note: the timed region is only about 0.1 ms |
+| maskagg* | serial | 21 | 8.94 | 6.83 | 1.31 [0.92, 1.38] | 7.23 | 7.15 | 1.01 [0.95, 1.25] | 7.18 | 6.63 | 7.24 | 6.71 | 1.05 [0.81, 1.22] | 0.97 [0.76, 1.03] | not audited |
+| onepass* | serial | 21 | 22.6 | 11.3 | 2.00 [1.94, 2.05] | 19.6 | 14.2 | 1.38 [1.34, 1.42] | 25.2 | 22.3 | 24.9 | 22.4 | 2.21 [2.14, 2.31] | 1.98 [1.93, 2.05] | not audited |
+| onepass | mt1 | 21 | 31.6 | 11.8 | 2.68 [2.50, 2.75] |  |  |  | 25.1 | 22.7 | 27.7 | 24.5 | 2.13 [1.98, 2.16] | 1.92 [1.80, 1.96] | not audited |
+| onepass* | mt2 | 21 | 19.3 | 8.81 | 2.19 [1.85, 3.03] |  |  |  | 18.5 | 16.2 | 19.2 | 17.9 | 2.10 [1.65, 2.78] | 1.83 [1.45, 2.46] | not audited |
+| onepass* | mt4 | 21 | 11.4 | 4.87 | 2.34 [2.27, 2.40] |  |  |  | 11.9 | 10.3 | 12.7 | 11.5 | 2.43 [2.35, 2.49] | 2.12 [2.04, 2.19] | not audited |
+| pairaction* | serial | 21 | 49.6 | 27 | 1.84 [1.67, 2.31] | 49.7 | 25.7 | 1.93 [1.79, 2.15] | 26.2 | 26.2 | 39 | 37.3 | 0.97 [0.89, 1.15] | 0.97 [0.92, 1.16] | not audited |
+| pairaction* | mt1 | 7 | 93.1 | 45.6 | 2.04 [1.89, 2.48] |  |  |  | 50.7 | 50.2 | 56.8 | 53.8 | 1.11 [1.02, 1.31] | 1.10 [1.06, 1.36] | not audited |
+| pairaction* | mt2 | 21 | 74.6 | 38.1 | 1.96 [1.85, 2.11] |  |  |  | 35.6 | 36 | 36.5 | 39.6 | 0.93 [0.83, 1.08] | 0.93 [0.83, 1.08] | not audited |
+| pairaction* | mt4 | 21 | 41.7 | 22.3 | 1.87 [1.52, 1.95] |  |  |  | 20.6 | 19.8 | 23.3 | 23.3 | 0.92 [0.82, 0.96] | 0.89 [0.79, 0.94] | not audited |
+| pairkernel* | serial | 21 | 38.9 | 17.4 | 2.23 [2.15, 3.08] | 37.2 | 13.6 | 2.73 [2.36, 3.10] | 19.5 | 16.4 | 33.4 | 30.9 | 1.12 [0.90, 1.51] | 0.94 [0.87, 1.26] | not audited |
+| pairkernel* | mt1 | 21 | 42 | 13.7 | 3.07 [2.35, 3.28] |  |  |  | 19.2 | 17.4 | 28.4 | 30.5 | 1.40 [1.04, 1.47] | 1.27 [0.97, 1.32] | not audited |
+| pairkernel* | mt2 | 21 | 28.3 | 10.5 | 2.70 [2.19, 3.40] |  |  |  | 12.7 | 11.2 | 20.3 | 20.4 | 1.21 [0.99, 1.38] | 1.07 [0.87, 1.22] | not audited |
+| pairkernel* | mt4 | 21 | 14.8 | 7.36 | 2.01 [1.93, 2.20] |  |  |  | 6.85 | 6.24 | 10.8 | 10.9 | 0.93 [0.90, 0.99] | 0.85 [0.82, 0.90] | not audited |
+| pm08_churn* | serial | 21 | 38.9 | 25.8 | 1.51 [1.19, 1.73] | 30.1 | 28.9 | 1.04 [1.00, 1.10] |  |  |  |  |  |  | not audited |
+| pm49_copy32* | serial | 21 | 23.5 | 19 | 1.24 [1.05, 1.35] | 23.3 | 21.8 | 1.07 [0.95, 1.17] |  |  |  |  |  |  | not audited |
+| pm49_copy64* | serial | 21 | 39.6 | 33.4 | 1.19 [1.00, 1.33] | 41.1 | 36.5 | 1.13 [1.03, 1.30] |  |  |  |  |  |  | not audited |
+| pm49_triad32* | serial | 21 | 28.9 | 25.3 | 1.14 [1.07, 1.26] | 26.4 | 24.8 | 1.06 [1.00, 1.14] |  |  |  |  |  |  | not audited |
+| pm49_triad64* | serial | 11 | 51.2 | 41.4 | 1.24 [1.12, 1.36] | 53.8 | 45.4 | 1.18 [0.98, 1.24] |  |  |  |  |  |  | not audited |
+| pm50_stride* | serial | 11 | 149 | 112 | 1.33 [1.29, 1.40] | 44.1 | 38.7 | 1.14 [1.04, 1.24] |  |  |  |  |  |  | fair, note: no output array; the C++ lane's row table is as large as the data (s = 1) |
+| pm51_gather* | serial | 11 | 143 | 133 | 1.08 [1.03, 1.27] | 143 | 113 | 1.26 [1.11, 1.62] |  |  |  |  |  |  | not audited |
+| pm53_triad_omp* | mt1 | 21 | 55 | 44.6 | 1.23 [1.19, 1.39] |  |  |  |  |  |  |  |  |  | not audited |
+| pm53_triad_omp* | mt2 | 21 | 33.8 | 27.2 | 1.24 [1.16, 1.69] |  |  |  |  |  |  |  |  |  | not audited |
+| pm53_triad_omp* | mt4 | 21 | 29.5 | 20.3 | 1.45 [1.00, 1.52] |  |  |  |  |  |  |  |  |  | not audited |
+| pm56_mask* | serial | 21 | 28.7 | 27.8 | 1.03 [0.99, 1.31] | 39.2 | 19.7 | 1.99 [1.74, 2.09] |  |  |  |  |  |  | not audited |
+| pm56_member_large* | serial | 21 | 25.5 | 16.7 | 1.53 [0.97, 1.63] | 27 | 16.6 | 1.63 [1.35, 1.81] |  |  |  |  |  |  | not audited |
+| pm56_member_small* | serial | 21 | 2.45 | 2.19 | 1.12 [1.05, 1.27] | 1.44 | 1.08 | 1.34 [1.15, 1.60] |  |  |  |  |  |  | not audited |
+| recur | serial | 21 | 4.98 | 3.56 | 1.40 [1.37, 1.44] | 4.85 | 3.2 | 1.52 [1.48, 1.54] | 15.7 | 14.5 | 16.7 | 14.2 | -- | -- | NOT COMPARABLE: checksum-only, Blade keeps 2 of 301 rows (both builds) |
+| recur, STORED | serial | 21 | 16.5 | 11.8 | 1.40 [1.38, 1.45] | 16.3 | 11.4 | 1.43 [1.38, 1.49] | 15.7 | 14.5 | 16.7 | 14.2 | 1.33 [1.31, 1.38] | 1.21 [1.19, 1.25] | fair |
+| recur | mt1 | 21 | 4.8 | 3.36 | 1.43 [1.38, 1.44] |  |  |  | 15.2 | 14.1 | 17.1 | 14.9 | -- | -- | NOT COMPARABLE: checksum-only, Blade keeps 2 of 301 rows (both builds) |
+| recur, STORED | mt1 | 21 | 16 | 11.5 | 1.40 [1.32, 1.42] |  |  |  | 15.2 | 14.1 | 17.1 | 14.9 | 1.33 [1.24, 1.35] | 1.23 [1.17, 1.25] | fair |
+| recur | mt2 | 21 | 2.61 | 1.88 | 1.38 [1.36, 1.40] |  |  |  | 9.36 | 8.84 | 10.7 | 9.89 | -- | -- | NOT COMPARABLE: checksum-only, Blade keeps 2 of 301 rows (both builds) |
+| recur, STORED | mt2 | 21 | 10.6 | 8.04 | 1.32 [1.28, 1.36] |  |  |  | 9.36 | 8.84 | 10.7 | 9.89 | 1.16 [1.14, 1.20] | 1.10 [1.07, 1.13] | fair |
+| recur* | mt4 | 21 | 1.45 | 1.15 | 1.26 [0.83, 2.03] |  |  |  | 5.94 | 5.68 | 7.1 | 6.6 | -- | -- | NOT COMPARABLE: checksum-only, Blade keeps 2 of 301 rows (both builds) |
+| recur, STORED* | mt4 | 21 | 7.63 | 5.47 | 1.40 [1.33, 1.46] |  |  |  | 5.94 | 5.68 | 7.1 | 6.6 | 1.09 [1.05, 1.12] | 1.04 [1.00, 1.06] | fair |
+| saxpy | serial | 21 | 20.1 | 13.2 | 1.53 [1.42, 1.56] | 18 | 14 | 1.29 [1.26, 1.31] | 18.6 | 18.2 | 21.9 | 20.7 | 1.42 [1.32, 1.43] | 1.38 [1.29, 1.41] | not audited |
+| saxpy | mt1 | 21 | 27.6 | 15.3 | 1.81 [1.76, 1.88] |  |  |  | 18.8 | 18.5 | 25.1 | 22.3 | 1.23 [1.19, 1.27] | 1.21 [1.17, 1.26] | not audited |
+| saxpy* | mt2 | 21 | 15.7 | 9.7 | 1.62 [1.41, 1.68] |  |  |  | 11.2 | 10.7 | 14.7 | 13.4 | 1.16 [1.01, 1.22] | 1.10 [0.97, 1.16] | not audited |
+| saxpy* | mt4 | 21 | 9.4 | 7.05 | 1.33 [1.25, 1.74] |  |  |  | 8.06 | 6.64 | 9.66 | 8.55 | 1.14 [0.93, 1.23] | 0.94 [0.90, 1.13] | not audited |
+| st05_cheap | serial | 21 | 22.3 | 12.6 | 1.77 [1.74, 1.80] | 19.9 | 14.7 | 1.36 [1.32, 1.41] |  |  |  |  |  |  | not audited |
+| st05_costly | serial | 21 | 74.7 | 23.8 | 3.14 [3.06, 3.19] | 73.3 | 22.7 | 3.23 [3.13, 3.32] |  |  |  |  |  |  | not audited |
+| stencil | serial | 21 | 19.6 | 14.8 | 1.33 [1.29, 1.36] | 18.2 | 14.1 | 1.30 [1.25, 1.34] | 19.7 | 18.4 | 18.1 | 16.3 | 1.22 [1.19, 1.27] | 1.10 [1.06, 1.14] | not audited |
+| stencil | mt1 | 21 | 24.5 | 14.8 | 1.66 [1.63, 1.74] |  |  |  | 20.1 | 17.5 | 19.2 | 16.8 | 1.30 [1.25, 1.35] | 1.13 [1.11, 1.20] | not audited |
+| stencil* | mt2 | 21 | 13 | 8.45 | 1.53 [1.50, 1.65] |  |  |  | 10.8 | 9.39 | 10.7 | 9.61 | 1.27 [1.24, 1.35] | 1.11 [1.08, 1.20] | not audited |
+| stencil | mt4 | | | | | | | | | | | | | | no valid number: aborted on drift twice |
+| tensorop | serial | 21 | 184 | 15.9 | 11.60 [11.43, 11.77] | 163 | 51.8 | 3.15 [3.11, 3.21] | 28 | 33.4 | 28.1 | 30.8 | 1.77 [1.73, 1.79] | 1.77 [1.73, 1.79] | not audited |
+| tensorop | mt1 | 21 | 189 | 15.7 | 12.03 [11.89, 12.29] |  |  |  | 29 | 34.5 | 28.8 | 32.1 | 1.84 [1.81, 1.87] | 1.84 [1.81, 1.87] | not audited |
+| tensorop | mt2 | 21 | 185 | 14.1 | 13.11 [12.89, 13.33] |  |  |  | 15.5 | 17.7 | 15.7 | 17.3 | 1.10 [1.06, 1.12] | 1.10 [1.06, 1.12] | not audited |
+| tensorop* | mt4 | 21 | 184 | 14.5 | 12.71 [12.39, 13.36] |  |  |  | 12.5 | 9.8 | 8.83 | 10.2 | 0.61 [0.59, 0.86] | 0.61 [0.59, 0.86] | not audited |
+| twofir* | serial | 21 | 20.2 | 13.3 | 1.52 [1.43, 1.56] | 18.1 | 14.6 | 1.24 [1.18, 1.30] | 16.6 | 15.8 | 20.2 | 19.3 | 1.25 [1.19, 1.30] | 1.18 [1.14, 1.25] | not audited |
+| twofir* | mt1 | 21 | 22.7 | 13.4 | 1.69 [1.66, 1.78] |  |  |  | 16.6 | 16.3 | 21.2 | 20.9 | 1.24 [1.20, 1.33] | 1.22 [1.17, 1.27] | not audited |
+| twofir* | mt2 | 21 | 11.8 | 7.78 | 1.52 [1.47, 1.58] |  |  |  | 9.06 | 8.61 | 12.3 | 11.8 | 1.16 [1.09, 1.20] | 1.11 [1.06, 1.16] | not audited |
+| twofir* | mt4 | 21 | 8.68 | 5.32 | 1.63 [1.47, 1.80] |  |  |  | 6.12 | 5.79 | 8.79 | 8.38 | 1.15 [0.88, 1.28] | 1.09 [0.82, 1.23] | not audited |
+
+## Arms without a number
+
+- hashjoin serial-licensed-native blade-llvm: fallback: a rank-2 compound-index initializer (llvm lane: the hash equijoin is not built in this lane (v1.1); the hashed index is the C++ lane's)
+- hashjoin serial-licensed-native blade-llvm@base: fallback: a rank-2 compound-index initializer (llvm lane: the hash equijoin is not built in this lane (v1.1); the hashed index is the C++ lane's)
+- stencil: session session-211231 ABORTED: second excursion in block stencil/mt4-licensed-native: stencil/mt4-licensed-native/blade-cpp round 7 took 0.023s, 4.0x its running median (first: stencil/mt4-licensed-native/blade-cpp round 0) -- stop
+
+## Peak memory that differs (a hint, not a store audit)
+
+- antisym serial-licensed-native: largest 31 MB; below 3/4 of it: blade-cpp 19, blade-llvm 23, blade-llvm@base 23
+- antisym mt1-licensed-native: largest 32 MB; below 3/4 of it: blade-cpp 19
+- antisym mt2-licensed-native: largest 32 MB; below 3/4 of it: blade-cpp 19
+- antisym mt4-licensed-native: largest 32 MB; below 3/4 of it: blade-cpp 19
+- gram serial-licensed-native: largest 50 MB; below 3/4 of it: blade-cpp 27, blade-cpp@base 30, blade-llvm 29, blade-llvm@base 28
+- gram mt1-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 27, blade-cpp@base 31
+- gram mt2-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 27, blade-cpp@base 31
+- gram mt4-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 27, blade-cpp@base 31
+- groupagg serial-licensed-native: largest 34 MB; below 3/4 of it: blade-cpp 19, blade-llvm 17, gfortran-expert 18, gfortran-expert@w512 18, ifx-expert 19, ifx-expert@w512 19
+- groupagg_dyn serial-licensed-native: largest 34 MB; below 3/4 of it: blade-cpp 19, blade-llvm 18, gfortran-expert 18, gfortran-expert@w512 18, ifx-expert 19, ifx-expert@w512 19
+- haloadjoint serial-licensed-native: largest 57 MB; below 3/4 of it: blade-cpp 42, blade-llvm 40, gfortran-expert 34, gfortran-expert@w512 34, ifx-expert 34, ifx-expert@w512 34
+- haloadjoint mt1-licensed-native: largest 58 MB; below 3/4 of it: blade-cpp 42, gfortran-expert 34, gfortran-expert@w512 34, ifx-expert 35, ifx-expert@w512 35
+- haloadjoint mt2-licensed-native: largest 58 MB; below 3/4 of it: blade-cpp 42, gfortran-expert 34, gfortran-expert@w512 34, ifx-expert 35, ifx-expert@w512 35
+- haloadjoint mt4-licensed-native: largest 58 MB; below 3/4 of it: blade-cpp 42, gfortran-expert 34, gfortran-expert@w512 34, ifx-expert 35, ifx-expert@w512 35
+- pm50_stride serial-licensed-native: largest 96 MB; below 3/4 of it: blade-llvm 48, blade-llvm@base 48
+- recur serial-licensed-native: largest 50 MB; below 3/4 of it: blade-cpp 4, blade-cpp@base 4, blade-llvm 3, blade-llvm@base 3
+- recur mt1-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 5, blade-cpp@base 5
+- recur mt2-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 5, blade-cpp@base 5
+- recur mt4-licensed-native: largest 51 MB; below 3/4 of it: blade-cpp 5, blade-cpp@base 5
+
+Not judged, largest peak under 16 MB: band serial, band mt1, band mt2, band mt4, comoment3 serial, comoment3 mt1, comoment3 mt2, comoment3 mt4, hashjoin serial, pm08_churn serial, pm56_member_small serial
+
+== lanes-short: peak memory, arms marked < are under 3/4 of their group's largest (a hint, not a store audit)
+-- a1.1: 5 groups, 0 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- a2-base.1: 1 groups, 1 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- a2-final.1: 4 groups, 2 too small to judge, 8 arms under 3/4 of their group's largest peak
+haloadjoint (time the program reports: fills, kernel, sums; : MB: ./blade-cpp 42, ./blade-cpp-stored 50, ./blade-llvm 40, ./blade-mt1 42, ./c-gcc 33 <, ./c-clang 33 <, ./c-gcc-512 33 <, ./c-clang-512 33 <, ./gfortran 34 <, ./ifx 34 <, ./gfortran-512 34 <, ./ifx-512 34 <
+-- a3.1: 7 groups, 6 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- a4-teams.1: 6 groups, 6 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- a4.1: 14 groups, 7 too small to judge, 9 arms under 3/4 of their group's largest peak
+gram: MB: gram.blade.out 27 <, gram.gf 50, gram.ifx 50, gram.c 38
+antisym: MB: antisym.blade.out 19 <, antisym.gf 31, antisym.ifx 31, antisym.c 31
+maskagg: MB: maskagg.blade.out 16, maskagg.gf 14, maskagg.ifx 15, maskagg.c 16, mm 7 <
+n=24: MB: m24 4 <, f24 3 <, i24 4 <, sv_fun 20 <, sv_dc 20 <, sv_dense 50, spmv 18 <
+-- b1-base.1: 19 groups, 19 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- b1-final.1: 19 groups, 19 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- b2.1: 0 groups, 0 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- b3.1: 8 groups, 5 too small to judge, 3 arms under 3/4 of their group's largest peak
+cg50: MB: cg50.base 50, cg50.blade 5 <, cg50.gcc 2 <, cg50.clang 2 <
+-- b4-base.1: 20 groups, 2 too small to judge, 25 arms under 3/4 of their group's largest peak
+adeleq: MB: adeleq.bc 111, adeleq.bl 109, adeleq.g16 50 <, adeleq.cl 50 <
+adrec: MB: adrec.bc 19, adrec.bl 17, adrec.g16 11 <, adrec.cl 11 <
+adsten: MB: adsten.bc 95, adsten.bl 94, adsten.g16 50 <, adsten.cl 50 <
+bandmv: MB: bandmv.bc 66, bandmv.bl 33 <, bandmv.g16 35 <, bandmv.cl 35 <, bandmv.gf 34 <, bandmv.ifx 35 <
+cmpd2: MB: cmpd2.bc 423, cmpd2.g16 119 <, cmpd2.cl 120 <, cmpd2.gf 136 <, cmpd2.ifx 136 <
+cmpdkey: MB: cmpdkey.bc 237, cmpdkey.g16 51 <, cmpdkey.cl 51 <
+grp2k: MB: grp2k.bc 129, grp2k.g16 77 <, grp2k.cl 77 <
+grpdyn: MB: grpdyn.bc 104, grpdyn.bl 97, grpdyn.g16 67 <, grpdyn.cl 67 <
+grpmed: MB: grpmed.bc 69, grpmed.g16 50 <, grpmed.cl 50 <
+small3: MB: small3.bc 54, small3.g16 8 <, small3.cl 8 <
+-- b4-final.1: 20 groups, 3 too small to judge, 12 arms under 3/4 of their group's largest peak
+adeleq: MB: adeleq.bc 95, adeleq.bl 94, adeleq.g16 50 <, adeleq.cl 50 <
+adrec: MB: adrec.bc 19, adrec.bl 17, adrec.g16 11 <, adrec.cl 12 <
+grp2k: MB: grp2k.bc 127, grp2k.g16 77 <, grp2k.cl 77 <
+grpdyn: MB: grpdyn.bc 103, grpdyn.bl 97, grpdyn.g16 67 <, grpdyn.cl 67 <
+grpmed: MB: grpmed.bc 69, grpmed.g16 50 <, grpmed.cl 50 <
+uniq: MB: uniq.bc 79, uniq.g16 59 <, uniq.cl 59 <
+-- c1.1: 1 groups, 1 too small to judge, 0 arms under 3/4 of their group's largest peak
+-- c4.1: 13 groups, 7 too small to judge, 3 arms under 3/4 of their group's largest peak
+the result of f(x) |> compute, freed (100,000 calls): MB: ./forced.old 771, ./forced.new 5 <, ./forced.lold 784, ./forced.lnew 3 <
+a recursion whose steps make 150 x 150 arrays (the LLVM lane: MB: ./steps.old 319, ./steps.new 7 <
+== lanes-short: a2, b1 and b4 know one compiler and were run twice, final then base. THEIR TWO BUILDS ARE NOT ALTERNATED: compare each
+   run's ratios to its own C and Fortran arms, never a time of the final run with a time of the base run.
+== lanes-short: words to look at in the logs
+b1-base.1.log:1:z_mul_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+b1-base.1.log:2:z_conj_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+b1-final.1.log:1:z_mul_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+b1-final.1.log:2:z_conj_s llvm: [blade] llvm lane refused: a combinator's element has type Complex128 -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only; falling back to C++
+== steps
+lanes-short/a1: exit 0, 73 s, attempt 1
+lanes-short/a2-base: exit 0, 11 s, attempt 1
+lanes-short/a2-final: exit 0, 56 s, attempt 1
+lanes-short/a3: exit 0, 143 s, attempt 1
+lanes-short/a4-teams: exit 0, 15 s, attempt 1
+lanes-short/a4: exit 0, 93 s, attempt 1
+lanes-short/b1-base: exit 0, 167 s, attempt 1
+lanes-short/b1-final: exit 0, 167 s, attempt 1
+lanes-short/b2: exit 0, 88 s, attempt 1
+lanes-short/b3: exit 0, 173 s, attempt 1
+lanes-short/b4-base: exit 0, 237 s, attempt 1
+lanes-short/b4-final: exit 0, 200 s, attempt 1
+lanes-short/c1: exit 0, 10 s, attempt 1
+lanes-short/c4: exit 0, 221 s, attempt 1
+steps/antisym: exit 3, 228 s, attempt 1
+steps/band: exit 3, 222 s, attempt 1
+steps/comoment3: exit 3, 209 s, attempt 1
+steps/dot: exit 3, 185 s, attempt 2
+steps/fusedchain: exit 3, 185 s, attempt 1
+steps/gram: exit 3, 209 s, attempt 2
+steps/groupagg: exit 3, 66 s, attempt 1
+steps/groupagg_dyn: exit 3, 70 s, attempt 1
+steps/haloadjoint: exit 3, 363 s, attempt 2
+steps/hashjoin: exit 3, 85 s, attempt 1
+steps/maskagg: exit 3, 62 s, attempt 1
+steps/onepass: exit 3, 192 s, attempt 1
+steps/pairaction: exit 3, 218 s, attempt 1
+steps/pairkernel: exit 3, 203 s, attempt 1
+steps/pm08_churn: exit 3, 52 s, attempt 1
+steps/pm49_copy32: exit 3, 61 s, attempt 1
+steps/pm49_copy64: exit 3, 58 s, attempt 1
+steps/pm49_triad32: exit 3, 59 s, attempt 1
+steps/pm49_triad64: exit 3, 51 s, attempt 1
+steps/pm50_stride: exit 3, 46 s, attempt 1
+steps/pm51_gather: exit 3, 49 s, attempt 1
+steps/pm53_triad_omp: exit 3, 95 s, attempt 1
+steps/pm56_mask: exit 3, 49 s, attempt 1
+steps/pm56_member_large: exit 3, 51 s, attempt 1
+steps/pm56_member_small: exit 3, 47 s, attempt 1
+steps/recur: exit 3, 308 s, attempt 1
+steps/saxpy: exit 3, 188 s, attempt 2
+steps/st05_cheap: exit 3, 48 s, attempt 1
+steps/st05_costly: exit 3, 52 s, attempt 1
+steps/stencil: NOT DONE
+steps/tensorop: exit 3, 242 s, attempt 1
+steps/twofir: exit 3, 185 s, attempt 1

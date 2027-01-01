@@ -1,0 +1,26 @@
+// TEST: Packed integer division evaluates each reflected cell
+// MIN is fixed by wrapping negation. Its quotient by two is not.
+let A: Array<Int32 like AntisymIdx<2, 2>> = [[-2147483647 - 1], []]
+let S: Array<Int32 like SymIdx<2, 2>> = [[2, 2], [2]]
+let Q = A / S
+let scalar = A(1, 0) / S(1, 0)
+let dense = decompact(A, 0) / decompact(S, 0)
+let lower = Q(1, 0)
+// EXPECT: Q = [[0, -1073741824], [-1073741824, 0]]
+// EXPECT: lower = -1073741824
+// EXPECT: scalar = -1073741824
+// EXPECT: dense = [[0, -1073741824], [-1073741824, 0]]
+
+type I = Idx<2>
+let B: Array<Int64 like AntisymIdx<2, I>> = [[-9223372036854775807 - 1], []]
+let T: Array<Int64 like SymIdx<2, I>> = [[3, 2], [5]]
+let R = B / T
+let reflected = R(1, 0)
+// EXPECT: R = [[0, -4611686018427387904], [-4611686018427387904, 0]]
+// EXPECT: reflected = -4611686018427387904
+
+// Unsigned negation wraps before division, even for a small numerator.
+let U: Array<Nat32 like AntisymIdx<2, 2>> = [[6], []]
+let V: Array<Nat32 like SymIdx<2, 2>> = [[1, 2], [1]]
+let W = U / V
+// EXPECT: W = [[0, 3], [2147483645, 0]]

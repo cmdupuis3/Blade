@@ -1,0 +1,12 @@
+// TEST: an outer product a function keeps is stored there, whichever cell is read (aborts)
+type I = Idx<2>
+let nought: Float64 = 0.0
+let a: Array<Float64 like I> = [0.0, 2.0]
+let b: Array<Float64 like I> = [1.0 / nought, 0.5]
+function f(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let q = x [*] y
+    q(1, 1)
+}
+let e = f(a, b)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'q'

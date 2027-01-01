@@ -1,0 +1,7 @@
+// TEST: json_array with a mask that is a parameter of open type
+import display as d
+function show(a: T^1, m: M^1) -> String = d.json_array(a, m)
+let x: Array<Float64 like Idx<3>> = [0.5, 1.0, 2.25]
+let keep: Array<Bool like Idx<3>> = [true, false, true]
+let s = show(x, keep)
+// EXPECT: s = "[0.5,null,2.25]"

@@ -1,0 +1,7 @@
+// TEST: A Call Only The Run Can Answer Inside An Index Type (rejects)
+// Decision G864: a call there is static or it is refused, with the evaluator's reason.
+// ERROR: BL3028
+// ERROR-CONTAINS: the extent of an index type is computed when the program is compiled
+function next(k: Int64) -> Int64 = k + 1
+let n = Int64(2)
+let a: Array<Float64 like Idx<next(n)>> = [1.0, 2.0, 3.0]

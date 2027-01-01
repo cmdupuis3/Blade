@@ -1,0 +1,28 @@
+// TEST: Threaded Builtin Fold Operands
+// ============================================================================
+// `reduce(a, lambda(u, v) where omp -> u + v)` reads its cells through a pointer
+// taken before the parallel loop (g++ gathered them through the array's struct).
+// Every kind of operand that takes this form: a whole array, a row of a matrix,
+// the present cells of a filtered array, a seeded fold, a product, one cell.
+// ============================================================================
+let a = Float64(0..137)
+let total = reduce(a, lambda(u, v) where omp -> u + v)
+// EXPECT: total = 9316.0
+let seeded = reduce(a, lambda(u, v) where omp -> u + v, 1000.0)
+// EXPECT: seeded = 10316.0
+
+type R = Idx<3>
+type C = Idx<11>
+let m = method_for(range<R, C>) <@> lambda(i, j) -> Int64(i) * 100 + Int64(j) |> compute
+let row = m(1)
+let row_sum = reduce(row, lambda(u, v) where omp -> u + v)
+// EXPECT: row_sum = 1155
+
+let kept = compound(a, mask(a, lambda(x) -> x > 130.0))
+let kept_sum = reduce(kept, lambda(u, v) where omp -> u + v)
+// EXPECT: kept_sum = 801.0
+
+let product = reduce(Int64([1, 2, 3, 4, 5, 6, 7]), lambda(u, v) where omp -> u * v)
+// EXPECT: product = 5040
+let one = reduce(Float64([4.5]), lambda(u, v) where omp -> u + v)
+// EXPECT: one = 4.5

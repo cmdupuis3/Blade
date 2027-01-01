@@ -1,0 +1,6 @@
+rocq_name	status	lean_ref	note
+resolve_bind	ported	Blade.LiteralDivisor.resolve_bind	
+inline_divisor	ported	Blade.LiteralDivisor.inline_divisor	
+reject	ported	Blade.LiteralDivisor.reject	
+sum_decision	ported	Blade.LiteralDivisor.sum_decision	
+local_strict_sound	ported	Blade.LiteralDivisor.local_strict_sound	

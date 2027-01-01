@@ -132,8 +132,8 @@ Contraction already crosses that boundary (a fold's `+` fused with the
 kernel's `*`). With the clause, the float projection needs no marker. For
 finite terms it needs no range either. The one difference left is an odd
 term that is infinite: it gives `inf - inf` as written and nothing when
-dropped. Whether the range may go for that case is decided in "Order, and
-NaN". The lemma belongs in `proofs/floats/BladeFloatMirror.v`.
+dropped. The ruling of 2026-12-27 on NaN covers that case ("Order, and
+NaN"). The lemma belongs in `proofs/floats/BladeFloatMirror.v`.
 
 **Kind 3** is where accuracy and compensated arithmetic meet.
 
@@ -234,7 +234,11 @@ What follows:
 
 - **Stores are untouched.** Algebra never drops a store, a cell or an axis.
   The list of tested stores in NaN as poison 2.1 does not change, and its
-  tests go on the program algebra leaves.
+  tests go on the program algebra leaves. That is the order in the code
+  since the merge of 2027-01-01: `OptimizeAlgebra.run`, then
+  `NanPoison.markModule` (behind `BLADE_NAN_POISON`, off by default), then
+  every other pass. A test is an operator in the cell's expression, which
+  is no ring node, so the other order would stop algebra at every test.
 - **Laundering points are opaque.** Comparisons, `^`, sort keys and the rest
   of NaN as poison 2.2 are not ring nodes, so no arithmetic moves across one.
 - **The differentials need no exception.** NaN as poison 10 has `test
@@ -243,7 +247,9 @@ What follows:
   float rewrite runs today, and only kind 1 will: it has a range proof by
   definition.
 - **One fact pass.** The facts of NaN as poison 6 are the range evidence of
-  item 4. They replace `bounds` in `OptimizeAlgebra.fs`.
+  item 4. They are to replace `bounds` in `OptimizeAlgebra.fs`. Master has
+  the first of them (`NanPoison.factOf`: can this value be a NaN?) and no
+  ranges yet.
 
 Where the proposals of this section stand against item 4:
 
@@ -252,16 +258,19 @@ Where the proposals of this section stand against item 4:
 | Kind 1 | Inside it |
 | Kind 3, cell rewrites | Inside it, and it stays there. A worst-case error bound needs the same ranges. `x * x - y * y` as `(x - y) * (x + y)` with proved ranges changes no stop: the NaN of NaN as poison 4.1 comes from contraction, not from the written arithmetic |
 | Kind 3 on unbounded data | Needs the guarded variant item 4 defers: test the range once, keep the written evaluation on the other branch. Not built |
-| Kind 2 with no range | **Outside it.** An odd term that is infinite (a stored `inf`, or a cube that overflows) gives `inf - inf` as written and nothing when dropped. The program then completes where the written one stops |
+| Kind 2 with no range | Outside it, and **allowed by the ruling below**. An odd term that is infinite (a stored `inf`, or a cube that overflows) gives `inf - inf` as written and nothing when dropped. The program then completes where the written one stops |
 
 Kind 2 with no range is the case a reassociated fold already is: the second
-row of the table in NaN as poison 4.1. It is allowed only by the licence
-sentence of NaN as poison 1.1 ("a licence covers the NaN too"), which is
-that plan's proposal and is not ruled. So kind 2 follows that ruling. If a
-licensed fold may miss a NaN, the projection may, and needs no range. If
-not, the projection keeps item 4's range, as built.
+row of the table in NaN as poison 4.1. The owner ruled that plan's seven
+points on 2026-12-27 (decision G848), and formalism 2.4 now says it: "a
+licence covers the NaN too: where a build may reassociate a fold or fuse
+`a * b + c`, it may meet a NaN that the written order does not, or miss one
+that the written order does." So once the clause of kind 2 makes the
+projection a regrouping of a licensed fold, it may miss the NaN and needs no
+range. Until the clause is accepted the projection keeps item 4's range, as
+built.
 
-The orbit fold on master sides with item 4 today. For a kernel proved odd it
+The orbit fold on master is stricter than it has to be. For a kernel proved odd it
 still computes the half sum and adds its negation, so that an infinity
 still shows (`OrbitFold.fs`, the header). The design session named the
 alternative, "given appropriate domain guarantees, we could simply emit
@@ -269,9 +278,8 @@ zero", and asked for the rules on infinities to be explicit.
 
 ### Next steps
 
-1. The owner rules on the clause of kind 2 and on the licence sentence of
-   NaN as poison 1.1, which decides whether kind 2 may run without a range.
-   C4 has its direction from the design session; the owner confirms it.
+1. The owner rules on the clause of kind 2. The NaN half of that question
+   was settled on 2026-12-27: with the clause, kind 2 needs no range. C4 has its direction from the design session; the owner confirms it.
 2. Kind 2 by tree parity, replacing the marker and range rule for the orbit
    projection; the lemma in the float mirror model.
 3. C2, with corpus witnesses of two-sum, Kahan and Neumaier that must keep

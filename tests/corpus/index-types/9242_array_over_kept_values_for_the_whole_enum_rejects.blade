@@ -1,0 +1,8 @@
+// TEST: An Array Over The Kept Values Where The Whole EnumIdx Is Declared (rejects)
+// Decision G1008, step 2: `EnumIdx<["a", "c"]>` is not P.
+// ERROR: BL3001
+type P = EnumIdx<["a", "b", "c"]>
+let static keep: Array<Bool like P> = [true, false, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+function whole(x: Array<Int64 like P>) = reduce(x, (+))
+let x = whole(compound(w, keep))

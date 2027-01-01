@@ -1,0 +1,14 @@
+// TEST: Arithmetic on integer and floating pools with repeated inputs
+let a: Array<Int32 like Idx<4>> = [1, 2, 3, 4]
+let b = method_for(a) <@> lambda(x) -> x * x - 1 |> compute
+let n = a(2)
+let offset = (n + 2) * n
+let c = method_for(a) <@> lambda(x) -> offset - x |> compute
+let v: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let y = v * v + v
+let z = method_for(y) <@> lambda(x) -> -x / 2.0 |> compute
+// EXPECT: b = [0, 3, 8, 15]
+// EXPECT: offset = 15
+// EXPECT: c = [14, 13, 12, 11]
+// EXPECT: y = [2.0, 6.0, 12.0]
+// EXPECT: z = [-1.0, -3.0, -6.0]

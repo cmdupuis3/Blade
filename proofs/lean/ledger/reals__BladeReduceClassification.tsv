@@ -1,0 +1,7 @@
+rocq_name	status	lean_ref	note
+real_compile_sound	ported	Blade.Reals.ReduceClassification.real_compile_sound	the instance of ReduceCompiler.compile_sound at ℝ; the compiler's phi is the cast
+freeze_ev	ported	Blade.Reals.ReduceClassification.freeze_ev	
+wf_parts	ported	Blade.Reals.ReduceClassification.wf_parts	
+refused_no_reduction	ported	Blade.Reals.ReduceClassification.refused_no_reduction	
+classification_exact	ported	Blade.Reals.ReduceClassification.classification_exact	
+special_value_program_refused	ported	Blade.Reals.ReduceClassification.special_value_program_refused	classify of the example from ReduceCompiler.compiler_runs

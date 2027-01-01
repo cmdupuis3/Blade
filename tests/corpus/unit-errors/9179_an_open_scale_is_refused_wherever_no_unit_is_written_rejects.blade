@@ -1,0 +1,64 @@
+// TEST: A value of an open scale is refused wherever nothing writes a unit (rejects)
+// Decision G769 (27 Dec), turned round on 28 Dec: such a value is refused by default, and accepted
+// only in a place on a list. `closer(d)` was silently true and `z` ran on, each in a scale nobody chose.
+// ERROR: BL3041 @ 31:22
+// ERROR: BL3041 @ 37:25
+// ERROR: BL3041 @ 40:9
+// ERROR: BL3041 @ 41:9
+// ERROR: BL3041 @ 42:9
+// ERROR: BL3041 @ 44:9
+// ERROR: BL3041 @ 46:38
+// ERROR: BL3041 @ 48:9
+// ERROR: BL3041 @ 49:18
+// ERROR: BL3041 @ 50:11
+// ERROR: BL3041 @ 55:9
+// ERROR: BL3041 @ 56:49
+// ERROR: BL3041 @ 57:73
+// ERROR: BL3041 @ 58:14
+// ERROR: BL3041 @ 61:9
+// ERROR: BL3041 @ 62:73
+from stats import mean
+Unit meter
+Unit km = 1000 * meter
+struct N { v: Float64, n: Int64 }
+type Step = Idx<4>
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function add(x, y) = x + y
+function dbl(y) = y * 2.0
+// the same parameter on the left, and the guard of a recursive array
+function closer(x) = x + (x + h) > 3.0
+let a = closer(d)
+let rec z: Array<Float64 like Step> =
+    match z with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n while f(d) > 3.0 -> prefix :: prefix(n - 1)
+// on either side, through a second callable, through the library, a fold in a function
+function right(x) = h + x
+let b = right(d)
+let c = dbl(f(d))
+let e = mean(method_for(xs) <@> lambda(x) -> x + h |> compute)
+function folded(row: T^1) = reduce(row, lambda(p, q) -> p + q + h)
+let g = folded(xs)
+// a bare number added under a written result, a number without a dimension, a value dropped
+function more(x) -> Float64<meter> = x + h + 1.0
+let i = more(d)
+let j = f(d) / d
+let k: Float64 = f(d) / h
+let l = { f(d)
+    1.0 }
+// two parameters of one kernel, a field in a kernel, a seed, a join
+function pairs(b) = method_for(zip(xs, b)) <@> lambda(x, y) -> add(x, y) |> compute
+let ms: Array<Float64<meter> like Idx<2>> = [1.0, 2.0]
+let m = pairs(ms)
+let n = method_for(xs) <@> lambda(x) -> N { v = x + h, n = 1 } |> compute
+let o: Float64<km> = reduce(method_for(xs) <@> lambda(x) -> x + h, (+), f(d))
+let p = join(method_for(xs) <@> lambda(x) -> x + h |> compute, xs, 0)
+// a function that keeps such a value, and one that hands it to itself
+function keeps(x) = lambda(v) -> v + (x + h)
+let q = keeps(d)
+function again(x, n: Int64) -> Bool = if n == 0 then x > 3.0 else again(x + h, n - 1)
+let r = again(d, 1)

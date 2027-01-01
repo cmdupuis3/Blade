@@ -1,0 +1,11 @@
+rocq_name	status	lean_ref	note
+read_extend	ported	Blade.BorrowEffects.read_extend	
+load_complete	ported	Blade.BorrowEffects.load_complete	
+query_congruent	ported	Blade.BorrowEffects.query_congruent	
+widen_seed	ported	Blade.BorrowEffects.widen_seed	
+writes_complete	ported	Blade.BorrowEffects.writes_complete	
+conflict_complete	ported	Blade.BorrowEffects.conflict_complete	
+call_preserves_read	ported	Blade.BorrowEffects.call_preserves_read	
+accepted_call_read	ported	Blade.BorrowEffects.accepted_call_read	
+indirect_conflict	ported	Blade.BorrowEffects.indirect_conflict	
+unresolved_frontier_fails_closed	ported	Blade.BorrowEffects.unresolved_frontier_fails_closed	

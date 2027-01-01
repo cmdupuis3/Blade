@@ -1,0 +1,10 @@
+// TEST: arrays.sum is the plus fold of a row, at its type and with its unit
+from arrays import sum
+Unit meters
+let a = sum([1, 2, 3])
+let d: Array<Float64<meters> like Idx<2>> = [1.5, 2.0]
+let total: Float64<meters> = sum(d)
+let rows = method_for([[1.0, 2.0], [3.0, 4.0]]) <@> sum |> compute
+// EXPECT: a = 6
+// EXPECT: total = 3.5
+// EXPECT: rows = [3.0, 7.0]

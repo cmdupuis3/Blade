@@ -1,0 +1,5 @@
+// TEST: a let static that is a NaN is refused (rejects)
+let static s = 0.0 / 0.0
+let y = s
+// ERROR: BL4002
+// ERROR-CONTAINS: a NaN would be stored in 's'

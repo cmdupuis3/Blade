@@ -1,0 +1,15 @@
+// TEST: Functions: arrays.cumsum of a row that is empty at run time is empty
+// Decision G1087: it starts from `T(0)`; it stopped with BL8006.
+from arrays import cumsum
+let xs: Array<Int64 like Idx<4>> = [3, 1, 2, 5]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50)), (+))
+let none = cumsum((0..n) |> compute)
+let cells = extents(none)
+let some = cumsum(xs)
+let floats = cumsum(Float64(0..n) |> compute)
+let total = reduce(floats, (+), 1.5)
+// EXPECT: n = 0
+// EXPECT: none = []
+// EXPECT: cells = 0
+// EXPECT: some = [3, 4, 6, 11]
+// EXPECT: total = 1.5

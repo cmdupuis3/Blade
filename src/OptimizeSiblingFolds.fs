@@ -142,7 +142,7 @@ let private sfLegAccumulatorType (differs: bool) (leg: string) : Result<unit, st
 /// other way round) has no exact identity -- a NaN cell would return e -- and
 /// declines, as does any other body. Returns the seed, its text, and the
 /// family ("max" / "min").
-let private sfSelectIdentitySeed (c: IRCallable) (et: ElemType) : (IRExpr * string * string) option =
+let internal sfSelectIdentitySeed (c: IRCallable) (et: ElemType) : (IRExpr * string * string) option =
     match c.Params, c.Body with
     | [ p0; p1 ], IRIf (IRBinOp (_, cmp, IRVar (l, _), IRVar (r, _), _), IRVar (t, _), IRVar (f, _))
         when t = p0.VarId && f = p1.VarId && p0.VarId <> p1.VarId ->
@@ -1680,7 +1680,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
         | IRBinOp (_, IRCaret, l, r, _) -> tot l && tot r && (not (irNodeMayAbort e) || isFloatish (typeOf l))
         | IRBinOp (_, _, l, r, _) -> tot l && tot r
         | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x) -> tot x && isIntish (typeOf x)
-        | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) -> false
+        | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) | NanTested _ -> false
         | IRUnaryOp (_, x) -> tot x
         | IRFma (a, b, c) -> tot a && tot b && tot c
         | IRComplex (a, b) -> tot a && tot b

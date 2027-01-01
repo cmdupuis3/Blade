@@ -78,6 +78,18 @@ let rec inferUnaryOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
         // compact class is genuinely preserved -- (-A)(j,i)=-A(j,i)=A(i,j)
         // keeps antisymmetry; conj(conj z)=z keeps Hermitian.
         match op, tOp.Type with
+        // (Rows of their own lengths: the map over the cells, which keeps them, where the
+        // whole-array forms build a rectangle, BL9002: gap G1142.)
+        | (OpConj | OpNeg), _ when (match IR.stripUnits (env.Shared.Subst.Resolve tOp.Type) with
+                                    | ArrayElem at ->
+                                        at.IndexTypes |> List.exists (fun ix -> isRaggedRowKind ix.IxKind && ix.IxKind <> IxKGroupMember)
+                                    | _ -> false) ->
+            let sp = operand.Span
+            let param : LambdaParam = { Name = "__cellv"; Type = None; Default = None; NameSpan = noSpan }
+            let body = mkExpr sp (ExprUnaryOp (op, mkExpr sp (ExprVar "__cellv")))
+            inferExpr env (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
+                mkExpr sp (ExprMethodFor [ operand ]),
+                mkExpr sp (ExprLambda ([ param ], None, body)))))))
         | OpConj, ArrayElem _ ->
             Ok (mkTyped (TExprArrayConjugate tOp) tOp.Type)
         // The negation half of the same routing. Without it `-A` over an array
@@ -152,7 +164,7 @@ and inferArithBinOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEnv
         // position representation (Zonk.intEnumEdges).
         let observeKey (t: TypedExpr) =
             match op, IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
-            | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe),
+            | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMinMax | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe),
               IntTaggedIndex tag
                 when mode = Elementwise && (intEnumKeysOfTag env tag).IsSome ->
                 mkTypedSpan (TExprUnaryOp (OpCast "Int64", t)) (IRTScalar ETInt64) t.Span
@@ -247,7 +259,7 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
         | _ -> None
     let caretRankClash =
         match op with
-        | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+        | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMinMax
         | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe
         | OpAnd | OpOr when mode = Elementwise ->
             (match caretRankOf lRes0, caretRankOf rRes0 with
@@ -292,7 +304,7 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
         | IRTInfer _ -> (IR.getUnits t).IsSome
         | _ -> false
     match op with
-    | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+    | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMinMax
       | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe
       | OpAnd | OpOr) when mode = Elementwise ->
         // Both tested against the PRE-materialization snapshots, so
@@ -316,7 +328,7 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
     // re-synthesis for multi-axis operands) applies unchanged. Only
     // when BOTH operands are arrays or caret vars: an outer op
     // against a scalar has no cross axis and keeps its old reading.
-    | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+    | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMinMax
       | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe
       | OpAnd | OpOr) when mode = Outer ->
         let arrayOrCaret (t: IRType) =
@@ -414,7 +426,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         && (match rRes with ArrayElem _ -> true | _ -> false)
     let isZipOp =
         match op with
-        | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+        | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMinMax
         | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe
         | OpAnd | OpOr -> true
         | _ -> false
@@ -461,18 +473,18 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         // Zip-able operand shapes: one index record per operand (dense
         // rank-1, or packed symmetry-class storage of any logical rank --
         // the co-iteration walks its flat canonical cells), or BOTH
-        // operands multi-record all-plain-dense with structurally
-        // matching shapes (dense rank >= 2 -- the co-iteration spans the
-        // full product of the shared records). Mismatched or mixed
-        // dense/packed multi-axis shapes reject clearly rather than
-        // letting codegen emit a loop-object error.
+        // operands all-plain-dense of one rank (the co-iteration spans the
+        // full product of the shared records, paired by position; the zip
+        // judges the names and the lengths, TypeLower.zipSharedRecords).
+        // Two ranks and mixed dense/packed multi-axis shapes reject clearly
+        // rather than letting codegen emit a loop-object error.
         let zipable =
             match lRes, rRes with
             | ArrayElem aL, ArrayElem aR ->
                 (aL.IndexTypes.Length = 1 && aR.IndexTypes.Length = 1)
                 || (aL.IndexTypes |> List.forall isPlainDenseIx
                     && aR.IndexTypes |> List.forall isPlainDenseIx
-                    && indexShapesAgree aL.IndexTypes aR.IndexTypes)
+                    && aL.IndexTypes.Length = aR.IndexTypes.Length)
             | _ -> false
         // THE SIGN-CHARACTER RULE (G16; formalism 8.5). A compact class
         // reconstructs its unstored triangle through a mirror involution
@@ -480,8 +492,8 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         // AntisymIdx (character -1). An elementwise op over two compact
         // operands on ONE index space therefore has a result class fixed
         // by the operands' characters:
-        //   *, /    the characters MULTIPLY: A*A and S*S are symmetric,
-        //           A*S and S*A antisymmetric ((-a)(-b) = ab).
+        //   *       the characters multiply. Division needs a separate
+        //           check for omitted failures and integer negation.
         //   +, -    equal characters keep theirs (A+A antisymmetric,
         //           S+S symmetric); MIXED characters (A+S) have no
         //           mirror law at all -- the result is DENSE.
@@ -504,7 +516,14 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                  | [ ixL ], [ ixR ]
                      when ixL.Rank >= 2 && ixL.Rank = ixR.Rank
                           && ixL.IxKind = IxKPlain && ixR.IxKind = IxKPlain ->
-                     match StructuralTransform.signRoute op ixL.Symmetry ixR.Symmetry with
+                     // An open element may still become an integer. Only known
+                     // floating/complex operands get the strict quotient route.
+                     let floating elem =
+                         match IR.stripUnits (env.Shared.Subst.Resolve elem) with
+                         | IRTScalar (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+                         | _ -> false
+                     let allowStrictQuotient = op = OpDiv && floating aL.ElemType && floating aR.ElemType
+                     match StructuralTransform.signRoute op ixL.Symmetry ixR.Symmetry allowStrictQuotient with
                      | StructuralTransform.Reuse -> None
                      | StructuralTransform.Full -> Some (ixL, ixR, None)
                      | StructuralTransform.Gather odd ->
@@ -693,7 +712,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         // default, a Float32 instance computed and returned Float64 cells.
         let elemIsGenericBesideLiteral =
             match op, (if arrayOnLeft then lRes, tR else rRes, tL) with
-            | (OpAdd | OpSub | OpMul | OpDiv | OpMod), (ArrayElem arr, scalar) when isNumericLiteralOperand scalar ->
+            | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpMinMax), (ArrayElem arr, scalar) when isNumericLiteralOperand scalar ->
                 (match env.Shared.Subst.Resolve arr.ElemType |> IR.stripUnits with
                  | IRTInfer eid -> env.Shared.Subst.IsPolymorphicId eid
                  | _ -> false)
@@ -723,7 +742,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                              let opName =
                                  match op with
                                  | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/"
-                                 | OpMod -> "%" | OpCaret -> "^"
+                                 | OpMod -> "%" | OpCaret -> "^" | OpMath2 n -> n
                                  | OpEq -> "==" | OpNeq -> "!=" | OpLt -> "<" | OpLe -> "<="
                                  | OpGt -> ">" | OpGe -> ">=" | _ -> "an operator"
                              let isCmp =
@@ -795,7 +814,8 @@ and inferDistBinOp ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (op: 
     | _ ->
         Error (DistOpUndefined (ppIRType lTy, ppIRType rTy))
 
-/// atan2(y, x) and log_base(x, b): the two BINARY math intrinsics. Surface
+/// atan2(y, x), log_base(x, b) and hypot(a, b): the BINARY math intrinsics that answer a
+/// float (min and max are typed as arithmetic: Ast.OpMinMax). Surface
 /// form is a plain call, shadowable by a user binding exactly like the unary
 /// intrinsics and `complex`.
 ///
@@ -816,8 +836,8 @@ and inferDistBinOp ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (op: 
 /// synthesized lambda annotates its parameters Float64, which strips the
 /// element signatures, so a check deferred into the body would see nothing.
 /// The rules themselves live in unitRulesForOp's OpMath2 arms (atan2: one
-/// shared signature, cancels; log_base: both dimensionless). Result is
-/// dimensionless either way, so nothing needs stamping back onto the pipeline.
+/// shared signature, cancels; log_base: both dimensionless; hypot: one shared
+/// signature, which the result has -- the one that is stamped back).
 and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEnv) (name: string) (aExpr: Expr) (bExpr: Expr) : TypeResult<TypedExpr> =
     let sp = mergeSpan aExpr.Span bExpr.Span
     inferExpr env aExpr |> Result.bind (fun tA0 ->
@@ -861,7 +881,7 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                 if isArr rA || isArr rB then unitRulesForArrayOp $"{name} arguments" (OpMath2 name) (opUnits rA) (opUnits rB) None
                 else unitRulesForOp (OpMath2 name) (opUnits rA) (opUnits rB)
             match judged with
-            | Error e when name <> "atan2" ->
+            | Error e when not (Blade.GradCommon.readsOneMagnitude name) ->
                 let mixed =
                     [ rA; rB ] |> List.filter (fun t ->
                         match opUnits t with
@@ -873,7 +893,7 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                 else Error e
             | r -> r
         unitVerdict
-        |> Result.bind (fun _ ->
+        |> Result.bind (fun resUnits ->
             if isArr rA || isArr rB then
                 // The kernel parameters take a FLOAT32 array's element width
                 // (round 6: atan2 over Float32 is Float32); anything else Float64.
@@ -891,7 +911,7 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                 let apply former ps body =
                     match inferExpr env (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
                         former, mkExpr sp (ExprLambda (ps, None, body))))))) with
-                    | Ok t -> Ok t
+                    | Ok t -> Ok (stampElemUnits env resUnits t)
                     | Error e -> Error e
                 match isArr rA, isArr rB with
                 | true, true ->
@@ -943,10 +963,10 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                         | _ -> Ok ()
                     // Round 6: a literal-only operand takes the other's width.
                     let tA, tB = adaptLiteralOperands env (OpMath2 name) tA tB
-                    // log_base reads pure numbers; atan2 the ratio of two values
+                    // log_base reads pure numbers; atan2 and hypot two values
                     // of one magnitude.
                     let pureNumber (t: TypedExpr) =
-                        if name = "atan2" then Ok t
+                        if Blade.GradCommon.readsOneMagnitude name then Ok t
                         else pureNumberOperand env $"{name}()" (opUnits (env.Shared.Subst.Resolve t.Type)) t
                     pureNumber tA |> Result.bind (fun tA ->
                     pureNumber tB |> Result.bind (fun tB ->
@@ -999,6 +1019,7 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                                 match resolved tA, resolved tB with
                                 | IRTScalar ETFloat32, IRTScalar ETFloat32 -> IRTScalar ETFloat32
                                 | _ -> IRTScalar ETFloat64
+                        let resTy = match resUnits with Some u -> IRTUnitAnnotated (resTy, u) | None -> resTy
                         mkTyped (TExprBinOp (Elementwise, OpMath2 name, tA, tB)) resTy
                         |> widenLiteralOnlyByValue env.Shared.Subst))))
         )))
