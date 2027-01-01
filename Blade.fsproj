@@ -3,223 +3,56 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <RootNamespace>Blade</RootNamespace>
-    <!-- Ahead-of-time compile the IL when publishing a RID-specific image.
-         Blade is a short-lived batch CLI: on a plain `dotnet build` image every
-         invocation re-JITs an 11.5 MB assembly, and that JIT warm-up is most of
-         the ~435 ms floor a trivial file pays (measured: `check` -32%, `emit`
-         -43% with R2R, emitted C++ hash-identical, so this is packaging, not
-         semantics).
-
-         The RuntimeIdentifier CONDITION is load-bearing, not decoration.
-         ReadyToRun requires a RID, and the SDK's RID inference reacts to a bare
-         `PublishReadyToRun=true` by inferring one for `dotnet build` too, which
-         silently relocates the dev binary from bin/Release/net10.0/Blade.exe to
-         bin/Release/net10.0/win-x64/Blade.exe and breaks every consumer of the
-         documented path. Gating on an explicitly supplied RID keeps the default
-         build byte-for-byte where it was: `dotnet build -c Release` passes no
-         RID, so this property never materializes.
-         See docs/plan-compile-speed.md "Building for speed" for the command. -->
+    <!-- Keep the condition: without it a plain `dotnet build` moves Blade.exe into a win-x64 subfolder. -->
     <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
 
-    <!-- NOTE SITE 1 of TAILCALLS-OFF (grep the tag for the rest). Three switches the
-         owner decided on 2026-11-30 (decisions round, K22 / K23 / D13).
-
-         Tailcalls=false (K23): the compiler is built WITHOUT F# tail calls. A `tail.`
-         call whose callee takes more stack-argument slots than its caller does not
-         reuse the frame cheaply: the runtime routes it through its tail-call helper
-         (RuntimeHelpers.DispatchTailCalls, visible in a stack trace), and the base
-         build carried 13,323 `tail.` prefixes in 10,376 methods. Measured: `blade check`
-         about 30 % faster. THE PRICE: every recursion that used to reuse its frame
-         through a tail call now grows the stack: mutual recursion and continuation
-         hand-offs (a function calling ITSELF in tail position is still compiled to a
-         jump). The compiler runs on a 256 MB stack (src/Runtime.fs largeStackBytes) and
-         the recursions over user-sized structure ask StackGuard (src/StackGuard.fs) at
-         their head, which turns a too-deep program into the diagnostic BL7006 instead
-         of a dead process (0xC00000FD). WHEN SOMETHING GOES WRONG: a raw "Stack
-         overflow." trace names the recursion in its repeated block; give that
-         function a `StackGuard.check` line and a TAILCALLS-OFF note, or make it a
-         loop. `[<TailCall>]` no longer says anything about stack use ACROSS functions.
-
-         TieredPGO=false (K22): no tier-1 instrumentation pass in the JIT. Blade is a
-         short batch process that rarely runs long enough to profit from the profile
-         it pays to collect. Measured on the borrow tip: `blade check` 4 to 6 % less
-         CPU on the reference programs. If a LONG in-process run (`blade test`,
-         `ide serve`, the REPL) gets slower, this is the switch to look at first.
-
-         TreatWarningsAsErrors (D13): a warning of the default set fails the build
-         (the build has stayed at 0 warnings by hand until now). NuGet advisory
-         warnings (NU1900-NU1905: a vulnerability notice about a package, published
-         from outside) stay warnings, so an outside advisory cannot break a build.
-         The opt-in warning codes: the table below (K14). -->
+    <!-- TAILCALLS-OFF and the other settings below: docs/reference/compiler-guide.md, "Build settings" and
+         "Warnings and null". The oracle projects repeat the WarnOn list. -->
     <Tailcalls>false</Tailcalls>
     <TieredPGO>false</TieredPGO>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
-    <!-- NULLNESS (K15): F# nullness checking (the compiler switch checknulls). A value that can be null carries
-         `| null` from the .NET API that produces it to the one place that decides what null means
-         there (src/Nullness.fs holds the places that repeat); its warnings (FS3261, FS3264) fail the
-         build like any other. -->
     <Nullable>enable</Nullable>
-
-    <!-- THE OPT-IN WARNINGS (K14, deep review 2, K round 2026-12-03). Every code the F# 10
-         compiler (fsc 15.2.400) has but does not report as a warning by default: the
-         off-by-default list (CompilerDiagnostics.fs, PhasedDiagnostic.IsEnabled), the
-         level-5 codes (the SDK's WarningLevel is 3) and the info codes the build prints but
-         never fails on. Each is ON (in WarnOn below: a new site fails the build, and no
-         #nowarn or NoWarn hides one) or LEFT OFF with its reason. Counts are the distinct
-         sites in this project when the decision was made; the oracle projects carry the
-         same WarnOn list. To re-count a LEFT OFF code: set the environment variable WarnOn
-         to it and build with -p:TreatWarningsAsErrors=false.
-
-         ON, no site:  21 recursive use checked at runtime; 22 let rec evaluated out of
-                       order; 3186 damaged F# metadata in a reference; 3395 op_Implicit at a
-                       method argument; 3582 function shadows a union case; 3878 attribute
-                       not valid on a union case with fields.
-         ON, fixed:    3370 ref-cell `!` / `:=` (2); 3388 / 3389 implicit int to int64 (3);
-                       3390 badly formed XML doc (2); 3520 `///` on no declaration (15, info);
-                       3570 `_` both a discard and `_.Member` in one scope (6); 3559 a type
-                       inferred as obj (23: a type annotation at the site); 52 a defensive
-                       copy of a struct (18: the struct bound to a local first, or
-                       Result.isOk / isError for `.IsOk` on a call's result); 3886 a list
-                       of one tuple, `[ a, b ]` (183, info: written `[ (a, b) ]`); 1182 an
-                       unused value (164: a dead local deleted, an unused parameter of a
-                       fixed signature renamed `_name`, an unused pattern variable `_`, a
-                       right-hand side that can raise kept evaluated); 3366 the old index
-                       syntax `arr.[i]` (3815 here, 1375 in the oracles: `arr[i]`, and an
-                       argument written `f (arr[i])`, never `f arr[i]`).
-
-         LEFT OFF:
-           3579 untyped interpolation hole (12701): a typed specifier formats differently
-                (%f, %A are not ToString), and these strings ARE the emitted C++ / LLVM text
-                and the diagnostics; the untyped hole is the ToString the code means.
-           3180 mutable local captured by a closure becomes a ref cell (687): every site
-                read is an intended accumulator or flag a local closure updates; the cell
-                costs one allocation per call of the enclosing function, never per element;
-                explicit `ref` would rewrite every read and write of 687 locals for nothing.
-           3517 [<InlineIfLambda>] value not a lambda (277): 269 sites hand a partial
-                application to FSharp.Core's List.map / Option.map; the 8 others are the
-                standalone compiled copies of our own inline helpers (TypedBuilder,
-                admission, ParserCore >>=, StackGuard.at / checkWith), which no edit silences.
-           3560 copy-and-update that sets every field (30): `{ p with .. }` is the code
-                base's carry-along idiom (IRProgram.DeclSpans is carried that way); the
-                construction form would stop carrying a field added later.
-           1178 type silently not structurally comparable (94): [<NoComparison>] would
-                restate what every use already enforces (compare or a Set over such a type
-                is an error) and would be owed by every future record holding a Dictionary,
-                a ResizeArray or a function. -->
     <WarnOn>$(WarnOn);21;22;52;1182;3186;3366;3370;3388;3389;3390;3395;3520;3559;3570;3582;3878;3886</WarnOn>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Dependency order. A comment marks a place where the order is not obvious. -->
     <Compile Include="src/Runtime.fs" />
-    <!-- The knob registry (deep review 2, K16): every environment variable the
-         compiler, its programs and the harness read, with the shared parsers.
-         First of the files that read a knob, so each can name its entry. -->
+    <!-- Before every file that reads an environment variable. -->
     <Compile Include="src/Knobs.fs" />
-    <!-- Platform abstraction: the one module that knows how the host OS
-         spells toolchain artifacts (exe/obj/shared-lib extensions, the MPI
-         link line, libm's name, install-prefix library search). Dependency-
-         free; consulted by LinAlgPatterns.fs, Build.fs and the interpreter's
-         libm binding. See docs/plans/plan-toolchain-packaging.md. -->
     <Compile Include="src/Platforms.fs" />
-    <!-- blade.toolchain.json reader: env-first configuration lookup shared
-         by every gate that used to read only process env (BLAS/LAPACK tiers,
-         NETCDF_DIR, MSMPI_BIN). Written by the future `blade setup`. -->
     <Compile Include="src/Toolchain.fs" />
-    <!-- Blade's own exp & co. in F# (the twin of cpp/blade_math_body.h) and
-         their constants, written by tools/blade-math/generate.py. -->
     <Compile Include="src/BladeMathConstants.fs" />
     <Compile Include="src/BladeMath.fs" />
-    <!-- the real functions the compiler evaluates itself; needs Platforms.fs -->
     <Compile Include="src/RealFns.fs" />
-    <!-- The print selection (BLADE_PRINT, the print flag): one parser and the
-         conservative pre-qualification resolver every optimizer plan and
-         printer reads (gap G200). Dependency-free. -->
     <Compile Include="src/PrintSelection.fs" />
     <Compile Include="src/PrintForm.fs" />
-    <!-- Display frames: the {mime, data} rich-output wire format
-         (Blade-REPL/docs/display-frames.md). Dependency-free string work, so
-         it sits at the very front and is shared by everything that has to
-         agree on the bytes: the display elaborator, TypeCheck's intrinsic,
-         Interp (emission), CodeGen (its C++ mirror), and the REPL/serve
-         session layer (extraction). -->
     <Compile Include="src/display/DisplayFrame.fs" />
     <Compile Include="src/Ast.fs" />
-    <!-- Unified diagnostics: the Diagnostic record + BLxxxx registry +
-         renderers. Needs only Ast.Span; every later phase constructs
-         these directly. -->
     <Compile Include="src/Diagnostics.fs" />
-    <!-- The stack guard (TAILCALLS-OFF, decisions round 2026-11-30): the one
-         question every recursion over user-sized structure asks at its head,
-         and the coded diagnostic (BL7006) it raises instead of a dead process.
-         Needs only Ast.Span and Diagnostics, so the parser can call it. -->
     <Compile Include="src/StackGuard.fs" />
-    <!-- The failure channel (K17): one raising function per kind of failure (user, internal,
-         environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
-         recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
     <Compile Include="src/Failure.fs" />
-    <!-- The links from the compiler to the theorems behind what it does: a
-         table of data, cited by `proof link <id>` in source comments and
-         printed by `blade plan`; must precede every file that prints a link
-         (TypeCheckSupport.fs is the first). -->
     <Compile Include="src/ProofLinks.fs" />
-    <!-- Nullness (K15): the repeated places where a .NET null meets the compiler's own types (the
-         null-or-empty patterns, Process.Start, the Path name helpers, a JSON string's text, `boxed`);
-         after Failure.fs, so a cannot-be-null arm raises through the failure channel. -->
     <Compile Include="src/Nullness.fs" />
-    <!-- The stable, injective printer of a structural cache key (K17), in place of `%A`. -->
     <Compile Include="src/StableKey.fs" />
     <Compile Include="src/Types.fs" />
     <Compile Include="src/StructuralTransform.fs" />
-    <!-- Effect summaries + the optimization decision record (plan-fortran-
-         killer-2.md section 3, P0): needs only Ast.Span, read by IR.fs
-         (IRCallable.Effects), TypeEnv/TypeCheck (computation), IRMono and
-         Optimize (consumers), CliCommands (`blade plan`). -->
     <Compile Include="src/Effects.fs" />
-    <!-- Env-gated compiler perf counters (docs/plan-compile-speed.md Stage 5).
-         Dependency-free, and deliberately in FRONT of the pipeline: its two
-         instrumented consumers (IR.fs and Unify.fs) sit ~175 entries apart in
-         this list, so anything later than here is invisible to one of them. -->
+    <!-- Before IR.fs and Unify.fs, which both count with it. -->
     <Compile Include="src/PerfCounters.fs" />
-    <!-- The simplex-blocks decomposition as compute math (pure integer
-         arithmetic, no IR, no environment): the shared identities BOTH
-         emitters lay their symmetric nests out from, namely the LLVM lane's
-         emitSimplexSerialR and the C++ lane's compact flat-pool write
-         (CodeGenLoopNest.compactFlatWritePlan). Dependency-free, so it sits in
-         the front group: it has to precede the CodeGen group, not just the
-         LLVM one, and being the SINGLE spelling of the offset math is the
-         whole point (a third copy is how two lanes drift). A deliberate TWIN
-         of the provider-local Blade.ZarrProvider.SimplexBlocks: the two
-         decompositions diverge on purpose (see section 6, MPI row, of
-         docs/plans/plan-simplex-blocked-compute.md) and agree on the
-         identities, which `blade test llvm goldens` pins module vs module. -->
-    <!-- OrbRank.fs (the OrbIdx bijection layer, documented at its old slot below)
-         precedes SimplexBlocksCore: its binomOrZero is the one exact binomial
-         every pool sizer routes through (P3-15). Both are dependency-free, except that
-         binomOrZero raises a Diagnostics BL4003 past int64 (F2). -->
+    <!-- Before SimplexBlocksCore.fs, which uses its binomial. -->
     <Compile Include="src/OrbRank.fs" />
     <Compile Include="src/SimplexBlocksCore.fs" />
     <Compile Include="src/Lexer.fs" />
-    <!-- The parser, five layers in dependency order. ParserCore.fs holds the
-         infrastructure plus the parseExprRef/parseBodyRef forward-ref cells;
-         ParserTypes.fs and ParserPatterns.fs reach the expression grammar only
-         through those cells, which is why they may precede ParserGrammar.fs
-         (the atomic expr/stmt rec-chain). Parser.fs (decls + entry points)
-         wires the cells with its trailing `do` bindings, so it must be last. -->
+
+    <!-- Parser.fs is last: it fills the forward references of ParserCore.fs. -->
     <Compile Include="src/ParserCore.fs" />
     <Compile Include="src/ParserTypes.fs" />
     <Compile Include="src/ParserPatterns.fs" />
     <Compile Include="src/ParserGrammar.fs" />
     <Compile Include="src/Parser.fs" />
-    <!-- The ad.grad/ad.jvp AST transform, seven layers in dependency order:
-         GradCommon.fs (substrate: intrinsics tables, Ctx/NStmt, substitution),
-         GradExpand.fs (pre-sweep expansions: sort-as-permutation, renaming,
-         hoisting, rec-arrays, static extents), GradFusion.fs (C7 pipeline
-         fusion + peel classification), GradPackUnroll.fs (Route A pack
-         unrolling + grouped-peel lowering), GradBranches.fs (if and match as
-         statements), GradNormalize.fs (inlining +
-         AD-able-subset analysis), GradSweeps.fs (the adjoint and tangent
-         sweeps), Grad.fs (synthesize/expand drivers + the public surface). -->
+
     <Compile Include="src/GradCommon.fs" />
     <Compile Include="src/GradExpand.fs" />
     <Compile Include="src/GradFusion.fs" />
@@ -227,79 +60,33 @@
     <Compile Include="src/GradBranches.fs" />
     <Compile Include="src/GradNormalize.fs" />
     <Compile Include="src/GradSweeps.fs" />
-    <!-- Whole sums of a finished gradient written as folds (rule ad-fold). -->
     <Compile Include="src/GradFolds.fs" />
     <Compile Include="src/Grad.fs" />
-    <!-- OrbIdx storage/indexing bijections (docs/plan-orbidx-bijections.md
-         Phase 2, pure-function layer): the §4 checked cardinality fold, the §5
-         canonicalizer, the §2 segment-peeled traversal stream, and the §3
-         arithmetic rank/unrank pair. Deliberately dependency-free — FSharp.Core
-         only, no Blade module is opened — so proofs/ scripts and external
-         checkers can `#load` the file standalone. Its <Compile> entry now sits
-         ahead of SimplexBlocksCore.fs (see there): binomOrZero is the one exact
-         binomial behind SimplexBlocksCore, IRStorage.binomI64, the providers and
-         the CodeGen pool sizers. -->
-    <!-- TreeIdx storage/indexing bijections (docs/plans/plan-graphs-trees.md
-         P1, pure-function layer): degree-sequence validation, the derived
-         preorder tables (sizes / leaf counts / leaf offsets / parent / depth /
-         the child CSR), and the path <-> leaf-offset pair with partial-path
-         subtree resolution. Dependency-free on the same policy as OrbRank.fs
-         above — FSharp.Core only, no Blade module opened — so proofs/ scripts
-         can `#load` it standalone; sits beside OrbRank for the same reason
-         (IR.fs/IRStorage.fs are its eventual consumers, and nothing it needs
-         compiles later). -->
     <Compile Include="src/TreeRank.fs" />
-    <!-- The IR, seven layers. IR.fs keeps the whole hot surface (core types
-         and constructors, the module/builder model, the analysis context, the
-         canonical ExprShape walkers, typeOf) so downstream `open Blade.IR`
-         call sites are untouched; the peeled passes follow in dependency
-         order. IRLoopStructure feeds IRStorage (buildLoopNestCodeGen uses the
-         loop-level machinery); IRLift precedes IRMono only by convention,
-         neither references the other. IRValidate consumes IRMono (dead
-         polymorph elimination) and IRPrint, so it closes the group. -->
+
     <Compile Include="src/IR.fs" />
     <Compile Include="src/IRLoopStructure.fs" />
     <Compile Include="src/IRStorage.fs" />
-    <!-- The one IR-level matcher of a halo window read (docs/plans/structural/02
-         section 3.1.2): the carousel, both BL8009 guards and the reverse-mode
-         gather read it instead of scanning for the shape themselves. -->
     <Compile Include="src/IRAccess.fs" />
     <Compile Include="src/IRLift.fs" />
-    <!-- A projection of a named wholly-deferred tuple is its member (gap G326):
-         the IR normalization Lowering runs before its write judgments. -->
     <Compile Include="src/IRDeferredTupleProj.fs" />
-    <!-- A compound array over packed symmetric blocks as every pass after it sees it (decision G1095). -->
     <Compile Include="src/PackedBlocks.fs" />
     <Compile Include="src/IRMono.fs" />
-    <!-- The closed purity/totality whitelist (G35 row slots, G7 threaded
-         joins), lane-neutral so the optimizer's sibling-fold pass and the C++
-         emitters apply ONE predicate. Before Optimize, after IR. -->
     <Compile Include="src/IRTotality.fs" />
-    <!-- The static cost model v1 (plan-identity-transpose-compute P5): work /
-         traffic / peak of a dense map, fold or co-iteration, mirroring the
-         Rocq `cost` record. Pure; reads IRTotality's scalar classes. Before
-         Optimize, whose realization records and recompute selection use it. -->
     <Compile Include="src/CostModel.fs" />
-    <!-- The length of a loop the `omp` licence covers, in plain cells (G430):
-         the C++ generator keeps the serial form under the cutoff. Reads
-         CostModel's cell counts. -->
     <Compile Include="src/LoopLength.fs" />
-    <!-- The optimizer, split by plan family (cleanup K19): each Optimize<Family>.fs
-         depends only on the files above it; Optimize.fs, LAST, is the pipeline
-         driver plus the surface other files name as `Optimize.<name>` (the
-         families' re-exports). -->
+
+    <!-- Each Optimize<Family>.fs uses only files above it. Optimize.fs is the driver; the planners after it read
+         its analyses. -->
     <Compile Include="src/OptimizeGates.fs" />
     <Compile Include="src/NanPoison.fs" />
     <Compile Include="src/OptimizeAnalysis.fs" />
-    <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
     <Compile Include="src/TransposeReplay.fs" />
     <Compile Include="src/StructuralReplay.fs" />
     <Compile Include="src/ProofObligations.fs" />
     <Compile Include="src/ComputationReplay.fs" />
     <Compile Include="src/OptimizePlans.fs" />
     <Compile Include="src/OptimizeStorage.fs" />
-    <!-- Integer ranges of IR expressions: the query (`intervalOf`, `kernelEnvs`) the generators may call,
-         and the pass that drops the run-time checks they prove (rule range-proof). -->
     <Compile Include="src/OptimizeRanges.fs" />
     <Compile Include="src/OptimizeCse.fs" />
     <Compile Include="src/OptimizePoolReuse.fs" />
@@ -322,7 +109,6 @@
     <Compile Include="src/OptimizeDecompact.fs" />
     <Compile Include="src/OptimizeCallElision.fs" />
     <Compile Include="src/OptimizeTranspose.fs" />
-    <!-- The escape rule copy elision and the storage of small arrays share. -->
     <Compile Include="src/OptimizeEscape.fs" />
     <Compile Include="src/OptimizeCopyElision.fs" />
     <Compile Include="src/OptimizeSmallStorage.fs" />
@@ -337,13 +123,10 @@
     <Compile Include="src/OptimizeBlockedSweep.fs" />
     <Compile Include="src/OptimizeLateRewrites.fs" />
     <Compile Include="src/Optimize.fs" />
-    <!-- One final-IR private statistic-spool certificate; no provider dependency. -->
     <Compile Include="src/OptimizePrivateSpool.fs" />
     <Compile Include="src/OptimizeSort.fs" />
     <Compile Include="src/OptimizeJoinAgg.fs" />
     <Compile Include="src/OptimizeStreamGroup.fs" />
-    <!-- The private memo v1's PLAN (decision-6 round, L13): reads Optimize's analyses and OptimizeTranspose's
-         never-written closure; runs once per program at the end of Lowering.lowerTypedProgram; the emitters read its table. -->
     <Compile Include="src/OptimizePrivateMemo.fs" />
     <Compile Include="src/IRPrint.fs" />
     <Compile Include="src/OrbitWalk.fs" />
@@ -351,270 +134,74 @@
     <Compile Include="src/OptimizeAlgebra.fs" />
     <Compile Include="src/OptimizePrivateMirror.fs" />
     <Compile Include="src/IRValidate.fs" />
-    <!-- Exact ordinary scratch lifetime; consumes final planner ownership and
-         emits existing typed pool events before either backend. -->
     <Compile Include="src/EarlyPoolRelease.fs" />
-    <!-- PM03 same-cell RETURN certificate (A04 LLVM / A06 C++): one semantic
-         proof over the original callable, read by both backends. -->
     <Compile Include="src/SameCellReturn.fs" />
-    <!-- Provider registry: the core<->provider seam (ProviderSpec records
-         keyed by surface module name). Compiles after IR.fs and before the
-         provider implementations that register into it. -->
-    <!-- The spelling of the recurring C++ shapes: strings only. The providers write arrays too. -->
+
+    <!-- Before the providers, which write C++ arrays too. -->
     <Compile Include="src/EmitCpp.fs" />
     <Compile Include="src/providers/ProviderRegistry.fs" />
     <Compile Include="src/providers/NetcdfProvider.fs" />
     <Compile Include="src/providers/ZarrProvider.fs" />
     <Compile Include="src/providers/CsvProvider.fs" />
-    <!-- Icechunk (versioned Zarr) provider: repo/ref resolution, the 39-byte
-         header parser and the payload decode are all live. The plan's section
-         6.2 dependency decision landed on the vendored flatc accessors (root
-         tables verified before they are read) plus the managed ZstdSharp.Port,
-         both compile-time only. Reuses ZarrProvider's metadata parsers, so it
-         must follow ZarrProvider.fs; registered by ProviderStatics.fs, which it
-         must precede. -->
+    <!-- After ZarrProvider.fs, whose metadata parsers it uses. -->
     <Compile Include="src/providers/IcechunkProvider.fs" />
-    <!-- F#-side Icechunk fixture WRITER (tests only): builds real spec-2 repos
-         on local disk through the vendored FlatBuffers object API + ZstdSharp,
-         the ZarrWrite discipline applied to a versioned store. Depends only on
-         the generated accessors and ZstdSharp, NOT on IcechunkProvider (the
-         header layout and Crockford encoder are deliberate independent twins),
-         so its position only has to follow the ProjectReference. -->
     <Compile Include="src/providers/IcechunkWrite.fs" />
-    <!-- The RepoSpec for the committed demo store
-         (examples/data/station_temps.icechunk), shared by its generator script
-         (examples/tools/make_station_icechunk.fsx, which `#load`s this same
-         file) and by IcechunkTests' regeneration guard, which rebuilds it into
-         a scratch directory and diffs it against the committed bytes. It is a
-         plain value over IcechunkWrite's spec types, so it must follow
-         IcechunkWrite.fs and nothing else constrains it. -->
     <Compile Include="examples/tools/StationSpec.fs" />
+
     <Compile Include="src/TypedAst.fs" />
     <Compile Include="src/Deduce.fs" />
-    <!-- The generic half of an equivariance-family judgment (C3 stage 0,
-         retired discipline-as-data design note): the structural walker arms whose
-         soundness arguments quantify over ANY action. Must PRECEDE DeduceRep,
-         which is its first instance. Same dependency set (Ast/Types/IR/
-         TypedAst), nothing upward. -->
     <Compile Include="src/DisciplineKit.fs" />
     <Compile Include="src/DeduceRep.fs" />
     <Compile Include="src/StaticEval.fs" />
-    <!-- Constrained records as index types — the SEMANTIC half: the static
-         and index-eligibility fences, and the ENUMERATION reading of a
-         struct's conjunct list (construction's reading stays in StaticEval /
-         TypeCheck). Needs Ast + StaticEval only; must precede both
-         StructIdxSpec.fs (its consumer) and TypeCheck.fs (which calls the
-         static-struct fence from the struct registration arm). -->
     <Compile Include="src/StructIdxFence.fs" />
-    <!-- Provider-backed statics bridge: registers the NetCDF compile-time
-         data reader into StaticEval's provider hook (fold + provenance).
-         Must follow both NetcdfProvider.fs and StaticEval.fs. -->
     <Compile Include="src/ProviderStatics.fs" />
-    <!-- Input manifests + run records (plan-fortran-killer-2 section 7): the
-         provider-read table `blade plan` prints and codegen bakes for
-         blade_run_record.hpp. Needs IR/Types only; used by CodeGen and the CLI. -->
     <Compile Include="src/RunRecord.fs" />
-    <!-- Constrained records as index types, stage C1 — the COUNTING half
-         (retired constrained-index-types plan, §7). Box enumeration over the
-         per-field inclusive bounds, the flat-filter vs arrow-heads
-         certificate, and the `idx_card(R)` static builtin. A CORE feature,
-         not an ml/ one: idx_card folds without `import ml`, so it registers
-         into StaticEval's own builtin registry (the syntactic arm — its
-         argument is a struct NAME, not a value). Needs Ast + StaticEval only;
-         must precede TypeCheck.fs, which installs it. -->
     <Compile Include="src/StructIdxSpec.fs" />
-    <!-- The icechunk `checkout` desugar (docs/plans/plan-icechunk-provider.md
-         section 4): `repo.checkout(ref[, marker])` -> the canonical load shape
-         `alias.load("<path>@<kind>:<ref>")`, so no downstream phase needs an
-         arm for it. Needs Ast + Diagnostics ONLY (it runs before the provider
-         registry is installed); must precede its three consumers: TypeCheck.fs
-         (runs it first in the typeCheck pipeline, ahead of Unfold), Lowering.fs
-         (re-applies it to the raw decl list) and Ide.fs. -->
     <Compile Include="src/ProviderDesugar.fs" />
-    <!-- Staged-former unfold pass (staged tower Phase 1): eliminates
-         `static method_for/object_for/for` before every elaboration stage.
-         Needs Ast + StaticEval only; runs first in typeCheck's pipeline. -->
     <Compile Include="src/Unfold.fs" />
-    <!-- `subset` / `split` as words of the language where the program binds
-         no such name; the first pass over a parsed program (needs Unfold's
-         scoped walk), before TypeCheck.fs's other elaborations. -->
     <Compile Include="src/SubsetForms.fs" />
-    <!-- Open where-clause constraint registry: extension modules register
-         handlers for constraint keywords (PPL: indep); the checker
-         dispatches WhereClause.Custom conjuncts through it. -->
     <Compile Include="src/Constraints.fs" />
-    <!-- ML compiler layer (Blade.ML.*): spec model, CG tables, static
-         builtins, ops elaboration. Lives under src/ml/compiler/; the
-         BladeML reference project (a SEPARATE fsproj, now at oracles/ml,
-         which does not compile these); core touchpoints are StaticEval's builtin
-         registry and the MLElaborate.expand pipeline stage. -->
     <Compile Include="src/ml/compiler/MLSpec.fs" />
-    <!-- The S_n permutation-module counting layer (stage 5a-i): RGS partition
-         enumeration, the witness-unitriangularity certificate, and the
-         perm_weight_dim/perm_bias_dim sizing arithmetic. Dependency-free
-         integer code (not even MLSpec), so it sits beside MLSpec.fs and only
-         has to precede MLStatics. NOT part of BladeML.fsproj — the ml/ oracle
-         twin of the S_n arc is 5a-ii's exact-rational Reynolds block. -->
     <Compile Include="src/ml/compiler/MLPermSpec.fs" />
-    <!-- Point groups, the second BLOCK-SPEC member (stage 5b-0): the frozen
-         {C4, D4} integer tables + their load-time integrity certificate, the
-         generic e-weighted counting core (MLSpec.homDim's TEST-PINNED TWIN,
-         §3.6 "twin-not-reroute"), and the pgHomDim/pgHomBlocks sizing. Like
-         MLPermSpec it is dependency-free integer code — deliberately NOT
-         referencing MLSpec, since the twin pin lives in the test block — so it
-         sits beside it and only has to precede MLStatics. NOT part of
-         BladeML.fsproj; the ml/ oracle twin is tests/Test_PgOracle.fs. -->
     <Compile Include="src/ml/compiler/MLPointSpec.fs" />
     <Compile Include="src/ml/compiler/CartesianBridge.fs" />
     <Compile Include="src/ml/compiler/WignerTables.fs" />
-    <!-- Sym^j(V_l) occurrence tables (stage 2b-i): needs MLSpec's powerSpec
-         (count asserts) and WignerTables' uMatrix (realization), and must
-         precede MLElaborate, which will consume the tables at 2b-iii.
-         NOT part of BladeML.fsproj — the ml/ oracle twin is 2b-iii's. -->
     <Compile Include="src/ml/compiler/SymPowerTables.fs" />
     <Compile Include="src/ml/compiler/MLStatics.fs" />
-    <!-- The abstract-interpretation walker shell (stage 5c): the syntactic
-         walk (freeVars / patternVars / the left-to-right judge fold / the
-         where-conjunct pre-scan) that MLEquiv, MLGalilean and MLPerm had
-         verbatim in common. Rules stay in the three; only the walk is here,
-         so it depends on nothing but Blade.Ast and must precede all three.
-         NOT part of BladeML.fsproj (which compiles only compiler/MLSpec.fs). -->
     <Compile Include="src/ml/compiler/MLCertShell.fs" />
-    <!-- The generator-based certification ENGINE, front half (stage 6b): the
-         exact-rational polynomial extractor over the v1 closed-world fragment
-         and the finite word-set discharge. Group-agnostic on purpose — it
-         consumes integer matrices, never a registry — so 6c's radical-vector
-         Lie discharger is a second CONSUMER of the same normal form. Depends
-         on nothing but Blade.Ast / StaticEval and must precede MLEquiv, which
-         calls it from judgeFunction's rejection path. NOT part of
-         BladeML.fsproj. -->
     <Compile Include="src/ml/compiler/MLPolyExtract.fs" />
-    <!-- The generator-based certification ENGINE, back half (stage 6c): the
-         radical-vector module (Map<squarefree, Rat>), the exact so(3)
-         generator tables per l derived against the coded uMatrix/harmonic
-         conventions, and the Lie + (-I) discharge over MLPolyExtract's normal
-         form. A SECOND CONSUMER of that normal form, not a second engine:
-         it depends on MLPolyExtract (Rat/Mono/Poly/PolyForm) and MLSpec
-         (block layout, parity) and must precede MLEquiv, which calls it from
-         judgeFunction's rejection path for O3/SO3 certificates. NOT part of
-         BladeML.fsproj; the oracle twin is tests/Test_LieTables.fs. -->
     <Compile Include="src/ml/compiler/MLLieDischarge.fs" />
-    <!-- The engine's user-facing FAILURE TEXT, owned in one place. Pure
-         functions of the two dischargers' failure records (so it must follow
-         both) and consumed by BOTH front halves — MLEquiv's surface extractor
-         and MLPolyExtractTyped's typed one — so it must precede the earlier of
-         those, which is MLPolyExtractTyped. Depends on nothing else; it is
-         string formatting and cap constants. NOT part of BladeML.fsproj. -->
     <Compile Include="src/ml/compiler/MLEquivMessages.fs" />
-    <!-- Stage C2 of the retired equivariance-in-types plan: the TYPED front half of
-         the same engine. Needs TypedAst + DeduceRep (both far earlier) and both
-         dischargers (immediately above), so this is the earliest point it can
-         sit; TypeCheck, which consumes it through DeduceRep's hook, is later
-         still. -->
     <Compile Include="src/ml/compiler/MLPolyExtractTyped.fs" />
     <Compile Include="src/ml/compiler/MLEquiv.fs" />
     <Compile Include="src/ml/compiler/MLGalilean.fs" />
-    <!-- The `where ml.perm_equiv(N)` certification lattice (stage 5a-iii):
-         the THIRD registry member beside MLEquiv and MLGalilean, and the third
-         copy of the abstract-interpretation walker shell that §7's stage 5c
-         extracts. Needs MLPermSpec (the rank cap) and must precede
-         MLElaborate, which runs the judgment at the equiv/galilean seam. -->
     <Compile Include="src/ml/compiler/MLPerm.fs" />
-    <!-- PPL compiler layer (Blade.Ppl.*): moment/comoment formers and
-         declared independence, elaborated to plain Blade source. Lives
-         under src/ppl/compiler/; the MomentAlgebra reference project is a
-         SEPARATE fsproj at oracles/ppl; core touchpoint is the PplElaborate.expand
-         pipeline stage in TypeCheck.typeCheck. -->
-    <!-- The ONE static-shape oracle of the domain elaborators (deep-review #62): every elaborator that specializes a
-         generated routine to its operands' extents (math, spectra, sgs, ppl) asks it for an operand's shape: a
-         declaration, a syntactic form, the result of an earlier elaborated call (each domain registers its surface
-         ops' result shapes, so the answer does not depend on pass order), an alias / destructuring / projection of
-         those, or an imported module binding. Also the shared rewrite walker and program expansion of the three
-         expression-level elaborators. Needs Ast, StaticEval and Diagnostics only; must precede PplElaborate, the
-         first consumer in compile order. -->
+
+    <!-- Before every domain elaborator that asks it for an operand's shape (ml, ppl, math, spectra, sgs). -->
     <Compile Include="src/ElabShapes.fs" />
-    <!-- MLElaborate follows the shape oracle: an ML op's width is its operands' (ElabShapes.shapeOf, G484). -->
     <Compile Include="src/ml/compiler/MLElaborate.fs" />
     <Compile Include="src/ppl/compiler/PplElaborate.fs" />
-    <!-- Linear-algebra dispatch classification (Phase 5 of
-         docs/plan-cpp-perf-exploitation.md): IR node / loop-nest shape ->
-         typed LinAlgCall descriptor, plus the BLAS/LAPACK availability gates
-         and the routing policy table. Depends on IR.fs and Types.fs ONLY (it
-         matches IRExpr and the loop-nest records, all defined there), so it
-         can sit this early — and it must, because THREE stages consult it and
-         two of them precede codegen: MathElaborate reads `lapackAvailable ()`
-         to decide whether `eigh` elaborates to the `__math_eigh` intrinsic or
-         to synthesized Jacobi source (Phase 6 / Round B2); TypeCheck's
-         `inferEigh` reads `classifyEigh` as the intrinsic's admissibility
-         rule; and CodeGen consults the whole module instead of pattern-
-         matching BLAS shapes itself. Moved here from just above CodeGen for
-         exactly that reason — one definition of each gate, not three. -->
+    <!-- Before MathElaborate.fs and the type checker, which read its LAPACK gate; code generation uses it later. -->
     <Compile Include="src/LinAlgPatterns.fs" />
-    <!-- Math compiler layer (Blade.Math.*): tensor decompositions
-         (Jacobi SVD/eigh, mode-n unfolding, HOSVD) elaborated to plain
-         Blade source. Lives under src/math/compiler/; the BladeMath
-         reference project is a SEPARATE fsproj at oracles/math; core touchpoint is the
-         MathElaborate.expand pipeline stage in TypeCheck.typeCheck. -->
     <Compile Include="src/math/compiler/MathDecls.fs" />
     <Compile Include="src/math/compiler/MathElaborate.fs" />
     <Compile Include="src/rand/compiler/RandElaborate.fs" />
-    <!-- display compiler layer (Blade.Display.Elaborate): `display.emit(mime,
-         data)` -> the `__display_emit` intrinsic. Needs Ast + DisplayFrame
-         only; core touchpoint is the DisplayElaborate.expand pipeline stage in
-         TypeCheck.typeCheck. -->
     <Compile Include="src/display/compiler/DisplayElaborate.fs" />
-    <!-- Spectra compiler layer (Blade.Spectra.*): FFT + arity-polymorphic
-         polyspectra elaborated to plain Blade source. Lives under
-         src/spectra/compiler/; the BladeSpectra oracle is a SEPARATE
-         fsproj at oracles/spectra; core touchpoint is the SpectraElaborate.expand pipeline
-         stage in TypeCheck.typeCheck. -->
     <Compile Include="src/spectra/compiler/SpectraDecls.fs" />
     <Compile Include="src/spectra/compiler/SpectraElaborate.fs" />
-    <!-- sgs compiler layer (Blade.Sgs.*): subgrid-closure field formers
-         (central-difference gradient, box filter, exact subgrid stress)
-         elaborated to plain Blade source. Lives under src/sgs/compiler/;
-         the BladeSgs physics oracle is a SEPARATE fsproj at oracles/sgs; reuses the
-         Blade.Math.Decls AST helpers and the Blade.ML.CartesianBridge pack
-         order (compile order), while its PIPELINE stage runs between ML and
-         PPL (TypeCheck.typeCheck) so `where ml.galilean` bodies are judged
-         with surface `sgs.*` calls still visible at ML's seam. -->
     <Compile Include="src/sgs/compiler/SgsDecls.fs" />
     <Compile Include="src/sgs/compiler/SgsElaborate.fs" />
+
     <Compile Include="src/IndexTypeValidator.fs" />
     <Compile Include="src/Unify.fs" />
-    <!-- TypedBuilder.fs: the `typed { }` error-or-continue builder over Unify's TypeResult (opened by the type checker). -->
     <Compile Include="src/TypedBuilder.fs" />
     <Compile Include="src/TypeEnv.fs" />
     <Compile Include="src/Zonk.fs" />
-    <!-- The type checker, in dependency order. TypeCheckIde.fs (AsyncLocal
-         side-channels) precedes everything that writes them; TypeLower.fs
-         (surface-type lowering) and TypeCheckSupport.fs (capture/pattern/
-         dispatch helpers) feed the inference files. The inference chain is
-         OPEN (cleanup round 2, K5): TypeCheckInfer.fs is its recursive core,
-         inferExpr..checkExpr and the rules that recurse back into inferExpr.
-         A group the chain calls goes BEFORE it: with no parameters when it
-         never calls back (TypeCheckInferUnits.fs, the unit and arithmetic
-         result rules; TypeCheckInferApply.fs, the buildApply* stages),
-         otherwise through the chain's entry points, the InferEntries record
-         (TypeCheckInferEntries.fs) TypeCheckInfer builds once as its value
-         `inferEntries` (TypeCheckInferRecArray.fs, the recursive-array
-         desugar; TypeCheckInferArrayOps.fs, the array-operation rules;
-         TypeCheckInferIntrinsics.fs, the scalar intrinsics;
-         TypeCheckInferArith.fs, the arithmetic judgment;
-         TypeCheckInferReduce.fs, the reduce rules). A group that only
-         calls the chain goes AFTER it
-         (TypeCheckInferDecl.fs, the declaration checkers).
-         TypeCheckUnitSettle.fs converts units inside lambda bodies, after zonk.
-         TypeCheckValidate.fs holds the post-zonk sweeps. TypeCheck.fs
-         (checkModule/checkProgram/typeCheck) keeps the public module name and
-         must stay last: its driver registers the DeduceRep EngineDischarge
-         hook, which needs both DeduceRep.fs and the ML elaborators already
-         compiled. -->
+
+    <!-- TypeCheckInfer.fs is the recursive core. What it calls comes before it, what only calls it comes after.
+         TypeCheck.fs is last: it registers a hook that needs DeduceRep.fs and the ML files. -->
     <Compile Include="src/TypeCheckIde.fs" />
     <Compile Include="src/TypeLower.fs" />
-    <!-- Reynolds permutation term-plan (enumeration/dedup/ordering), shared by the
-         checker, CodeGen and the interpreter. Pure int/list logic; no IR/Types
-         dependency. -->
     <Compile Include="src/ReynoldsCore.fs" />
     <Compile Include="src/TypeCheckSupport.fs" />
     <Compile Include="src/TypeCheckInferUnits.fs" />
@@ -631,72 +218,33 @@
     <Compile Include="src/TypeCheckInferDecl.fs" />
     <Compile Include="src/TypeCheckValidate.fs" />
     <Compile Include="src/TypeCheck.fs" />
-    <!-- A stage over an uncomputed guard or choice (gap G335, formalism 10.4):
-         the refusal of a `<$>` stage whose law reading and computed reading
-         can differ, over the TYPED tree (the spans of the stage applications
-         live there). Needs TypeCheckSupport.typedExprChildren; called once at
-         the head of Lowering.lowerTypedProgram, before the lane split. -->
+
     <Compile Include="src/StageZero.fs" />
-    <!-- File-based module resolution: dotted import name -> .blade path, plus
-         the transitive closure of an entry file's imports in dependency order.
-         Needs Parser (import discovery) and ProviderRegistry/ProviderStatics
-         (which names are provider pseudo-modules and must NOT be looked for on
-         disk); must precede its three consumers — Ide.fs (`ide check` /
-         `ide serve` resolve too), Lowering.fs (the multi-file diagnostics
-         entry) and Cli.fs (compile / run / check / emit). -->
     <Compile Include="src/ModuleResolve.fs" />
     <Compile Include="src/Ide.fs" />
     <Compile Include="src/Lowering.fs" />
-    <!-- The C++ emitter, eight layers in dependency order. CodeGenState.fs
-         (AsyncLocal cells, env gates as functions, shape predicates, type
-         rendering) is what the interpreter and Build/Cli reach through the
-         CodeGen.* re-exports. CodeGenExpr.fs and CodeGenBinding.fs each hold
-         ONE atomic rec-chain (expression renderer + materialize* family;
-         per-binding-kind emitters) and cannot be split further without
-         breaking mutual recursion. The middle three carry the loop-nest
-         core, the CUDA/MPI backends, and fusion-tree assembly. CodeGen.fs
-         (function/module/program assembly + public entry points) keeps the
-         module name and must stay last. -->
+
+    <!-- CodeGen.fs is last. Both emitters read OrbitFold.fs, and EmitLlvm.fs reads facts of the CodeGen files. -->
     <Compile Include="src/CodeGenEmitterNames.fs" />
     <Compile Include="src/CodeGenState.fs" />
     <Compile Include="src/CodeGenExprSupport.fs" />
-    <!-- The orbit-class fold's recogniser and plan (bench M4): shared by the
-         C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
-         fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
     <Compile Include="src/OrbitProjection.fs" />
-    <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
-         write a result in place: a pass over the finished text of both compiled
-         lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->
     <Compile Include="src/CodeGenSmallStorage.fs" />
     <Compile Include="src/CodeGenExpr.fs" />
     <Compile Include="src/CodeGenLoopNest.fs" />
     <Compile Include="src/CodeGenNanLoops.fs" />
-    <!-- What a function returns, rewritten into the forms whose storage the caller is
-         proved to own; its one caller is CodeGen. -->
     <Compile Include="src/CodeGenReturns.fs" />
     <Compile Include="src/CodeGenCuda.fs" />
     <Compile Include="src/CodeGenFusion.fs" />
-    <!-- Revision reuse (docs/plans/structural/04): the tile PLANNER: which
-         bindings tile, and each tile's content key. Needs Fusion's
-         bindingCppName; the emission helpers it feeds live in CodeGenState. -->
-    <!-- The exact tile-cache task key (K10 F2, G347): needs IR / Types / StableKey only; its one consumer is CodeGenTiles. -->
     <Compile Include="src/TileKey.fs" />
     <Compile Include="src/CodeGenTiles.fs" />
     <Compile Include="src/CodeGenBinding.fs" />
     <Compile Include="src/CodeGenPrivateSpool.fs" />
     <Compile Include="src/CodeGen.fs" />
-    <!-- The direct LLVM back end (BLADE_LLVM lane): IRProgram -> textual .ll,
-         whole-program refusal, no C++ in between. Placed AFTER the CodeGen
-         group because it reads that layer's shared facts (fpReassocEnabled,
-         foldReorderLicensed, the cpp/ runtime reader for its C shim) and
-         BEFORE the interpreter, which it has nothing to do with. -->
     <Compile Include="src/LlvmLoops.fs" />
     <Compile Include="src/EmitLlvm.fs" />
-    <!-- Tree-walking IR interpreter (differential twin of CodeGen; output must
-         byte-match compiled binaries). Value = runtime value universe;
-         CppFormat = iostream-parity printing; Numerics = bit-exact scalar and
-         complex arithmetic; RandMirror = bit-exact blade_rand mirror. -->
+
     <Compile Include="src/Interp/Value.fs" />
     <Compile Include="src/Interp/CppFormat.fs" />
     <Compile Include="src/Interp/Numerics.fs" />
@@ -706,48 +254,20 @@
     <Compile Include="src/Interp/Loops.fs" />
     <Compile Include="src/Interp/Print.fs" />
     <Compile Include="src/Interp/Run.fs" />
-    <!-- Interpreter-backed REPL seam: lowerSession (one shared front-end pass)
-         wraps Interp/Run.fs; consumed by Cli.replLoop. -->
     <Compile Include="src/Interp/Repl.fs" />
-    <!-- The REPL's eval-once ENGINE (accumulating snippet list, rebind-in-place
-         splicing, interp-first evaluation, ReplTypes annotation). Extracted
-         from Cli.replLoop so `ide serve`'s notebook `eval` command drives the
-         identical semantics; must follow Interp/Repl.fs (its lowering seam) and
-         precede IdeServe.fs (its second front end). The g++ fallback lane is
-         INJECTED by Cli.fs, which owns compileToExe. -->
+    <!-- Before IdeServe.fs, its second front end. -->
     <Compile Include="src/ReplSession.fs" />
-    <!-- The GR render worker: helper/GRDIR resolution plus the persistent
-         `gr-render` child process that `ide serve`'s renderPlot arm drives.
-         Depends on nothing but the BCL (a GR render is a post-hoc transform of
-         an already-emitted spec, outside every program lane), so its only
-         placement constraint is that it precede IdeServe.fs, its one
-         consumer. -->
     <Compile Include="src/display/GrRender.fs" />
-    <!-- `blade ide serve`: the NDJSON daemon wrapping Ide.fs's payload. Must
-         follow Lowering.fs (the full tier monomorphizes) as well as Ide.fs,
-         which is why it cannot live inside Ide.fs; must precede Cli.fs, which
-         dispatches the verb and owns the serve regression block. -->
     <Compile Include="src/IdeServe.fs" />
+
     <Compile Include="src/Build.fs" />
-    <!-- Where the Lean proof layer is on this machine (lake, the project
-         proofs/lean, Mathlib's objects, the built library). Uses Build.fs's
-         tool probe; must precede Doctor.fs, which reports it, and the
-         proof-bridge test, which runs Lean through it. -->
     <Compile Include="src/LeanLayer.fs" />
     <Compile Include="src/BackendProjection.fs" />
     <Compile Include="src/KernelReplay.fs" />
     <Compile Include="src/BackendReplay.fs" />
-    <!-- `blade doctor`: the native-toolchain health report. Real compile+run
-         probes (the only reliable catch for the Windows PATH-shadow trap)
-         over Build.fs's helpers and LinAlgPatterns' tier expansion; must
-         follow Build.fs and precede Cli.fs, which dispatches the verb. -->
     <Compile Include="src/Doctor.fs" />
-    <!-- `blade setup`: non-interactive bootstrap. Verifies every candidate
-         config with Doctor's probes BEFORE persisting it to
-         blade.toolchain.json; owns the OpenBLAS source build and the per-OS
-         package-hint table. After Doctor.fs (verification), before Cli.fs
-         (dispatch). -->
     <Compile Include="src/Setup.fs" />
+
     <Compile Include="tests/TestHarness.fs" />
     <Compile Include="tests/Expect.fs" />
     <Compile Include="tests/Corpus.fs" />
@@ -766,10 +286,6 @@
     <Compile Include="tests/Test_SumTypes.fs" />
     <Compile Include="tests/Test_Interfaces.fs" />
     <Compile Include="tests/Test_Modules.fs" />
-    <!-- File-based module resolution (src/ModuleResolve.fs) and stdlib/units/SI.blade.
-         Cannot be a corpus category: every case starts from a FILE ON DISK,
-         which is the only way to reach the search path, the transitive walk and
-         the cycle/duplicate checks. (Also `blade test module-resolve`.) -->
     <Compile Include="tests/Test_ModuleResolve.fs" />
     <Compile Include="tests/Test_Guards.fs" />
     <Compile Include="tests/Test_Combinators.fs" />
@@ -779,18 +295,7 @@
     <Compile Include="tests/Test_StackJoin.fs" />
     <Compile Include="tests/Test_Bracketed.fs" />
     <Compile Include="tests/Test_IndexTypes.fs" />
-    <!-- The OrbIdx bijection layer (src/OrbRank.fs): the traversal stream and
-         the rank/unrank pair pinned against a BRUTE-FORCE canonicalization of
-         every raw tuple — content and order — plus the hand-unrolled depth-2
-         E/B/A nest and the depth-1 triangular-offset anchors. Pure integer,
-         in-process, no Blade source pipeline. (Also `blade test orbrank`.) -->
     <Compile Include="tests/Test_OrbRank.fs" />
-    <!-- The TreeIdx bijection layer (src/TreeRank.fs): the path <-> leaf-offset
-         pair, the derived preorder tables and subtree contiguity, pinned
-         against a BRUTE-FORCE recursion over an independent nested-shape ADT —
-         content and order, since leaf-offset order IS lexicographic order on
-         paths. Pure integer, in-process, no Blade source pipeline.
-         (Also `blade test treerank`.) -->
     <Compile Include="tests/Test_TreeRank.fs" />
     <Compile Include="tests/OrbWreathTests.fs" />
     <Compile Include="tests/Test_Mutability.fs" />
@@ -820,10 +325,6 @@
     <Compile Include="tests/Test_LieTables.fs" />
     <Compile Include="tests/Test_PermSpec.fs" />
     <Compile Include="tests/Test_PermOracle.fs" />
-    <!-- Constrained-record counting (stage C1): the module's own pins, then
-         the INDEPENDENT third-route oracle. Two files on purpose — the oracle
-         shares no helper, no fixture and no arithmetic with the block above
-         it, which is the whole point of a third route. -->
     <Compile Include="tests/Test_StructIdxSpec.fs" />
     <Compile Include="tests/Test_StructIdxOracle.fs" />
     <Compile Include="tests/Test_PointSpec.fs" />
@@ -832,18 +333,7 @@
     <Compile Include="tests/Test_Ppl.fs" />
     <Compile Include="tests/Test_Math.fs" />
     <Compile Include="tests/Test_Rand.fs" />
-    <!-- Display frames: the two corpus categories plus the in-process block
-         that pins the frame BYTES and both channels (the REPL sentinel line on
-         raw interpreter stdout, and `ide serve`'s display array on the real
-         response encoder). Must follow IdeServe.fs, which is compiled with the
-         src/ files far above. -->
     <Compile Include="tests/Test_Display.fs" />
-    <!-- The GR render lane: renderPlot's frame bytes and argument rules, plus
-         the worker protocol driven against a fake helper the test writes
-         itself. Must follow IdeServe.fs (the response encoder) and
-         display/GrRender.fs (the worker). Needs no GR and no g++; the one case
-         that needs a real helper skips like the toolchain-gated blocks.
-         (Also `blade test gr-render`.) -->
     <Compile Include="tests/Test_GrRender.fs" />
     <Compile Include="tests/Test_Spectra.fs" />
     <Compile Include="tests/Test_Fallback.fs" />
@@ -851,211 +341,97 @@
     <Compile Include="tests/Differential.fs" />
     <Compile Include="tests/Benchmarks.fs" />
     <Compile Include="tests/CudaTests.fs" />
-    <!-- The BLADE_LLVM lane's own block (`blade test llvm`): byte-pinned .ll
-         emission plus the llvm-vs-C++ stdout differential over corpus
-         categories. Drives both back ends directly (CliCommands compiles far
-         later, and the ordinary runner is the C++ lane by construction), so it
-         needs only Lowering/CodeGen/EmitLlvm/Build + the corpus loader. Skips
-         cleanly without clang or g++; standalone only, never in the default suite. -->
     <Compile Include="tests/EarlyPoolReleaseTests.fs" />
     <Compile Include="tests/LlvmTests.fs" />
     <Compile Include="tests/OmpTests.fs" />
     <Compile Include="tests/LinAlgTests.fs" />
-    <!-- Structural pins for `blade doctor`: row set/order, JSON shape, and
-         the pinned-surface determinism (BLADE_BLAS=0 -> blas row off).
-         Statuses of real probes are machine facts and are NOT asserted. -->
     <Compile Include="tests/DoctorTests.fs" />
-    <!-- `blade setup` pure-half pins: parseArgs and the toolchain-file
-         merge/remove roundtrip through the live Toolchain reader. -->
     <Compile Include="tests/SetupTests.fs" />
-    <!-- Shape-monomorphization reach: which call sites earn a specialized copy
-         (cross-module, self-recursive) and which must still decline. Emission
-         text only — the decision is invisible in the values. -->
     <Compile Include="tests/ShapeSpecTests.fs" />
-    <!-- Flat-elementwise reach: which index tags reach the flat path and which
-         still decline. Emission text only, for the same reason as the block
-         above — the rewrite is value-preserving, so the corpus cannot see it.
-         Parity pins: the anonymous range must decide as `range<I>` does. -->
     <Compile Include="tests/FlatPathTests.fs" />
     <Compile Include="tests/OptimizeTests.fs" />
-    <!-- Round-2 cell epilogues: the licensed / threaded forms by raw bits
-         (NEW vs BLADE_CELL_EPILOGUE=0), plus the LLVM lane's parity. g++. -->
     <Compile Include="tests/CellEpilogueTests.fs" />
     <Compile Include="tests/OwnedMoveTests.fs" />
     <Compile Include="tests/FlatRowsTests.fs" />
     <Compile Include="tests/SmallStorageTests.fs" />
-    <!-- Cleanup K10: IR.(|ExprShape|) checked against a reflection oracle over
-         IRExpr's fields, over every single-file corpus program that lowers
-         (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
     <Compile Include="tests/IRTraversalTests.fs" />
     <Compile Include="tests/PchTests.fs" />
     <Compile Include="tests/BuildLineTests.fs" />
-    <!-- Wave 3 (E-G5) threaded let-rec step: the threaded build vs the
-         threads-off build by raw bits at fixed team sizes. g++. -->
     <Compile Include="tests/RecStepTests.fs" />
-    <!-- Round-2 ordered orbit scatter: both lanes executed against the
-         walk-forced twins (REPRO + contract=off), every scatter_g. g++/clang. -->
     <Compile Include="tests/OrbitScatterTests.fs" />
-    <!-- The interpreter's RNG mirror against Random123's Philox4x32-10
-         known-answer vectors, plus the address identities (chunk / order /
-         subrange invariance) on the generator alone. No toolchain. -->
     <Compile Include="tests/RandMirrorTests.fs" />
     <Compile Include="tests/AccessTests.fs" />
-    <!-- Eigensolver dispatch emission + the inferEigh rejections (Phase 6 /
-         Round B2). Separate block from LinAlgTests because the two gates,
-         headers and defines are separate by design — and because this one must
-         pin its gate across LOWERING, not just codegen: the eigh decision is
-         made in MathElaborate, which runs inside typecheck. -->
     <Compile Include="tests/LapackTests.fs" />
     <Compile Include="tests/AllocTests.fs" />
-    <!-- The provider boundary rule (BL8015) and the masked read: both-lanes runner,
-         refusal/value judges and the isMissing/missingCpp parity probe, shared by
-         the netcdf/zarr/csv/icechunk blocks below. -->
     <Compile Include="tests/ProviderBoundaryTests.fs" />
-    <!-- The interpreter as the second lane of the provider tests below. -->
     <Compile Include="tests/ProviderOracle.fs" />
     <Compile Include="tests/NetcdfTests.fs" />
     <Compile Include="tests/PrivateSpoolTests.fs" />
     <Compile Include="tests/ZarrTests.fs" />
     <Compile Include="tests/CsvTests.fs" />
-    <!-- Input manifests + run records: the manifest table, its emission, and
-         (with g++) the record a run writes, ok and aborting. -->
     <Compile Include="tests/RunRecordTests.fs" />
     <Compile Include="tests/PrintFormTests.fs" />
     <Compile Include="tests/IcechunkTests.fs" />
-    <!-- The checkout-desugar pass's own pins (src/ProviderDesugar.fs). Pure
-         in-process AST rewrite: no store, no registry, no g++, never skips. -->
     <Compile Include="tests/ProviderDesugarTests.fs" />
     <Compile Include="tests/MpiTests.fs" />
     <Compile Include="tests/HybridTests.fs" />
     <Compile Include="tests/DiffOracle.fs" />
     <Compile Include="tests/OptDiff.fs" />
-    <!-- `blade test docs`: every ```blade block in CLAUDE.md and docs/ checked
-         (and run, when it pins values) through the corpus pipeline (Runner). -->
+    <!-- Before IRWalkerCensus.fs and KnobsTests.fs, which use its repository root. -->
     <Compile Include="tests/DocTests.fs" />
     <Compile Include="tests/KnobsTests.fs" />
-    <!-- the K10 walker census (part of `blade test ir-traversal`): reads src/
-         from the repository root DocTests finds, so it follows DocTests. -->
     <Compile Include="tests/IRWalkerCensus.fs" />
     <Compile Include="tests/EmitterNameTests.fs" />
-    <!-- `blade test stack-guard` (TAILCALLS-OFF): BL7006 in every guarded phase
-         and driver entry, BL8017 for a program's own runaway recursion. -->
     <Compile Include="tests/StackGuardTests.fs" />
     <Compile Include="tests/RingProverTests.fs" />
-    <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
     <Compile Include="tests/PrivateMemoTests.fs" />
     <Compile Include="tests/NanPoisonTests.fs" />
     <Compile Include="tests/ExamplesTests.fs" />
     <Compile Include="tests/TestMap.fs" />
-    <!-- The bridge to the Lean proof layer: the table of src/ProofLinks.fs
-         against the sources, the ledgers and compiler-links.tsv ("Proof
-         Links", no Lean needed), and compiler decisions checked by Lean
-         against the models of proofs/lean ("Proof Bridge", skipped without
-         Lean). Uses TestMap.repoRoot; must precede CliSelfTests.fs and
-         RunAll.fs, which run its blocks. -->
     <Compile Include="tests/ProofBridgeTests.fs" />
     <Compile Include="tests/CheckoutGuard.fs" />
     <Compile Include="tests/RunAll.fs" />
-    <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
-         check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks
-         that exercise those commands, so it must follow them), and Cli.fs
-         (dispatchInner/dispatch, which routes to both, so it comes last). -->
+
+    <!-- After the tests: CliSelfTests.fs runs them. -->
     <Compile Include="src/CliCommands.fs" />
     <Compile Include="src/CliSelfTests.fs" />
     <Compile Include="src/Cli.fs" />
     <Compile Include="src/Main.fs" />
   </ItemGroup>
 
-  <!-- C++ runtime headers. Read at codegen time via AppContext.BaseDirectory.
-       PreserveNewest copies on first build and on file change. The Link
-       directive controls the destination subpath inside the output dir,
-       so headers end up at bin/<config>/net10.0/cpp/ regardless of where
-       dotnet run is invoked from. -->
-  <!-- On-disk .blade test corpus (tests/Corpus.fs loads it). Copied next to
-       the binary so the suite runs regardless of the working directory. -->
   <ItemGroup>
+    <!-- Read at run time from beside the binary. -->
     <None Include="tests/corpus/**/*.blade">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The BLADE_LLVM emission pins: three tiny .blade programs and the .ll
-         text each one must emit, byte for byte (tests/LlvmTests.fs). Deployed
-         beside the binary for the same reason the corpus is: the block reads
-         them at run time, and a missing fixture must FAIL the pin, not make it
-         vacuously skip. No Link metadata, so the relative path is preserved. -->
     <None Include="tests/fixtures/llvm/*.blade">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="tests/fixtures/llvm/*.ll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Native-dependency pins (OpenBLAS tag/url). Copied beside the binary
-         so the setup verb's source-build mode reads the manifest rather
-         than embedding a drifting twin of it. -->
     <None Include="deps.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The generated language surface (`blade ide surface`), checked in as the
-         data half of the shared IDE-protocol package. Deployed beside the
-         binary for the reason tests/corpus is: `blade test surface` compares
-         this snapshot against a live render and must FAIL, not vacuously skip,
-         when the suite runs from the output directory. No Link metadata, so
-         the relative path is preserved (protocol/surface.json). -->
     <None Include="protocol/surface.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Its hand-authored companion: per-BLxxxx explanation/fix prose and
-         example corpus paths, the half of the package no generator can
-         produce. Deployed for the same reason, and because its example paths
-         are corpus-relative: corpus ships beside the binary too, so they
-         resolve under both roots. -->
     <None Include="protocol/data/diagnostics.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The reserved spellings of the emitted C++ translation unit (gap G252),
-         generated by tools/cpp-reserved-names/generate.sh; read by
-         CodeGenState.installCppNameTable. -->
     <EmbeddedResource Include="src/CppReservedNames.txt" LogicalName="CppReservedNames.txt" />
     <EmbeddedResource Include="src/CppReservedNames.linux.txt" LogicalName="CppReservedNames.linux.txt" />
   </ItemGroup>
 
-  <!-- The Blade standard library, in Blade source. This copy is what makes
-       `Blade.exe run` on a file that says `import units.SI` work from any
-       working directory in a DEPLOYED tree, with no environment variable set.
-       The glob has no Link metadata, so each file keeps its relative path and
-       lands at bin/config/net10.0/stdlib/units/SI.blade, the same arrangement
-       tests/corpus/** already uses. BLADE_STDLIB overrides.
-
-       In a CHECKOUT this copy is redundant (ModuleResolve.fs's probe reaches
-       the repo's own stdlib from bin/<config>/net10.0 by itself) and it used to
-       WIN, because that probe is nearest-first. Fixed on the resolver side:
-       see upwardRepoStdlibCandidates, where a directory holding Blade.fsproj
-       now takes precedence, so source beats copy in a dev tree while a tree
-       with no checkout above it searches exactly as before.
-
-       Always, not PreserveNewest, and the difference is not stylistic.
-       PreserveNewest's staleness check is the TARGET's Inputs/Outputs
-       comparison, which is timestamps only and never even reaches the Copy
-       task that would have compared sizes. A source file OLDER than the copy
-       therefore counts as up to date, so restoring a previous revision of a
-       module (an older commit checked out, an editor revert, an archive
-       extracted with its timestamps) leaves the newer copy in place while the
-       build reports success. Verified: differing content AND differing size,
-       still skipped. Always runs the Copy task every build, where
-       SkipUnchangedFiles compares timestamp and size and copies when either
-       differs. Three files; the build cost is not worth reasoning about. The
-       corpus glob above deliberately keeps PreserveNewest, since it is ~1,900
-       files and tests/Corpus.fs already prefers ./tests/corpus over the
-       deployed copy, so it was never exposed to this. -->
   <ItemGroup>
+    <!-- Always, not PreserveNewest: that one compares only times, so an older revision of a file would not be copied. -->
     <None Include="stdlib/**/*.blade">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>
 
   <ItemGroup>
-    <!-- BLADE_RESTRICT / BLADE_IVDEP: the portable spellings codegen emits.
-         Included by nested_array_utilities.hpp and blade_linalg_views.hpp, so
-         it must ship wherever they do. -->
+    <!-- The C++ runtime. Code generation reads it from cpp/ beside the binary. -->
     <None Include="src/cpp/blade_portability.hpp">
       <Link>cpp/blade_portability.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1140,8 +516,7 @@
       <Link>cpp/blade_orbit_scatter.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- A test program with a main of its own, so not in cpp/: that folder holds what an emitted
-         program may include, and Diagnostics Core scans it for panics (tests/Test_Diagnostics.fs). -->
+    <!-- Not in cpp/: a test scans that folder for panics, and this program has a main of its own. -->
     <None Include="tests/runtime/private_spool_tests.cpp">
       <Link>runtime-tests/private_spool_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1186,52 +561,30 @@
       <Link>cpp/blade_linalg.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The BLAS-free half of the linalg layer (contiguity probe + staging
-         views). Included by blade_linalg.hpp, and separately includable by
-         cpp/linalg_probe_tests.cpp so the probe's regression suite runs on
-         machines with no BLAS. -->
     <None Include="src/cpp/blade_linalg_views.hpp">
       <Link>cpp/blade_linalg_views.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- DEVICE (cuBLAS) dispatch, Round D. Two halves selected by __CUDACC__:
-         extern "C" prototypes for the host .cpp (g++ cannot include the CUDA
-         headers) and definitions for the companion .cu that Build.fs writes
-         and nvcc compiles. -->
     <None Include="src/cpp/blade_linalg_cuda.hpp">
       <Link>cpp/blade_linalg_cuda.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- One failure exit across a DLL boundary: the DLL-side half of the
-         host-bound panic, included by the cuBLAS shim's device arm and by the
-         mpi+cuda hybrid's .cu. -->
     <None Include="src/cpp/blade_dll_panic.hpp">
       <Link>cpp/blade_dll_panic.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Eigensolver dispatch (Phase 6 / Round B). LAPACK-only; included only
-         by programs that emit a blade_lapack:: call. -->
     <None Include="src/cpp/blade_lapack.hpp">
       <Link>cpp/blade_lapack.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- ASan allocator-stats export (BLADE-MEMCHECK line at exit); included
-         only by programs generated under BLADE_MEMCHECK=1. -->
     <None Include="src/cpp/blade_memcheck.hpp">
       <Link>cpp/blade_memcheck.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The BLADE_LLVM lane's C runtime shim (print/panic/alloc/clock). Plain
-         C, compiled once per build directory by clang and linked into every
-         .ll the lane produces; EmitLlvm.deployShim copies it beside the .ll
-         exactly as deployRuntimeHeaders copies the C++ headers. -->
     <None Include="src/cpp/blade_llvm_shim.c">
       <Link>cpp/blade_llvm_shim.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The BLADE_LLVM lane's tile core (microkernel review item M6): a serial
-         C driver over blade_tiles.h, compiled by clang per policy key
-         (Build.buildLlvmTilesObject) and linked only into a .ll that calls it. -->
     <None Include="src/cpp/blade_llvm_vecmath.c">
       <Link>cpp/blade_llvm_vecmath.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1244,8 +597,6 @@
       <Link>cpp/blade_llvm_tiles.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- The display print form's float spelling (P3-26): one C text, included by
-         blade_runtime.hpp and by blade_llvm_shim.c. -->
     <None Include="src/cpp/blade_first_index.hpp">
       <Link>cpp/blade_first_index.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1262,8 +613,6 @@
       <Link>cpp/blade_shortest.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Vector bodies of eleven math functions with the platform libm's bits:
-         C, so that the shim of the LLVM lane can include it too. -->
     <None Include="src/cpp/blade_vecmath.h">
       <Link>cpp/blade_vecmath.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1272,47 +621,28 @@
       <Link>cpp/blade_vecmath_body.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Membership hoisting's C core (round 3, B-T1): the representation
-         chooser, build and probe of a hoisted `contains` set. Included by a
-         C++ program with a planned hoist and by blade_llvm_shim.c, so both
-         lanes run one text; deployed with the C++ headers and beside the shim. -->
     <None Include="src/cpp/blade_member.h">
       <Link>cpp/blade_member.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Its cross-lane raw-bit test: one C/C++ polyglot, built by clang as C
-         over the REAL tile object and by g++ as C++ over blade_pgemm::dsyrk_tri
-         (`blade test llvm-tiles`). -->
     <None Include="src/cpp/llvm_tiles_rawbit.c">
       <Link>cpp/llvm_tiles_rawbit.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Round D's cuBLAS swap-table verification, compiled with nvcc and run
-         by Blade.Tests.CudaTests.runCublasSwapTests (`blade test cuda`).
-         Needs a real GPU, so it rides the opt-in CUDA phase. -->
     <None Include="src/cpp/cublas_swap_tests.cu">
       <Link>cpp/cublas_swap_tests.cu</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Runtime tests for the contiguity probe, compiled and run by
-         Blade.Tests.LinAlgTests.runLinAlgProbeTests (`blade test linalg`). -->
     <None Include="src/cpp/linalg_probe_tests.cpp">
       <Link>cpp/linalg_probe_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <!-- Empty extents on the BLAS / LAPACK adapters, compiled and run by
-         Blade.Tests.LinAlgTests.runLinAlgEmptyTests (`blade test linalg`). -->
     <None Include="src/cpp/linalg_empty_tests.cpp">
       <Link>cpp/linalg_empty_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
 
-  <!-- Icechunk payload decode, the plan's section 6.2 Option B (the FIRST
-       external references in this project, a deliberate decision recorded in
-       docs/plans/plan-icechunk-provider.md): ZstdSharp is a managed-only zstd
-       port (no native library), and Blade.IcechunkFormat is the vendored
-       flatc-generated accessor library over icechunk's own schemas. -->
   <ItemGroup>
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
     <ProjectReference Include="src/providers/icechunk-format/Blade.IcechunkFormat.csproj" />

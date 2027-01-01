@@ -9,7 +9,7 @@
     <!-- K15: F# nullness checking, as Blade.fsproj. -->
     <Nullable>enable</Nullable>
     <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
-    <!-- K14: the opt-in warnings of Blade.fsproj's table, the same WarnOn list (its comment says which codes are ON and why the others are LEFT OFF). -->
+    <!-- K14: the same WarnOn list as Blade.fsproj; docs/reference/compiler-guide.md, "Warnings and null", explains it. -->
     <WarnOn>$(WarnOn);21;22;52;1182;3186;3366;3370;3388;3389;3390;3395;3520;3559;3570;3582;3878;3886</WarnOn>
   </PropertyGroup>
 
