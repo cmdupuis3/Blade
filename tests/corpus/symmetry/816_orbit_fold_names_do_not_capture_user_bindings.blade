@@ -1,0 +1,31 @@
+// TEST: An orbit fold's kernel reads bindings spelled like the fold's own variables
+// The orbit folds declare run lengths (`__om<d>`), run-length products
+// (`__od<d>`), a row accumulator (`__orun`), a negated cell (`__on`) and a
+// pool cursor (`__opos`) around the user's cell expression. A binding with
+// one of these spellings read the fold's variable instead, with no error.
+// The emitter now moves the binding (src/CodeGenEmitterNames.fs). Every pin is
+// the plain sum over the logical cells, computed apart from Blade.
+//   nested: one group of rank 7, the orbit-class fold.
+//   big:    one group of rank 8, the orbit projection.
+//   skew:   a kernel of unknown parity over a strict group, both signs.
+type V = Idx<3>
+type K = Idx<3>
+type N = Idx<4>
+type M = Idx<3>
+let __orun: Int64 = 1000
+let __om1: Int64 = 20000
+let __od1: Int64 = 300000
+let __om3: Int64 = 7
+let __od3: Int64 = 11
+let __on: Int64 = 5000
+let __opos: Int64 = 60000
+let x: Array<Int64 like V> = [1, 2, 4]
+let t = method_for(x, x, x, x, x, x, x) <@> lambda(a, b, c, d, e, f, g) where comm(a, b, c, d, e, f, g) -> a * b * c * d * e * f * g |> compute
+let nested = reduce(method_for(range<V>) <@> lambda(a) -> reduce(method_for(range<V>) <@> lambda(b) -> reduce(method_for(range<V>) <@> lambda(c) -> reduce(method_for(range<V>) <@> lambda(d) -> reduce(method_for(range<V>) <@> lambda(e) -> reduce(method_for(range<V>) <@> lambda(f) -> reduce(method_for(range<V>) <@> lambda(g) -> t(a, b, c, d, e, f, g) * __orun + __om1 + __od1 + __om3 + __od3, (+)), (+)), (+)), (+)), (+)), (+)), (+))
+let U: Array<Int64 like SymIdx<8, K>> = method_for(range<SymIdx<8, K>>) <@> lambda(a, b, c, d, e, f, g, h) -> Int64(a) + Int64(b) + Int64(c) + Int64(d) + Int64(e) + Int64(f) + Int64(g) + Int64(h) |> compute
+let big = reduce(method_for(range<K, K, K, K, K, K, K, K>) <@> lambda(a, b, c, d, e, f, g, h) -> U(a, b, c, d, e, f, g, h) + __om1 + __od1 + __om3 + __od3, (+), axes = 8)
+let T: Array<Int64 like SymIdx<2, N>, AntisymIdx<2, M>> = method_for(range<SymIdx<2, N>>, range<AntisymIdx<2, M>>) <@> lambda(i, j, k, l) -> Int64(i) * 1000 + Int64(j) * 100 + Int64(k) * 10 + Int64(l) |> compute
+let skew = reduce(method_for(range<N, N, M, M>) <@> lambda(i, j, k, l) -> if T(i, j, k, l) > 0 then T(i, j, k, l) + __on + __opos else 1, (+), axes = 4)
+// EXPECT: nested = 1523422366
+// EXPECT: big = 2099690586
+// EXPECT: skew = 3172536
