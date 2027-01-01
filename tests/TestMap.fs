@@ -60,6 +60,9 @@ let rows : Row list =
       left "mpi" [ "src/CodeGenCuda.fs"; "src/CodeGenLoopNest.fs"; "src/Platforms.fs" ]
       left "hybrid" [ "src/CodeGenCuda.fs"; "src/CodeGenLoopNest.fs"; "src/Platforms.fs" ]
       left "cuda" [ "src/CodeGenCuda.fs"; "src/cpp/blade_linalg_cuda.hpp"; "src/cpp/blade_dll_panic.hpp" ]
+      // The library build's ledger and failure capture ride on the allocator and
+      // the fold header: a change there can break a library and no program.
+      left "python" [ "python/"; "src/CodeGenLibrary.fs"; "src/cpp/blade_library"; "src/cpp/nested_array_utilities.hpp"; "src/cpp/blade_fold_lanes.hpp"; "src/cpp/blade_portability.hpp" ]
       left "docs" [ "docs/"; "CLAUDE.md"; "src/Parser"; "src/Lexer.fs"; "stdlib/" ]
       left "examples" [ "examples/"; "stdlib/" ]
       left "stack-guard" [ "src/StackGuard.fs"; "src/Runtime.fs"; "src/Failure.fs"; "Blade.fsproj" ]
@@ -114,7 +117,8 @@ let private testFiles : Map<string, string> =
         "ir-traversal", "tests/IRWalkerCensus.fs"
         "omp-coverage", "tests/OmpTests.fs"
         "omp-reduce", "tests/OmpTests.fs"
-        "cuda", "tests/CudaTests.fs" ]
+        "cuda", "tests/CudaTests.fs"
+        "python", "tests/PythonTests.fs" ]
 
 /// Every path prefix that calls for a row.
 let sourcesOf (row: Row) : string list =
