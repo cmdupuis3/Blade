@@ -82,6 +82,359 @@ Rules of this document:
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
 
+## The Lean layer
+
+`proofs/lean/` contains a port of the tower to Lean 4 on Mathlib, one module per `.v` file.
+[proofs/lean/README.md](../proofs/lean/README.md) has the rules and the ledger, which says
+for every counted Rocq result whether Lean has checked it. The structural operations
+shared with the compiler live in `TransformCore`. The Lean-only `TransposeReplay`
+module applies the structural-read theorem to concrete rewrites.
+
+**What is checked.** Each theorem is checked by Lean's kernel. Ported theorems may use the
+three standard axioms of Mathlib (`propext`, `Classical.choice`, `Quot.sound`), which the
+Rocq tower does not. A few finite computations run in Lean's compiler instead of its kernel;
+the ledger note of such a row starts with `native:`. The audit,
+`proofs/lean/scripts/Audit.lean`, reads every theorem's axioms, refuses `sorry`, and checks
+the ledger against the `.v` files and the built library.
+
+**What is only modelled.** No theorem is about the F# source. The theorems are about
+definitions that were written to do what a part of the compiler does. Three things tie the
+two together.
+
+- *Links.* A source comment cites a theorem as `proof link <id>`. The table of all links is
+  `src/ProofLinks.fs`: which files and functions rely on it, what the theorems say there, and
+  their names in Rocq and, where Lean has checked them, in Lean. `blade plan` prints the link
+  beside the decisions of the rules `structural-identity`, `relative-action` and
+  `private-mirror`, and on checked `transpose-normal-form` rewrites.
+  `blade test proof-links` checks the table against the source comments and
+  the ledger. It needs no Lean and is part of `blade test`.
+- *The bridge.* `blade test proof-bridge` calls the compiler's own functions on many small
+  inputs, writes the answers into one Lean file, and has Lean compute what the models say. A
+  row that differs fails the test, which prints the compiler's answer and the model's. These
+  are finite comparisons: they can find an error, and they prove nothing about other inputs.
+- *Per-site replay.* The compiler can ask Lean to check the source and replacement of each
+  eligible transpose rewrite in a specific program. See [Transpose replay](#transpose-replay).
+
+| The bridge compares | with the model in |
+|---|---|
+| identities of names, aliases and parameters, and the partition of a call's or a loop's operands | StructuralCalls, TypedProvenance, RelativeAction (`operand_id`) |
+| the normal form of a chain of transposes, negations and conjugations, and the action between two chains | StructuralCalls, SharedTransform |
+| the rebuilt transpose chains, and whether deliberately altered candidates are refused | TransposeReplay |
+| which pair results are stored as a triangle for repeated views, for a view and its negation, for a private mirror, for `+ - * /` of two packed arrays | StructuralAB, ViewAlias, ErasedViews, KernelMirror, SharedTransform |
+| the float pair law, and its reading of literal divisors | FloatDecision, LiteralDivisor, LiteralUses |
+| the storage classes: their mirrors, strictness, Gram and wreath classes | SharedTransform |
+| the borrow walk: its transfers, corpus programs, 48 rearranged modules, 24 loops | BorrowExecution, BorrowIR, BorrowScope |
+| the proof that a stored alias class is never written | StoredAlias |
+
+Two kinds of rows are not answers of the compiler, and the test counts them apart. The
+decisions of the scalar detector (KernelMirror) on eight lowered kernels and the refusals
+of altered transpose candidates are pinned by hand.
+IndexedAction, OrbitEmission and WrapMirror are compared with plain arithmetic; the rows of
+the first two are about operations Blade does not have.
+
+**What is not compared.**
+
+- An operand that is a named structural view, inside `loopOperandIdentity`: `operand_id` has no
+  such case. The layouts of calls with named views are compared instead.
+- The part of the never-written proof that follows names into imported modules. The model has
+  one module; the rows use modules without imports.
+- The borrow walk outside static rank-one maps, aliases, copies and scalar reads and writes:
+  views, tuples, calls, kernels that write.
+- Everything about generated C++ or LLVM code.
+
+**What Lean proves beyond Rocq.** One result is stronger than its Rocq original. In
+BladeDichotomyGeneral the Rocq lower bound (width r! at a free cell, at every rank) assumes an
+integral domain with decidable equality, and the file's closing note leaves rings with zero
+divisors open. In Lean the six lower-bound theorems (`free_cell_needs_factorial`,
+`free_cell_width_bound`, `minimal_width_is_factorial`, `width2_iff_rank_le_2`,
+`width2_refuted_at_every_rank_ge_3`, `part_b_hypothesis_refuted_via_general`) hold over every
+commutative ring with 1 ≠ 0, ℤ/4 and ℤ/6 included. The proof replaces elimination by Mathlib's
+strong rank condition (`le_of_fin_injective`), so it uses choice. Over the zero ring width 0 is
+sound, so 1 ≠ 0 is needed. Other Lean theorems drop hypotheses their proofs do not use; the
+ledger note of each such row says which.
+
+**Running it.** Use elan or add the pinned Lean distribution's `bin` directory to PATH.
+`blade doctor` reports whether it found Lake and the full library. The full bridge and
+audit require `lake exe cache get` and `lake build` in `proofs/lean` (several GB).
+With only Lean and Lake installed, `blade test proof-bridge` still checks normal forms,
+relative actions, arithmetic routes, inferred layouts, and accepted and refused transpose
+examples, plus storage stability and refusal cases. It reports the remaining groups and the full audit as skipped.
+
+### Transpose replay
+
+Use `--verify-lean` before the command or among the file options on `check`,
+`plan`, `emit`, `compile` and `run`. Verification defaults to off. With
+`--no-verify-lean` or the default, Blade needs no Lean installation.
+
+```sh
+blade --verify-lean check program.blade
+blade plan program.blade --verify-lean --json
+blade compile --verify-lean program.blade -o program
+```
+
+**What gets checked** depends on the rewrite. The IR guard runs in both
+modes. A rejected candidate leaves the original expression in place.
+
+| Rewrite | What Lean checks |
+|---|---|
+| Shorter nonempty dense swap chain | Named axis mapping, equal structural reads and fresh logical copies |
+| Dense swap identity at an assignable array binding | Equal reads and an independent copy made by the binding, even when the replacement contains no swaps |
+| Read-only alias of a stored array | The projected assignment links the two IDs. Every covered write preserves reads through either name |
+| Identity through one named dense intermediate | The intermediate and root stay stable. Reading the two actual chains gives the same result as the combined identity at the destination |
+| Stored payload cancellation | Bitwise equality after two Float64 sign flips on an antisymmetric array or two Complex128 conjugations on a Hermitian or dense array, including dense swaps. A single named negation can be spliced through stable storage |
+| Type checker selects a structural identity | The written chain and the selected root, named view or mapped value have equal reads. Covered writes preserve the recorded bindings |
+| Dense structural chain | Composed swaps, negations and complex conjugations preserve all result bits under the recorded action, including absent cells. A shorter materialization retains a separate logical copy |
+| Identity inside a consumer | For every read-only consumer, reading the original chain through its recorded snapshots gives the same result as reading the replacement after any covered writes |
+| Strict fold over a transpose | Same coordinates in the same order and the same seeded left fold, including the first failure |
+| Scalar arithmetic pointwise map | Same ordered operand list at each output cell, using the storage proof for transposed snapshots |
+| Reordered Int64 addition | Same sum including the seed, modulo 2⁶⁴ |
+| Licensed Float64 addition or multiplication | Reordering is permitted and the mapped operands have the same multiplicities with one common seed. The rounded result may differ |
+
+The last row is **licensed**. All other rows are **exact** for the stated
+property. An exact proof may depend only on exact proofs. The same restrictions
+on writes, foreign reads, totality and reproducible execution apply to both
+kinds of reordered fold. Under `BLADE_FP_REPRO=1`, Blade can still verify a
+strict traversal, including a partial kernel. It cannot certify a reordering.
+
+For example, after `let T2 = transpose(transpose(M, [0, 1]), [0, 1])`, a
+subsequent write to `M` must leave `T2` unchanged. The first proof removes the
+swaps but preserves the binding's copy. Sharing that storage needs a second
+proof about writes. That second proof can also apply to a plain alias with no
+transpose, or an alias over compact storage. A proof about the alias gives
+no credit for an unsupported transformation that produced its input.
+
+[IdentityReplay](../proofs/lean/BladeProofs/IdentityReplay.lean) models
+Float32 and Float64 negation as a sign-bit flip, Int32 and Int64 negation
+modulo the word width, and Complex64 and Complex128 actions on the two
+component words. This includes signed zero and the minimum signed integer.
+Conjugation flips only the imaginary sign. The dense model requires plain
+axes. The specialized compact cases above still use the payload proofs.
+
+**Reusing an identity.** The type checker records the module, alias class
+origin, root binder version, element layout, input and output axis IDs,
+ordered operations, normalized operations, permutation and residual actions.
+It also records the representative chosen for the operand. Lowering carries
+these facts with the typed program. Before normalization Blade traces the
+actual alias and named-view declarations back to their origin and checks the
+types, actions and protected IDs. Unmatched declarations or unproved storage
+intervals appear as exclusions. Speculative checks roll back their proposals.
+
+An optimizer use with an identical certificate consumes the equality part
+of the type-checker theorem. A different key needs its own proof. Reading
+through a named view additionally requires stability at the point of use.
+The storage proof can be shared only when the graph and protected IDs agree.
+No proof survives into a subsequent compilation.
+
+With verification on, Blade collects one ordered batch of typed obligations after
+IR validation. A repeated site gets a separate check. A rejected candidate,
+missing checker for an eligible batch, build failure or incomplete replay stops
+the command before backend selection, artifact output or executable cache lookup.
+The compiler writes its summary to stderr to preserve program and emitter output.
+A program with no eligible sites succeeds without starting Lean and reports that
+there was nothing to verify. To require an eligible optimizer rewrite, use the
+stricter plan option, for example in CI.
+
+```sh
+blade plan --verify-transposes --json tests/corpus/index-types/546_transpose_chain_composes.blade
+```
+
+`blade plan --json` reports `proof_coverage` for `transpose-normal-form`.
+The nested `proof_coverage.structural_identity` reports the type checker's
+applications separately. A program can have typed proofs without any
+optimizer rewrites. Within each group, `applied` is the sum of `eligible` and
+`unsupported`. The `exclusions` list gives
+a subject and reason for each unsupported application or rejected candidate.
+Rejected candidates did not change the IR. Unsupported applications can proceed
+in either mode and never earn proof credit. Only a complete successful batch
+earns `kernel_checked` credit. The status is `off`, `no-obligations`,
+`kernel-checked` or `failed`. A successful status covers just the eligible sites.
+
+**Reading the proof graph.** The successful `kernel_checked` count splits
+into `kernel_exact` and `kernel_licensed`. Both are zero when verification is
+off or the batch fails. `transpose_replays` uses schema 5. Each entry
+has a compilation-local `node` ID, `kind`, `guarantee`, theorem, status and `depends_on`
+list of earlier node IDs. A non-null `site` identifies an optimizer application
+and a non-null `identity_site` identifies a type-checker application. Both are
+null on supporting proofs. Each occurrence gets its own site even if the
+subject name repeats. For example, case 018 has five typed identities and
+two contextual reads. Each read has `reuses_typed_identity: true`. Its first
+dependency proves the typed identity and its second protects the snapshot.
+
+```sh
+blade plan --verify-lean --json tests/corpus/structural-identity/018_chain_over_named_view_is_root.blade
+```
+
+Case 556 has six optimizer applications.
+
+```sh
+blade plan --verify-lean --json tests/corpus/index-types/556_transpose_named_chain_composes.blade
+```
+
+Both named splices share a storage proof for the same roots at the same
+optimizer stage. The alias pass runs later and takes its own graph snapshot.
+It uses the matching earlier copy or splice proof by module, source ID and
+destination ID. The compiler validates dependency order and identity before
+serialization. The generated Lean theorems take their dependencies as proof
+arguments. A missing result anywhere prevents the batch earning any credit.
+
+[StorageReplay](../proofs/lean/BladeProofs/StorageReplay.lean) computes the
+storage and writer closures separately over projected IR facts. It checks
+that the closures include every required edge and exclude writes to protected
+storage. [TransposeReplay](../proofs/lean/BladeProofs/TransposeReplay.lean)
+composes the resulting stability proofs with swap and binding proofs.
+[PayloadReplay](../proofs/lean/BladeProofs/PayloadReplay.lean) models
+stored words and the absence of a stored cell at a structural zero. It composes
+with the copy, splice and alias proofs. [IndexDomain](../proofs/lean/BladeProofs/IndexDomain.lean)
+describes ordered rectangular axes by ID and extent, and proves the permutation
+for arbitrary sizes, including zero, without enumerating cells during replay.
+[ComputationReplay](../proofs/lean/BladeProofs/ComputationReplay.lean) uses
+this domain for both maps and folds. A fold consumes its walk proof as a
+dependency. For example, case 560 has four licensed roots, one exact root
+and five supporting walk proofs.
+
+The [replay project](../proofs/lean/replay/lakefile.toml) needs no Mathlib.
+
+**Trust boundary.** Blade supplies the correspondence between typed operands,
+lowered declarations and snapshots, binding identity, types, eager allocation
+and copy-on-bind policy, and the IR projection of references, captures,
+calls, executable extents, assignments and foreign uses. Write preservation
+assumes every actual write is covered by that projection. The model concerns
+logical values and pools. Physical allocation, lifetime management and
+backend code remain outside this IR proof. Blade also checks representation, kernel and
+seed identity, the relation of fresh loop binders to nominal axes, stored
+inputs, effects, totality and reproducibility settings. Lean checks the
+projected conditions for the selected theorem. The licensed theorem quantifies
+over a common total term function and proves no error bound or floating-point
+associativity. Longer named paths, dynamic or higher-rank fold domains, general
+map bodies, user-defined reorder laws and aliases requiring call storage
+analysis can still be outside the replay fragment.
+
+### Backend translation validation
+
+For `emit`, `compile` and `run`, `--verify-lean` also checks eligible C++
+computations **after emission and before publication or executable cache
+lookup**. Unsupported programs get an explicit message on stderr and retain
+their IR checks. Use `--verify-backend` to require coverage. It enables the
+IR checks and refuses an unsupported backend or program. Both modes refuse
+a mismatched body, a failed proof or a missing verification result for an
+eligible computation. Verification defaults to off. The `check` and `plan`
+commands have no emitted computation to validate.
+
+```sh
+blade --verify-backend run tests/corpus/index-types/547_transpose_double_copy_independent.blade
+blade emit --verify-backend tests/corpus/structural-identity/067_backend_dense_memory.blade -o dense.cpp
+```
+
+[BackendReplay.fs](../src/BackendReplay.fs) projects the entire straight-line
+module from optimized IR. Closed scalar literals follow binding ID order.
+This allows static values read off a type to appear before the array they
+describe. The projection
+refuses any change in the relative order of the remaining statements.
+It extracts the computation from the returned translation unit, between the
+standard main prologue and timing epilogue.
+It strips blank lines, indentation, trailing spaces and comment-only lines.
+A changed statement, extra instruction, or missing boundary fails validation.
+Eligibility depends on the input IR and emission mode. An unexpected output
+cannot reduce the number of statements being verified.
+
+[BackendReplay.lean](../proofs/lean/BladeProofs/BackendReplay.lean) has two
+execution models. The IR binds immutable rectangular values and replaces one
+value on a store. The target binds handles to flat pools. A fresh allocation
+creates a new pool. A wrapper assignment shares the source pool.
+The transpose model follows both emitted loop orders. The ordinary nest
+walks source rows. The direct-row nest walks destination rows in blocks of
+up to 256 source rows and uses explicit flat offsets. Each destination cell
+must be written exactly once. The target checks offsets, lengths, initialization
+and handle lookup.
+
+The kernel checks two obligations together.
+
+- Rendering the target commands gives **every line** of the extracted body,
+  including the literal data, copy lengths, loop bounds, indices and stores.
+- Executing those commands simulates each IR statement. At every statement
+  boundary both executions succeed and all named values agree. Each input
+  cell and each stored literal gets a fresh symbol. The theorem quantifies
+  over all assignments to those symbols. Equal example values cannot hide a
+  wrong index. Case 547 exercises independent mutable copies. Case 067 also
+  exercises a shared wrapper, a rectangular transpose and scalar reads.
+
+The first fragment covers a single module with up to 24 statements and
+128 logical cells across all bindings. It accepts Int32, Int64, Float32
+and Float64 scalar literals, dense vectors and matrices with static positive
+extents, simple distinct C++ names, binding copies, aliases, direct matrix
+transposes, and in-bounds constant-index loads and literal stores. Literals
+must be representable by the supported finite tokens. Case 068 exercises
+32-bit initialization, a singleton array and both transpose loops. The
+bounds limit kernel reduction work during validation. They do not constrain
+ordinary compilation.
+
+#### Symbolic loops and arithmetic
+
+[KernelReplay.fs](../src/KernelReplay.fs) handles closed, immutable
+computations that build dense vectors and matrices. Blade chooses the
+model before it inspects the C++ text. Successful symbolic checks append
+`[symbolic kernels]` to the usual statement and logical cell counts.
+
+```sh
+blade emit --verify-backend tests/corpus/structural-identity/069_backend_symbolic_loops.blade -o kernels.cpp
+blade run --verify-backend tests/corpus/structural-identity/071_backend_block_tail.blade
+```
+
+[KernelReplay.lean](../proofs/lean/BladeProofs/KernelReplay.lean) interprets
+a source binding as a rectangular function of two coordinates. The target
+stores flat pools. Its increasing loop updates one address at a time. An
+outer loop advances the base by the row width and runs a complete inner
+loop. Induction on the two trip counts proves which value each in-bounds
+address receives and that addresses outside the written segment retain
+their previous values. Kernel reduction checks the program and the emitted
+text without iterating over the array.
+
+For a transpose, `transpose_write` characterizes the unique block and pair
+of source coordinates responsible for each destination offset. It covers
+the ordinary nest and the direct-row path, including a clipped last block.
+The same model handles coordinate reads in either order inside arithmetic.
+
+The checker validates each step before making its outputs available.
+A flat loop can compute several independent results. Each output must
+have its own allocation, all inputs must already be initialized and
+the domains must agree. Pending outputs stay unreadable across intervening
+bindings. The simulation relates every named value at each completed step.
+For scalar expressions it preserves the exact operator tree, operand
+positions, references, casts and literal occurrences for every shared
+interpretation of the primitive operations. This includes wrapping integer
+arithmetic and ordered floating-point operations. It gives no permission
+to reassociate, contract or otherwise approximate a result.
+
+The symbolic fragment supports the following inputs.
+
+- One standard CPU module with 1 to 24 bindings and positive, static,
+  rectangular shapes of rank one or two. Each array may have up to
+  2,147,483,647 cells. Explicit initializer lists are limited to 128 cells
+  each. The expression budget is 384 nodes per module and depth 48.
+- Int32, Int64, Float32 and Float64 scalar computations, constant-index
+  loads, range fills, elementwise maps and zips, fused arithmetic,
+  captured scalar values and direct transposes. A range coordinate can be
+  converted to a numeric value. Its signed 32-bit conversion on the way
+  to a floating-point value is exact under the shape bound.
+- Nested addition, subtraction, multiplication, negation, floating-point
+  division and numeric casts to floating point or from integers to Int64.
+  Integer division and remainder require a model of the checked runtime
+  calls and their error paths.
+
+Dynamic shapes, reductions, arbitrary calls, packed storage, LLVM and
+device backends remain outside these backend models. Mutable stores and
+aliases are confined to the small dense memory fragment. Neither model
+can certify just part of a computation.
+
+**Trust boundary.** The theorem relates the projected optimized IR to the
+modeled commands whose rendering matches the computation. It trusts Blade's
+IR projection, token spelling and body extraction, and assumes the semantics
+of the rendered C++ subset, including successful allocation, contiguous
+row-major storage, literal conversion and the runtime primitives. It does
+not prove the surrounding translation unit, output formatting, timing,
+external runtime or native compiler, nor does it validate the cached binary.
+IR rewrite coverage and backend coverage are separate properties.
+
 ---
 
 ## BladeCore.v (16 theorems) — the symmetry kernel at r = 2, d = 2
@@ -616,7 +969,8 @@ function of the tensor, reconstructing T(s·a, t·b) = Σ_k ε_k(s, t)·P_k
 tensors; the lower bound needs an integral domain with decidable equality
 (elimination), where Part B's determinant needed only a ring with 1 ≠ 0, so
 at r = 3 Part B stays the stronger statement; the upper bound holds at every
-cell, tied or free.
+cell, tied or free. The Lean port removes that difference: its lower bound
+needs only a commutative ring with 1 ≠ 0 ([The Lean layer](#the-lean-layer)).
 
 - **Permutations** (`pact_id`, `pact_assoc`, `pact_inv_l` / `pact_inv_r`,
   `pact_inj`; `perms_length`, `perms_NoDup`, `perms_spec`): image-list
@@ -2526,10 +2880,9 @@ across an accepted fragment that reserves its binder and leaves it usable.
 `dirty_use_witness`, `snapshot_witness` and `rebinding_loses_old_version`
 pin the overwrite, detachment and rebinding cases.
 
-The [comparison script](../proofs/check-structural-borrows.fsx) passes
-observations from the compiled assembly and CLI to Rocq. The finite input
-domain and the mapping from source to facts are in the
-[plan](plans/plan-identity-transpose-compute.md).
+`blade test proof-bridge` compares the walk's own functions with the Lean port of
+this model, on the transfers of one borrower and on corpus programs
+([The Lean layer](#the-lean-layer)).
 
 ## BladeBorrowLoop.v (15 theorems) — repeating the borrow walk
 
@@ -2678,9 +3031,11 @@ a candidate with an equal summary under the two commuting involution laws.
 It works even if a different algorithm constructs the swap list.
 
 `dispatch_mirror` proves the sign law and `dispatch_zero` proves the
-extra diagonal obligation for integer addition, subtraction and product.
+extra diagonal obligation for addition, subtraction and product over ℤ.
 The latter assumes the inputs actually have the promised structural zeros.
-Division has decision tests only. `wreath_needs_sign` identifies the
+For division, the bridge compares the compiler's route with Lean's
+`typedDispatch`. The corpus tests check the machine quotients and BL8013
+separately. `wreath_needs_sign` identifies the
 inheritance gate when any level is negative. The F# comparisons include
 the actual per-class read, transpose and diagonal choices.
 
@@ -2872,7 +3227,7 @@ captures from literals, and checks for doubling even under negation.
 The proof works for arbitrary interpretations of literal and capture
 tokens. A quotient carries the frontend's verdict on a nonzero literal.
 
-[The executable comparison](../proofs/check-view-float.fsx) projects typed
+[`blade test proof-bridge`](#the-lean-layer) projects typed
 Float32 and Float64 lambdas and compares the Release compiler's full
 `floatPairLaw` answer with `inspect`. It also checks inferred layouts on
 selected applications and generic calls through view aliases. These are

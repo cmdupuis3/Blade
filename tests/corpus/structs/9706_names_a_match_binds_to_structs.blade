@@ -1,0 +1,29 @@
+// TEST: Names A Match Pattern Binds To Structs And Sum Types
+// Gap G1442: every use of a name that a pattern bound to a struct or a sum type was BL9002 ("'r' was not declared"):
+// the name was taken for a constructor of the type.
+struct K { k: Float64, n: Int64 }
+struct L { a: K, v: Array<Float64 like Idx<2>> }
+type Shape = Circle : Float64 | Empty
+let d: Float64 = 2.0
+let kk = K { k = d, n = 1 }
+let l = L { a = kk, v = [1.0, 2.0] }
+let a = match (K { k = d, n = 1 }, 1) with | (r, n) -> r.k
+let b = match kk with | r -> r.k + 1.0
+let c = match (l, 1) with | (r, n) -> r.a.k + r.v(1) + reduce(r.v, (+))
+let e = match (Circle(3.0), 1) with | (s, n) -> match s with | Circle(x) -> x | Empty -> 0.0
+let f = match (kk, 1) with | (r, n) if r.n > 5 -> 1.0 | (r, n) -> 2.0 * r.k
+function g(p: K) = match (p, 1) with | (r, n) -> r.k + Float64(n)
+let h = g(kk)
+let i = match (kk, 1) with | (r, n) -> r
+let j = reduce((match (kk, 1) with | (r, n) -> method_for(l.v) <@> lambda(x) -> x * r.k |> compute), (+))
+let m = match (kk, 1) with | (r, n) -> { let q = r
+    q.k * 3.0 }
+// EXPECT: a = 2.0
+// EXPECT: b = 3.0
+// EXPECT: c = 7.0
+// EXPECT: e = 3.0
+// EXPECT: f = 4.0
+// EXPECT: h = 3.0
+// EXPECT: i = K { k = 2.0, n = 1 }
+// EXPECT: j = 6.0
+// EXPECT: m = 6.0

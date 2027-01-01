@@ -1,0 +1,10 @@
+// TEST: min and max give the NaN back, and it may be thrown away
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function f(x: Float64) -> Float64 = {
+    let r = max(1.0, min(2.0, x / x))
+    if x == 0.0 then 4.0 else r
+}
+let y = f(z)
+// EXPECT: y = 4.0

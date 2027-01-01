@@ -1,0 +1,9 @@
+// TEST: A Message Names The Kept Values As They Are Written (rejects)
+// The type the compiler makes for them has no name a program can write (decision G1008, step 2).
+// ERROR: BL4003
+// ERROR-CONTAINS: an axis over the EnumIdx type 'EnumIdx<["a", "c"]>' is one of its values
+type P = EnumIdx<["a", "b", "c"]>
+let static keep: Array<Bool like P> = [true, false, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, keep)
+let x = C(1)

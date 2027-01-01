@@ -1,0 +1,14 @@
+// TEST: Rectangular range, flat arithmetic, zip and scalar loads
+// The grid alone exceeds the old whole-program cell budget.
+type Row = Idx<9>
+type Col = Idx<65>
+let scale: Float64 = 0.5
+let grid = method_for(range<Row, Col>) <@> lambda(i,j) -> Float64(i) * scale - Float64(j) |> compute
+let sq = method_for(grid) <@> lambda(x) -> x * x + 1.0 |> compute
+let mix = method_for(zip(sq, grid)) <@> lambda(x,y) -> (x - y) / (x + 1.0) |> compute
+let last = grid(8,64)
+let corner = mix(0,0)
+let checkValue = sq(8,64) + last
+// EXPECT: last = -60.0
+// EXPECT: corner = 0.5
+// EXPECT: checkValue = 3541.0

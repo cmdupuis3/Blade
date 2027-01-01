@@ -1,0 +1,51 @@
+// TEST: Functions: a bare parameter handed on beside an array takes a cell and a row
+// Gap G1147: `k(z) = mul(ys, z)` had the rank of `ys` for `z`, and a scalar was refused.
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let two: Float64 = 2.0
+function mul(a, b) = a * b
+function second(a, b) = { let s = a + b; b }
+function k(z) = mul(ys, z)
+let a = k(two)
+let b = k(ys)
+let c = method_for(ys) <@> k |> compute
+function total(z) = reduce(mul(ys, z), (+))
+let d = total(two)
+let e = total(ys)
+let f = method_for(m) <@> total |> compute
+function last(z) = second(ys, z)
+let g = last(two)
+let h = last(ys)
+let l = lambda(z) -> reduce(mul(ys, z), (+))
+let i = l(two)
+let j = l(ys)
+// a generic function around the kernel
+function around(q: T^2, v: T^1) = method_for(q) <@> lambda(z) -> reduce(mul(v, z), (+)) |> compute
+let n = around(m, ys)
+// two parameters, either way round
+function flip(z, w) = mul(w, z)
+let o = flip(two, ys)
+let p = flip(ys, two)
+let q = flip(ys, ys)
+// the body that asks for a row reads the parameter as one, wherever it asks
+function rows(z) = reduce(mul(ys, z), (+)) + reduce(z, (+))
+let r = rows(ys)
+let s = method_for(m) <@> lambda(z) -> reduce(mul(ys, z), (+)) + reduce(z, (+)) |> compute
+let t = method_for(m) <@> lambda(z) -> reduce(second(ys, z), (+)) |> compute
+// EXPECT: a = [2.0, 4.0, 8.0]
+// EXPECT: b = [1.0, 4.0, 16.0]
+// EXPECT: c = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0], [4.0, 8.0, 16.0]]
+// EXPECT: d = 14.0
+// EXPECT: e = 21.0
+// EXPECT: f = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: g = 2.0
+// EXPECT: h = [1.0, 2.0, 4.0]
+// EXPECT: i = 14.0
+// EXPECT: j = 21.0
+// EXPECT: n = [[7.0, 14.0, 21.0], [28.0, 35.0, 42.0]]
+// EXPECT: o = [2.0, 4.0, 8.0]
+// EXPECT: p = [2.0, 4.0, 8.0]
+// EXPECT: q = [1.0, 4.0, 16.0]
+// EXPECT: r = 28.0
+// EXPECT: s = [23.0, 53.0]
+// EXPECT: t = [6.0, 15.0]

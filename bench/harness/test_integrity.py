@@ -121,6 +121,73 @@ class Eligibility(unittest.TestCase):
             self.assertFalse(stats.complete_arm({**arm, "samples": arm["samples"][:2]}, 3))
 
 
+class SlowRuns(unittest.TestCase):
+    """Decision G1209: only a slow control stops a block; a slow run of an arm is set aside by one
+    threshold in milliseconds for the whole block."""
+
+    def session(self):
+        s = run.Session.__new__(run.Session)
+        s.warnings, s.flags, s.failures, s.serial_valid = [], [], [], {}
+        s.opt = SimpleNamespace(drop_control_excursions=False)
+        return s
+
+    def judge(self, times):
+        s, blk = self.session(), {}
+        state = {arm: {"status": "ok", "samples": [
+            dict(kind="warmup", round=None, ok=True, time_s=9.0, excursion_dropped=False)] + [
+            dict(kind="round", round=i, ok=True, time_s=t, excursion_dropped=False) for i, t in enumerate(ts)]}
+            for arm, ts in times.items()}
+        with contextlib.redirect_stdout(io.StringIO()):
+            s._set_stalls_aside(SimpleNamespace(name="dot"), run.Regime.parse("mt8-licensed-native"), blk, state)
+        return blk, {arm: [x["round"] for x in e["samples"] if x["excursion_dropped"]] for arm, e in state.items()}
+
+    def test_one_loss_is_judged_alike_in_a_fast_and_a_slow_arm(self):
+        # 50 ms lost in an arm of 13 ms and in one of 66 ms: over 3x the median in the first alone
+        blk, aside = self.judge({"fast": [.013, .063, .013, .013, .013], "slow": [.066, .066, .116, .066, .066]})
+        self.assertEqual(aside, {"fast": [], "slow": []})
+        self.assertAlmostEqual(blk["stall_threshold_s"], .132)
+        blk, aside = self.judge({"fast": [.013, .163, .013, .013, .013], "slow": [.066, .066, .216, .066, .066]})
+        self.assertEqual(aside, {"fast": [1], "slow": [2]})
+        self.assertEqual([(x["arm"], x["round"]) for x in blk["excursions"]], [("fast", 1), ("slow", 2)])
+
+    def test_any_number_of_slow_runs_stops_nothing(self):
+        blk, aside = self.judge({"twin": [.006, .043, .043, .006, .006], "arm": [.011, .011, .011, .011, .06]})
+        self.assertEqual(aside, {"twin": [1, 2], "arm": [4]})
+        # the noise floor: a block of microseconds does not lose its runs to the timer
+        self.assertEqual(self.judge({"a": [1e-4, 5e-3, 1e-4]})[1], {"a": []})
+
+    def test_slow_runs_of_an_arm_do_not_end_the_session(self):
+        s = self.session()
+        s.run_timeout, s.affinity_for = lambda: 1.0, lambda regime: None
+        s.blocks = [{}]
+        a = run.ArmSpec.parse("blade-cpp")
+        regime = run.Regime.parse("serial-licensed-native")
+        state = {a.name: {"status": "ok", "samples": []}}
+        times = iter([.01, .01, .01, .05, .06])
+        with patch.object(run, "run_exe", side_effect=lambda *args: run.Sample(arm=a.name, ok=True, time_s=next(times), kind="round")):
+            for rnd in range(5):
+                s._run_validated(SimpleNamespace(name="dot", llvm_expected=True), regime, a, None, None, "round", rnd, state)
+        self.assertEqual((state[a.name]["status"], len(state[a.name]["samples"]), s.failures), ("ok", 5, []))
+
+    def test_a_slow_control_still_stops_the_block(self):
+        s = self.session()
+        slow = run.Sample(arm="compute", ok=True, time_s=.31, kind="control")
+        live = {"rec": {"spec": {"name": "compute"}, "samples": [dict(ok=True, time_s=.1)] * 3, "per_block": {}},
+                "b": None, "regime": run.Regime.parse("serial-licensed-native"), "ref": None, "k": None}
+        s.run_timeout = lambda: 1.0
+        s.affinity_for = lambda regime: None
+        with patch.object(run, "run_exe", return_value=slow), self.assertRaises(run.SessionAbort):
+            s.run_control(live, "control", 3, "dot/serial-licensed-native")
+
+    def test_statistics_without_the_runs_set_aside(self):
+        series = {"a": {0: 1.0, 1: 1.0, 2: 1.0}, "b": {0: 2.0, 1: 2.0, 2: 2.0, 3: 2.0, 4: 2.0, 5: 2.0}}
+        boot = run.RoundBootstrap(series, 2000, 1)
+        self.assertEqual(boot.ratio("b", "a", .1)["ci95"], [2.0, 2.0])   # draws with none of a's rounds included
+        arm = dict(status="ok", stats=dict(n=3, median=1.), samples=[
+            dict(kind="round", round=i, time_s=9. if i > 2 else 1., ok=True, excursion_dropped=i > 2) for i in range(5)])
+        self.assertTrue(stats.complete_arm(arm, 5))
+
+
 class Campaign(unittest.TestCase):
     def test_scan_labels_come_from_measurements(self):
         line = "  17  1.2  2  3  4  5  6\n"

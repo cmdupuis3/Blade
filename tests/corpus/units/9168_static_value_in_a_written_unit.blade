@@ -1,0 +1,22 @@
+// TEST: A `let static` converts into the unit it writes
+// Decision G769 (27 Dec): what unit-errors/9167 refuses, with the unit written.
+Unit meter
+Unit km = 1000 * meter
+let static d: Float64<km> = 2.0
+let static h: Float64<meter> = 500.0
+static function f(x) = x + h
+static function to_meters(x) -> Float64<meter> = x + h
+let static a: Float64<meter> = f(d)
+let static b: Float64<km> = f(d)
+let static c = to_meters(d)
+let static e = f(d) > d
+let g: Float64<meter> = f(d)
+let i = d + h
+let static j = d + h
+// EXPECT: a = 2500.0
+// EXPECT: b = 2.5
+// EXPECT: c = 2500.0
+// EXPECT: e = true
+// EXPECT: g = 2500.0
+// EXPECT: i = 2.5
+// EXPECT: j = 2.5

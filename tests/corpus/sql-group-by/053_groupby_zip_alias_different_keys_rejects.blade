@@ -1,11 +1,11 @@
 // TEST: GroupBy Zip Through A Let-Bound Alias Different Keys (rejects)
-// ERROR: BL3027 @ 19:23
+// ERROR: BL3027 @ 18:17
 // ERROR-CONTAINS: grouped by the SAME group_keys binding
 // The let-bound twin of 026: `let Z = zip(ga, gb); method_for(Z)` over two
 // INDEPENDENT groupings. Identical key values are not a row correspondence --
 // gk1 and gk2 are two separate partitions -- so the same-keys rule refuses it
-// at TYPECHECK, with the same code and message as the inline zip.
-//
+// at TYPECHECK, with the same code and message as the inline zip, where the zip is
+// written: it is a value there (G1084), wrong whether a loop walks it or not.
 // It used to skip that check: the alias arm of inferMethodForOperands ran
 // only the structural record agreement, so the program typechecked and died
 // in codegen's BL7004 multi-operand gate instead.

@@ -1,0 +1,7 @@
+// TEST: a number on its way into JSON text is a store (aborts)
+let z: Float64 = 0.0
+import display as d
+function text(x: Float64) -> String = d.json_num(x / x)
+let s = text(z)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'JSON text'

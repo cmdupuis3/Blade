@@ -1,0 +1,64 @@
+// TEST: A lambda applied where it is written, in a kernel, and a composition keep the units (rejects)
+// Gap G1326: a part of a composition converts nothing, so two scales in it are refused; kilometers and seconds are, always.
+// ERROR: BL3006 @ 49:18
+// ERROR: BL3006 @ 50:17
+// ERROR: BL3006 @ 51:20
+// ERROR: BL3006 @ 52:21
+// ERROR: BL3006 @ 53:19
+// ERROR: BL3006 @ 54:20
+// ERROR: BL3006 @ 55:22
+// ERROR: BL3006 @ 56:20
+// ERROR: BL3006 @ 57:19
+// ERROR: BL3006 @ 58:34
+// ERROR: BL3006 @ 59:41
+// ERROR: BL3006 @ 60:40
+// ERROR: BL3006 @ 62:21
+// ERROR: BL3006 @ 63:37
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function once(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> w + c)(v) |> compute
+    m(1) }
+function two(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w, z) -> w + z)(v, c) |> compute
+    m(1) }
+function nested(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (lambda(z) -> z + c)(w))(v) |> compute
+    m(1) }
+function members(a, c) = { let m = method_for(a) <@> lambda(v) -> { let t = (lambda(w) -> (w, c))(v)
+    t[0] + t[1] } |> compute
+    m(1) }
+function taken(a, c) = { let m = method_for(a) <@> lambda(v) -> { let (p, q) = (lambda(w) -> (w, c))(v)
+    max(p, q) } |> compute
+    m(1) }
+function beside(a, c) = { let m = method_for(a) <@> lambda(v) -> (lambda(w) -> (w, w))(v)[0] + c |> compute
+    m(1) }
+function composed(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> (w, c)) >> (lambda(p) -> p[0]))(v) + c |> compute
+    m(1) }
+function scaled(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w * c) >> (lambda(z) -> z / c))(v) + c |> compute
+    m(1) }
+function cells(a, c) = { let m = method_for(a) <@> lambda(v) -> (v, c)
+    let q = method_for(m) <@> lambda(p) -> p[0] + p[1] |> compute
+    q(1) }
+function part(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w + c) >> (lambda(z) -> z))(v) |> compute
+    m(1) }
+function second_part(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w) >> (lambda(z) -> z + c))(v) |> compute
+    m(1) }
+function of_a_tuple(a, c) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> (w, c)) >> (lambda(p) -> p[0] + p[1]))(v) |> compute
+    m(1) }
+let b = once(xs, s)
+let c = two(xs, s)
+let d = nested(xs, s)
+let e = members(xs, s)
+let f = taken(xs, s)
+let g = beside(xs, s)
+let i = composed(xs, s)
+let j = scaled(xs, s)
+let k = cells(xs, s)
+let l: Float64<meter> = part(xs, h)
+let m: Float64<meter> = second_part(xs, h)
+let n: Float64<meter> = of_a_tuple(xs, h)
+// at the top of a module
+let o = (method_for(xs) <@> lambda(x) -> (lambda(v) -> v + s)(x) |> compute)(1)
+let p: Float64<meter> = (method_for(xs) <@> lambda(x) -> ((lambda(v) -> v + h) >> (lambda(z) -> z))(x) |> compute)(1)

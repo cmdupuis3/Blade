@@ -75,7 +75,8 @@ let isReal (et: ElemType) = isFloat et || isInt et
 /// before this set is consulted; a name not listed declines.
 let totalMath : Set<string> =
     Set.ofList [ "exp"; "log"; "log10"; "sqrt"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"
-                 "asin"; "acos"; "atan"; "floor"; "ceil"; "abs" ]
+                 "asin"; "acos"; "atan"; "floor"; "ceil"; "round"; "trunc"; "sign"; "abs"
+                 "erf"; "log2"; "log1p"; "expm1" ]
 
 /// Two index records name the same index space: equal tags (or the same
 /// anonymous record) and the same static extent.
@@ -311,8 +312,8 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
                    | _ when isFloat eb -> ok ()
                    | _ -> refuse "integer ^ with a possibly negative exponent")
               | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe | IRAnd | IROr -> ok ()
-              // the binary math NAMES are enumerated: only these two are audited total
-              | IRMath2 ("atan2" | "log_base" | "libm.log_base") when isReal ea && isReal eb -> ok ()
+              // the binary math NAMES are enumerated: only these are audited total
+              | IRMath2 ("atan2" | "log_base" | "libm.log_base" | "hypot" | "min" | "max") when isReal ea && isReal eb -> ok ()
               | _ -> Error $"the body applies `{(operatorFunctionName op)}` outside the row-slot whitelist")
          | _ -> Error "the body has array-level arithmetic (only scalar arithmetic is admitted)")
     | IRCompute _ | IRApplyCombinator _ when moduleMap.IsSome -> rowOf e |> Result.map (fun (_, _, steps) -> steps)

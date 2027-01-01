@@ -1,0 +1,9 @@
+// TEST: json_array with a mask over another named axis (rejects)
+// ERROR: BL3027
+// ERROR-CONTAINS: DIFFERENT index types
+import display as d
+type I = Idx<4>
+type J = Idx<4>
+let x: Array<Float64 like I> = [0.5, 1.0, 2.25, 3.0]
+let w: Array<Float64 like J> = [0.0, 2.0, 0.0, 2.0]
+let s = d.json_array(x, w > 1.0)

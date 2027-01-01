@@ -1,0 +1,6 @@
+// TEST: round of a length is refused, as floor is; sign takes any unit (rejects)
+Unit meters
+let a: Float64<meters> = 1.5
+let s = sign(a)
+let r = round(a)
+// ERROR: BL3006

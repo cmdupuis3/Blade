@@ -39,7 +39,7 @@
 ///   ROUTE 1, FLAT FILTER: odometer over the whole box in lex order,
 ///   keeping the cells whose conjunct conjunction is true. Every box cell
 ///   is visited; the predicate is the only thing consulted.
-///   ROUTE 2, ARROW HEADS (the `ck` arrow of BladeCompound.v:50-66 read as
+///   ROUTE 2, ARROW HEADS (the `ck` arrow of proof link compound-arrow-heads read as
 ///   an algorithm): extend a PREFIX one field at a time, and keep a prefix
 ///   only if it HAS A COMPLETION (`has_completion` / `ck_heads`) -- some
 ///   assignment of the remaining fields making the full cell satisfy the
@@ -117,12 +117,13 @@ type BoxField = FieldBox
 /// fence's `extent`, re-exported under the name this layer's arithmetic uses.
 let fieldExtent (f: BoxField) : int64 = extent f
 
-/// The box volume as an int64 (no overflow argument needed below the cap, and
-/// int64 keeps the CAP CHECK itself honest for declarations far above it).
+/// The box volume as an int64, the largest one for a box past it (three fields of
+/// 2^31 values wrapped to a small number, and the box was enumerated).
 /// The VOLUME and its cap are this layer's, not the fence's -- the fence knows
 /// only per-field extents.
 let boxVolume (fields: BoxField list) : int64 =
-    fields |> List.fold (fun acc f -> acc * fieldExtent f) 1L
+    let cells = fields |> List.fold (fun acc f -> acc * max bigint.Zero (bigint f.Hi - bigint f.Lo + bigint.One)) bigint.One
+    if cells > bigint System.Int64.MaxValue then System.Int64.MaxValue else int64 cells
 
 /// The result of a counting call: the box it was taken over, the solutions as
 /// VALUES in lex-ascending order, and the computed cardinality.
@@ -215,7 +216,7 @@ let private routeFlat
 // ROUTE 2 -- the ck arrow: prefix extension filtered by has_completion
 
 /// `has_completion prefix` -- does SOME assignment of the remaining fields
-/// complete this prefix to a solution? BladeCompound.v:50-66's
+/// complete this prefix to a solution? The model's
 /// satisfiability-filtered arrow head test, and the whole reason route 2 is
 /// a different algorithm: it decides membership of a PARTIAL tuple, which
 /// route 1 has no notion of at all. Short-circuits on the first completion
@@ -262,7 +263,7 @@ let private hasCompletion
 /// Lex order is inherited structurally: the level list is kept in the
 /// order prefixes were extended, and each prefix is extended in ascending
 /// value order, so the level list is lex-sorted at every level
-/// (BladeLex.v:119's `enumA_lex_sorted`, inherited by ck at :151). Nothing
+/// (proof link compound-arrow-heads, `enumA_lex_sorted`). Nothing
 /// sorts anything here -- if that inheritance were wrong, the ORDER half
 /// of the certificate is what would catch it.
 let private routeHeads

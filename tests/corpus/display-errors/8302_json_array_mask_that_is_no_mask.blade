@@ -1,0 +1,6 @@
+// TEST: json_array with a mask of numbers (rejects)
+// ERROR: BL3007
+// ERROR-CONTAINS: the mask must be a dense Bool array
+import display as d
+let x: Array<Float64 like Idx<3>> = [0.5, 1.0, 2.25]
+let s = d.json_array(x, x)

@@ -1,0 +1,8 @@
+// TEST: A Dense Array First Beside A Filtered One (rejects)
+// The C++ compiler refused the program (BL9002).
+// ERROR: BL3016
+// ERROR-CONTAINS: write it first
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+let ws: Array<Float64 like Idx<2>> = [0.5, 0.25]
+let x = ws * c

@@ -1,0 +1,110 @@
+// Which symmetries of SPACE can a motion with position and velocity have?
+//
+// A rotation of space turns the position and the velocity together, and the next
+// position and velocity with them. Two questions:
+//
+//   lie.allowed_motion(q, v, q2, v2, key)    the most symmetries the motion can have, in
+//                                            ANY smooth coordinates; -1 is "no answer"
+//   lie.discover_motion(q, v, q2, v2, key)   how many rotations it has in THESE ones
+//
+// Why not `lie.allowed` on the six numbers (q, v)? Its answer is about all maps of six
+// numbers, and every damped oscillator turns in its own (position, velocity) plane. That
+// is a symmetry of the motion, but not one of space.
+//
+// Three motions of a point in three dimensions, all from the same round cloud, so that
+// only the motion can break a symmetry:
+//
+//   central   pulled to the centre, the same in every direction     3 symmetries
+//   magnet    pulled to an axis and turned about it                 1
+//   springs   three springs of different stiffness                  0
+//
+// The caps are measured through a distorting lens. It maps positions, and its derivative
+// maps velocities.
+
+import lie
+import rand as r
+import ad
+
+type Sample = Idx<4000>
+type Space = Idx<3>
+type State = Idx<6>
+type Cloud = Array<Float64 like Sample, Space>
+
+let q: Cloud = r.normal_at(21, 1, 0, [4000, 3])
+let v: Cloud = 1.2 * r.normal_at(21, 2, 0, [4000, 3])
+
+// ---- the motions: 0 central, 1 magnet, 2 springs ----
+function force(law: Int64, s: Array<Float64 like State>, i: Int64) -> Float64 = {
+    let ring = s(0) * s(0) + s(1) * s(1)
+    if law == 0 then -1.5 * s(i) / sqrt(1.0 + 0.3 * (ring + s(2) * s(2))) - 0.2 * s(i + 3)
+    else if law == 1 then {
+        let turn = 0.9 + 0.5 * tanh(s(2))
+        let pull = 1.2 / sqrt(1.0 + 0.2 * ring)
+        if i == 0 then -pull * s(0) - turn * s(4) - 0.2 * s(3)
+        else if i == 1 then -pull * s(1) + turn * s(3) - 0.2 * s(4)
+        else -2.4 * s(2) + 0.5 * tanh(ring) - 0.2 * s(5)
+    } else {
+        let next = tanh(s((i + 1) % 3))
+        let stiff: Float64 = if i == 0 then 0.8 else if i == 1 then 1.8 else 3.2
+        0.4 * next * next - stiff * s(i) - 0.2 * s(i + 3)
+    }
+}
+// time 0.8 in 16 midpoint steps
+function half(law: Int64, s: Array<Float64 like State>, at: Array<Float64 like State>, dt: Float64) -> Array<Float64 like State> =
+    method_for(range<State>) <@> lambda(k) -> s(k) + dt * (if Int64(k) < 3 then at(Int64(k) + 3) else force(law, at, Int64(k) - 3)) |> compute
+function advance(law: Int64, start: Array<Float64 like State>) -> Array<Float64 like State> = {
+    let rec path: Array<Float64 like Idx<17>, State> =
+        match path with
+        | zero -> zero
+        | zero :: k -> zero :: start
+        | prefix :: k -> prefix :: half(law, prefix(k - 1), half(law, prefix(k - 1), prefix(k - 1), 0.025), 0.05)
+    path(16)
+}
+function later(law: Int64, q: Cloud, v: Cloud) -> Array<Float64 like Sample, State> =
+    method_for(range<Sample>) <@> lambda(a) -> {
+        let start: Array<Float64 like State> = method_for(range<State>) <@> lambda(k) -> if Int64(k) < 3 then q(a, Int64(k)) else v(a, Int64(k) - 3) |> compute
+        advance(law, start)
+    } |> compute
+function positions(s: Array<Float64 like Sample, State>) -> Cloud = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> s(a, Int64(i)) |> compute
+function velocities(s: Array<Float64 like Sample, State>) -> Cloud = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> s(a, Int64(i) + 3) |> compute
+
+// ---- the lens: smooth, and it can be undone ----
+function lens(x: Float64, y: Float64, h: Float64, i: Int64) -> Float64 = {
+    let a = x + 0.5 * y * tanh(y)
+    let c = h * exp(0.4 * tanh(a)) + 0.5 * sin(y)
+    let b = y + 0.5 * tanh(c - 0.5 * a)
+    if i == 0 then a else if i == 1 then b else c
+}
+function watch(q: Cloud) -> Cloud =
+    method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> lens(q(a, 0), q(a, 1), q(a, 2), Int64(i)) |> compute
+function lens_speed(q: Array<Float64 like Space>, v: Array<Float64 like Space>, i: Int64) -> Float64 = {
+    let (value, slope) = ad.jvp(lens)(q(0), q(1), q(2), i, v(0), v(1), v(2))
+    slope
+}
+function watch_speed(q: Cloud, v: Cloud) -> Cloud =
+    method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> lens_speed(q(a), v(a), Int64(i)) |> compute
+
+let central = later(0, q, v)
+let magnet = later(1, q, v)
+let springs = later(2, q, v)
+let seen = watch(q)
+let seen_speed = watch_speed(q, v)
+
+function cap_of(seen: Cloud, speed: Cloud, s: Array<Float64 like Sample, State>) =
+    lie.allowed_motion(seen, speed, watch(positions(s)), watch_speed(positions(s), velocities(s)), 1)
+let (central_cap, central_evidence, central_alone) = cap_of(seen, seen_speed, central)
+let (magnet_cap, magnet_evidence, magnet_alone) = cap_of(seen, seen_speed, magnet)
+let (springs_cap, springs_evidence, springs_alone) = cap_of(seen, seen_speed, springs)
+
+// ---- without the lens: count, on the first 1500 samples ----
+function some(x: Cloud) -> Array<Float64 like Idx<1500>, Space> = method_for(range<Idx<1500>>, range<Space>) <@> lambda(a, i) -> x(Int64(a), i) |> compute
+let (central_count, central_gens, central_rungs) = lie.discover_motion(some(q), some(v), some(positions(central)), some(velocities(central)), 1)
+let (magnet_count, magnet_gens, magnet_rungs) = lie.discover_motion(some(q), some(v), some(positions(magnet)), some(velocities(magnet)), 1)
+let (springs_count, springs_gens, springs_rungs) = lie.discover_motion(some(q), some(v), some(positions(springs)), some(velocities(springs)), 1)
+
+// EXPECT: central_cap = 3
+// EXPECT: magnet_cap = 1
+// EXPECT: springs_cap = 0
+// EXPECT: central_count = 3
+// EXPECT: magnet_count = 1
+// EXPECT: springs_count = 0

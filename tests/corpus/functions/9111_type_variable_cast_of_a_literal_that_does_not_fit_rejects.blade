@@ -1,0 +1,18 @@
+// TEST: Functions: a literal under `T(..)` must fit the instance, and T must be a number (rejects)
+// Decision G1087: only an integer literal reaches an integer instance.
+// ERROR: BL3020 @ 9:15
+// ERROR: BL3020 @ 11:13
+// ERROR: BL3019 @ 13:14
+// ERROR: BL3019 @ 15:14
+// ERROR: BL3019 @ 17:14
+let u: Nat32 = 5
+function below(x: T) = x + T(-1)
+let a = below(u)
+function far(x: T) = x + T(5000000000)
+let b = far(1)
+function flag(x: T) = { let q = T(0); x }
+let c = flag(true)
+function half(x: T) = x + T(0.5)
+let d = half(1)
+function mean(row: T^1) = reduce(row, (+)) / T(extents(row))
+let e = mean([1, 2])

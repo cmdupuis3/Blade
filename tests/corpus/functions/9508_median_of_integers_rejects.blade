@@ -1,0 +1,4 @@
+// TEST: stats: a median of integers is refused at the call (it need not be an integer) (rejects)
+from stats import median
+let m = median([3, 4, 6])
+// ERROR: BL3019

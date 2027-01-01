@@ -1,0 +1,30 @@
+// TEST: A join of maps inside a part of a composition, in one scale
+// Gap G1326: such a part converts nothing, and it was refused whatever it met.
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function own(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    let (p, q) = reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> z * 2.0), (+))
+    p + q }) >> (lambda(y) -> y))(v) |> compute
+    m(1) }
+function beside(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    let (p, q) = reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> d), (+))
+    p + q }) >> (lambda(y) -> y))(v) |> compute
+    m(1) }
+function passed_on(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> { let L = method_for([w, w])
+    reduce((L <@> lambda(z) -> z) <&!> (L <@> lambda(z) -> d), (+)) }) >> (lambda(p) -> p[0] + p[1]))(v) |> compute
+    m(1) }
+function no_join(a) = { let m = method_for(a) <@> lambda(v) -> ((lambda(w) -> w + d) >> (lambda(y) -> y))(v) |> compute
+    m(1) }
+let b: Float64<meter> = own(xs)
+let c: Float64<meter> = beside(xs)
+let e: Float64<meter> = passed_on(xs)
+let f: Float64<meter> = no_join(xs)
+// EXPECT: b = 12000.0
+// EXPECT: c = 8000.0
+// EXPECT: e = 8000.0
+// EXPECT: f = 4000.0

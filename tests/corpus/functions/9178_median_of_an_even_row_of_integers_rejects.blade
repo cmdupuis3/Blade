@@ -1,0 +1,6 @@
+// TEST: stats: the median of [1, 2] is 1.5, so an even row of integers is refused, not rounded to 1 (rejects)
+from stats import median
+let m = median([1, 2])
+let n = median([Int64(1), Int64(4)])
+// ERROR: BL3019 @ 2:16
+// ERROR: BL3019 @ 3:16

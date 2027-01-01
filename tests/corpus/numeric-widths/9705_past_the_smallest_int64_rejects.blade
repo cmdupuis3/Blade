@@ -1,0 +1,18 @@
+// TEST: Literals Past The Smallest Int64, And It Under Other Types (rejects)
+// The next number down has no integer type; a binary minus is no sign; a Nat64 and an Int32 do not hold it;
+// and parentheses do not turn a literal past Int64's range into a wrapped Int64.
+let a: Int64 = -9223372036854775809
+let one: Int64 = 1
+let b = one - 9223372036854775808
+let c: Nat64 = -9223372036854775808
+let d: Int32 = -9223372036854775808
+let n: Nat64 = 1
+let e = n + -9223372036854775808
+let f: Int64 = (18446744073709551615)
+// ERROR: BL3020 @ 3:16-3:36
+// ERROR: BL3020 @ 5:15-5:34
+// ERROR: BL3020 @ 6:16-6:36
+// ERROR: BL3020 @ 7:16-7:36
+// ERROR: BL3020 @ 9:13-9:33
+// ERROR: BL3020 @ 10:16-10:38
+// ERROR-CONTAINS: no integer type holds it

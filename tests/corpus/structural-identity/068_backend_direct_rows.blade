@@ -1,0 +1,19 @@
+// TEST: Backend Default Widths And Destination Row Transpose
+// Eight source rows select the flat destination-row copy when enabled.
+// A later store must not change the snapshot, and F keeps its negative zero.
+let A: Array<Int32 like Idx<8>, Idx<2>> = [[1,2], [3,4], [5,6], [7,8], [9,10], [11,12], [13,14], [15,16]]
+let T = transpose(A, [0, 1])
+A(2,1) = -20
+let old = T(1,2)
+let F = [-0.0, 1.25, 3.5]
+let G = F
+F(1) = 4.5
+let saved = G(1)
+let one: Array<Int64 like Idx<1>> = [10]
+let answer = 42
+// EXPECT: T = [1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16]
+// EXPECT: old = 6
+// EXPECT: F = [-0.0, 4.5, 3.5]
+// EXPECT: saved = 1.25
+// EXPECT: one = [10]
+// EXPECT: answer = 42

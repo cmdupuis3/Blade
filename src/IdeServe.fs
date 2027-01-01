@@ -469,12 +469,12 @@ let installRenderLane (compile: RenderCompile) (run: RenderRun) =
     renderCompile <- Some compile
     renderRun <- Some run
 
-/// One row, one column per camera slot. "R" round-trips a Float64 exactly, so
-/// the value the client chose is the value the picture is computed from.
+/// One row, one column per camera slot, each a Float64 that round-trips
+/// exactly, so the value the client chose is the value the picture is computed
+/// from. A whole number keeps its point: a row `1,0` would make the table
+/// Int64, and the program that reads the camera would not compile.
 let cameraCsvText (values: float list) : string =
-    (values
-     |> List.map (_.ToString("R", Globalization.CultureInfo.InvariantCulture))
-     |> String.concat ",") + "\n"
+    (values |> List.map Blade.CsvProvider.CsvWrite.floatCell |> String.concat ",") + "\n"
 
 /// Rewrite `source` so each binding in `names` reads its value out of the CSV at
 /// `csvPath` rather than carrying a literal, and hand back the whole program.

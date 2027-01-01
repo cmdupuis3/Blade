@@ -1110,6 +1110,13 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
             (match subst.Resolve arr.Type with
              | ArrayElem at -> judgeSubscripts arr at args
              | _ -> [])
+        // A verb of a file provider keeps the form of an application whose head has the type of the array it reads
+        // (`nc.stream(view)`, `load_compound`, `read_window`, a masked read's raw half): its arguments are operands,
+        // not subscripts. Known by the type of the object, a provider's module, so a new verb needs no entry here.
+        | TExprApp ({ Kind = TExprField (provider, _, _) }, _)
+            when (match subst.Resolve provider.Type with
+                  | IRTNamed name -> (Blade.ProviderRegistry.tryFind name).IsSome
+                  | _ -> false) -> []
         | TExprApp (f, args) ->
             (match subst.Resolve f.Type with
              | ArrayElem at -> judgeSubscripts f at args

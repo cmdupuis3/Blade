@@ -1,4 +1,5 @@
 // TEST: Two Scales Of One Unit Meet In A Lambda With No Annotation (G769)
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 Unit meter
 Unit second
 Unit km = 1000 * meter
@@ -10,16 +11,16 @@ let far = h > 1.0
 let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
 let hs: Array<Float64<meter> like Idx<2>> = [500.0, 100.0]
 let rows: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
-let right = method_for(xs) <@> lambda(x) -> x + h |> compute
-let left = method_for(xs) <@> lambda(x) -> h + x |> compute
-let zipped = method_for(zip(xs, hs)) <@> lambda(x, y) -> x + y |> compute
-let outer = method_for(xs, hs) <@> lambda(x, y) -> x - y |> compute
-let row = method_for(rows) <@> lambda(q) -> reduce(q, (+)) + h |> compute
-let stage = (lambda(x) -> x + h) <$> (method_for(xs) <@> lambda(x) -> x) |> compute
-let nested = method_for(xs) <@> lambda(x) -> reduce(method_for(hs) <@> lambda(y) -> x + y, (+)) |> compute
-let block = method_for(xs) <@> lambda(x) -> { let y = 0.0 - x
+let right: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> x + h |> compute
+let left: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> lambda(x) -> h + x |> compute
+let zipped: Array<Float64<km> like Idx<2>> = method_for(zip(xs, hs)) <@> lambda(x, y) -> x + y |> compute
+let outer: Array<Float64<km> like Idx<2>, Idx<2>> = method_for(xs, hs) <@> lambda(x, y) -> x - y |> compute
+let row: Array<Float64<km> like Idx<2>> = method_for(rows) <@> lambda(q) -> reduce(q, (+)) + h |> compute
+let stage: Array<Float64<km> like Idx<2>> = (lambda(x) -> x + h) <$> (method_for(xs) <@> lambda(x) -> x) |> compute
+let nested: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> reduce(method_for(hs) <@> lambda(y) -> x + y, (+)) |> compute
+let block: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> { let y = 0.0 - x
     y + h } |> compute
-let applied = (lambda(x) -> x + h)(d)
+let applied: Float64<km> = (lambda(x) -> x + h)(d)
 let annotated = method_for(xs) <@> lambda(x: Float64<km>) -> x + h |> compute
 let total: Float64<meter> = reduce(method_for(xs) <@> lambda(x) -> x + h, (+))
 // EXPECT: right = [1.5, 2.5]

@@ -868,7 +868,13 @@ let private entryPoint (e: LibExport) : string list =
                 for (j, q) in ps do
                     if q.Axes.IsSome && i <> j && (not q.IsMut || i < j) then
                         yield $"        blade_lib::require_apart(in[{i}], {cppString p.Name}, in[{j}], {cppString q.Name});" ]
-    let actuals = ps |> List.map (fun (i, p) -> if p.Axes.IsSome then $"a{i}.array" else $"a{i}") |> String.concat ", "
+    // A function that cannot say by a rule whose array it returns (Facts.HandsUp) gives the ones it made to a holder of its
+    // caller's, a hidden last argument. The holder here frees what no result names; `leave` takes the results out of it once
+    // `put` has them, and the ledger sweeps the lengths they were read with.
+    let handsUp = not (Blade.CodeGenExprSupport.handUpParams e.Function.Id).IsEmpty
+    let actuals =
+        (ps |> List.map (fun (i, p) -> if p.Axes.IsSome then $"a{i}.array" else $"a{i}")) @ (if handsUp then [ "&holder" ] else [])
+        |> String.concat ", "
     // `::`: a function named like one of the entry point's own locals (`r`, `a0`) is still the function.
     let call = $"::{sanitizeCppName e.Function.Name}({actuals})"
     let mutMask = ps |> List.sumBy (fun (i, p) -> if p.IsMut then 1UL <<< i else 0UL)
@@ -896,14 +902,21 @@ let private entryPoint (e: LibExport) : string list =
             @ [ $"        {{ static const blade_lib::Group groups[] = {{ {groupTable groups} }}; results.put(out[{k}], {value}, groups, {groups.Length}); }}" ]
         | LibTuple parts -> parts |> List.mapi (fun i p -> put $"std::get<{i}>({value})" p) |> List.concat
     let puts = put "r" e.Result
+    let rec leaves (value: string) (r: LibResult) : string list =
+        Blade.StackGuard.check "library exports" Blade.Ast.noSpan
+        match r with
+        | LibUnit | LibScalar _ -> []
+        | LibArray _ -> [ $"        holder.leave({value});" ]
+        | LibTuple parts -> parts |> List.mapi (fun i p -> leaves $"std::get<{i}>({value})" p) |> List.concat
     packedTables @
     [ $"// {e.Function.SourceName}"
       $"BLADE_EXPORT int32_t {e.Symbol}(const blade_array* in, blade_array* out) {{"
       "    (void)in; (void)out;"
       "    return blade_lib::call([&]() {" ]
     @ args @ compiledExtents @ sameExtents @ indices @ apart
+    @ (if handsUp then [ "        nested_array_utilities::frame_pools holder;" ] else [])
     @ (if puts.IsEmpty then [ $"        {call};" ]
-       else [ $"        blade_lib::Results results(in, {ps.Length}, {mutMask}ULL);"; $"        auto r = {call};" ] @ puts)
+       else [ $"        blade_lib::Results results(in, {ps.Length}, {mutMask}ULL);"; $"        auto r = {call};" ] @ puts @ (if handsUp then leaves "r" e.Result else []))
     @ [ "    });"; "}"; "" ]
 
 let entryPoints (exports: LibExport list) : string list = "" :: (exports |> List.collect entryPoint)

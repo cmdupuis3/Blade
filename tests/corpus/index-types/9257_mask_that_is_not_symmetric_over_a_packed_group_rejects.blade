@@ -1,0 +1,8 @@
+// TEST: A Mask That Is Not Symmetric Over A Packed Group (rejects)
+// Decision G1095, point 3: `decompact` first is the spelling, and the message says so.
+// ERROR: BL3007
+// ERROR-CONTAINS: decompact
+type J = Idx<3>
+let S: Array<Float64 like SymIdx<2, J>> = method_for(range<SymIdx<2, J>>) <@> lambda(b, c) -> Float64(b) + Float64(c) |> compute
+let D: Array<Bool like J, J> = [[true, false, true], [true, true, true], [false, false, true]]
+let C = compound(S, D)

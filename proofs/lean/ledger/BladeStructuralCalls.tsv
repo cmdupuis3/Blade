@@ -1,0 +1,23 @@
+rocq_name	status	lean_ref	note
+position_spec	ported	Blade.StructuralCalls.position_spec	
+position_prefix	ported	Blade.StructuralCalls.position_prefix	
+position_append	ported	Blade.StructuralCalls.position_append	
+finish_prefix	ported	Blade.StructuralCalls.finish_prefix	
+number_stable	ported	Blade.StructuralCalls.number_stable	
+class_witness	ported	Blade.StructuralCalls.class_witness	
+classes_exact	ported	Blade.StructuralCalls.classes_exact	
+opaque_fresh	ported	Blade.StructuralCalls.opaque_fresh	
+opaque_unique	ported	Blade.StructuralCalls.opaque_unique	
+odd_cons	ported	Blade.StructuralCalls.odd_cons	
+payload_parity	ported	Blade.StructuralCalls.payload_parity	
+normal_payload	ported	Blade.StructuralCalls.normal_payload	
+normal_perm	ported	Blade.StructuralCalls.normal_perm	
+checked_normalization	ported	Blade.StructuralCalls.checked_normalization	
+compact_iff	ported	Blade.StructuralCalls.compact_iff	
+alias_substitution	ported	Blade.StructuralCalls.alias_substitution	
+canonical_agrees_with_dense	ported	Blade.StructuralCalls.canonical_agrees_with_dense	
+normalize_frozen_call	ported	Blade.StructuralCalls.normalize_frozen_call	
+double_swap_boundary	ported	Blade.StructuralCalls.double_swap_boundary	
+perm_append	ported	Blade.StructuralCalls.perm_append	
+payload_append	ported	Blade.StructuralCalls.payload_append	
+structural_substitution	ported	Blade.StructuralCalls.structural_substitution	

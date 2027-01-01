@@ -1,0 +1,25 @@
+rocq_name	status	lean_ref	note
+Rsumf_le	mathlib	Finset.sum_le_sum	Rsumf f n is ∑ i ∈ Finset.range n, f i
+Rsumf_nonneg	mathlib	Finset.sum_nonneg	Rsumf f n is ∑ i ∈ Finset.range n, f i
+Rsumf_abs	mathlib	Finset.abs_sum_le_sum_abs	Rsumf f n is ∑ i ∈ Finset.range n, f i
+Rsumf_term_le	mathlib	Finset.single_le_sum	Rsumf f n is ∑ i ∈ Finset.range n, f i
+Rsumf_minus	mathlib	Finset.sum_sub_distrib	Rsumf f n is ∑ i ∈ Finset.range n, f i
+Rsumf_scale_r	mathlib	Finset.sum_mul	Rsumf f n is ∑ i ∈ Finset.range n, f i; the equation is read from right to left
+dot_bound	ported	Blade.Reals.SmoothRank.dot_bound	Rsumf f n is ∑ i ∈ Finset.range n, f i
+finite_delta	ported	Blade.Reals.SmoothRank.finite_delta	
+Rabs_le_iff	mathlib	abs_le	
+dist_nonneg	ported	Blade.Reals.SmoothRank.dist_nonneg	
+dist_refl	ported	Blade.Reals.SmoothRank.dist_refl	
+coord_le_dist	ported	Blade.Reals.SmoothRank.coord_le_dist	
+diff_at_local	ported	Blade.Reals.SmoothRank.diff_at_local	diff_at is the Rocq file's own epsilon-delta definition, kept
+diff_at_unique	ported	Blade.Reals.SmoothRank.diff_at_unique	
+chain_rule	ported	Blade.Reals.SmoothRank.chain_rule	
+smooth_rank_bound	ported	Blade.Reals.SmoothRank.smooth_rank_bound	through RankDomain.factor_rows_dependent; Rsumf f n is ∑ i ∈ Finset.range n, f i
+pow_two_point	ported	Blade.Reals.SmoothRank.pow_two_point	from Mathlib's hasDerivAt_pow; INR is the cast
+Ppow_diff	ported	Blade.Reals.SmoothRank.Ppow_diff	
+Ppow_diff'	ported	Blade.Reals.SmoothRank.Ppow_diff'	
+IZR_zpow	mathlib	Int.cast_pow	zpow is the power of Int, IZR the cast
+moment_summary_needs_r_smooth_coordinates	ported	Blade.Reals.SmoothRank.moment_summary_needs_r_smooth_coordinates	the let x is written out as fun i => (i : ℝ)
+squaring_needs_min_N_H_smooth_coordinates	ported	Blade.Reals.SmoothRank.squaring_needs_min_N_H_smooth_coordinates	the let x is written out as fun i => ((i + 1 : ℕ) : ℝ)
+ofnat_R	dropped		a conversion between two readings of a nat in R; in Lean ofnat and INR are the same cast, so both sides are the same term
+power_never_closes_R	ported	Blade.Reals.SmoothRank.power_never_closes_R	the instance of Blade.Prouhet.power_never_closes at ℝ; rpow is the power

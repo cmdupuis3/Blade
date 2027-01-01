@@ -385,7 +385,7 @@ smoke evidence resets; the mt8 group-A blocks are re-run; the superseded numbers
 RESULTS.md §5 as an appendix record. Option (B) (no arm threads preparation) and (C) (keep
 and label) were rejected: (A) is what the matched-permission rule already said.
 
-**D45 — Isolated-excursion rule (user decision, 2026-10-18).** The always-abort 3x rule
+**D45 — Isolated-excursion rule (user decision, 2026-10-18; its abort half replaced on 2026-12-27, RESULTS.md section 12.2).** The always-abort 3x rule
 lost the saxpy mt8 block to a single 43 ms stall of a 6 ms input-only twin with both
 controls normal. Decided: an isolated single-run excursion (controls normal in that round)
 is dropped and recorded (sample kept in the bundle, marked, excluded from inference,

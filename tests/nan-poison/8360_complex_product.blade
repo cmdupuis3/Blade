@@ -1,0 +1,8 @@
+// TEST: a complex product recovers an infinity out of a NaN: it decides (aborts)
+let z: Float64 = 0.0
+let inf = 1.0 / z
+let one: Complex128 = complex(1.0, 1.0)
+function f(q: Complex128, x: Float64) -> Complex128 = complex(x, z / z) * q
+let y = f(one, inf)
+// ABORT: BL8018
+// ABORT: a NaN would decide `*` while computing 'f'

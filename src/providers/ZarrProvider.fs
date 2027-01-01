@@ -13,7 +13,8 @@
 //   - C (row-major) order; v2 order "F" is rejected (v3 F-order arrives as
 //     a transpose codec, already rejected).
 //   - Numeric dtypes only: f4/f8 and the integer codings (collapsed to
-//     ETInt64, mirroring NetcdfProvider.ncTypeToElemType).
+//     ETInt64, unsigned ones to ETNat32 or ETNat64, mirroring
+//     NetcdfProvider.ncTypeToElemType).
 //
 // Missing chunk files read as fill_value; a missing chunk with a null
 // fill_value (v2) is a loud error, never silent zeros. Edge chunks are stored
@@ -324,10 +325,13 @@ type ZarrVarData = {
 and ZarrPayload =
     | ZFloats of float[]
     | ZInts of int64[]
+    /// An unsigned array's cells, and the type they are read as (`ZarrDtype.Elem`).
+    | ZNats of cells: uint64[] * elem: ElemType
 
 // Dtype tables
 
-/// v2-style normalized code -> dtype record (the integer collapse to ETInt64 mirrors ncTypeToElemType).
+/// v2-style normalized code -> dtype record. A signed integer is an Int64 at every width; an unsigned one is a Nat32
+/// (8, 16 and 32 bits) or a Nat64 (decision G824), as in NetcdfProvider.ncTypeToElemType.
 let private dtypeOfCode (code: string) : Result<ZarrDtype, string> =
     match code with
     | "f4" -> Ok { Code = "f4"; Elem = ETFloat32; ByteSize = 4; IsFloat = true }
@@ -336,10 +340,10 @@ let private dtypeOfCode (code: string) : Result<ZarrDtype, string> =
     | "i2" -> Ok { Code = "i2"; Elem = ETInt64; ByteSize = 2; IsFloat = false }
     | "i4" -> Ok { Code = "i4"; Elem = ETInt64; ByteSize = 4; IsFloat = false }
     | "i8" -> Ok { Code = "i8"; Elem = ETInt64; ByteSize = 8; IsFloat = false }
-    | "u1" -> Ok { Code = "u1"; Elem = ETInt64; ByteSize = 1; IsFloat = false }
-    | "u2" -> Ok { Code = "u2"; Elem = ETInt64; ByteSize = 2; IsFloat = false }
-    | "u4" -> Ok { Code = "u4"; Elem = ETInt64; ByteSize = 4; IsFloat = false }
-    | "u8" -> Ok { Code = "u8"; Elem = ETInt64; ByteSize = 8; IsFloat = false }
+    | "u1" -> Ok { Code = "u1"; Elem = ETNat32; ByteSize = 1; IsFloat = false }
+    | "u2" -> Ok { Code = "u2"; Elem = ETNat32; ByteSize = 2; IsFloat = false }
+    | "u4" -> Ok { Code = "u4"; Elem = ETNat32; ByteSize = 4; IsFloat = false }
+    | "u8" -> Ok { Code = "u8"; Elem = ETNat64; ByteSize = 8; IsFloat = false }
     | other -> Error $"unsupported dtype '{other}' (numeric f4/f8/i*/u* only -- bool, complex, datetime and string dtypes are not supported)"
 
 /// v2 dtype string ("<f8", "|i1", ">f4"): byte-order char + code.
@@ -400,6 +404,10 @@ let private parseFill (where_: string) (isFloat: bool) (el: JsonElement option) 
             else
                 match e.TryGetInt64() with
                 | true, n -> Ok (FillInt n)
+                | _ ->
+                // (past Int64's range: a uint64's fill, kept as its 64 bits)
+                match e.TryGetUInt64() with
+                | true, n -> Ok (FillInt (int64 n))
                 | _ -> Ok (FillInt (int64 (e.GetDouble())))
         | JsonValueKind.String ->
             (match e.GetString(), isFloat with
@@ -1023,7 +1031,10 @@ let readArrayDataFrom (src: ChunkSource) (meta: ZarrArrayMeta) : Result<ZarrVarD
                         copy (d + 1) (gBase + (basePos + l) * gStrArr[d]) (cBase + l * cStrArr[d])
             if total > 0 then copy 0 0 0
         Ok { DimLengths = shape
-             Payload = if meta.Dtype.IsFloat then ZFloats outF else ZInts outI }
+             Payload =
+                if meta.Dtype.IsFloat then ZFloats outF
+                elif isUnsigned meta.Dtype.Elem then ZNats (Array.map uint64 outI, meta.Dtype.Elem)
+                else ZInts outI }
     with ex when not (Blade.Failure.mustSurface ex) ->
         Error ex.Message
 
@@ -1073,6 +1084,7 @@ let readPackedPoolFrom (src: ChunkSource) (meta: ZarrArrayMeta) : Result<ZarrVar
                 match phys.Payload with
                 | ZFloats xs -> Ok { DimLengths = dims; Payload = ZFloats (remap xs 0.0) }
                 | ZInts xs -> Ok { DimLengths = dims; Payload = ZInts (remap xs 0L) }
+                | ZNats (xs, elem) -> Ok { DimLengths = dims; Payload = ZNats (remap xs 0UL, elem) }
 
 /// Canonical pool of a packed variable stored as a Zarr directory.
 let readPackedPool (meta: ZarrArrayMeta) : Result<ZarrVarData, string> =
@@ -1383,6 +1395,8 @@ module CppZarr =
         | IRTScalar ETFloat64 -> "<f8"
         | IRTScalar ETInt32 -> "<i4"
         | IRTScalar ETInt64 -> "<i8"
+        | IRTScalar ETNat32 -> "<u4"
+        | IRTScalar ETNat64 -> "<u8"
         | _ -> "<f8"
 
     let private normPath (p: string) : string = p.Replace('\\', '/')
@@ -1515,7 +1529,7 @@ module CppZarr =
         let fillDecl =
             match meta.FillValue with
             | FillFloat f -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fmtF f};" ]
-            | FillInt n -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){n}LL;" ]
+            | FillInt n -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){Blade.ProviderRegistry.int64Cpp n};" ]
             | FillNone -> []
 
         let header =
@@ -1690,7 +1704,7 @@ module CppZarr =
         let materialize =
             extentDecls
             @ [ $"""size_t {v}_extents[] = {{ {(String.concat ", " extentNames)} }};"""
-                $"Array<{elemCpp}, {rank}> {v} = {{ allocate<typename promote<{elemCpp}, {rank}>::type, nullptr>({v}_extents), {v}_extents }};" ]
+                Blade.EmitCpp.denseDeclAs false "" elemCpp rank v ($"{v}_extents") ]
             @ openLoops
             @ [ $"{bodyInd}{v}{nestedSub} = {v}_flat[{flatIdx}];" ]
             @ [ for d in rank - 1 .. -1 .. 0 -> $"""{(String.replicate d "    ")}}}""" ]
@@ -1711,7 +1725,7 @@ module CppZarr =
                                && meta.Blade.IsNone && meta.Shape.Length = 1 && meta.Chunks.Length = 1
                                && ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
                                && spec.VarType.ElemType = IRTScalar meta.Dtype.Elem ->
-            let elemBytes = if meta.Dtype.Elem = ETFloat32 then 4L else 8L
+            let elemBytes = match meta.Dtype.Elem with ETFloat32 | ETNat32 -> 4L | _ -> 8L
             match ix.Extent with
             // The shared core uses Int32 shape/stride/byte arithmetic. Check
             // both converted destination and padded disk chunk BEFORE narrowing.
@@ -1819,7 +1833,7 @@ module CppZarr =
         let fillDecl =
             match meta.FillValue with
             | FillFloat f -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fmtF f};" ]
-            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fi}LL;" ]
+            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){Blade.ProviderRegistry.int64Cpp fi};" ]
             | FillNone -> []
 
         // Distribution: balanced flat-cell range [dlo, dhi) per rank (same
@@ -1932,6 +1946,8 @@ module CppZarr =
             | "float" -> "MPI_FLOAT"
             | "int64_t" -> "MPI_LONG_LONG"
             | "int" -> "MPI_INT"
+            | "uint32_t" -> "MPI_UINT32_T"
+            | "uint64_t" -> "MPI_UINT64_T"
             | other -> unsupported $"Zarr codegen: variable '{meta.Name}': no MPI datatype for element type '{other}'"
         let gather =
             if not distribute then [] else
@@ -2121,7 +2137,7 @@ module CppZarr =
         let fillDecl =
             match meta.FillValue with
             | FillFloat f -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fmtF f};" ]
-            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fi}LL;" ]
+            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){Blade.ProviderRegistry.int64Cpp fi};" ]
             | FillNone -> []
         [ $"// Stream {varName} from zarr store {normPath storePath} (chunked fiber reads at the S/T boundary)"
           $"{{ std::ifstream {v}_zm(\"{arrayDir}/{metaFile}\"); if (!{v}_zm) {{ std::cerr << \"Zarr error: array '{varName}' not found in store '{(normPath storePath)}' (missing {metaFile})\" << std::endl; std::exit(1); }} }}"
@@ -2153,7 +2169,7 @@ module CppZarr =
         let fillDecl =
             match meta.FillValue with
             | FillFloat f -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fmtF f};" ]
-            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){fi}LL;" ]
+            | FillInt fi -> [ $"{elemCpp} {v}_fillv = ({elemCpp}){Blade.ProviderRegistry.int64Cpp fi};" ]
             | FillNone -> []
         ignore diskCpp; ignore chunkCount
         [ $"// Stream {varName} from zarr store {normPath storePath} per SEGMENT (windowed chunk reads; no whole-array buffer)"
@@ -2616,6 +2632,8 @@ module ZarrWrite =
         | WF64 of float[]
         | WI32 of int32[]
         | WI64 of int64[]
+        | WU16 of uint16[]
+        | WU64 of uint64[]
 
     type WriteVar = {
         Name: string
@@ -2639,6 +2657,8 @@ module ZarrWrite =
         | WF64 _ -> ("<f8", "float64", 8)
         | WI32 _ -> ("<i4", "int32", 4)
         | WI64 _ -> ("<i8", "int64", 8)
+        | WU16 _ -> ("<u2", "uint16", 2)
+        | WU64 _ -> ("<u8", "uint64", 8)
 
     let private cellBytes (p: WritePayload) (idx: int) : byte[] =
         match p with
@@ -2646,6 +2666,8 @@ module ZarrWrite =
         | WF64 xs -> BitConverter.GetBytes xs[idx]
         | WI32 xs -> BitConverter.GetBytes xs[idx]
         | WI64 xs -> BitConverter.GetBytes xs[idx]
+        | WU16 xs -> BitConverter.GetBytes xs[idx]
+        | WU64 xs -> BitConverter.GetBytes xs[idx]
 
     let private fillBytes (p: WritePayload) (fill: ZarrFill) : byte[] =
         match p, fill with
@@ -2657,11 +2679,16 @@ module ZarrWrite =
         | WI32 _, FillFloat f -> BitConverter.GetBytes (int32 f)
         | WI64 _, FillInt n -> BitConverter.GetBytes n
         | WI64 _, FillFloat f -> BitConverter.GetBytes (int64 f)
+        | WU16 _, FillInt n -> BitConverter.GetBytes (uint16 n)
+        | WU16 _, FillFloat f -> BitConverter.GetBytes (uint16 f)
+        | WU64 _, FillInt n -> BitConverter.GetBytes (uint64 n)
+        | WU64 _, FillFloat f -> BitConverter.GetBytes (uint64 f)
         | _, FillNone -> Array.zeroCreate 8  // edge padding when no fill declared
         |> fun bs -> bs
 
-    let private jsonNum (fill: ZarrFill) : string =
+    let private jsonNum (p: WritePayload) (fill: ZarrFill) : string =
         match fill with
+        | FillInt n when (match p with WU64 _ -> true | _ -> false) -> string (uint64 n)
         | FillFloat f when Double.IsNaN f -> "\"NaN\""
         | FillFloat f when Double.IsPositiveInfinity f -> "\"Infinity\""
         | FillFloat f when Double.IsNegativeInfinity f -> "\"-Infinity\""
@@ -2733,6 +2760,8 @@ module ZarrWrite =
                 | WF32 xs -> WF32 (remap xs (float32 padAsFloat))
                 | WI64 xs -> WI64 (remap xs (int64 padAsFloat))
                 | WI32 xs -> WI32 (remap xs (int32 padAsFloat))
+                | WU16 xs -> WU16 (remap xs (uint16 padAsFloat))
+                | WU64 xs -> WU64 (remap xs (uint64 padAsFloat))
             let physRank = 2 + layout.DenseDims.Length
             { var with
                 Shape = nBlocks :: rowW :: layout.DenseDims
@@ -2802,7 +2831,7 @@ module ZarrWrite =
             let chunksJson = var.Chunks |> List.map string |> String.concat ", "
             File.WriteAllText(
                 Path.Combine(arrayDir, ".zarray"),
-                $"{{\"zarr_format\": 2, \"shape\": [{shapeJson}], \"chunks\": [{chunksJson}], \"dtype\": \"{dtype}\", \"compressor\": null, \"fill_value\": {(jsonNum var.FillValue)}, \"order\": \"C\", \"filters\": null}}")
+                $"{{\"zarr_format\": 2, \"shape\": [{shapeJson}], \"chunks\": [{chunksJson}], \"dtype\": \"{dtype}\", \"compressor\": null, \"fill_value\": {(jsonNum var.Data var.FillValue)}, \"order\": \"C\", \"filters\": null}}")
             let attrParts =
                 [ match var.DimNames with
                   | Some dims ->
@@ -2830,7 +2859,7 @@ module ZarrWrite =
             let fillJson =
                 match var.FillValue with
                 | FillNone -> "0"  // v3 requires a fill_value
-                | f -> jsonNum f
+                | f -> jsonNum var.Data f
             let dimsJson =
                 match var.DimNames with
                 | Some dims ->
@@ -2852,7 +2881,8 @@ let private adaptVarData (d: ZarrVarData) : Blade.ProviderRegistry.ProviderVarDa
       Payload =
         match d.Payload with
         | ZFloats xs -> Blade.ProviderRegistry.PFloats xs
-        | ZInts xs -> Blade.ProviderRegistry.PInts xs }
+        | ZInts xs -> Blade.ProviderRegistry.PInts xs
+        | ZNats (xs, elem) -> Blade.ProviderRegistry.PNats (xs, elem) }
 
 /// The zarr ProviderSpec (surface module name "zarr").
 let spec : Blade.ProviderRegistry.ProviderSpec = {

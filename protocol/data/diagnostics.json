@@ -417,7 +417,7 @@
     "BL3019": {
       "title": "invalid numeric cast",
       "explanation": "An explicit numeric cast -- a scalar type name in call position, `Float32(x)`, `Int64(floor(x))`, `Complex128(r)` -- was refused. The legal conversions are int<->int, int->float, int->complex, float<->float, float->complex, complex<->complex, and the identity. Two refusals carry the design: a COMPLEX source never casts to a real/int target, because which real is meant (real part, magnitude, phase) is exactly the information the cast cannot carry; and a FLOAT source casts to an int target only through a floor/ceil application visible at the cast site -- `Int64(floor(x))` -- so truncation is always spelled, never implied. The gate reads the operand as written: a rounded value that took a detour through a let-binding refuses on purpose, and a user function shadowing `floor` does not license. This code also covers non-numeric operands (Bool/String), operands whose type is not yet determined, and a cast applied to more or fewer than one argument.",
-      "fix": "For float->int, spell the rounding at the cast site: `Int64(floor(x))` or `Int64(ceil(x))` (arrays: `Int64(floor(A))`, or put both in one kernel, `method_for(A) <@> lambda(v) -> Int64(floor(v))`). For complex->real, project a component first: `real(z)`, `imag(z)`, `abs(z)`, or `arg(z)`. For an undetermined operand, annotate the value or the parameter it came from with a concrete numeric type.",
+      "fix": "For float->int, spell the rounding at the cast site: `Int64(floor(x))`, or with `ceil`, `round` or `trunc` (arrays: `Int64(floor(A))`, or put both in one kernel, `method_for(A) <@> lambda(v) -> Int64(floor(v))`). For complex->real, project a component first: `real(z)`, `imag(z)`, `abs(z)`, or `arg(z)`. For an undetermined operand, annotate the value or the parameter it came from with a concrete numeric type.",
       "examples": [
         "tests/corpus/casts/009_int_gate_rejects.blade",
         "tests/corpus/casts/010_rounding_detour_rejects.blade",
@@ -498,10 +498,10 @@
     },
     "BL3026": {
       "title": "operation not valid on compact storage",
-      "explanation": "The operation would read compact (SymIdx / AntisymIdx / HermitianIdx) storage as if it were dense: folding the stored canonical cells differs from folding the logical (mirrored, sign-tracked) cells, a partial read of a compact group has no residual class, and a transpose across a group boundary would break the group's symmetry.",
+      "explanation": "The operation would read compact (SymIdx / AntisymIdx / HermitianIdx) storage as if it were dense: a fold of a nested symmetry, or of an axis whose length only the run knows, is not built over the logical (mirrored, sign-tracked) cells, a partial read of a compact group has no residual class, and a transpose across a group boundary would break the group's symmetry.",
       "fix": "Supply every coordinate of the group, or `decompact(A, d)` first to get the logical dense array; for a full fold over every logical cell, `reduce(S, (+), axes = r)` folds the packed pool with orbit weights.",
       "examples": [
-        "tests/corpus/index-types/107_reduce_symmetric_rejects.blade",
+        "tests/corpus/index-types/463_compact_group_split_beside_axis_rejects.blade",
         "tests/corpus/index-types/257_compact_partial_read_rejected.blade",
         "tests/corpus/math/081_gram_apply_compact_factor_rejects.blade"
       ],
@@ -551,7 +551,7 @@
     },
     "BL3030": {
       "title": "invalid recursive array definition",
-      "explanation": "A `let rec` recursive array is ill-formed: it is used outside `let rec NAME: Array<..> = match NAME with ...`, its leading (recursion) axis has no static extent of at least 1, its element type is not a supported floating-point, integer, or complex type, its slice axes are not static, or its `while` guard is not a Bool predicate.",
+      "explanation": "A `let rec` recursive array is ill-formed: it is used outside `let rec NAME: Array<..> = match NAME with ...`, its leading (recursion) axis has no static extent of at least 1, its element type is not a supported floating-point, integer, or complex type, the length of a slice axis is known only when the program runs and the annotation does not state it as `Idx<n>`, or its `while` guard is not a Bool predicate.",
       "fix": "Annotate the binding with an Array type over a static recursion axis (`let rec x: Array<Float64 like Step> = match x with ...`) and make the `while` guard a comparison or boolean expression.",
       "examples": [
         "tests/corpus/recursive-arrays/015_while_guard_not_bool_rejects.blade"
@@ -646,12 +646,49 @@
     },
     "BL3040": {
       "title": "constraints admit no cell",
-      "explanation": "A `static struct` whose field bounds and `where` conjuncts admit no cell of its box is refused at its declaration (gap G537, ruled 2026-12-20): its constraints disagree with their author, as a written `Idx<0>` does (BL3039). The proof is the one the domain enumeration already makes: the closed-form plan's count, or the counting layer over a box of at most 100,000 cells. When one conjunct over one field contradicts that field's declared bounds (`x: Int64<min=0, max=2>` with `where x < 0`: the type already bounds x, and the two cannot both hold), the message names the field, its declared range and the conjunct, at that conjunct; otherwise it says the constraints together admit no cell, at the first conjunct. A conjunct that only narrows a field (`where x < 2` on the same field) stays legal. A struct the enumeration cannot count (an unbounded field, a box over the cap) is not judged.",
+      "explanation": "A `static struct` whose field bounds and `where` conjuncts admit no cell of its box is refused at its declaration (gap G537, ruled 2026-12-20): its constraints disagree with their author, as a written `Idx<0>` does (BL3039). The proof is a contradiction between the linear conjuncts and the bounds, found without counting cells, or the counting layer over a box of at most 100,000 cells. When one conjunct over one field contradicts that field's declared bounds (`x: Int64<min=0, max=2>` with `where x < 0`: the type already bounds x, and the two cannot both hold), the message names the field, its declared range and the conjunct, at that conjunct; otherwise it says the constraints together admit no cell, at the first conjunct. A conjunct that only narrows a field (`where x < 2` on the same field) stays legal. A struct that neither decides (an unbounded field; a larger box with a conjunct that is not linear, or with linear ones that have a solution in fractions only) is not judged.",
       "fix": "Drop or correct the contradicting conjunct, or the field's bounds, so that at least one cell satisfies every constraint.",
       "examples": [
         "tests/corpus/sql-reduce/069_unseeded_fold_over_empty_static_domain_rejects.blade",
         "tests/corpus/index-types/266_domain_empty_rejects.blade",
         "tests/corpus/index-types/758_idx_card_impossible_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3041": {
+      "title": "the result's unit is not written",
+      "explanation": "A parameter written without a unit met a quantity at another scale of its unit in `+`, `-`, `%` or a branch (kilometres beside metres), and nothing says in which of the two scales the result is. A function, a lambda with a name and a lambda written in place follow one rule (decision G769, 2026-12-27): the body converts where the result's unit is fixed, by the function's return type or by an annotation the result flows into (a `let`, a parameter, a struct's field). Two quantities compared convert always. A bare number other than zero that meets a value of such an open scale (`(x + h) > 3.0`) is refused where it stands, because no annotation further up can give it a unit. Every other place that writes no unit refuses such a value too: a field, a cell, a seed, `join`, a variable stored to in another scale. A type letter writes no unit (`x: T`, `let y: T = ..`). Two quantities whose units are written convert to the left one's scale, as before, and other dimensions are BL3006.",
+      "fix": "Write the result's unit: on the binding (`let r: Float64<km> = f(d)`), as the return type (`function f(x) -> Float64<meter> = x + h`), or on the parameter (`lambda(x: Float64<km>) -> x + h`), which fixes the scale of the sum. Beside a bare number, name the value first: `{ let y: Float64<meter> = x + h; y > 3.0 }`.",
+      "examples": [
+        "tests/corpus/unit-errors/9164_bare_number_beside_an_unwritten_scale_rejects.blade",
+        "tests/corpus/unit-errors/9160_result_unit_not_written_rejects.blade",
+        "tests/corpus/unit-errors/9179_an_open_scale_is_refused_wherever_no_unit_is_written_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3043": {
+      "title": "unsigned value past Int64 in a where clause",
+      "explanation": "The `where` clause of a `static struct` reads the unsigned fields and the unsigned statics it names as signed Int64 (formalism 2.4, decision G827), so that one clause is one predicate: for the domain `range<S>`, for a `let static` value and for a value built at run time. A static the clause names, or the declared maximum of a field it names, is larger than Int64 holds (9223372036854775807), so it has no signed reading.",
+      "fix": "Give the static a smaller value or the field a smaller `max=`, or leave it out of the clause. A field that no clause names may use the whole unsigned range.",
+      "examples": [
+        "tests/corpus/domains/9202_unsigned_static_past_int64_in_a_clause_rejects.blade",
+        "tests/corpus/domains/9203_unsigned_bound_past_int64_in_a_clause_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3045": {
+      "title": "composition over different loops",
+      "explanation": "`c1 @>> c2` composes two applications of one method loop, `(L <@> f) @>> (L <@> g)`: L is walked once, with f and then g at each cell (formalism 10.3). The left side here is a guard, a choice or a computed value, or the two sides walk different loops. Until 2026-12-28 such a program compiled, and the right side's loop was ignored: only its kernel was used.",
+      "fix": "To apply a function to each cell of a computation, write `g <$> c`. To compose two maps over one array, name the loop once: `let L = method_for(xs)`, then `(L <@> f) @>> (L <@> g)`.",
+      "examples": [
+        "tests/corpus/loops/9340_compose_meth_guard_rejects.blade",
+        "tests/corpus/loops/9341_compose_meth_two_loops_rejects.blade"
       ],
       "docs": [
         "docs/formalism.md"
@@ -1009,20 +1046,22 @@
     },
     "BL5500": {
       "title": "grad elaboration error",
-      "explanation": "The automatic-differentiation elaborator refused a construct: a gradient of an unknown or non-differentiable function, an overwrite of an array one of whose rows, or cells read in a loop, the reverse pass still needs, or an intrinsic with no derivative rule (`digamma` among them).",
-      "fix": "Differentiate a function the elaborator knows, bind a fresh `let` instead of overwriting an array that a row or a loop read, and replace non-differentiable intrinsics in the differentiated path.",
+      "explanation": "The automatic-differentiation elaborator refused a construct: a gradient of an unknown or non-differentiable function, an overwrite of an array one of whose rows, or cells read in a loop, the reverse pass still needs, an intrinsic with no derivative rule (`digamma` among them), or an `if` or `match` in a position that is not always evaluated, such as the body of a `guard`.",
+      "fix": "Differentiate a function the elaborator knows, bind such a choice to a `let` first, bind a fresh `let` instead of overwriting an array that a row or a loop read, and replace non-differentiable intrinsics in the differentiated path.",
       "examples": [
         "tests/corpus/ad/374_reverse_row_view_of_an_overwritten_array_rejects.blade",
         "tests/corpus/ad/152_grad_of_unknown_rejected.blade",
-        "tests/corpus/ad/014_digamma_not_differentiable_rejects.blade"
+        "tests/corpus/ad/014_digamma_not_differentiable_rejects.blade",
+        "tests/corpus/ad/9934_grad_match_under_guard_rejects.blade"
       ],
       "docs": [
+        "docs/features/automatic-differentiation.md",
         "docs/features/ppl.md"
       ]
     },
     "BL5501": {
       "title": "jvp elaboration error",
-      "explanation": "The forward-mode AD elaborator (`ad.jvp`) refused a construct: an unknown function, an intrinsic with no derivative rule, or a form outside the jvp subset. Forward mode accepts strictly more than grad (overwrites, general recurrences, product folds, if/else, unit-carrying parameters) -- a distinct code so a test or client can tell WHICH transform refused.",
+      "explanation": "The forward-mode AD elaborator (`ad.jvp`) refused a construct: an unknown function, an intrinsic with no derivative rule, or a form outside the jvp subset. Forward mode accepts strictly more than grad (overwrites, general recurrences, product folds, unit-carrying parameters) -- a distinct code so a test or client can tell WHICH transform refused.",
       "fix": "Differentiate a named same-module function inside the AD-able subset; compute non-differentiable pieces outside the function passed to ad.jvp, or pass their values in as parameters.",
       "examples": [
         "tests/corpus/ad-jvp/013_unknown_fn_rejected_jvp.blade",
@@ -1073,10 +1112,9 @@
     },
     "BL6002": {
       "title": "construct not valid in this position",
-      "explanation": "The program typechecks, but a construct sits where lowering has no rule for it: `compound(dense, mask)`, a sequenced `rand.<family>(...)` draw (an addressed `rand.<family>_at(key, stream, offset, ..)` draw is allowed anywhere, function bodies included: each sample is a pure function of its address), `sparse(values, keys)` or `fill_random` anywhere but as a top-level `let` value (inside a function body, say), an array-typed `zero` as a return value or call argument, or a `_` outside a compound coordinate or a pattern. The diagnostic is spanned at the expression, and `blade check` reports it (check lowers after typechecking) -- it used to surface only at `emit`, with no span.",
-      "fix": "Do what the message says for that construct: bind it at top level (`let B = compound(dense, mask)`, `let A = rand.uniform(key, n)`) and pass the array in -- or, for a random draw inside a function, use the addressed family (`rand.uniform_at(key, stream, offset, n)`), or bind an array `zero` to an annotated `let` first.",
+      "explanation": "The program typechecks, but a construct sits where lowering has no rule for it: a sequenced `rand.<family>(...)` draw (an addressed `rand.<family>_at(key, stream, offset, ..)` draw is allowed anywhere, function bodies included: each sample is a pure function of its address) or `fill_random` anywhere but as a top-level `let` value (inside a function body, say), an array-typed `zero` as a return value or call argument, or a `_` outside a compound coordinate or a pattern. The diagnostic is spanned at the expression, and `blade check` reports it (check lowers after typechecking) -- it used to surface only at `emit`, with no span.",
+      "fix": "Do what the message says for that construct: bind it at top level (`let A = rand.uniform(key, n)`) and pass the array in -- or, for a random draw inside a function, use the addressed family (`rand.uniform_at(key, stream, offset, n)`), or bind an array `zero` to an annotated `let` first.",
       "examples": [
-        "tests/corpus/diagnostics/090_compound_in_function_body_rejects.blade",
         "tests/corpus/diagnostics/091_rand_draw_in_function_body_rejects.blade"
       ],
       "docs": []
@@ -1280,6 +1318,18 @@
       ],
       "docs": [
         "docs/formalism.md"
+      ]
+    },
+    "BL8018": {
+      "title": "a NaN would be used",
+      "explanation": "A NaN is not a value a Blade program holds. An operation may make one or pass one on, but the program stops where a NaN would be stored, shown or used to decide anything. The message names the binding or the decision; the operation that made the NaN may stand in an earlier statement. The check runs under BLADE_NAN_POISON=on, which is off by default.",
+      "fix": "Find the operation that has no value there: 0.0 / 0.0, inf - inf, inf * 0.0, the square root of a negative number, x % 0.0. Test its operands first (`if y == 0.0 then ... else x / y`), or keep the cells without a value out with a mask. In a build that fuses `a * b + c`, `sqrt(x * x - y * y)` can come out as the square root of a tiny negative number: BLADE_FP_REPRO=1 with BLADE_FP_CONTRACT=off shows whether the written order makes a NaN too.",
+      "examples": [
+        "tests/NanPoisonTests.fs"
+      ],
+      "docs": [
+        "docs/formalism.md",
+        "docs/plans/plan-nan-poison.md"
       ]
     },
     "BL9001": {

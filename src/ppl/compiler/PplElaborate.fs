@@ -211,7 +211,7 @@ let private poolMean (pool: PoolInfo) (i: int) : Expr =
 /// the mean, then the shared sweep over the centered rows). Raw power sums are the wrong coordinates in floating
 /// point -- at [1e8, 1e8+1, 1e8+2] the binary64 variance P_ii/N - (P_i/N)^2 is 2, not 2/3 -- while the sums about a
 /// shift that tracks the data carry a relative error independent of the mean's magnitude (the shifted-moment
-/// reduction, proofs/BladeShiftedMoments.v + proofs/reals/BladeShiftedRounding.v: any shift, a rounded mean included).
+/// reduction, proof link shifted-moments: any shift, a rounded mean included).
 let private poolRowName (uniq: string) (i: int) = $"__ppl_row_{uniq}_{i}"
 
 let private poolDecls (span: Span) (uniq: string) (center: bool) (rows: Expr list)

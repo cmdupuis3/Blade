@@ -91,8 +91,12 @@ let private elabOp (op: string) (args: Expr list) : Result<Expr, string> =
     // these exactly like emit itself.
     | "json_array", [arrE] ->
         Ok (syn (ExprApp (v "__display_json_array", [arrE])))
+    // the masked form: a cell where the Bool array is false goes out as `null`,
+    // the gap both renderers skip
+    | "json_array", [arrE; maskE] ->
+        Ok (syn (ExprApp (v "__display_json_array", [arrE; maskE])))
     | "json_array", _ ->
-        Error "display.json_array: expected display.json_array(array) with a rank-1 or rank-2 numeric array"
+        Error "display.json_array: expected display.json_array(array) or display.json_array(array, mask) with a rank-1 or rank-2 numeric array and a Bool array of its shape"
     | "json_num", [numE] ->
         Ok (syn (ExprApp (v "__display_json_num", [numE])))
     | "json_num", _ ->

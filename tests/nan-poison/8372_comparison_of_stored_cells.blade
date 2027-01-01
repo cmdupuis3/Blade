@@ -1,0 +1,10 @@
+// TEST: comparisons of stored cells never stop
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let i = 1.0 / z
+let b: Array<Float64 like I> = [i, 0.0 - i, 1.0, 0.0]
+let r = method_for(b) <@> lambda(x) -> (if x > 0.5 then 1.0 else 0.0) |> compute
+let m = reduce(b, lambda(p, q) -> if p > q then p else q)
+// EXPECT: r = [1.0, 0.0, 1.0, 0.0]
+// EXPECT: m = inf

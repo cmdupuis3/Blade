@@ -1,0 +1,9 @@
+// TEST: Independent strict factors multiply signs and count overlapping zeros once
+type N = Idx<3>
+let A: Array<Int64 like AntisymIdx<2,N>, AntisymIdx<2,N>> = method_for(range<AntisymIdx<2,N>>, range<AntisymIdx<2,N>>) <@> lambda(i,j,k,l) -> Int64(i) + Int64(j) + Int64(k) + Int64(l) |> compute
+let c = orbit_count(A,2,1,1,2)
+let score = reduce(method_for(range<N,N,N,N>) <@> lambda(i,j,k,l) -> if A(i,j,k,l) > 0 then A(i,j,k,l) else 1, (+), axes = 4)
+let total = reduce(A,(+),axes = 4)
+// EXPECT: c = 4
+// EXPECT: score = 135
+// EXPECT: total = 0

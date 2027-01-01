@@ -367,7 +367,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                 | IRCompute _ -> Some "`|> compute`d at its site"
                 | IRArrayLit _ -> Some "an array literal"
                 | IRApp _ -> Some "a call's array result"
-                | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> Some "an eager set operation"
+                | IRMask _ | IRFiltered _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> Some "an eager set operation"
                 | _ -> None
             let provenance (what: string) (sid: IRId) : Result<string, string> =
                 if assignedAnywhere sid then Error $"the {what} is assigned in the program (v1: a source never written)"

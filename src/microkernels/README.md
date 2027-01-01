@@ -62,6 +62,7 @@ The tables and corrections below remain the Zen 3 record. `bench/RESULTS.md` §2
 | `syrk_orientation.c` | the contraction in both operand orientations, 11 arms, emitted nest as reference | **BUILD `CC_xpose+blocked MULADD`, extent-gated** | **5.80x over the emitted nest, BITWISE** (n=2003 k=256); **loses to the jam at n=61** |
 | `packed_symv.c` | packed symmetric matvec, fused dot+axpy | **BUILD** | **2.4x** over optimized dense, 94% of roof |
 | `multiplicity_fold.c` | full-domain triangular fold via multiplicity classes | **BUILD when the fold refusal lifts** | 11-20x over the n^2 walk; its "bitwise" is integer-only addressing, not FP safety |
+| [mixed_counts.cpp](mixed_counts.cpp) | squared norm on a symmetric pair times a strict pair | **EXPERIMENT** | [Count columns, row factors and runs](../../proofs/representation/Applications.md#measuring-the-count-column) with an exact integer-valued oracle |
 | `mirror_transpose.cpp` | 4x4 register transpose, both mirror orientations | **BUILD for `decompact` only** | 1.3x, `memcmp`-identical; the fold seam is the wrong one |
 | `gather_probe.c` | mirrored read: compiler emission vs HW gather vs address recurrence | **BUILD the recurrence, never the gather** | gather LOSES 1.09-1.65x; recurrence WINS 1.30-1.34x at n >= 2003 |
 | `align_probe.c` | padded-aligned packed rows vs natural pitch | **BUILD if the layout is Blade's to choose** | **1.11-1.21x for 0.05-0.97% memory**; the ADDRESS costs, not the instruction |

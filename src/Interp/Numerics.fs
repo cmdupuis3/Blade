@@ -286,7 +286,10 @@ let math1 (name: string) (x: float) : float =
     match Map.tryFind name mathBackend with
     | Some Ucrt -> ucrt1 name x
     | Some BladeRt -> bladeRt1 name x
-    | _ -> managed1 name x
+    | _ ->
+    match Map.tryFind name Blade.RealFns.unary with
+    | Some f -> f x
+    | None -> managed1 name x
 
 /// b ^ e, matching CodeGen's `pow(l, r)` emission (unqualified `pow`).
 let mathPow (b: float) (e: float) : float =
@@ -482,7 +485,7 @@ let private asI32 (v: Value) : int32 =
 /// Coerce a value to complex components. A real operand becomes (v, 0.0), the
 /// same widening CodeGen applies (coerceComplexOperand casts to the component
 /// real type; the imaginary part is an implicit +0).
-let private asComplex (v: Value) : float * float =
+let asComplex (v: Value) : float * float =
     match v with
     | VComplex (r, i) -> (r, i)
     | VComplex64 (r, i) -> (float r, float i)
@@ -1482,6 +1485,25 @@ let evalBinOpAt (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value =
         (match l, r with
          | VFloat32 _, VFloat32 _ -> VFloat (float (float32 q))
          | _ -> VFloat q)
+    // hypot: the double function, two Float32s rounded once; min and max: at the
+    // width of the operation, integers in integers (blade_arith::minimum / maximum).
+    | IRMath2 "hypot" ->
+        let v = Blade.RealFns.hypot (asF64 l) (asF64 r)
+        (match l, r with
+         | VFloat32 _, VFloat32 _ -> VFloat (float (float32 v))
+         | _ -> VFloat v)
+    | IRMath2 (("min" | "max") as name) ->
+        (match scalarElem l, scalarElem r with
+         | Some le, Some re ->
+             (match cppArithElem le re with
+              | ETInt32 -> VInt32 (int32 (Blade.RealFns.integerPick name (int64 (asI32 l)) (int64 (asI32 r))))
+              | ETInt64 -> VInt (Blade.RealFns.integerPick name (asI64 l) (asI64 r))
+              | (ETNat32 | ETNat64) as et ->
+                  let n = (if name = "min" then min else max) (asNat l) (asNat r)
+                  if et = ETNat32 then VNat32 (uint32 n) else VNat64 n
+              | ETFloat32 -> VFloat32 (float32 (Blade.RealFns.binary[name] (asF64 l) (asF64 r)))
+              | _ -> VFloat (Blade.RealFns.binary[name] (asF64 l) (asF64 r)))
+         | _ -> raise (InterpPanic("BL9001", $"unsupported operand types for {name}", None, 0)))
     | IRMath2 name ->
         raise (InterpPanic("BL9001", $"unknown binary math intrinsic '{name}'", None, 0))
     | IRSub | IRMul | IRDiv | IRMod | IRCaret -> evalArith loc op l r
@@ -1616,6 +1638,15 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
          | _ -> VComplex64 (float32 (asRealF64 ()), 0.0f))
     | ETBool | ETUnit | ETString -> bad ()
 
+/// Is this scalar a NaN? A complex number is when either part is.
+let isNanValue (v: Value) : bool =
+    match v with
+    | VFloat x -> System.Double.IsNaN x
+    | VFloat32 x -> System.Single.IsNaN x
+    | VComplex (r, i) -> System.Double.IsNaN r || System.Double.IsNaN i
+    | VComplex64 (r, i) -> System.Single.IsNaN r || System.Single.IsNaN i
+    | _ -> false
+
 /// Evaluate a scalar unary operator, matching CodeGen's IRUnaryOp emission.
 let evalUnaryOp (op: IRUnaryOp) (v: Value) : Value =
     match op with
@@ -1643,4 +1674,10 @@ let evalUnaryOp (op: IRUnaryOp) (v: Value) : Value =
     | IRArg ->
         let (r, i) = asComplex v in VFloat (complexArg r i)
     | IRMath name -> evalMath name v
+    | IRNanTest (site, loc) ->
+        if isNanValue v then
+            let (file, line) = faultSite loc
+            raise (InterpPanic ("BL8018", nanSiteMessage site, file, line))
+        v
+    | IRIsNan -> VBool (isNanValue v)
     | IRCast (target, loc) -> evalCast loc target v

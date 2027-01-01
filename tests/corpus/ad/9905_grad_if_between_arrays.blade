@@ -1,0 +1,50 @@
+// TEST: Reverse Mode Through An If That Chooses Between Arrays
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+// y is x where s > 0, else z, and the loss is sum y^2: 2y to the one that was chosen
+function f(x: S, z: S, s: Float64) -> Float64 = {
+    let y = if s > 0.0 then x else z
+    reduce(y * y, (+)) * s
+}
+let x0: S = [1.0, 2.0, 3.0]
+let z0: S = [4.0, 5.0, 6.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let mut dz: S = [0.0, 0.0, 0.0]
+let (v, ds) = ad.grad(f)(x0, z0, Float64(2.0), dx, dz)
+let mut ex: S = [0.0, 0.0, 0.0]
+let mut ez: S = [0.0, 0.0, 0.0]
+let (w, es) = ad.grad(f)(x0, z0, Float64(-1.0), ex, ez)
+// arms that are arithmetic, or a map with a local, read by element
+function g(x: S, k: Int64) -> Float64 = {
+    let y = if k == 0 then 2.0 * x + 1.0 else {
+            let c = x(0)
+            method_for(x) <@> lambda(a) -> c * a |> compute
+        }
+    y(0) * y(2)
+}
+// an array literal of differentiated numbers beside a name
+function h(x: S, k: Int64) -> Float64 = {
+    let y = if k == 0 then x else [x(2), 7.0, x(2) * x(2)]
+    y(0) * y(2)
+}
+let mut g0: S = [0.0, 0.0, 0.0]
+let v0 = ad.grad(g)(x0, 0, g0)
+let mut g1: S = [0.0, 0.0, 0.0]
+let v1 = ad.grad(g)(x0, 1, g1)
+let mut g2: S = [0.0, 0.0, 0.0]
+let v2 = ad.grad(h)(x0, 2, g2)
+// EXPECT: v = 28.0
+// EXPECT: ds = 14.0
+// EXPECT: dx = [4.0, 8.0, 12.0]
+// EXPECT: dz = [0.0, 0.0, 0.0]
+// EXPECT: w = -77.0
+// EXPECT: es = 77.0
+// EXPECT: ex = [0.0, 0.0, 0.0]
+// EXPECT: ez = [-8.0, -10.0, -12.0]
+// EXPECT: v0 = 21.0
+// EXPECT: g0 = [14.0, 0.0, 6.0]
+// EXPECT: v1 = 3.0
+// EXPECT: g1 = [9.0, 0.0, 1.0]
+// EXPECT: v2 = 27.0
+// EXPECT: g2 = [0.0, 0.0, 27.0]

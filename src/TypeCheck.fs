@@ -880,7 +880,7 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
         | TyNamed (n, []) when isBuiltinScalar n -> t
         | TyNamed (n, []) when crossing.Types.Contains n -> TyNamed (qualified n, [])
         // the position type of an index (`Nat<I>`)
-        | TyNamed (("Nat" | "Int32" | "Int64") as n, [ TyNamed (i, []) ]) when crossing.Types.Contains i ->
+        | TyNamed (("Nat" | "Nat32" | "Nat64" | "Int32" | "Int64") as n, [ TyNamed (i, []) ]) when crossing.Types.Contains i ->
             TyNamed (n, [ TyNamed (qualified i, []) ])
         | TyArray (el, ixs) -> TyArray (ty el, List.map ty ixs)
         | TyTuple ts -> TyTuple (List.map ty ts)
@@ -1059,9 +1059,9 @@ let private exportedTypeTexts (env: TypeEnv) (owner: QualifiedName) : ExportedTy
             e
         let axis (t: TypeExpr) =
             match t with
-            | TyNamed ("Nat", [ TyNamed (a, []) ]) ->
+            | TyNamed (("Nat" | "Nat32" | "Nat64") as n, [ TyNamed (a, []) ]) ->
                 (match env.LocalTypeNames.TryFind a |> Option.orElse (env.ImportedTypeNames.TryFind a) with
-                 | Some ident -> TyNamed ("Nat", [ TyNamed (ident, []) ])
+                 | Some ident -> TyNamed (n, [ TyNamed (ident, []) ])
                  | None -> t)
             | _ -> t
         let folded =
@@ -2033,8 +2033,9 @@ let private namersAcrossImports (modules: Map<string, NeverWrittenModule>) (me: 
 /// through parameters are conservatively writing, like unresolved calls in
 /// the IR proof. Other writing definitions propagate through named references.
 /// Builtins are assumed to write
-/// nothing (no builtin takes a `mut` argument).
-let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDecl list) (isPlainData: string -> string -> bool)
+/// nothing (no builtin takes a `mut` argument). For one module without imports the
+/// closure is modelled (proof link stored-alias); the crossing of imports is not.
+let internal storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDecl list) (isPlainData: string -> string -> bool)
                                   (isNumber: string -> string -> bool)
                                   (importedElsewhere: string option)
                                   : string -> bool -> string list -> Result<string, string> =
@@ -2672,7 +2673,8 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             if isReplayDecl then
                 let w = Blade.TypeCheckInfer.warningChannelsRestorePoint currentEnv
                 let d0 = Blade.Effects.Decisions.mark ()
-                (fun () -> w (); Blade.Effects.Decisions.rollback d0)
+                let undoIdentities = currentEnv.Shared.RestoreIdentities()
+                (fun () -> w (); undoIdentities (); Blade.Effects.Decisions.rollback d0)
             else ignore
         // A user error the type lowering found where it has no error channel
         // (TypeEnv.TypeErrorRaised) is this declaration's error like any other.
@@ -2701,6 +2703,15 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
         match declResult with
         | Some (Ok (td, env')) ->
             decls <- td :: decls
+            let env' =
+                match d.Value with
+                | DeclStatic { Pattern = { Kind = PatternKind.PatVar mask } } ->
+                    (match Blade.TypeCheckInferDecl.keptEnumDecl env' mask with
+                     | Some (kept, withKept) ->
+                         decls <- kept :: decls
+                         withKept
+                     | None -> env')
+                | _ -> env'
             // Carry forward env' but restore original context (don't nest)
             currentEnv <- { env' with Context = currentEnv.Context }
         // A static function made to be unfolded (`if k == 1 then x else (x, rep(x,
@@ -2743,6 +2754,7 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 | _ -> []
             for n in recoveryNames do
                 let varId = currentEnv.Shared.Builder.FreshId()
+                currentEnv.Shared.FailedNames.Add varId |> ignore
                 currentEnv <- bindVarSimple n varId (currentEnv.Shared.Subst.Fresh()) currentEnv
 
     // What an importer's calls of this module's static functions read (G617): the
@@ -2879,6 +2891,7 @@ let private settleOpenTypes (modules: CheckedModule list) : CheckedModule list =
     // instance each use has become, and what its body asks of the use's types.
     let useErrors = settleGenericValueUses last.Env 0 true @ judgeGenericValueUses last.Env 0
     let modules = modules |> addErrors linkErrors |> addErrors arrowErrors |> addErrors useErrors
+    settleOpenRanks last.Env
     // ARRAY INSTANCES of arrow parameters (TypeEnv.ArrowVariant). A call whose
     // arrow argument was still open when it was judged and is an array now is
     // re-targeted at its declaration's array instance (retargetArrowCalls),
@@ -3030,6 +3043,7 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                        | _ -> None
                    EnumLabels = textEnumLabelsOfTag currentEnv
                    EnumKeys = fun tag -> intEnumKeysOfTag currentEnv tag
+                   KeptFrom = fun tag -> match currentEnv.Shared.KeptEnums.TryGetValue tag with | true, parent -> Some parent | _ -> None
                    IndexExtent = fun tag ->
                        match Map.tryFind tag currentEnv.TypeDefs with
                        | Some (TDIIndexType (_, idx, _)) when idx.IxKind = IxKPlain && idx.Symmetry = SymNone ->
@@ -3102,9 +3116,10 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                 // (a cell that was open when it met a parameter of one type with another: SharedTables.OpenCellElems)
                 if not found.IsEmpty then found
                 else
-                    currentEnv.Shared.OpenCellElems |> Seq.toList |> List.choose (fun (cell, et, span) ->
+                    currentEnv.Shared.OpenCellElems |> Seq.toList |> List.choose (fun (cell, et, span, clash) ->
                         match IR.stripUnits (currentEnv.Shared.Subst.Resolve (IRTInfer cell)) with
-                        | IRTScalar found when found <> et -> Some (locateError span currentEnv (TypeMismatch (IRTScalar et, IRTScalar found)))
+                        | IRTScalar found when found <> et ->
+                            Some (locateError span currentEnv (clash () |> Option.defaultValue (TypeMismatch (IRTScalar et, IRTScalar found))))
                         | _ -> None)
             |> List.truncate 1
         else []
@@ -3313,7 +3328,11 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             if Blade.Types.TypeOrigins.isMainModule i program.Modules.Length || moduleName = "" then None
             else Some moduleName
         let envWithExports = { env with ModuleExports = moduleExports; ModuleQualifier = qualifier; ProgramModules = program.Modules }
+        let identities = env.Shared.StructuralIdentities
+        let first = identities.Count
         let checkedModule = checkModule envWithExports modul
+        for j = first to identities.Count - 1 do
+            identities[j] <- Blade.StructuralReplay.inModule moduleName identities[j]
         let finalEnv = checkedModule.Env
         modules <- checkedModule :: modules
         // Build export from this module's checked environment. TYPES: every
@@ -3370,7 +3389,8 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     let warnings = env.Shared.Warnings |> Seq.toList
     // G190 (c): the declared `mut` positions, for lowering's storage check
     Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
-    ({ Modules = List.map fst finished; DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
+    ({ Modules = List.map fst finished; StructuralIdentities = List.ofSeq env.Shared.StructuralIdentities
+       DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
 
@@ -3458,19 +3478,11 @@ let private unreadableStoreErrors (program: Program) : CompileError list =
 /// and parameter defaults, struct field defaults, bounds and conjuncts, impl
 /// methods, generic bodies whatever their instances. The parser marks exactly
 /// these literals (Ast.DegenerateFloatLiterals, on the literal's own span
-/// object), so a synthesized literal is never judged. Left exactly as on
-/// master (open decisions): a SUBNORMAL spelling (`5e-324` is a Float64
-/// value; D16), and the explicit cast of such a literal (`Float64(1e400)`,
-/// `Float32(-1e400)`, `1e400 |> Float64`: the cast converts the lexer's
-/// double, an infinity or a zero; D15) -- only a literal, or a negated one,
-/// that is the cast's whole operand.
+/// object), so a synthesized literal is never judged. The operand of a cast is
+/// refused as any other (`Float64(1e400)`, decision D15); a SUBNORMAL spelling
+/// (`5e-324`) is a Float64 value (decision D16).
 let private degenerateFloatLiteralErrors (program: Program) : CompileError list =
     let found = ResizeArray<Span * string>()
-    let rec castOperandLiteral (e: Expr) =
-        match e.Kind with
-        | ExprKind.ExprLit (LitFloat _) -> true
-        | ExprKind.ExprUnaryOp (OpNeg, x) -> castOperandLiteral x
-        | _ -> false
     // (types too -- the review's member of the class: a literal inside a TYPE,
     // a bound `Float64<min=0.0, max=1e400>`, an extent, an offset set, in an
     // alias, an annotation, a parameter, a return, a typed expression, a range)
@@ -3508,9 +3520,6 @@ let private degenerateFloatLiteralErrors (program: Program) : CompileError list 
                  | Some text -> found.Add((x.Span, text))
                  | None -> ())
                 None
-            // D15: the user's cast of the literal keeps master's conversion
-            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar _ }, [ arg ])
-                    when UserCasts.isUserCast x.Span && castOperandLiteral arg -> Some x
             // (the walk does not enter parameter lists or types: here)
             | ExprKind.ExprLambda (ps, _, _) ->
                 for p in ps do
@@ -3803,6 +3812,33 @@ let private emptyDimensionErrors (program: Program) : CompileError list =
         |> List.ofSeq
     empty @ past @ below
 
+/// `let k = lambda(a) -> E |> compute` pipes the LAMBDA into `compute` (formalism 15.1: a lambda's body ends before
+/// `|>`), and a function computed is the function that computes: `lambda(a) -> (E |> compute)`. Rewritten on the program
+/// as written, so that such a name is a named lambda to every later stage, the declaration it abbreviates (formalism
+/// 4.3): `function k(a) = E |> compute` reads the same way. It was one value, whose first use decided its parameters.
+let private computedLambdas (program: Program) : Program =
+    let rec rw (e: Expr) : Expr = Blade.Unfold.mapExprPre visit e
+    and visit (e: Expr) : Expr option =
+        match e.Kind with
+        | ExprKind.ExprCompute { Kind = ExprKind.ExprLambda (parms, clause, body); Span = at } ->
+            Some { Kind = ExprKind.ExprLambda (parms, clause, { Kind = ExprKind.ExprCompute (rw body); Span = body.Span }); Span = at }
+        | _ -> None
+    let func (f: FunctionDecl) = { f with Body = rw f.Body }
+    { program with
+        Modules =
+            program.Modules |> List.map (fun m ->
+                { m with
+                    Decls =
+                        m.Decls |> List.map (fun d ->
+                            { d with
+                                Value =
+                                    match d.Value with
+                                    | DeclLet b -> DeclLet { b with Value = rw b.Value }
+                                    | DeclStatic b -> DeclStatic { b with Value = rw b.Value }
+                                    | DeclFunction f -> DeclFunction (func f)
+                                    | DeclImpl impl -> DeclImpl { impl with Methods = List.map func impl.Methods }
+                                    | other -> other }) }) }
+
 /// G288 (a), floor round (the lead's ruling, reading 1, accepted by the
 /// user): an operator SECTION bound to a name (`let op = (+)`) IS the lambda
 /// it abbreviates, `lambda(x, y) -> x + y`, so formalism 4.3 applies to it
@@ -3968,7 +4004,21 @@ let private sectionValuesAsLambdas (program: Program) : Program =
             { d with Value = v })
     { program with Modules = program.Modules |> List.map (fun m -> { m with Decls = rewriteDecls m }) }
 
+/// The value of a checked `let static` as source, each number at its width (StaticEval.staticValueToExpr's
+/// spelling); None where it is no plain literal.
+let rec private checkedStaticAsSource (t: TypedExpr) : Expr option =
+    let cast (name: string) (lit: Literal) =
+        Some (mkExpr t.Span (ExprKind.ExprApp (mkExpr t.Span (ExprKind.ExprVar name), [ mkExpr t.Span (ExprKind.ExprLit lit) ])))
+    match t.Kind, IR.stripUnits t.Type with
+    | TExprLit (LitInt n), IRTScalar (ETInt32 | ETNat32 | ETNat64 as et) -> cast (Blade.Types.castNameOf et) (LitInt n)
+    | TExprLit (LitInt n), _ -> cast "Int64" (LitInt n)
+    | TExprTuple es, _ ->
+        let parts = es |> List.map checkedStaticAsSource
+        if parts |> List.forall Option.isSome then Some (mkExpr t.Span (ExprKind.ExprTuple (parts |> List.map Option.get))) else None
+    | _ -> None
+
 let rec typeCheck (program: Program) : Result<TypedProgram * IRBuilder * string list, CompileError list> =
+    let program = settleStaticsByChecking program
     match typeCheckStages program with
     | Ok _ as ok -> ok
     | Error errors ->
@@ -3986,6 +4036,71 @@ let rec typeCheck (program: Program) : Result<TypedProgram * IRBuilder * string 
             | [] -> Error errors
             // Cause first, then what it broke.
             | stores -> Error (stores @ errors)
+
+/// A STATIC THAT READS THE TYPE OF AN ARRAY WHOSE SHAPE ONLY THE CHECKER INFERS (gap G864): `let static n = extents(xs)`
+/// over the result of a map or a call. The domain modules and the static formers are expanded before any type is known,
+/// and the shapes ElabShapes can tell do not reach such an array, so an axis `Idx<n>` was not static to `sp.fft(z)`.
+/// The checker answers: the declarations up to the static are checked as a program of their own, and the value the
+/// static has there takes the place of its right side. Only in a module that has something to expand, only for a static
+/// that is declared above everything that names it, and only where the shapes gave no answer; an earlier error leaves
+/// the program as written, and the check of the whole program reports it.
+and private settleStaticsByChecking (program: Program) : Program =
+    let expands (m: ModuleDecl) =
+        m.Decls |> List.exists (fun d ->
+            match d.Value with
+            | DeclImport ([ ("ml" | "sgs" | "ppl" | "math" | "rand" | "spectra") ], _) -> true
+            | DeclLet b | DeclStatic b ->
+                let mutable former = false
+                Blade.Unfold.mapExprPre (fun x -> (if x.Kind.IsExprStatic then former <- true); None) b.Value |> ignore
+                former
+            | _ -> false)
+    let candidates (m: ModuleDecl) = m.Decls |> List.exists (fun d -> match d.Value with DeclStatic _ -> true | _ -> false) && expands m
+    if not (program.Modules |> List.exists candidates) then program
+    else
+        // (what the stages below install before they fold a static: each call is idempotent)
+        Blade.ProviderStatics.install ()
+        Blade.StructIdxSpec.install ()
+        Blade.Sgs.Elaborate.registerShapes ()
+        Blade.Ppl.Elaborate.registerShapes ()
+        Blade.Math.Elaborate.registerShapes ()
+        Blade.Spectra.Elaborate.registerShapes ()
+        Blade.ML.Elaborate.registerShapes ()
+        Blade.ML.Statics.install ()
+        /// The first static of `m`, after the declaration `after`, that nothing here gives a value.
+        let unsettled (modules: ModuleDecl list) (after: int) (m: ModuleDecl) =
+            match Blade.ElabShapes.resolveStaticsByShapes modules m.Decls with
+            | Error _ -> None
+            | Ok (_, failures) ->
+                m.Decls |> List.indexed |> List.tryPick (fun (i, d) ->
+                    match d.Value with
+                    | DeclStatic b when i > after && i < m.Decls.Length - 1
+                                        && failures |> List.exists (fun f -> f.Span = d.Span && f.Misfit.IsNone)
+                                        && not (StaticEval.collectPatternBindings b.Pattern |> Set.exists (Blade.Unfold.referencedIn (List.take i m.Decls))) ->
+                        Some (i, d, b)
+                    | _ -> None)
+        let rec settle (before: ModuleDecl list) (after: int) (m: ModuleDecl) : ModuleDecl =
+            match unsettled (before @ [ m ]) after m with
+            | None -> m
+            | Some (i, d, b) ->
+                let mark = Blade.Effects.Decisions.mark ()
+                let upTo = { program with Modules = before @ [ { m with Decls = List.take (i + 1) m.Decls } ] }
+                let checkedValue =
+                    match typeCheck upTo with
+                    | Ok (typed, _, _) ->
+                        typed.Modules |> List.tryLast
+                        |> Option.bind (fun tm -> List.tryLast tm.Decls)
+                        |> Option.bind (function TDeclStatic tb -> checkedStaticAsSource tb.Value | _ -> None)
+                    | Error _ -> None
+                Blade.Effects.Decisions.rollback mark
+                match checkedValue with
+                | None -> m
+                | Some value ->
+                    let settled = { d with Value = DeclStatic { b with Value = value } }
+                    settle before i { m with Decls = m.Decls |> List.mapi (fun k x -> if k = i then settled else x) }
+        let modules =
+            program.Modules |> List.fold (fun (before: ModuleDecl list) m ->
+                before @ [ if candidates m then settle before (-1) m else m ]) []
+        { program with Modules = modules }
 
 /// `program` with each selective import relieved of the names the importing
 /// module declares itself as a function or a `let static`: such a declaration is
@@ -4105,7 +4220,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     | Error misspelled -> Error (misspelled |> List.map (fun (at, msg) -> { Error = SubsetForm msg; Span = at; Context = []; Code = None }))
     | Ok program ->
     // G288 (a): a section bound to a name is the lambda it abbreviates.
-    let program = sectionValuesAsLambdas program
+    let program = program |> computedLambdas |> sectionValuesAsLambdas
     // Provider checkout desugar BEFORE EVERYTHING: `repo.checkout("v1.0",
     // ic.tag)` becomes the ordinary load shape `ic.load("path@tag:v1.0")`,
     // so typecheck, every elaborator's own `resolveStatics`, and
@@ -4124,7 +4239,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     Blade.ML.Elaborate.registerShapes ()
     // (and the `ml` sizes, which the unfolding of a static former may count by: G737)
     Blade.ML.Statics.install ()
-    match Blade.ProviderDesugar.expand program with
+    match Blade.ProviderDesugar.expand (Blade.Unfold.nameConstants program) with
     | Error diags -> Error (diags |> List.map (compileErrorOfDiagnostic ["provider checkout desugar"]))
     | Ok program ->
     // Staged-former unfold FIRST of the elaborations: `static

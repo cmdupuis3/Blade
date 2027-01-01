@@ -1,6 +1,6 @@
 (* Proof-side candidate optimizer for a scalar, two-argument fragment
    of IRBinOp. The input trees are projected from actual lowered kernels
-   by check-structural-borrows.fsx. This semantics is Z, not IEEE or an
+   by `blade test proof-bridge`. This semantics is Z, not IEEE or an
    implementation claim about overflow. The detector may decline. *)
 From Stdlib Require Import ZArith Bool.
 From Blade Require BladeRelativeAction.

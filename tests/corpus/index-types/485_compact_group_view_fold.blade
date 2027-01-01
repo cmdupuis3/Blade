@@ -1,0 +1,10 @@
+// TEST: Folding A Compact Group View Folds Its Logical Cells
+// Refused (BL3026) until decision L11. `T(1)` is an `Array<Float64 like SymIdx<2, 3>>` view, so `reduce`
+// over it means what it means over a stored symmetric array: the row sums of the full matrix,
+// which `reduce(decompact(T(1), 0), (+))` gives too.
+type S = SymIdx<2, 3>
+let T: Array<Float64 like Idx<2>, S> = method_for(range<Idx<2>, S>) <@> lambda(r, i, j) -> Float64(r * 100 + i * 10 + j) |> compute
+let total = reduce(T(1), (+))
+// EXPECT: total = [303.0, 324.0, 336.0]
+let same = reduce(decompact(T(1), 0), (+))
+// EXPECT: same = [303.0, 324.0, 336.0]

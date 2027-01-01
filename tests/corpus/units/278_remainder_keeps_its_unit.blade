@@ -1,4 +1,5 @@
 // TEST: A Remainder Is In Its Left Operand's Unit
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // G840: `%` had the unit rule of `/`, so 7500 m % 2 km was 1 labelled meter / km.
 Unit meter
 Unit km = 1000 * meter
@@ -9,7 +10,7 @@ let i: Int64<km> = 7
 let four: Int64<km> = 4
 let j: Int64<meter> = i % four
 let xs: Array<Int64<meter> like Idx<2>> = [7500, 3000]
-let cells = method_for(xs) <@> lambda(x) -> x % h |> compute
+let cells: Array<Int64<meter> like Idx<2>> = method_for(xs) <@> lambda(x) -> x % h |> compute
 let static sd: Int64<meter> = 7500
 let static sh: Int64<km> = 2
 let static s = sd % sh

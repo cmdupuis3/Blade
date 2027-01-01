@@ -1,0 +1,8 @@
+// TEST: a loop over a name whose declaration failed reports the declaration only (rejects)
+// Without its error, the loop could be right: a zip under the name delivers one cell for each member. The arity of the
+// kernel was reported beside it (BL3002).
+// ERROR: BL2001 @ 4:9
+let a = nosuch(1)
+let b = a
+let r = method_for(a) <@> lambda(x, y) -> x + y |> compute
+let s = method_for(b) <@> lambda(x, y) -> x + y |> compute

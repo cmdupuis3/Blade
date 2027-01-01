@@ -1,0 +1,50 @@
+// TEST: A Map That Only A Join Reads, And Writes Before Or In The Join
+// Gap G1449: these were BL4005, and accepted when the map was read once more after the join. A map of a function body is
+// evaluated at its binding (formalism 10.2); that a join alone reads it changes when, only where nobody can tell.
+let mut order: Int64 = 0
+function note(v: Int64) -> Int64 = { order = order * 10 + v; v }
+function end_reads(n: Int64) = {
+    let w = method_for(0..note(n)) <@> lambda(k) -> k * 2
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), note(1)), reduce(w, (+), note(2)))
+    (a, b)
+}
+function reads_again(n: Int64) = {
+    let w = method_for(0..note(n)) <@> lambda(k) -> k * 2
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), note(1)), reduce(w, (+), note(2)))
+    (a, b, reduce(w, (+)))
+}
+function write_between(n: Int64) = {
+    let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    let w = method_for(x) <@> lambda(v) -> v * 2.0
+    x(0) = 5.0
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+)), reduce(w, (*)))
+    (a, b, x(0))
+}
+function kernel_reads(n: Int64) = {
+    let w = method_for(0..n) <@> lambda(k) -> k * 2 + order
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), note(1)), reduce(w, (+), note(2)))
+    (a, b)
+}
+let a = end_reads(3)
+let oa = order
+order = 0
+let b = reads_again(3)
+let ob = order
+let c = write_between(1)
+order = 0
+let d = kernel_reads(3)
+let od = order
+order = 0
+let w = method_for(0..note(3)) <@> lambda(k) -> k * 2
+let (e, f) = object_for(<&!>) <@> (reduce(w, (+), note(1)), reduce(w, (+), note(2)))
+let oe = order
+// EXPECT: a = (7, 8)
+// EXPECT: oa = 312
+// EXPECT: b = (7, 8, 6)
+// EXPECT: ob = 312
+// EXPECT: c = (12.0, 48.0, 5.0)
+// EXPECT: d = (7, 8)
+// EXPECT: od = 12
+// EXPECT: e = 7
+// EXPECT: f = 8
+// EXPECT: oe = 312

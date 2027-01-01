@@ -1,0 +1,12 @@
+# Structural transforms, storage stability and per-site replay.
+# Share their source with the full library without resolving any dependencies.
+name = "BladeReplay"
+defaultTargets = ["BladeProofs"]
+srcDir = ".."
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "BladeProofs"
+globs = ["BladeProofs.TransformCore", "BladeProofs.StorageReplay", "BladeProofs.TransposeReplay", "BladeProofs.IndexDomain", "BladeProofs.ComputationReplay", "BladeProofs.PayloadReplay", "BladeProofs.IdentityReplay", "BladeProofs.BackendReplay", "BladeProofs.KernelReplay"]

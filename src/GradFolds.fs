@@ -82,6 +82,8 @@ let rec private replaceInStmt (buf: string) (by: Expr) (s: NStmt) : NStmt option
         (match replaceReads buf by lo, replaceReads buf by hi, traverseO (replaceInStmt buf by) body with
          | Some lo, Some hi, Some body -> Some (NFor (k, lo, hi, body))
          | _ -> None)
+    | NIf b when b.Bind |> Option.forall (fun (n, _) -> n <> buf) ->
+        rebuildBranchO (replaceReads buf by) (traverseO (replaceInStmt buf by)) b |> Option.map NIf
     | _ -> None
 
 let private record (fname: string) (evidence: string) =

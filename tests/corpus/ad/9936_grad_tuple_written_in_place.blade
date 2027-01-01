@@ -1,0 +1,17 @@
+// TEST: Reverse Mode Through A Tuple Taken Apart Where It Is Written
+import ad as ad
+function f(x: Float64, y: Float64) -> Float64 = {
+    let (a, b) = (x * x, y)
+    let (b, a) = (a * b, b)
+    let (c, _) = (if a > 0.0 then b * a else b, 7.0)
+    c + a
+}
+// b = x^2 y, a = y; c = x^2 y^2 or x^2 y; the value adds y
+let (v, dx, dy) = ad.grad(f)(Float64(2.0), Float64(3.0))
+let (w, ex, ey) = ad.grad(f)(Float64(2.0), Float64(-3.0))
+// EXPECT: v = 39.0
+// EXPECT: dx = 36.0
+// EXPECT: dy = 25.0
+// EXPECT: w = -15.0
+// EXPECT: ex = -12.0
+// EXPECT: ey = 5.0

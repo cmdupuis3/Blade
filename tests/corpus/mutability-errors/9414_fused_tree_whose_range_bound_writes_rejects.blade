@@ -1,0 +1,12 @@
+// TEST: A Fold Over A Fused Tree Whose Range Bound Writes Is Refused (rejects)
+// Decision G601 lets a bound of a reduction join write, in the written order. A fused tree spells its maps in place
+// beside the lets that bind them, so the write would happen twice; it stays refused.
+// ERROR: BL4005
+let mut c: Int64 = 0
+function bump(v: Int64) -> Int64 = { c = c * 10 + v; v }
+function f(n: Int64) = {
+    let p = method_for(0..bump(n)) <@> lambda(k) -> k
+    let q = method_for(0..n) <@> lambda(k) -> k * 2
+    reduce(p <&!> q, (+), 1)
+}
+let r = f(3)

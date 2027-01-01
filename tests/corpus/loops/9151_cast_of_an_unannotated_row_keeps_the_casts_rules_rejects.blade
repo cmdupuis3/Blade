@@ -1,0 +1,5 @@
+// TEST: A cast of an unannotated row is judged as any cast (rejects)
+// Gap G1151: a float row truncates only where the rounding is written.
+// ERROR: BL3019
+let x: Array<Float64 like Idx<2>, Idx<3>> = [[1.5, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let a = method_for(x) <@> lambda(r) -> reduce(Int64(r), (+)) |> compute

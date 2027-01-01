@@ -1,0 +1,11 @@
+// TEST: an array a function stores for itself is a store (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function f(b: Array<Float64 like I>, d: Float64) -> Float64 = {
+    let r = method_for(b) <@> lambda(x) -> d / (x - x) |> compute
+    if d == 0.0 then 0.0 else r(0)
+}
+let y = f(a, z)
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'r'

@@ -763,7 +763,7 @@ let staticOnlyBuiltinNames () : Set<string> =
 
 let builtinCallNames : string list =
     [ "hermitian"; "conj"; "method_for"; "object_for"; "pure"; "compute"; "read"
-      "guard"; "reynolds"; "zero"; "rank"; "arity"; "extents"; "reduce"; "mask"
+      "guard"; "reynolds"; "zero"; "rank"; "arity"; "extents"; "orbit_count"; "orbit_count_at"; "reduce"; "mask"
       "compound"; "sparse"; "zip"; "stack"; "sort"; "unique"; "intersect"; "union"
       "contains"; "display.emit"; "group_by"; "group_keys"; "transpose"; "decompact"; "subset"
       "gram"; "gram_apply"; "matmul"; "eigh"; "solve"; "lu"; "lu_solve"; "lu_solve_t"; "sequence"; "replicate"; "complex"

@@ -1,0 +1,5 @@
+// TEST: A Partial Fold Over Hermitian Storage
+// Decision L11: the mirrored cell is the conjugate.
+let H: Array<Complex128 like HermitianIdx<2>> = [[complex(1.0, 0.0), complex(2.0, 3.0)], [complex(5.0, 0.0)]]
+let r = reduce(H, (+))
+// EXPECT: r = [(3.0,3.0), (7.0,-3.0)]

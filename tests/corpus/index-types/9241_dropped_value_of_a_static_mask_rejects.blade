@@ -1,0 +1,9 @@
+// TEST: A Value A Static Mask Drops Is Refused (rejects)
+// Decision G1008, step 2.
+// ERROR: BL3007
+// ERROR-CONTAINS: 'b' is not a value of EnumIdx 'EnumIdx<["a", "c"]>'. Available: a, c.
+type P = EnumIdx<["a", "b", "c"]>
+let static keep: Array<Bool like P> = [true, false, true]
+let w: Array<Int64 like P> = [10, -20, 40]
+let C = compound(w, keep)
+let x = C("b")

@@ -1,0 +1,33 @@
+// TEST: A wrap or a rounding on purpose is the cast of a name
+// Decision D15: a literal under a cast must fit; a value is converted.
+let big: Int64 = 5000000000
+let w = Int32(big)
+let below: Int64 = -1
+let n = Nat32(below)
+let huge: Float64 = 1e40
+let f = Float32(huge) > 3.0e38
+let small: Float64 = 1e-45
+let s = Float64(Float32(small)) > 0.0
+let inf = 1.0 / 0.0
+let static top: Int64 = 4294967297
+let static one = Int32(top)
+// a literal of another class converts, and one that fits is that value
+let x = Float32(5000000000)
+let y = Int32(-2147483648)
+let z = Float64(0.1)
+let q = Nat32(4294967295)
+let v = Float64(5e-324) > 0.0
+// EXPECT: big = 5000000000
+// EXPECT: w = 705032704
+// EXPECT: below = -1
+// EXPECT: n = 4294967295
+// EXPECT: huge = 1e+40
+// EXPECT: f = true
+// EXPECT: s = true
+// EXPECT: inf = inf
+// EXPECT: one = 1
+// EXPECT: x = 5e+09
+// EXPECT: y = -2147483648
+// EXPECT: z = 0.1
+// EXPECT: q = 4294967295
+// EXPECT: v = true

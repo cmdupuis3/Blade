@@ -1,0 +1,31 @@
+// TEST: Values of an EnumIdx held in 32 bits
+// Decision G825 (27 Dec): a table of enum values is what a short index is for. The key is what the
+// program writes and reads; an array of them hands a kernel its cells in 32 bits.
+type R = EnumIdx<[100, 200, 300]>
+type H = EnumIdx<["red", "green"]>
+let w: Array<Float64 like R> = [1.0, 2.0, 3.0]
+let c: Array<Float64 like H> = [1.0, 2.0]
+let k: Nat32<R> = 200
+let a = w(k)
+function at(k: Nat32<R>) -> Float64 = w(k)
+let b = at(300)
+let p: Array<Nat32<R> like Idx<3>> = [300, 100, 200]
+let d = method_for(p) <@> lambda(k) -> w(k) |> compute
+let e = Int64(p)
+let f = method_for(p) <@> at |> compute
+// a key known when the program runs is looked up
+let n: Int32 = 200
+let g = at(n)
+let m = reduce(Int64([100, 100]), (+))
+let h = at(m)
+let l: Nat32<H> = "green"
+let q = c(l)
+// EXPECT: a = 2.0
+// EXPECT: b = 3.0
+// EXPECT: p = [300, 100, 200]
+// EXPECT: d = [3.0, 1.0, 2.0]
+// EXPECT: e = [300, 100, 200]
+// EXPECT: f = [3.0, 1.0, 2.0]
+// EXPECT: g = 2.0
+// EXPECT: h = 2.0
+// EXPECT: q = 2.0

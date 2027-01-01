@@ -1,0 +1,27 @@
+// TEST: A Function Hands Out A Keyed Array Of The Module
+// Gap G1344: a function that must stand ahead of the program's main (its mask reads the parameter `t`)
+// named `top`, whose declaration stayed inside main (BL9002, "'top' was not declared"). A dense module
+// array was right, and so is each kind of keyed one now: a compound, a sparse array, a mask over a compound.
+type I = Idx<6>
+let base: Array<Float64 like I> = [4.0, 1.0, 3.0, 2.0, 6.0, 5.0]
+let top = compound(base, mask(base, lambda(v) -> v > 2.5))
+let high = mask(top, lambda(v) -> v > 4.5)
+let ks = [(0, 1), (1, 2), (2, 2)]
+let vals: Array<Float64 like Idx<3>> = [4.0, 1.0, 3.0]
+let sp = sparse(vals, ks)
+function pick(t: Float64) = { let k = mask(top, lambda(v) -> v > t)
+    if t > 2.0 then (top, k) else (top, mask(top, lambda(v) -> v > 3.0)) }
+let (c, k) = pick(3.0)
+// EXPECT: c = [4.0, 3.0, 6.0, 5.0]
+let kept = reduce(Int64(k), (+))
+// EXPECT: kept = 3
+function pick_sparse(t: Float64) = { let k = mask(vals, lambda(v) -> v > t)
+    if t > 2.0 then (sp, k) else (sp, mask(vals, lambda(v) -> v > 3.0)) }
+let (s, n) = pick_sparse(3.0)
+let cell = s((1, 2)) + reduce(s, (+))
+// EXPECT: cell = 9.0
+function pick_mask(t: Float64) = { let k = mask(top, lambda(v) -> v > t)
+    if t > 2.0 then (high, k) else (high, high) }
+let (h, l) = pick_mask(3.0)
+let counts = (reduce(Int64(h), (+)), reduce(Int64(l), (+)))
+// EXPECT: counts = (2, 3)

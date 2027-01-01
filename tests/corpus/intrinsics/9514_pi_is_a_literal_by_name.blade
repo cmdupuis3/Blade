@@ -1,0 +1,25 @@
+// TEST: pi is the literal 3.141592653589793 by name: it takes its partner's width, and a program's own pi wins
+let r: Float64 = 2.0
+let area = pi * r ^ 2
+let digits: Float64 = pi
+let same = digits == 3.141592653589793
+let alone = pi
+let half: Float32 = 0.5
+let narrow = pi * half
+let static turn: Float64 = 2.0 * pi
+let t: Float64 = turn
+let xs = pi * Float64(0..3)
+function scaled(pi: Float64) -> Float64 = pi * 2.0
+let own = scaled(1.5)
+let inner = {
+    let pi: Float64 = 3.0
+    pi + 1.0
+}
+// EXPECT: area = 12.5663706143592
+// EXPECT: same = true
+// EXPECT: alone = 3.14159
+// EXPECT: narrow = 1.5708
+// EXPECT: t = 6.28318530717959
+// EXPECT: xs = [0.0, 3.14159265358979, 6.28318530717959]
+// EXPECT: own = 3.0
+// EXPECT: inner = 4.0

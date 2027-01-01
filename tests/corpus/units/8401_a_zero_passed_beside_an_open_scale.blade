@@ -1,0 +1,29 @@
+// TEST: Zero, a product and a quantity passed to a callee beside an open scale keep their values
+// Gap G1328: what unit-errors/8401 refuses is a bare number; zero is the same in every scale.
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let three: Float64 = 3.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ls: Array<Float64 like Idx<2>> = [3.0, 4.0]
+function add(a, c) = a + c
+function longer(a, c) = a > c
+function times(a, c) = a * c
+function with_zero(x) = add(x + h, 0.0)
+function twice(x) = add(add(x + h, 0.0), 0.0)
+function product(x) = times(x + h, 3.0)
+function quantity(x) = add(x + h, h)
+function compared(x) = if longer(x + h, 0.0) then x else x * 2.0
+let b: Float64<meter> = with_zero(d)
+let c: Float64<meter> = twice(d)
+let e: Float64<meter> = product(d)
+let f: Float64<meter> = quantity(d)
+let g = compared(d)
+let i = add(d, 3.0)
+// EXPECT: b = 2500.0
+// EXPECT: c = 2500.0
+// EXPECT: e = 7500.0
+// EXPECT: f = 3000.0
+// EXPECT: g = 2.0
+// EXPECT: i = 5.0

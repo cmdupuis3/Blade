@@ -1,0 +1,7 @@
+// TEST: a waiting map nobody forces is not a store
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let g = method_for(a) <@> lambda(x) -> z / (x - x)
+let y = 2.0
+// EXPECT: y = 2.0

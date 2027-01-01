@@ -1,0 +1,64 @@
+// TEST: What a plain parameter drops is not added to a value in another scale of that unit (rejects)
+// Gap G1326: the sum has the number of one scale and the unit of the other: 502.0 meters for 2500, and 2.5 meters.
+// ERROR: BL3006 @ 32:29
+// ERROR: BL3006 @ 36:62
+// ERROR: BL3006 @ 37:59
+// ERROR: BL3006 @ 39:9
+// ERROR: BL3006 @ 44:41
+// ERROR: BL3006 @ 45:30
+// ERROR: BL3006 @ 46:55
+// ERROR: BL3006 @ 47:77
+// ERROR: BL3006 @ 48:55
+// ERROR: BL3006 @ 49:63
+// ERROR: BL3006 @ 50:31
+// ERROR: BL3006 @ 51:16
+// ERROR: BL3006 @ 53:37
+// ERROR: BL3006 @ 54:35
+// ERROR: BL3006 @ 55:55
+// ERROR: BL3006 @ 60:82
+// ERROR: BL3006 @ 61:44
+// ERROR: BL3006 @ 62:44
+// ERROR: BL3006 @ 63:39
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let hs: Array<Float64<meter> like Idx<2>> = [500.0, 500.0]
+let s: Float64<second> = 5.0
+let k = lambda(w: Float64, z: Float64<meter>) -> w + z
+function plain(w: Float64) = w + h
+function longer(w: Float64) = w > h
+function calls(a) = plain(a(1))
+function in_a_kernel(a) = { let m = method_for(a) <@> lambda(v) -> plain(v) |> compute
+    m(1) }
+function ap(g, v) = g(v)
+function beside_seconds(a) = (lambda(w: Float64) -> w + s)(a(1))
+function in_place(a, c) = (lambda(w: Float64) -> w + c)(a(1))
+function named(a, c) = { let k = lambda(w: Float64) -> w + c
+    k(a(1)) }
+function of_a_kernel(a, c) = { let m = method_for(a) <@> lambda(w: Float64) -> w + c |> compute
+    m(1) }
+let b: Float64<meter> = in_place(xs, h)
+let c: Float64<meter> = named(xs, h)
+let e: Float64<meter> = of_a_kernel(xs, h)
+let f: Float64<meter> = k(d, h)
+let g: Float64<meter> = (lambda(w: Float64) -> w + h)(d)
+let i: Float64<meter> = ((lambda(w: Float64) -> w + h) >> (lambda(z) -> z))(d)
+let j: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> lambda(w: Float64) -> w + h |> compute
+let l: Array<Float64<meter> like Idx<2>> = method_for(zip(xs, hs)) <@> lambda(v: Float64, w: Float64) -> v + w |> compute
+let m: Float64<meter> = plain(d)
+let n = longer(d)
+let o: Float64<meter> = calls(xs)
+let p: Float64<meter> = in_a_kernel(xs)
+let q: Float64<meter> = ap(plain, d)
+let r: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> plain |> compute
+// inside a function the unit comes through such a lambda
+let u = beside_seconds(xs)
+// a fold, a predicate, a sort key, a member of a tuple
+function of_a_pair(p: (Float64, Int64)) = p[0] + h
+let v: Float64<meter> = reduce(xs, lambda(acc: Float64, w: Float64) -> acc + w + h)
+let x = mask(xs, lambda(w: Float64) -> w > h)
+let y = sort(xs, lambda(w: Float64) -> w + h)
+let z: Float64<meter> = of_a_pair((d, 1))

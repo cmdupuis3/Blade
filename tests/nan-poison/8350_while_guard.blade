@@ -1,0 +1,10 @@
+// TEST: the while guard of a recursion on a NaN decides (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let rec x: Array<Float64 like Idx<8>> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n while z / z > 0.5 -> prefix :: prefix(n - 1) * 0.5
+// ABORT: BL8018

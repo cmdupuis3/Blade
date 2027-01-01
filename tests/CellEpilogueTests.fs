@@ -924,11 +924,23 @@ let runCellEpilogueTests () : BlockResult =
       | Ok (cpp, plain) ->
       let want = [ "v1 = 60.0"; "v2 = 31.0"; "v3 = 38.0"; "v4 = 100.0" ]
       let freesIn =
-          [ "store_direct"; "store_via_arg"; "store_in_kernel"; "mk" ]
+          [ "store_direct"; "store_via_arg"; "store_in_kernel" ]
           |> List.map (fun f -> (f, defBody cpp f |> Option.map (fun b -> (count "= { allocate<" b, count "deallocate<" b))))
       match freesIn |> List.tryFind (fun (_, r) -> match r with Some (a, fr) -> a <> 1 || fr <> 0 | None -> true) with
       | Some (f, r) -> fail name (sprintf "helper %s (allocs, frees) = %A: want its one `y` allocated and NOT freed" f r)
       | None ->
+      // `mk` returns its closure, which owns `y` since gap G641: the one free stands in the hand-over to a holder on the
+      // heap, and the closure takes a share of that holder. A free of `mk`'s own would be the old fault.
+      let mk = defBody cpp "mk" |> Option.defaultValue ""
+      let owned =
+          count "= { allocate<" mk = 1 && count "deallocate<" mk = 1
+          && Text.RegularExpressions.Regex.IsMatch(mk, @"__fr_pools->hold\([^\n]*deallocate<")
+          && mk.Contains "__fr_own = std::make_shared<nested_array_utilities::frame_pools>()"
+          && mk.Contains "auto* const __fr_pools = __fr_own.get();"
+          // (the one holder of the body, so the hand-over above names it and no inner one)
+          && count "auto* const __fr_pools" mk = 1 && count "frame_pools __fr_held" mk = 0
+          && mk.Contains "return [=, __fr_own = __fr_own]"
+      if not owned then fail name ($"mk: want its one `y` held by a holder that the returned closure owns, and freed nowhere else: {mk}") else
       if want |> List.exists (fun w -> not (plain.Contains w)) then fail name ($"values: {plain}") else
       match build src true with
       | Error e when e.Skip -> skip name e.Text
@@ -936,7 +948,7 @@ let runCellEpilogueTests () : BlockResult =
       | Ok (_, t) ->
           if t.Contains "ERROR: AddressSanitizer" then fail name ($"ASan reported: {t}")
           elif want |> List.exists (fun w -> not (t.Contains w)) then fail name ($"ASan build values: {t}")
-          else pass name ($"""no helper frees its captured `y`; ASan clean; {(census t |> Option.map (fun l -> l.Trim()) |> Option.defaultValue "no census")}"""))
+          else pass name ($"""no helper frees its captured `y`, `mk`'s goes with its closure; ASan clean; {(census t |> Option.map (fun l -> l.Trim()) |> Option.defaultValue "no census")}"""))
      // ---- memfree/029-035, functions/858-860: the RETURN classified slot by slot (W4B-C) ----
      // Each file's `kernel` allocates and frees EXACTLY the pinned pool counts:
      // every pool freed where the captured `y` is read only by a proved-
@@ -1013,7 +1025,9 @@ let runCellEpilogueTests () : BlockResult =
                               // what a function returns: rows, arms, tuples, computed choices (G712, G715, G716, G963)
                               ("memfree/689_returned_rows_and_arms_are_freed.blade", "total = 19467.0")
                               ("memfree/691_nested_and_chosen_tuples_are_freed.blade", "total = 13595.5")
-                              ("memfree/693_computed_guards_and_choices_are_freed.blade", "total = 5290.0") ] do
+                              ("memfree/693_computed_guards_and_choices_are_freed.blade", "total = 5290.0")
+                              // a range kept in an arm, or returned (G1150)
+                              ("memfree/9303_ranges_in_arms_are_freed.blade", "total = 24202.0") ] do
      let name = $"""{rel.Substring(0, rel.IndexOf('_'))} (G54 slots): outstanding blocks do not grow with the call count (40 vs 4 steps, ASan)"""
      let path =
          [ Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus", rel)
@@ -1041,7 +1055,7 @@ let runCellEpilogueTests () : BlockResult =
              elif m.Success then Ok ((int64 (m.Groups[1].Value), int64 (m.Groups[2].Value)), t) else Error (halt ("no census: " + t))
          | Ok (code, out, err) -> Error (halt $"exit {code}: {out} {err}")
          | Error e -> Error (halt e)
-     let stem = rel.Substring(rel.IndexOf('/') + 1, 3)
+     let stem = rel.Substring(rel.IndexOf('/') + 1).Split('_')[0]
      match outstanding $"g54_{stem}_40" src40, outstanding $"g54_{stem}_4" src4 with
      | Error e, _ | _, Error e when e.Skip -> skip name e.Text
      | Error e, _ | _, Error e -> fail name e.Text

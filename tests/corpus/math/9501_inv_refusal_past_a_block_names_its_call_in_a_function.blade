@@ -1,0 +1,15 @@
+// TEST: inv of a singular matrix names the line of its own call, of two in one function (aborts)
+// ABORT: error[BL8007]
+// ABORT: lu(A): the matrix is SINGULAR
+// ABORT: .blade:11
+// n = 60 is past one block of the native body (blade_dense.hpp).
+import math as m
+type N = Idx<60>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> Float64(Int64(j) + 1) * (if Int64(i) % 2 == 0 then Float64(1.0) else Float64(2.0)) |> compute
+let G: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> (if Int64(i) == Int64(j) then Float64(2.0) else Float64(0.0)) |> compute
+function corners(a: Array<Float64 like N, N>, b: Array<Float64 like N, N>) -> Float64 = {
+    let first = m.inv(a)
+    let second = m.inv(b)
+    first(0, 0) + second(0, 0)
+}
+let y = corners(G, A)

@@ -1,0 +1,6 @@
+// TEST: A Struct Made As A Tuple Member Is Checked (aborts)
+// Gap G1340: only a struct bound to a name was checked.
+// ABORT: error[BL8001]: Constraint violation in P
+struct P { a: Int64, b: Int64 } where a <= b
+let n = extents([1, 2, 3])
+let t = (1.0, P { a = n, b = 1 })

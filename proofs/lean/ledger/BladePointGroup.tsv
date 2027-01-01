@@ -1,0 +1,59 @@
+rocq_name	status	lean_ref	note
+zrow_eqb_eq	ported	Blade.PointGroup.zrow_eqb_eq	zrow_eqb is decide (u = v) on the decidable equality of lists, not a hand-written recursion
+mat_eqb_eq	ported	Blade.PointGroup.mat_eqb_eq	mat_eqb is decide (A = B) on the decidable equality of lists
+mat_eqb_refl	ported	Blade.PointGroup.mat_eqb_refl	
+existsb_mat_In	ported	Blade.PointGroup.existsb_mat_In	
+mat_closed_sound	ported	Blade.PointGroup.mat_closed_sound	
+mat_nodup_b_sound	ported	Blade.PointGroup.mat_nodup_b_sound	
+forallb_seq	ported	Blade.PointGroup.forallb_seq	
+forallb_seq2	ported	Blade.PointGroup.forallb_seq2	
+lab_eqb_refl	ported	Blade.PointGroup.lab_eqb_refl	
+lab_eqb_eq	ported	Blade.PointGroup.lab_eqb_eq	
+c4_table_is_group	ported	Blade.PointGroup.c4_table_is_group	vm_compute becomes decide +kernel; forallb, existsb are List.all, List.any
+d4_table_is_group	ported	Blade.PointGroup.d4_table_is_group	
+pg_orders	ported	Blade.PointGroup.pg_orders	
+c4_word_set_closed	ported	Blade.PointGroup.c4_word_set_closed	
+d4_word_set_closed	ported	Blade.PointGroup.d4_word_set_closed	
+c4_element_count	ported	Blade.PointGroup.c4_element_count	
+d4_element_count	ported	Blade.PointGroup.d4_element_count	
+c4_generator_relations	ported	Blade.PointGroup.c4_generator_relations	
+d4_generator_relations	ported	Blade.PointGroup.d4_generator_relations	
+c4_rep_property	ported	Blade.PointGroup.c4_rep_property	
+d4_rep_property	ported	Blade.PointGroup.d4_rep_property	
+c4_fs_sums	ported	Blade.PointGroup.c4_fs_sums	
+d4_fs_sums	ported	Blade.PointGroup.d4_fs_sums	
+c4_fs_indicators	ported	Blade.PointGroup.c4_fs_indicators	Z.div (floor division) is Int.fdiv
+d4_fs_indicators	ported	Blade.PointGroup.d4_fs_indicators	
+c4_fs_exact	ported	Blade.PointGroup.c4_fs_exact	
+d4_fs_exact	ported	Blade.PointGroup.d4_fs_exact	
+c4_fs_computed_eq_declared	ported	Blade.PointGroup.c4_fs_computed_eq_declared	
+d4_fs_computed_eq_declared	ported	Blade.PointGroup.d4_fs_computed_eq_declared	
+c4_e_from_fs	ported	Blade.PointGroup.c4_e_from_fs	
+d4_e_from_fs	ported	Blade.PointGroup.d4_e_from_fs	
+pg_ev_is_fs_derived	ported	Blade.PointGroup.pg_ev_is_fs_derived	find is List.find?
+pg_ev_values	ported	Blade.PointGroup.pg_ev_values	
+J_square_is_neg_id	ported	Blade.PointGroup.J_square_is_neg_id	
+J_commutes_with_generator	ported	Blade.PointGroup.J_commutes_with_generator	
+J_commutes_with_C4_E	ported	Blade.PointGroup.J_commutes_with_C4_E	
+c4E_end_gram_is_d_id	ported	Blade.PointGroup.c4E_end_gram_is_d_id	
+c4E_end_gram_diagonal	ported	Blade.PointGroup.c4E_end_gram_diagonal	
+c4E_diag_not_equivariant	ported	Blade.PointGroup.c4E_diag_not_equivariant	
+d4E_J_not_equivariant	ported	Blade.PointGroup.d4E_J_not_equivariant	
+c4_rburnside_exact	ported	Blade.PointGroup.c4_rburnside_exact	
+d4_rburnside_exact	ported	Blade.PointGroup.d4_rburnside_exact	
+c4_rburnside	ported	Blade.PointGroup.c4_rburnside	
+d4_rburnside	ported	Blade.PointGroup.d4_rburnside	
+rburnside_pins	ported	Blade.PointGroup.rburnside_pins	
+hom_blocks_spec	ported	Blade.PointGroup.hom_blocks_spec	the triple is the right-nested PgLabel x N x N
+lsum_filter_guard	ported	Blade.PointGroup.lsum_filter_guard	
+pg_hom_dim_spec_sum	ported	Blade.PointGroup.pg_hom_dim_spec_sum	
+pg_hom_dim_add_l	ported	Blade.PointGroup.pg_hom_dim_add_l	
+pg_hom_dim_add_r	ported	Blade.PointGroup.pg_hom_dim_add_r	
+pg_hom_dim_single	ported	Blade.PointGroup.pg_hom_dim_single	
+c4_hom_blocks_AE	ported	Blade.PointGroup.c4_hom_blocks_AE	
+pg_hom_dim_c4_contrast	ported	Blade.PointGroup.pg_hom_dim_c4_contrast	
+pg_hom_dim_d4_contrast	ported	Blade.PointGroup.pg_hom_dim_d4_contrast	
+pg_hom_dim_c4_naive_control	ported	Blade.PointGroup.pg_hom_dim_c4_naive_control	
+contrast_is_fs_only	ported	Blade.PointGroup.contrast_is_fs_only	
+trivial_label_counts	ported	Blade.PointGroup.trivial_label_counts	
+cross_label_blocks_empty	ported	Blade.PointGroup.cross_label_blocks_empty	

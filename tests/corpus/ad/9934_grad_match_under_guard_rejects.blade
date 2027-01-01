@@ -1,0 +1,7 @@
+// TEST: A Match Where It Is Not Always Evaluated (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: a `match` is differentiated as the value of a `let`
+import ad as ad
+function f(x: Float64, n: Int64) -> Float64 =
+    guard(n > 0, match n with | 1 -> x | _ -> x * x)
+let (v, d) = ad.grad(f)(Float64(2.0), 1)

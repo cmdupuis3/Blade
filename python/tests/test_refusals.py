@@ -210,3 +210,39 @@ def test_blocks_the_runtime_keeps_between_calls():
                           capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["0"]
+
+
+_HANDED_UP = """
+import numpy as np
+import blade
+
+lib = blade.source("type Station = Idx<n>\\n"
+                   "type Row = Array<Float64 like Station>\\n"
+                   "function descend(j: Int64, x: Row) -> Row = if j <= 0 then x else descend(j - 1, x * 2.0 |> compute)\\n"
+                   "function largest(x: Array<Int64 like Station>, d: Int64) -> Float64 =\\n"
+                   "    reduce(method_for(x) <@> lambda(a) -> Float64(a / d), max, -1.0)\\n")
+wrong = 0
+for i in range(2000):
+    x = np.arange(3 + i % 400, dtype=float) + i
+    wrong += not np.array_equal(lib.descend(i % 4, x), x * 2.0 ** (i % 4))
+    wrong += lib._library().dll.blade_live_blocks() != 0
+n = np.arange(1, 1001)
+wrong += lib.largest(n, 7) != 142.0
+try:
+    lib.largest(n, 0)
+    wrong += 1
+except blade.BladeError as error:
+    wrong += error.code != "BL8013"
+wrong += lib._library().dll.blade_live_blocks() != 0
+print(wrong)
+"""
+
+
+def test_results_handed_up_and_terms_that_fail_in_a_max():
+    """`descend` cannot say by a rule whose array it returns, so it takes a hidden last argument, the holder of its
+    caller's: here the entry point's. A term of a `max` fold that divides by zero leaves the fold's vector loop as an
+    exception. In a child, since a mistake in either ends the process."""
+    done = subprocess.run([sys.executable, "-c", _HANDED_UP], cwd=Path(__file__).parents[1], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["0"]

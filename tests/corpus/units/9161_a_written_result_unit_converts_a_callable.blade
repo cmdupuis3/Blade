@@ -1,0 +1,71 @@
+// TEST: A callable converts where its result's unit is written
+// Decision G769 (27 Dec): with d of 2 km and h of 500 meters, `x + h` over an unannotated x is
+// in the unit the result is given: its return type's, or that of an annotation it flows into.
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function to_meters(x) -> Float64<meter> = x + h
+let a = to_meters(d)
+function add_h(x) = x + h
+let b: Float64<km> = add_h(d)
+let c: Float64<meter> = add_h(d)
+// a call at the captured value's own scale asks nothing
+let e = add_h(h)
+let k = lambda(x) -> x + h
+let f: Float64<km> = k(d)
+let g: Float64<meter> = k(d)
+// a lambda in place, and a function as a kernel
+let i: Array<Float64<km> like Idx<2>> = method_for(xs) <@> lambda(x) -> x + h |> compute
+let j: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> lambda(x) -> x + h |> compute
+let l: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> add_h |> compute
+let m: Float64<meter> = (lambda(x) -> x + h)(d)
+let n: Float64<meter> = reduce(method_for(xs) <@> lambda(x) -> x + h, (+))
+// further up the stack
+function twice(y) = add_h(y) * 2.0
+let o: Float64<meter> = twice(d)
+function told(y: Float64<km>) -> Float64<km> = add_h(y)
+let p = told(d)
+function half(y: Float64<meter>) = y * 0.5
+let q = half(add_h(d))
+// a branch
+function larger(x) = if x > h then x else h
+let r: Float64<meter> = larger(d)
+let s: Float64<km> = larger(d / 10.0)
+// a comparison has no unit
+function above(x) = x > h
+let t = above(d)
+let u = method_for(xs) <@> lambda(x) -> x > h |> compute
+// two parameters
+function add(x, y) = x + y
+let v: Float64<meter> = add(d, h)
+// written units are as they were
+let w = d + h
+let x = method_for(xs) <@> lambda(x: Float64<km>) -> x + h |> compute
+// the cells of a fold decide (a written left operand does not: unit-errors/9183)
+let y: Float64<km> = d + add_h(d)
+let z = reduce(xs, lambda(p, q) -> p + q + h)
+// EXPECT: a = 2500.0
+// EXPECT: b = 2.5
+// EXPECT: c = 2500.0
+// EXPECT: e = 1000.0
+// EXPECT: f = 2.5
+// EXPECT: g = 2500.0
+// EXPECT: i = [1.5, 2.5]
+// EXPECT: j = [1500.0, 2500.0]
+// EXPECT: l = [1500.0, 2500.0]
+// EXPECT: m = 2500.0
+// EXPECT: n = 4000.0
+// EXPECT: o = 5000.0
+// EXPECT: p = 2.5
+// EXPECT: q = 1250.0
+// EXPECT: r = 2000.0
+// EXPECT: s = 0.5
+// EXPECT: t = true
+// EXPECT: u = [true, true]
+// EXPECT: v = 2500.0
+// EXPECT: w = 2.5
+// EXPECT: x = [1.5, 2.5]
+// EXPECT: y = 4.5
+// EXPECT: z = 3.5

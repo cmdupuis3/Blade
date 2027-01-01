@@ -353,7 +353,7 @@ let private settleHeldArms (r: Returns) (f: IRFuncDef) : IRFuncDef =
         | _ -> false
     let holdable (e: IRExpr) =
         match inferExprType e with
-        | ArrayElem at as ty -> not at.IsVirtual && namesNoStorage false at.ElemType && (isPlainDensePool ty || isFreeableSparseArrayType at || isTwoLevelRagged at)
+        | ArrayElem at as ty -> not at.IsVirtual && namesNoStorage false at.ElemType && (isPlainDensePool ty || isFreeableKeyedArrayType at || isTwoLevelRagged at)
         | _ -> false
     let toSettle (e: IRExpr) =
         match e with

@@ -1,0 +1,88 @@
+// TEST: a function variable takes a new lambda, wherever its let stands
+// Gap G1463 (deep review 5). A let of a block was declared with the type of its first lambda, and a kernel took a function
+// variable of the program as `const`: an assignment of another lambda was BL9002.
+type A = Array<Float64 like Idx<3>>
+function make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute
+function plain(j: Int64) -> Float64 = Float64(j)
+function maker(k: Float64) = lambda(j: Int64) -> k + Float64(j)
+function twice(x: Float64) -> Float64 = x * 2.0
+function apply(g: Int64 -> Float64, j: Int64) -> Float64 = g(j)
+// a lambda over a local array
+function from_block(k: Float64) -> Float64 = {
+    let mut f = lambda(j: Int64) -> Float64(0.0)
+    let r = make(k)
+    f = lambda(j: Int64) -> r(j) + 0.5
+    f(1)
+}
+// a declared function, a closure a call returns, a composition; handed on, and returned
+function from_declared(k: Float64) -> Float64 = {
+    let mut f = plain
+    let a = f(Int64(3))
+    f = maker(k)
+    let b = apply(f, 3)
+    f = plain >> twice
+    a * 10000.0 + b * 100.0 + apply(f, 3)
+}
+function picked(k: Float64) -> Int64 -> Float64 = {
+    let mut f = maker(1.0)
+    if k > 1.0 then { f = lambda(j: Int64) -> k * 10.0 } else { }
+    f
+}
+// over an array
+function over_arrays(k: Float64) -> Float64 = {
+    let r = make(k)
+    let mut f = lambda(a: A) -> a(0)
+    let first = f(r)
+    f = lambda(a: A) -> a(2) + r(1)
+    first + 10.0 * f(make(2.0))
+}
+// a closure over the variable sees the function it has when the closure is called
+function seen_through(k: Float64) -> Float64 = {
+    let mut f = maker(k)
+    let g = lambda(j: Int64) -> f(j) + 100.0
+    let first = g(2)
+    f = plain
+    first * 1000.0 + g(2)
+}
+let y = from_block(2.0)
+let z = from_declared(5.0)
+let w = (picked(0.5)(1), picked(2.0)(1))
+let v = over_arrays(1.0)
+let u = seen_through(5.0)
+// EXPECT: y = 3.5
+// EXPECT: z = 30806.0
+// EXPECT: w = (2.0, 20.0)
+// EXPECT: v = 61.0
+// EXPECT: u = 107102.0
+// a variable of the program: a kernel of a map assigns it, a function does
+let mut hook = lambda(j: Int64) -> Float64(0.0)
+function from_cell(k: Float64) -> Float64 = {
+    let seen = method_for(0..3) <@> lambda(t) -> { let r = make(k + Float64(t))
+        hook = lambda(j: Int64) -> r(j) * 2.0
+        r(0) } |> compute
+    hook(1) + reduce(seen, (+))
+}
+let mut named = plain
+function rename() -> Float64 = { named = maker(7.0)
+    named(1) }
+let c = from_cell(2.0)
+let c2 = hook(2)
+let before = named(1)
+let after = rename()
+let still = named(2)
+// EXPECT: c = 19.0
+// EXPECT: c2 = 12.0
+// EXPECT: before = 1.0
+// EXPECT: after = 8.0
+// EXPECT: still = 9.0
+// in the body of a kernel, and in a block
+let cells = method_for(0..3) <@> lambda(i) -> { let mut g = lambda(j: Int64) -> Float64(j)
+    let s = make(Float64(i))
+    g = lambda(j: Int64) -> s(j) * 10.0
+    g(2) } |> compute
+let block = { let mut h = lambda(j: Int64) -> Float64(j)
+    let q = make(1.0)
+    h = lambda(j: Int64) -> q(j) + 100.0
+    h(2) }
+// EXPECT: cells = [20.0, 30.0, 40.0]
+// EXPECT: block = 103.0

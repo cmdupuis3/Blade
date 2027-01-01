@@ -72,7 +72,7 @@
 /// stage 6c's radical-vector Lie discharger is a second consumer of the same
 /// normal form, not a second extractor. The finite half checks ALL |G| <= 8
 /// elements rather than the generators: cheap, simpler, and the Coq lemma
-/// (proofs/BladeWordClosure.v) proves the generator checks would suffice.
+/// (proof link word-closure) proves the generator checks would suffice.
 module Blade.ML.PolyExtract
 
 open System.Numerics
@@ -589,7 +589,7 @@ let private substitute (budget: int ref) (images: Map<string * int, Poly>) (p: P
 /// f(rho_in(w).x) with rho_out(w).f(x) coefficientwise over Q[atoms]; `Ok ()`
 /// means the certificate holds, and the first failure names the element,
 /// component and offending coefficient. All |G| elements are checked, not
-/// just the generators -- word closure (proofs/BladeWordClosure.v) proves
+/// just the generators -- word closure (proof link word-closure) proves
 /// the generators would suffice, but at |G| <= 8 the extra checks are free.
 let discharge (form: PolyForm) (elements: ElementAction list) : Result<unit, DischargeError> =
     let budget = ref maxTerms

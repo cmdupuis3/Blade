@@ -1,0 +1,49 @@
+// TEST: A tuple's member at another scale, and no unit written for the result (rejects)
+// Gap G1323, by the rule of G769: these were 502.0, 2.5 or false in a scale nobody chose.
+// ERROR: BL3041 @ 31:32
+// ERROR: BL3041 @ 32:33
+// ERROR: BL3041 @ 34:9
+// ERROR: BL3041 @ 35:9
+// ERROR: BL3041 @ 36:9
+// ERROR: BL3041 @ 37:9
+// ERROR: BL3041 @ 38:9
+// ERROR: BL3041 @ 39:9
+// ERROR: BL3041 @ 40:9
+// ERROR: BL3041 @ 43:9
+// ERROR: BL3041 @ 47:9
+// ERROR: BL3041 @ 48:9
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let two: Float64<km> = 2.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<second> like Idx<2>> = [1.0, 2.0]
+function t(p: (T, Int64)) = p[0] + h
+function arrays(p: (T^1, Int64)) = reduce(p[0], (+)) + h
+function nested(p: ((T, Int64), U)) = p[0][0] + h
+function apart(p: (T, Int64)) = { let (a, b) = p
+    a + h }
+function matched(p: (T, Int64)) = match p with | (a, b) -> a + h
+function scales(p: (T, U)) = p[0] + p[1]
+function mixed(p: (T, Float64<km>)) = { let q = p
+    q[0] + h }
+function near(p: (T, Int64)) = p[0] + h > 3.0
+function reads(p: (T, Int64)) = p[0] > 3.0
+function f(x) = x + h
+let a = t((two, 1))
+let b = arrays((xs, 1))
+let c = nested(((two, 1), 2))
+let e = apart((two, 1))
+let g = matched((two, 1))
+let i = scales((two, h))
+let j = mixed((two, two))
+let k = near((two, 1))
+let l = reads((f(two), 1))
+let m = method_for(xs) <@> lambda(x) -> t((x, 1)) |> compute
+function stored(p: (T, Int64)) = { let mut q = p[0]
+    q = q + h
+    q }
+let n = stored((two, 1))
+let o = (lambda(p) -> p[0] + h)((two, 1))

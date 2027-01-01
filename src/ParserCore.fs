@@ -778,8 +778,38 @@ let internal suppressingStructLiterals (parse: unit -> ParseResult<'a>) : ParseR
     noStructLiteralCtx.Value <- saved
     r
 
+/// A STATIC PAYLOAD: what stands inside `Idx<..>`, `halo<I, ..>`, `IrrepsIdx<..>`. Names, literals, tuples, arrays,
+/// arithmetic, and CALLS -- `rank(xs)`, `extents(xs)[1]`, `triangle(n)`, `arity(p)` (decision G864) -- whatever the one
+/// static evaluator folds (formalism 5.4). The closing `>` ends it, so a bare comparison is not read here; inside
+/// parentheses or brackets nothing can close the `<`, and the whole of `parseSimpleEnclosed` may stand there.
 let rec parseSimpleExpr (tokens: Token list) : ParseResult<Expr> =
     parseSimpleAdditive tokens
+
+/// A static payload between parentheses or brackets -- a call's argument, a group, a subscript: also comparisons, `&&`,
+/// `||` and `if c then a else b`.
+and parseSimpleEnclosed (tokens: Token list) : ParseResult<Expr> =
+    let level (op: TokenKind -> BinOp option) (next: Token list -> ParseResult<Expr>) (tokens: Token list) =
+        next tokens >>= fun left rest ->
+        let rec loop acc toks =
+            match peek toks |> Option.bind op with
+            | Some o ->
+                advance toks |> next >>= fun right remaining ->
+                loop (mkExpr (mergeSpan acc.Span right.Span) (ExprBinOp (Elementwise, o, acc, right))) remaining
+            | None -> success acc toks
+        loop left rest
+    match peek tokens with
+    | Some (TokKeyword KwIf) ->
+        advance tokens |> parseSimpleEnclosed >>= fun cond afterCond ->
+        expect (TokKeyword KwThen) afterCond >>= fun _ afterThen ->
+        parseSimpleEnclosed afterThen >>= fun yes afterYes ->
+        expect (TokKeyword KwElse) afterYes >>= fun _ afterElse ->
+        parseSimpleEnclosed afterElse >>= fun no remaining ->
+        success (mkE tokens remaining (ExprIf (cond, yes, no))) remaining
+    | _ ->
+        let comparison = level (function ComparisonOp (Elementwise, o) -> Some o | _ -> None) parseSimpleAdditive
+        let equality = level (function EqualityOp (Elementwise, o) -> Some o | _ -> None) comparison
+        let conjunction = level (function AndOp (Elementwise, o) -> Some o | _ -> None) equality
+        level (function OrOp (Elementwise, o) -> Some o | _ -> None) conjunction tokens
 
 and parseSimpleAdditive (tokens: Token list) : ParseResult<Expr> =
     parseSimpleMultiplicative tokens >>= fun left rest ->
@@ -804,6 +834,9 @@ and parseSimpleMultiplicative (tokens: Token list) : ParseResult<Expr> =
         | Some (TokOp "/") ->
             advance toks |> parseSimplePrimary >>= fun right remaining ->
             loop (mkExpr (mergeSpan acc.Span right.Span) (ExprBinOp (Elementwise, OpDiv, acc, right))) remaining
+        | Some (TokOp "%") ->
+            advance toks |> parseSimplePrimary >>= fun right remaining ->
+            loop (mkExpr (mergeSpan acc.Span right.Span) (ExprBinOp (Elementwise, OpMod, acc, right))) remaining
         | _ -> success acc toks
     loop left rest
 
@@ -815,24 +848,49 @@ and parseSimplePrimary (tokens: Token list) : ParseResult<Expr> =
         // tighter than the additive/multiplicative loops, matching normal
         // unary-minus precedence; folds via StaticEval's OpNeg arm.
         advance tokens |> parseSimplePrimary >>= fun operand remaining ->
-        success (mkExpr (mergeSpan (headSpan tokens) operand.Span) (ExprUnaryOp (OpNeg, operand))) remaining
+        success (negated (mergeSpan (headSpan tokens) operand.Span) operand) remaining
     | _ ->
     // POWER over a static payload (`Idx<N^2>`): the left-hand side of `^`
     // decides what it builds (formalism 4.1) -- a VALUE here, so an
     // arithmetic power. Binds tighter than unary minus and right-associative,
     // as in the full grammar (`-2^2` is -4, `2^3^2` is 2^9); the exponent is
     // itself a prefix operand, so `2^-1` parses (and refuses at the fold).
-    parseSimpleAtom tokens >>= fun bse rest ->
+    parseSimpleAtom tokens >>= parseSimplePostfix >>= fun bse rest ->
     match peek rest with
     | Some (TokOp "^") ->
         advance rest |> parseSimplePrimary >>= fun ex remaining ->
         success (mkExpr (mergeSpan bse.Span ex.Span) (ExprBinOp (Elementwise, OpCaret, bse, ex))) remaining
     | _ -> success bse rest
 
+/// A call `f(..)`, a subscript `offsets(1)`, a member `extents(xs)[1]` or `Lib.n`, of what stands before it.
+and parseSimplePostfix (head: Expr) (tokens: Token list) : ParseResult<Expr> =
+    let further remaining kind =
+        let next = mkExpr (mergeSpan head.Span (rangeSpan tokens remaining)) kind
+        (match kind with ExprApp ({ Kind = ExprVar n }, args) -> UserCasts.recordIfCast n args.Length next.Span | _ -> ())
+        parseSimplePostfix next remaining
+    match peek tokens with
+    | Some TokLParen when (match head.Kind with ExprLit _ | ExprTuple _ | ExprArrayLit _ -> false | _ -> true) ->
+        advance tokens |> sepBy parseSimpleEnclosed TokComma >>= fun args afterArgs ->
+        expect TokRParen afterArgs >>= fun _ remaining ->
+        further remaining (ExprApp (head, args))
+    | Some TokLBracket when (match head.Kind with ExprLit _ -> false | _ -> true) ->
+        advance tokens |> parseSimpleEnclosed >>= fun index afterIndex ->
+        expect TokRBracket afterIndex >>= fun _ remaining ->
+        further remaining (ExprTupleIndex (head, index))
+    | Some TokDot ->
+        advance tokens |> expectIdent >>= fun field remaining -> further remaining (ExprField (head, field))
+    | _ -> success head tokens
+
 and parseSimpleAtom (tokens: Token list) : ParseResult<Expr> =
     match peek tokens with
     | Some (LiteralTok lit) -> success (mkLitExpr tokens lit) (advance tokens)
     | Some (TokIdent name) -> success (mkExpr (headSpan tokens) (ExprVar name)) (advance tokens)
+    // The two reads of a type (formalism 5.4).
+    | Some (TokKeyword (KwRank | KwExtents as read)) ->
+        advance tokens |> expect TokLParen >>= fun _ afterLParen ->
+        parseSimpleEnclosed afterLParen >>= fun array afterArray ->
+        expect TokRParen afterArray >>= fun _ remaining ->
+        success (mkE tokens remaining (if read = KwRank then ExprRank array else ExprExtents array)) remaining
     | Some (TokKeyword KwArity) ->
         // `arity(p)` in a static payload position, e.g. `Idx<arity(args)>`:
         // the poly-pack former's extent (formalism 7.4). Resolves to a
@@ -851,7 +909,7 @@ and parseSimpleAtom (tokens: Token list) : ParseResult<Expr> =
         // Parenthesized simple expression OR tuple of simple expressions --
         // the tuple form serves static index-type arguments whose payload is
         // tuple-structured (e.g. IrrepsIdx<[(0, 0, 2), (1, 1, 2)]>).
-        advance tokens |> sepBy parseSimpleExpr TokComma >>= fun exprs afterExprs ->
+        advance tokens |> sepBy parseSimpleEnclosed TokComma >>= fun exprs afterExprs ->
         expect TokRParen afterExprs >>= fun _ remaining ->
         match exprs with
         | [] ->
@@ -861,7 +919,7 @@ and parseSimpleAtom (tokens: Token list) : ParseResult<Expr> =
         | many -> success (mkE tokens remaining (ExprTuple many)) remaining
     | Some TokLBracket ->
         // Array literal inside simple expression context (e.g., EnumIdx<[1, 2, 3]>)
-        advance tokens |> sepBy parseSimpleExpr TokComma >>= fun elems afterElems ->
+        advance tokens |> sepBy parseSimpleEnclosed TokComma >>= fun elems afterElems ->
         expect TokRBracket afterElems >>= fun _ remaining ->
         success (mkE tokens remaining (ExprArrayLit elems)) remaining
     | Some kind ->

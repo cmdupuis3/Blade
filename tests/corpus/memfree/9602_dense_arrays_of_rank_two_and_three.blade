@@ -1,0 +1,59 @@
+// TEST: Dense Arrays Of Rank Two And Three Wherever One Can Stand
+// Decision G1285: under BLADE_FLAT_ROWS=1 the C++ back end writes a dense array without its table of row
+// pointers. The program puts such arrays in every place that names their type: a local, a parameter, a mut
+// parameter, a result, a member of a tuple, a field of a struct, a row of a rank-3 array, a captured one, a
+// `let rec` one, an arm of an `if`. `blade test flat-rows` runs it with the switch on and off.
+type I = Idx<3>
+type J = Idx<4>
+type K = Idx<2>
+struct Pair { left: Array<Float64 like I, J>, right: Array<Float64 like I, J> }
+
+let a: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let c: Array<Float64 like K, I, J> = method_for(range<K>, range<I>, range<J>) <@> lambda(k, i, j) -> Float64(100 * k + 10 * i + j) |> compute
+
+function twice(m: Array<Float64 like I, J>) -> Array<Float64 like I, J> = { m * 2.0 }
+function both(m: Array<Float64 like I, J>) = { (m + 1.0, m - 1.0) }
+function pair(m: Array<Float64 like I, J>) -> Pair = { Pair { left = m, right = twice(m) } }
+function one_of(p: Bool, m: Array<Float64 like I, J>, n: Array<Float64 like I, J>) -> Array<Float64 like I, J> =
+    if p then m + n else twice(n)
+function add_into(m: mut Array<Float64 like I, J>, v: Float64) = { m(1, 2) = m(1, 2) + v }
+function total(m: Array<Float64 like I, J>) -> Float64 = { reduce(m, (+), axes = 2) }
+
+let t = twice(a)
+let (up, down) = both(a)
+let p = pair(a)
+let q = one_of(true, a, t)
+let r = one_of(false, a, t)
+let mut w = twice(a)
+add_into(w, 0.5)
+let plane = c(1)
+let row = c(1)(2)
+let sums = method_for(c) <@> lambda(m: T^2) -> reduce(m, (+), axes = 2) |> compute
+let picked = method_for(range<I>) <@> lambda(i) -> a(i, 3) + c(1, i, 0) |> compute
+type Step = Idx<4>
+let rec walk: Array<Float64 like Step, J> =
+    match walk with
+    | zero -> zero
+    | zero :: s -> zero :: a(1)
+    | prefix :: n -> prefix :: prefix(n - 1) * 0.5 + a(2)
+
+let s1 = total(t)
+let s2 = total(up) - total(down)
+let s3 = total(p.left) + total(p.right)
+let s4 = total(q)
+let s5 = total(r)
+let s6 = total(w)
+let s7 = total(plane)
+let s8 = reduce(row, (+))
+let s9 = reduce(walk(3), (+))
+// EXPECT: s1 = 276.0
+// EXPECT: s2 = 24.0
+// EXPECT: s3 = 414.0
+// EXPECT: s4 = 414.0
+// EXPECT: s5 = 552.0
+// EXPECT: s6 = 276.5
+// EXPECT: s7 = 1338.0
+// EXPECT: s8 = 486.0
+// EXPECT: sums = [138.0, 1338.0]
+// EXPECT: picked = [103.0, 123.0, 143.0]
+// EXPECT: s9 = 156.25

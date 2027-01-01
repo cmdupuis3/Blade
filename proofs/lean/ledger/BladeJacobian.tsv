@@ -1,0 +1,48 @@
+rocq_name	status	lean_ref	note
+ren_comp	ported	Blade.Jacobian.ren_comp	
+swapIdx_l	ported	Blade.Jacobian.swapIdx_l	
+swapIdx_r	ported	Blade.Jacobian.swapIdx_r	
+swapIdx_other	ported	Blade.Jacobian.swapIdx_other	
+swapIdx_invol	ported	Blade.Jacobian.swapIdx_invol	
+ren_agree	ported	Blade.Jacobian.ren_agree	
+aceq_distrib_r	ported	Blade.Jacobian.aceq_distrib_r	
+aceq_add_exchange	ported	Blade.Jacobian.aceq_add_exchange	
+aceq_ren	ported	Blade.Jacobian.aceq_ren	the constructors of aceq take their expressions implicitly
+symclass_compose	ported	Blade.Jacobian.symclass_compose	
+occurs_d	ported	Blade.Jacobian.occurs_d	
+d_ren_equivariant	ported	Blade.Jacobian.d_ren_equivariant	the section variable dname is an explicit first argument
+d_swap_equivariant	ported	Blade.Jacobian.d_swap_equivariant	
+d_respects_aceq	ported	Blade.Jacobian.d_respects_aceq	
+jacobian_symmetry_transfer	ported	Blade.Jacobian.jacobian_symmetry_transfer	
+jacobian_symmetry_transfer_rl	ported	Blade.Jacobian.jacobian_symmetry_transfer_rl	
+tangent_joint_swap	ported	Blade.Jacobian.tangent_joint_swap	
+eval_ren	ported	Blade.Jacobian.eval_ren	
+aceq_sound	ported	Blade.Jacobian.aceq_sound	
+primal_symmetry_semantic	ported	Blade.Jacobian.primal_symmetry_semantic	
+jacobian_transfer_semantic	ported	Blade.Jacobian.jacobian_transfer_semantic	
+jacobian_transfer_semantic_rl	ported	Blade.Jacobian.jacobian_transfer_semantic_rl	
+jpair_equivariant	ported	Blade.Jacobian.jpair_equivariant	
+channel_aware_round_trip	ported	Blade.Jacobian.channel_aware_round_trip	env a <=? env b is the decidable env a <= env b; the let-bound pair is written with projections
+tangent_joint_swap_semantic	ported	Blade.Jacobian.tangent_joint_swap_semantic	
+single_partial_not_symmetric	ported	Blade.Jacobian.single_partial_not_symmetric	
+naive_scalar_read_wrong	ported	Blade.Jacobian.naive_scalar_read_wrong	
+channel_read_correct	ported	Blade.Jacobian.channel_read_correct	
+product_kernel_structurally_symmetric	ported	Blade.Jacobian.product_kernel_structurally_symmetric	
+intrinsic_sum_kernel_structurally_symmetric	ported	Blade.Jacobian.intrinsic_sum_kernel_structurally_symmetric	
+e0_semantically_symmetric	ported	Blade.Jacobian.SemanticHypothesisInsufficient.e0_semantically_symmetric	
+semantic_hypothesis_insufficient	ported	Blade.Jacobian.SemanticHypothesisInsufficient.semantic_hypothesis_insufficient	
+sumf_ext	ported	Blade.Jacobian.sumf_ext	sumf keeps its recursion; proved through sumf_eq_sum from Finset.sum_congr
+sumf_zero	ported	Blade.Jacobian.sumf_zero	through sumf_eq_sum from Finset.sum_const_zero
+sumf_add	ported	Blade.Jacobian.sumf_add	through sumf_eq_sum from Finset.sum_add_distrib
+sumf_delta	ported	Blade.Jacobian.sumf_delta	through sumf_eq_sum from Finset.sum_ite_eq'
+eval_esum	ported	Blade.Jacobian.eval_esum	
+d_esum	ported	Blade.Jacobian.d_esum	
+bool_eq_iff	mathlib	Bool.eq_iff_iff	an iff whose right-to-left direction is the Rocq statement
+orb_if_split	ported	Blade.Jacobian.orb_if_split	a Bool used as a condition is b = true
+enc_inj	ported	Blade.Jacobian.enc_inj	
+canon2_snd_lt	ported	Blade.Jacobian.canon2_snd_lt	
+canon2_eq_iff	ported	Blade.Jacobian.canon2_eq_iff	
+eval_d_term	ported	Blade.Jacobian.eval_d_term	
+symmetric_accumulation	ported	Blade.Jacobian.symmetric_accumulation	
+off_diagonal_x2	ported	Blade.Jacobian.AccumulationExample.off_diagonal_x2	
+diagonal_x1	ported	Blade.Jacobian.AccumulationExample.diagonal_x1	

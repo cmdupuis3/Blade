@@ -539,16 +539,16 @@ let runZarrTests () =
         (match zarrDtypeV2 "<i4" with Ok d -> d.Elem = ETInt64 && d.ByteSize = 4 && not d.IsFloat | _ -> false) ""
     check "v2 |i1 -> ETInt64/1"
         (match zarrDtypeV2 "|i1" with Ok d -> d.Elem = ETInt64 && d.ByteSize = 1 | _ -> false) ""
-    check "v2 <u2 -> ETInt64/2"
-        (match zarrDtypeV2 "<u2" with Ok d -> d.Elem = ETInt64 && d.ByteSize = 2 | _ -> false) ""
+    check "v2 <u2 -> ETNat32/2"
+        (match zarrDtypeV2 "<u2" with Ok d -> d.Elem = ETNat32 && d.ByteSize = 2 | _ -> false) ""
     check "v2 >f8 rejected (big-endian)"
         (isError (zarrDtypeV2 ">f8") "big-endian") ""
     check "v2 |b1 rejected (bool)"
         (isError (zarrDtypeV2 "|b1") "unsupported dtype") ""
     check "v3 float32 -> ETFloat32"
         (match zarrDtypeV3 "float32" with Ok d -> d.Elem = ETFloat32 | _ -> false) ""
-    check "v3 uint64 -> ETInt64"
-        (match zarrDtypeV3 "uint64" with Ok d -> d.Elem = ETInt64 && d.ByteSize = 8 | _ -> false) ""
+    check "v3 uint64 -> ETNat64"
+        (match zarrDtypeV3 "uint64" with Ok d -> d.Elem = ETNat64 && d.ByteSize = 8 | _ -> false) ""
     check "v3 bool rejected"
         (isError (zarrDtypeV3 "bool") "unsupported data_type") ""
 
@@ -3313,6 +3313,62 @@ let tsum = reduce(ts, (+))
             // EMISSION, so `sample.dims.time` must still resolve in source.
             check "reserved dims: lowers (`time` is still the Blade-visible dim name)" false e
      with ex -> check "reserved dims e2e" false ex.Message)
+
+    // ---------------------------------------------------------------
+    // Unsigned arrays (decision G824): u1, u2 and u4 are Nat32, u8 is Nat64. A chunk that is not stored holds the fill
+    // value, here one past Int64's range. Values by hand, in the interpreter and compiled.
+    // ---------------------------------------------------------------
+    printfn "\n--- unsigned arrays are read as Nat32 and Nat64 ---"
+    for version in [ 2; 3 ] do
+        let label = $"zarr_unsigned_v{version}"
+        try
+            let store = Path.GetFullPath(Path.Combine(scratch, label)).Replace('\\', '/')
+            let vars : ZarrWrite.WriteVar list =
+                [ { Name = "s"; DimNames = Some [ "n" ]; Shape = [ 4L ]; Chunks = [ 2L ]
+                    FillValue = FillInt 0L; Data = ZarrWrite.WU16 [| 0us; 1us; 200us; 65535us |]; OmitChunks = []; Blade = None }
+                  { Name = "w"; DimNames = Some [ "n" ]; Shape = [ 4L ]; Chunks = [ 2L ]
+                    FillValue = FillInt -2L; Data = ZarrWrite.WU64 [| 1UL; 9223372036854775808UL; 7UL; 7UL |]; OmitChunks = [ [ 1L ] ]; Blade = None } ]
+            (if version = 2 then ZarrWrite.writeStoreV2 else ZarrWrite.writeStoreV3) store vars
+            let out = $"{label}_out"
+            let src =
+                String.concat "\n"
+                    [ "import zarr as z"
+                      $"let m = z.load(\"{store}\")"
+                      "let s = m.vars.s |> z.read"
+                      "let below: Array<Nat32 like m.index.n> = s - 1"
+                      "let w = m.vars.w |> z.read"
+                      "let half: Array<Nat64 like m.index.n> = w / 2"
+                      "let g = m.vars.w |> z.stream"
+                      "let up = method_for(g) <@> lambda(x: Nat64) -> x - Nat64(1) |> compute"
+                      "let static folded = m.vars.w |> z.read"
+                      "let last: Nat64 = folded(3)"
+                      $"let stored = z.write(\"{out}\", w)"; "" ]
+            match lower src with
+            | Error e -> check $"{label}: lowers" false e
+            | Ok ir ->
+                let (cpp, _) = secondLane.Emit ir label
+                CodeGen.deployRuntimeHeaders e2eDir
+                let file = Path.Combine(e2eDir, label + ".cpp")
+                File.WriteAllText(file, cpp)
+                match compileCpp file e2eDir with
+                | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP %s: %s" label (Blade.Build.BuildFailure.text e)
+                | Error e -> check $"{label}: compiles" false (Blade.Build.BuildFailure.text e)
+                | Ok exe ->
+                    match secondLane.Run exe with
+                    | Ok (0, printed) ->
+                        for line in [ "s = [0, 1, 200, 65535]"; "below = [4294967295, 0, 199, 65534]"
+                                      "w = [1, 9223372036854775808, 18446744073709551614, 18446744073709551614]"
+                                      "half = [0, 4611686018427387904, 9223372036854775807, 9223372036854775807]"
+                                      "up = [0, 9223372036854775807, 18446744073709551613, 18446744073709551613]"
+                                      "last = 18446744073709551614" ] do
+                            check $"{label}: `{line}`" (printed.Contains line) printed
+                        check $"{label}: a Nat64 array is written as <u8"
+                            (match readVarData (Path.Combine(e2eDir, out)) "w" with
+                             | Ok { Payload = ZNats ([| 1UL; 9223372036854775808UL; 18446744073709551614UL; 18446744073709551614UL |], ETNat64) } -> true
+                             | _ -> false) ""
+                    | Ok (code, printed) -> check $"{label}: runs" false $"exit {code}: {printed}"
+                    | Error e -> check $"{label}: runs" false (Blade.Build.BuildFailure.text e)
+        with ex -> check label false ex.Message
 
     // ---------------------------------------------------------------
     // 11. Write -> read roundtrip e2e (the Blade-side writer)

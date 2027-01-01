@@ -1,0 +1,10 @@
+// TEST: a cell of a recursive array is a store (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let rec x: Array<Float64 like I> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: n -> prefix :: (prefix(n - 1) - 1.0) / z
+// ABORT: BL8018

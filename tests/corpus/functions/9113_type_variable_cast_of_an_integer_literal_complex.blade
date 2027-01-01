@@ -1,0 +1,6 @@
+// TEST: Functions: `T(1)` at a complex instance is (1, 0)
+// Decision G1087; the LLVM lane has no complex values, so apart from 9110.
+function start(x: T) = x * T(0) + T(1)
+let z = complex(1.0, 2.0)
+let f = start(z)
+// EXPECT: f = (1.0,0.0)

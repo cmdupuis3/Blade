@@ -1,0 +1,7 @@
+// TEST: a struct constraint on a NaN decides (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+struct Q { v: Float64 } where v < 5.0
+let q = Q { v = z / z }
+// ABORT: BL8018

@@ -1,0 +1,7 @@
+// TEST: max of a length and a time is refused, as their sum is (rejects)
+Unit meters
+Unit seconds
+let a: Float64<meters> = 1.0
+let b: Float64<seconds> = 2.0
+let m = max(a, b)
+// ERROR: BL3006

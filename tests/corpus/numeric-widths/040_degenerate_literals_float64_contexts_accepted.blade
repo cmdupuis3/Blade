@@ -5,11 +5,10 @@
 // literal fits NO width (076-088: `1e400` and a nonzero `1e-400` are refused
 // in Float64 contexts too -- this file pinned them as inf and 0.0 before).
 // What still fits, unchanged: the largest and smallest NORMAL Float64
-// spellings, either sign; a SUBNORMAL Float64 spelling (decision D16, open:
-// `5e-324` is a Float64 value); a literal SPELLED as zero at Float32; the
-// explicit cast of a degenerate literal, which converts the lexer's double
-// (decision D15, open: an infinity or a zero, as on master); and a value
-// computed past the range, which is arithmetic, not a literal.
+// spellings, either sign; a SUBNORMAL Float64 spelling (decision D16:
+// `5e-324` is a Float64 value); a literal SPELLED as zero at Float32; and a
+// value computed past the range, which is arithmetic, not a literal. (The cast
+// of a degenerate literal is refused since decision D15: 9100.)
 // ============================================================================
 let big: Float64 = 1.7976931348623157e308
 let nbig: Float64 = -1.7976931348623157e308
@@ -18,11 +17,6 @@ let sub: Float64 = 5e-324
 let big_is_max = big == 1.7976931348623157e308
 let tiny_pos = tiny > 0.0
 let sub_pos = sub > 0.0
-let cast_inf = Float64(1e400)
-let cast_neg = Float64(-1e400)
-let cast_zero = Float64(1e-400)
-let cast_is_inf = cast_inf > 1.0e308
-let neg_is_inf = cast_neg < -1.0e308
 let computed = 1e308 * 10.0
 let computed_is_inf = computed > 1.0e308
 let e: Float32 = 0.0
@@ -31,9 +25,6 @@ let g: Float32 = -0.0
 // EXPECT: big_is_max = true
 // EXPECT: tiny_pos = true
 // EXPECT: sub_pos = true
-// EXPECT: cast_zero = 0.0
-// EXPECT: cast_is_inf = true
-// EXPECT: neg_is_inf = true
 // EXPECT: computed_is_inf = true
 // EXPECT: e = 0.0
 // EXPECT: f = 0.0

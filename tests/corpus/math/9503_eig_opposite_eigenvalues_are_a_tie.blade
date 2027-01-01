@@ -1,0 +1,16 @@
+// TEST: Math eig: 0.7 and -0.7 are a tie, and the larger real part comes first in every build
+// Their computed moduli differ in the last digits, and which is larger depended on the build: the interpreter and the
+// reproducible build gave [-0.7, 0.7, 0.3]. H is the Householder reflector of (1, 2, 3).
+import math as m
+type I = Idx<3>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let H: Array<Float64 like I, I> = method_for(range<I, I>) <@> lambda(i, j) -> (if Int64(i) == Int64(j) then Float64(1.0) else Float64(0.0)) - Float64(2.0) * v(i) * v(j) / Float64(14.0) |> compute
+let D: Array<Float64 like I, I> = [[0.7, 0.0, 0.0], [0.0, -0.7, 0.0], [0.0, 0.0, 0.3]]
+let B = m.matmul(m.matmul(H, D), H)
+let (re, im) = m.eig(B)
+let narrow: Array<Float32 like I, I> = Float32(B)
+let (re4, im4) = m.eig(narrow)
+let near = method_for(zip(Float64(re4), re)) <@> lambda(a, b) -> abs(a - b) < Float64(0.00001) |> compute
+// EXPECT: re = [0.7, -0.7, 0.3]
+// EXPECT: im = [0.0, 0.0, 0.0]
+// EXPECT: near = [true, true, true]

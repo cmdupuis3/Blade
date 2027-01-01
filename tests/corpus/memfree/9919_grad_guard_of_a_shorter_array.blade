@@ -1,0 +1,18 @@
+// TEST: The Gradient Of A Guarded Read Writes Only Positions That Exist
+import ad as ad
+type A = Array<Float64 like Idx<4>>
+type B = Array<Float64 like Idx<2>>
+// b has two cells and is read only where i < 2. The sweep added 0 to the cells b does not have, past
+// the end of the caller's buffer (gap G1480).
+function f(a: A, b: B) -> Float64 = {
+    let y = method_for(range<Idx<4>>) <@> lambda(i) -> a(i) * guard(i < 2, b(i)) |> compute
+    reduce(y, (+))
+}
+let a0: A = [1.0, 2.0, 3.0, 4.0]
+let b0: B = [5.0, 6.0]
+let mut da: A = [0.0, 0.0, 0.0, 0.0]
+let mut db: B = [0.0, 0.0]
+let v = ad.grad(f)(a0, b0, da, db)
+// EXPECT: v = 17.0
+// EXPECT: da = [5.0, 6.0, 0.0, 0.0]
+// EXPECT: db = [1.0, 2.0]

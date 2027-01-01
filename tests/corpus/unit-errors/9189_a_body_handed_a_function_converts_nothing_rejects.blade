@@ -1,0 +1,86 @@
+// TEST: A body that is handed a function converts nothing that function gives (rejects)
+// Decision G849. `plus(same, d)` was 502000.0 meters for 2500: the body is one for every such call,
+// and its two scales were added raw, or a number was renamed at a written unit.
+// ERROR: BL3006 @ 63:36
+// ERROR: BL3006 @ 64:39
+// ERROR: BL3006 @ 65:37
+// ERROR: BL3006 @ 66:23
+// ERROR: BL3006 @ 67:20
+// ERROR: BL3006 @ 68:38
+// ERROR: BL3006 @ 69:26
+// ERROR: BL3006 @ 70:57
+// ERROR: BL3006 @ 71:45
+// ERROR: BL3006 @ 72:43
+// ERROR: BL3006 @ 73:30
+// ERROR: BL3006 @ 74:43
+// ERROR: BL3006 @ 75:55
+// ERROR: BL3006 @ 76:37
+// ERROR: BL3006 @ 77:40
+// ERROR: BL3006 @ 78:41
+// ERROR: BL3006 @ 79:37
+// ERROR: BL3006 @ 80:38
+// ERROR: BL3006 @ 81:24
+// ERROR: BL3006 @ 82:55
+// ERROR: BL3006 @ 83:54
+// ERROR: BL3006 @ 84:34
+// ERROR: BL3006 @ 85:39
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function same(x) = x
+function f(x) = x + h
+struct Q { v: Float64<meter>, n: Int64 }
+function plus(g, x) = g(x) + h
+function plus_right(g, x) = h + g(x)
+function named(g, x) = { let y = g(x)
+    y + h }
+function spelled(g, x) = { let y: Float64<meter> = g(x)
+    y > h }
+function near(g, x) = g(x) > h
+function either(g, x) = if x > h then g(x) else h
+function fused(g, x) = fma(g(x), 1.0, h)
+function in_parts(g, x) = real(complex(h, g(x)))
+function in_a_field(g, x) = Q { v = g(x), n = 1 }
+function mapped(g, a) = method_for(a) <@> lambda(v) -> g(v) + h |> compute
+function twice_removed(g, x) = plus(g, x)
+function member(p, x) = p[0](x) + h
+// what it gives, handed on to another function
+function handed_on(g, x) = f(g(x))
+function add(a, b) = a + b
+function added(g, x) = add(g(x), h)
+function pair(p: (T, U)) = p[0] + p[1]
+function paired(g, x) = pair((g(x), h))
+function above(x) = x > h
+function compared(g, x) = above(g(x))
+// a tuple it gives, read by another function, taken apart, renamed; and cells joined to others
+function from_a_tuple(g, x) = pair(g(x))
+function taken_apart(g, x) = match g(x) with | (a, b) -> a + b
+function renamed(g, x) = { let t: (Float64<meter>, Float64<meter>) = g(x)
+    t[0] + t[1] }
+let hs: Array<Float64<meter> like Idx<2>> = [100.0, 200.0]
+function joined(g, a) = reduce(join(method_for(a) <@> lambda(v) -> g(v) |> compute, hs, 0), (+))
+let a: Float64<meter> = plus(same, d)
+let b: Float64<km> = plus_right(same, d)
+let c: Float64<meter> = named(same, d)
+let e = spelled(same, d)
+let i = near(same, d)
+let j: Float64<meter> = either(same, d)
+let k = in_a_field(same, d)
+let l: Array<Float64<meter> like Idx<2>> = mapped(same, xs)
+let m: Float64<meter> = twice_removed(same, d)
+let n: Float64<meter> = member((same, 1), d)
+let o: Float64<meter> = plus(f, d)
+let p: Float64<meter> = plus(lambda(v) -> v, d)
+let q: Array<Float64<meter> like Idx<2>> = method_for(xs) <@> lambda(x) -> plus(same, x) |> compute
+let r: Float64<meter> = fused(same, d)
+let s: Float64<meter> = in_parts(same, d)
+let t: Float64<meter> = handed_on(same, d)
+let u: Float64<meter> = added(same, d)
+let v: Float64<meter> = paired(same, d)
+let w = compared(same, d)
+let x: Float64<meter> = from_a_tuple(lambda(v) -> (v, h), d)
+let y: Float64<meter> = taken_apart(lambda(v) -> (v, h), d)
+let z = renamed(lambda(v) -> (v, h), d)
+let aa: Float64<meter> = joined(same, xs)

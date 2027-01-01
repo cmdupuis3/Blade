@@ -1,0 +1,6 @@
+// TEST: the legs of a join over run-time ranges must have one length (aborts)
+// Decision G601: the lengths are compared before the first cell, as those of stored arrays are.
+// ABORT: BL8011
+function f(n: Int64, m: Int64) = object_for(<&!>) <@> (reduce(method_for(0..n) <@> lambda(k) -> k, (+)), reduce(method_for(0..m) <@> lambda(k) -> k, (+)))
+let r = f(3, 3)
+let s = f(3, 4)

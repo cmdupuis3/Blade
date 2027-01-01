@@ -1,0 +1,10 @@
+// TEST: a sort key that is a local lambda decides (aborts)
+let nought: Float64 = 0.0
+let a: Array<Float64 like Idx<3>> = [1.0, 0.0, 3.0]
+function g(s: Float64) -> Array<Float64 like Idx<3>> = {
+    let k = lambda(x: Float64) -> (x - x) / s
+    sort(a, k)
+}
+let c = g(nought)
+// ABORT: BL8018
+// ABORT: a NaN would decide `a sort key`

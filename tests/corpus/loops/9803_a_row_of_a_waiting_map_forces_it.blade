@@ -1,0 +1,39 @@
+// TEST: a row read forces a waiting map, and the map prints
+// Gap G1464 (deep review 5). A read by position forces a waiting map (formalism 10.2), a row as well as a cell. The LLVM
+// lane took the row without forcing the map, so it left the map out of what it prints and said nothing.
+let grid: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let a = method_for(grid) <@> lambda(v) -> v + 1.0
+let _ = a(0)
+let b = method_for(grid) <@> lambda(v) -> v + 2.0
+let row = b(1)
+// EXPECT: a = [[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]]
+// EXPECT: b = [[3.0, 4.0, 5.0], [6.0, 7.0, 8.0]]
+// EXPECT: row = [6.0, 7.0, 8.0]
+// a second name of the map prints with it; a row that is folded, added, mapped over, copied, or a tuple's member
+let c = method_for(grid) <@> lambda(v) -> v + 3.0
+let c2 = c
+let folded = reduce(c2(0), (+))
+let d = method_for(grid) <@> lambda(v) -> v + 4.0
+let added = d(0) + d(1)
+let e = method_for(grid) <@> lambda(v) -> v + 5.0
+let pairs = method_for(e(0), e(1)) <@> lambda(x, y) -> x * y |> compute
+let f = method_for(grid) <@> lambda(v) -> v + 6.0
+let copied = f(1) |> compute
+let g = method_for(grid) <@> lambda(v) -> v + 7.0
+let member = (g(1), 2.0)
+let h = method_for(grid) <@> lambda(v) -> v + 8.0
+let inside = { let r = h(1)
+    r(0) + r(2) }
+// EXPECT: c = [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+// EXPECT: c2 = [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+// EXPECT: folded = 15.0
+// EXPECT: d = [[5.0, 6.0, 7.0], [8.0, 9.0, 10.0]]
+// EXPECT: added = [13.0, 15.0, 17.0]
+// EXPECT: e = [[6.0, 7.0, 8.0], [9.0, 10.0, 11.0]]
+// EXPECT: pairs = [[54.0, 60.0, 66.0], [63.0, 70.0, 77.0], [72.0, 80.0, 88.0]]
+// EXPECT: f = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+// EXPECT: copied = [10.0, 11.0, 12.0]
+// EXPECT: g = [[8.0, 9.0, 10.0], [11.0, 12.0, 13.0]]
+// EXPECT: member = ([11.0, 12.0, 13.0], 2.0)
+// EXPECT: h = [[9.0, 10.0, 11.0], [12.0, 13.0, 14.0]]
+// EXPECT: inside = 26.0

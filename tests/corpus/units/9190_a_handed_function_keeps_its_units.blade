@@ -1,0 +1,55 @@
+// TEST: A function handed to another keeps its units where one scale is met, or the arrow is written
+// Decision G849: what unit-errors/9189 refuses, with the parameter's arrow, and in one scale.
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function same(x) = x
+function f(x) = x + h
+function written(g: Float64<km> -> Float64<km>, x: Float64<km>) = g(x) + h
+let a: Float64<km> = written(same, d)
+function plus(g, x) = g(x) + x
+let b = plus(same, d)
+function beside(g, x, y) = g(x) + y
+let c = beside(same, d, d)
+function fused(g, x) = fma(g(x), 1.0, x)
+let e = fused(same, d)
+// the body's own parameter converts in it, and what the function gives is in that scale
+function own(g, x) = f(x) + g(x)
+let l: Float64<km> = own(same, d)
+// the function called in the body by its own name, and one made there
+function direct(x) = same(x) + h
+let i: Float64<meter> = direct(d)
+function scale(k) = lambda(v) -> v * k
+function made(x) = { let g = scale(Float64(2.0))
+    g(x) + h }
+let j: Float64<meter> = made(d)
+// a named kernel inside a function is no function that is handed on
+function over(cells: T^1) = method_for(cells) <@> f |> compute
+let k: Array<Float64<km> like Idx<2>> = over(xs)
+// a tuple it gives, in one scale, and beside a count; one the caller takes apart
+function pair(p: (T, U)) = p[0] + p[1]
+function summed(g, x) = pair(g(x))
+let m = summed(lambda(v) -> (v, v), d)
+function counted(g, x) = { let (y, n) = g(x)
+    if n > 1 then y * 2.0 else y }
+let n = counted(lambda(v) -> (v, 2), d)
+function given(g, x) = g(x)
+let (o, p) = given(lambda(v) -> (v, h), d)
+let q = o + p
+// cells joined to others in their own scale
+function joined(g, a) = reduce(join(method_for(a) <@> lambda(v) -> g(v) |> compute, a, 0), (+))
+let r = joined(same, xs)
+// EXPECT: a = 2.5
+// EXPECT: b = 4.0
+// EXPECT: c = 4.0
+// EXPECT: e = 4.0
+// EXPECT: i = 2500.0
+// EXPECT: j = 4500.0
+// EXPECT: k = [1.5, 2.5]
+// EXPECT: l = 4.5
+// EXPECT: m = 4.0
+// EXPECT: n = 4.0
+// EXPECT: q = 2.5
+// EXPECT: r = 6.0

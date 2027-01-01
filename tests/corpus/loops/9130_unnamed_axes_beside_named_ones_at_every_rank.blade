@@ -1,0 +1,32 @@
+// TEST: An unnamed axis beside a named one, on several axes
+// Decision G1091: axes pair by position; a name beside no name pairs, and the
+// result's axis has the name, whichever operand brings it.
+type Lat = Idx<2>
+type Lon = Idx<3>
+let t: Array<Float64 like Lat, Lon> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let w = method_for(0..2, 0..3) <@> lambda(i, j) -> Float64(10 * i + j) |> compute
+let half: Array<Float64 like Lat, Idx<3>> = [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
+let a = t + w
+let b = w - t
+let c = w + w
+let d = half * w
+let e = method_for(zip(w, half, t)) <@> lambda(x, y, z) -> x + y + z |> compute
+let f = object_for(lambda(x, y) -> x * y) <@> zip(w, t) |> compute
+let g = w > t
+let h = method_for(zip(t, w)) <@> lambda(x: T^1, y: T^1) -> prodsum(x, y) |> compute
+// `b` is over Lat and Lon: it is read by their own values
+let i = method_for(range<Lon, Lat>) <@> lambda(j, i) -> b(i, j) |> compute
+let row: Array<Float64 like Lon> = [10.0, 20.0, 30.0]
+let k = Float64(0..3) + row
+let l = method_for(range<Lon>) <@> lambda(j) -> k(j) |> compute
+// EXPECT: a = [[1.0, 3.0, 5.0], [14.0, 16.0, 18.0]]
+// EXPECT: b = [[-1.0, -1.0, -1.0], [6.0, 6.0, 6.0]]
+// EXPECT: c = [[0.0, 2.0, 4.0], [20.0, 22.0, 24.0]]
+// EXPECT: d = [[0.0, 1.0, 2.0], [20.0, 22.0, 24.0]]
+// EXPECT: e = [[2.0, 4.0, 6.0], [16.0, 18.0, 20.0]]
+// EXPECT: f = [[0.0, 2.0, 6.0], [40.0, 55.0, 72.0]]
+// EXPECT: g = [[false, false, false], [true, true, true]]
+// EXPECT: h = [8.0, 167.0]
+// EXPECT: i = [[-1.0, 6.0], [-1.0, 6.0], [-1.0, 6.0]]
+// EXPECT: k = [10.0, 21.0, 32.0]
+// EXPECT: l = [10.0, 21.0, 32.0]

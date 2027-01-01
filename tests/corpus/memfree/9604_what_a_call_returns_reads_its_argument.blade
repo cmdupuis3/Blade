@@ -1,0 +1,78 @@
+// TEST: a small array stays off the frame when what a call made of it still reads it
+// Gap G685 against G641. A call returns something new, an array of closures, a struct, a pair or a case with a closure
+// in it, and the closure reads the array the call was given. The array may not live in the frame of the function that
+// returns a part of that. `one` read 0 or an old value there, without a sanitizer. The closures of `stay` end with
+// their call.
+type Trips = Idx<40>
+type A = Array<Float64 like Idx<3>>
+type F = Int64 -> Float64
+type Maybe = Some : F | None
+struct Op { f: Int64 -> Float64, n: Float64 }
+function make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute
+function several(x: A) = [lambda(j: Int64) -> x(j), lambda(j: Int64) -> x(j) * 3.0]
+function as_op(x: A) -> Op = Op { f = lambda(j: Int64) -> x(j) * 2.0, n = 1.0 }
+function as_pair(x: A) = (lambda(j: Int64) -> x(j) + 1.0, Float64(2.0))
+function as_case(x: A) -> Maybe = Some(lambda(j: Int64) -> x(j) + 0.25)
+function one(k: Float64) = {
+    let t = make(k)
+    let all = several(t)
+    all(1)
+}
+function field(k: Float64) = {
+    let t = make(k)
+    let o = as_op(t)
+    o.f
+}
+function whole(k: Float64) -> Op = {
+    let t = make(k)
+    let o = as_op(t)
+    o
+}
+function member(k: Float64) = {
+    let t = make(k)
+    let (f, n) = as_pair(t)
+    f
+}
+function payload(k: Float64) -> Maybe = {
+    let t = make(k)
+    let m = as_case(t)
+    m
+}
+function read(m: Maybe) -> Float64 =
+    match m with
+    | None -> Float64(0.0)
+    | Some(f) -> f(1)
+// two closures over one array, of which the caller keeps one; and handed on twice
+function two(k: Float64) = {
+    let t = make(k)
+    let all = several(t)
+    (all(0), all(1))
+}
+function keep(k: Float64) = {
+    let (a, b) = two(k)
+    b
+}
+function again(k: Float64) = {
+    let f = keep(k)
+    f
+}
+function stay(k: Float64) -> Float64 = {
+    let t = make(k)
+    let all = several(t)
+    all(0)(1) + all(1)(2)
+}
+function use(k: Float64) -> Float64 = {
+    let a = one(k)
+    let b = field(k)
+    let c = whole(k)
+    let d = member(k)
+    let e = payload(k)
+    let f = again(k)
+    let clobber = make(77.0)
+    let other = make(88.0)
+    a(1) + b(1) + c.f(2) + c.n + d(1) + read(e) + f(2) + stay(k) + clobber(0) + other(1)
+}
+let each = [use(1.0), use(4.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [208.25, 256.25]
+// EXPECT: total = 20170.0

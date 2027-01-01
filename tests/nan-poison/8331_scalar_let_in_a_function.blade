@@ -1,0 +1,10 @@
+// TEST: a NaN in a scalar let of a function may be thrown away
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+function safe(x: Float64, y: Float64) -> Float64 = {
+    let r = x / y
+    if y == 0.0 then 0.0 else r
+}
+let t = method_for(a) <@> lambda(x) -> safe(z, x - 1.0) |> compute
+// EXPECT: t = [0.0, 0.0, 0.0, 0.0]

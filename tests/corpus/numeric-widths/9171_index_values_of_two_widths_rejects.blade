@@ -1,0 +1,14 @@
+// TEST: Index values of 32 and of 64 bits do not mix (rejects)
+// Decision G825 (27 Dec): as Int32 and Int64 do not. Nothing hands out a 32-bit position unless
+// the program writes `Nat32<I>`, and an axis too long for one has none.
+// ERROR: BL3020 @ 10:9
+// ERROR: BL3001 @ 11:19
+// ERROR: BL4003 @ 12:19
+// ERROR: BL3001 @ 13:44
+type I = Idx<4>
+let i: Nat32<I> = 2
+let j: Nat<I> = 1
+let a = i + j
+let b: Nat32<I> = j
+let c: Nat32<I> = 7
+let d: Array<Nat32<I> like I> = method_for(range<I>) <@> lambda(k) -> k |> compute

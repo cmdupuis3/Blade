@@ -1,0 +1,8 @@
+// TEST: A Range Over Two Axes As An Arm (rejects)
+// Its positions are pairs a loop reads; it has no stored cells (formalism 7.3). It was BL7001 in the C++ lane.
+// ERROR: BL4004 @ 7:23
+// ERROR-CONTAINS: the then-branch of this `if` is a range over more than one axis
+type I = Idx<2>
+type J = Idx<3>
+let n: Int64 = 3
+let c = if n > 2 then range<I, J> else range<I, J>

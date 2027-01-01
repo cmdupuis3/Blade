@@ -601,10 +601,16 @@ template <typename T, int K> inline T finish_sum(const lane_state<T, K>& s, cons
 // BLADE_FOLD_ROUND stops -- x86-64 (SSE) and AArch64. Elsewhere the form calls
 // the routine.
 //
+// `ROUNDED = false` (BLADE_SHORT_FUSE=1, off by default; decision G1156): the
+// products are left to the compiler, which may fuse each with its addition and
+// pack the sums of neighbouring rows. Not the routine's bits, and not the same
+// bits at two places of one program. The emitter writes it for a licensed fold
+// only, never in a `where repro` body or a reproducible build.
+//
 // Members of a struct, not functions of the namespace: src/CppReservedNames.txt
 // lists the functions of every namespace, and this adds none.
 // ---------------------------------------------------------------------------
-template <typename T, int N>
+template <typename T, int N, bool ROUNDED = true>
 struct chain {
     static_assert(N >= 1 && N < (int)(2 * (32 / sizeof(T))), "blade_fold::chain: 1 <= N < 2W");
 #if ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA4__)) || defined(__aarch64__)
@@ -612,6 +618,12 @@ struct chain {
 #else
     static constexpr bool exact = false;
 #endif
+
+    /// acc + x * y
+    __attribute__((always_inline)) static inline T step(T x, T y, T acc) {
+        if constexpr (ROUNDED) return BLADE_FOLD_MADD(x, y, acc);
+        else return acc + x * y;
+    }
 
     /// sum_t a[t]
     __attribute__((always_inline)) static inline T sum(const T* a) {
@@ -627,7 +639,7 @@ struct chain {
         if constexpr (!exact) return ::blade_fold::dot<T, 8>(a, b, (size_t)N);
         else {
             T r = T(0);
-            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i], b[i], r);
+            for (int i = 0; i < N; i++) r = step(a[i], b[i], r);
             return r;
         }
     }
@@ -636,7 +648,7 @@ struct chain {
         if constexpr (!exact) return ::blade_fold::sq<T, 8>(a, (size_t)N);
         else {
             T r = T(0);
-            for (int i = 0; i < N; i++) { const T x = a[i]; r = BLADE_FOLD_MADD(x, x, r); }
+            for (int i = 0; i < N; i++) { const T x = a[i]; r = step(x, x, r); }
             return r;
         }
     }
@@ -645,7 +657,7 @@ struct chain {
         if constexpr (!exact) return ::blade_fold::dot3<T, 8>(a, b, c, (size_t)N);
         else {
             T r = T(0);
-            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i] * b[i], c[i], r);
+            for (int i = 0; i < N; i++) r = step(a[i] * b[i], c[i], r);
             return r;
         }
     }
@@ -667,7 +679,9 @@ struct chain {
 // `pick<KIND>`: a fold whose kernel picks one of its arguments by a comparison
 // (blade_select_fold.h, the serial chain's bits in every build). `cells` folds
 // stored cells; `fold` evaluates the terms, which write nothing, each once into a
-// block of 512 on the stack, and folds the block.
+// block of 512 on the stack, and folds the block. Kinds 8 and 9 are the language's
+// `max` and `min` (blade_arith::maximum / minimum): a NaN is kept and -0.0 is below
+// 0.0, so every order gives one value, and both run in 32 interleaved chains.
 //
 // Structs with static members, for the reason given at `chain`.
 // ---------------------------------------------------------------------------
@@ -802,11 +816,39 @@ struct pick {
         else if constexpr (KIND == 4) return a < x ? a : x;
         else if constexpr (KIND == 5) return a <= x ? a : x;
         else if constexpr (KIND == 6) return x < a ? x : a;
-        else return x <= a ? x : a;
+        else if constexpr (KIND == 7) return x <= a ? x : a;
+        else {
+            // equal numbers other than zeros are one; of two zeros the sum is +0 unless both are -0
+            const T far = KIND == 8 ? (a > x ? a : x) : (a < x ? a : x);
+            const T zero = KIND == 8 ? a + x : -(-a - x);
+            return a != a || x != x || (a == T(0) && x == T(0)) ? zero : far;
+        }
+    }
+    /// Kinds 8 and 9: whole blocks of 32 terms, then one by one.
+    template <typename T, typename E>
+    __attribute__((always_inline)) static inline T chains(T s, size_t n, const E& e) {
+        constexpr int B = 32;
+        alignas(64) T c[B];
+        for (int k = 0; k < B; k++) c[k] = s;
+        size_t i = 0;
+        for (; n - i >= (size_t)B; i += B) {
+            if constexpr (terms_throw<E>::value) {
+                for (int k = 0; k < B; k++) c[k] = step<T>(c[k], e(i + k));
+            } else {
+                BLADE_FOLD_JOIN_SIMD(T)
+                for (int k = 0; k < B; k++) c[k] = step<T>(c[k], e(i + k));
+            }
+        }
+        for (int h = B / 2; h > 0; h /= 2)
+            for (int k = 0; k < h; k++) c[k] = step<T>(c[k], c[k + h]);
+        T r = c[0];
+        for (; i < n; i++) r = step<T>(r, e(i));
+        return r;
     }
 #if defined(BLADE_FOLD_LANES_VECTOR)
     static inline double cells(double s, const double* p, size_t n) {
-        if constexpr (KIND == 0) return bsf_fold_f64_0(s, p, n);
+        if constexpr (KIND >= 8) return chains<double>(s, n, [p](size_t i) { return p[i]; });
+        else if constexpr (KIND == 0) return bsf_fold_f64_0(s, p, n);
         else if constexpr (KIND == 1) return bsf_fold_f64_1(s, p, n);
         else if constexpr (KIND == 2) return bsf_fold_f64_2(s, p, n);
         else if constexpr (KIND == 3) return bsf_fold_f64_3(s, p, n);
@@ -816,7 +858,8 @@ struct pick {
         else return bsf_fold_f64_7(s, p, n);
     }
     static inline float cells(float s, const float* p, size_t n) {
-        if constexpr (KIND == 0) return bsf_fold_f32_0(s, p, n);
+        if constexpr (KIND >= 8) return chains<float>(s, n, [p](size_t i) { return p[i]; });
+        else if constexpr (KIND == 0) return bsf_fold_f32_0(s, p, n);
         else if constexpr (KIND == 1) return bsf_fold_f32_1(s, p, n);
         else if constexpr (KIND == 2) return bsf_fold_f32_2(s, p, n);
         else if constexpr (KIND == 3) return bsf_fold_f32_3(s, p, n);
@@ -841,6 +884,7 @@ struct pick {
 #endif
     template <typename T, typename E>
     __attribute__((always_inline)) static inline T fold(T s, size_t n, const E& e) {
+        if constexpr (KIND >= 8) return chains<T>(s, n, e);
         constexpr size_t L = 512;
         if (n < 16) {
             for (size_t i = 0; i < n; i++) s = step<T>(s, e(i));
@@ -959,7 +1003,7 @@ struct sum_leg {
 template <int KIND, int B, typename T>
 struct pick_leg {
     static constexpr bool real = T(0.5) != T(0);
-    static constexpr bool forgets = real && KIND % 4 < 2;
+    static constexpr bool forgets = real && KIND < 8 && KIND % 4 < 2;
     T seed;
     alignas(64) T c[B];
     alignas(64) T nan[B];
@@ -987,7 +1031,8 @@ struct pick_leg {
     }
     template <typename E>
     __attribute__((always_inline)) T finish(T r, size_t n, const E& e) {
-        if constexpr (real) {
+        // (kinds 8 and 9: the chains are exact)
+        if constexpr (real && KIND < 8) {
             if (!forgets && seed != seed) return seed;
             if (met) return again(seed, n, e);
             if (r == T(0)) return zero(seed, n, e);

@@ -270,11 +270,11 @@ type TypeError =
     | JoinShapeMismatch of pos: int * detail: string
     | StackJoinCompactSlot of op: string * slot: int
     | StackJoinVirtual of op: string * arg: int * reversed: bool
+    /// A range with no stored form (several axes, reversed, a window) where a value is kept; `where` names the place (BL4004).
+    | RangeKeptVirtual of where: string * range: string
     // subset / split (BL4004). A split is two subsets, so its refusals are theirs.
     /// The surface form is not one of the two spellings (SubsetForms); the message says which it is.
     | SubsetForm of message: string
-    /// The bounds do not fold at compile time; `toEnd`: a split's second part over an axis whose length is not known then.
-    | SubsetBoundsNotStatic of toEnd: bool
     | SubsetDimRange of dim: int * totalDims: int
     | SubsetOutOfRange of lo: int64 * hi: int64 * dim: int * extent: int64 option
     | SubsetVirtual of got: string
@@ -657,7 +657,7 @@ type TypeError =
     | DeclaredScalarArray of name: string * got: string
     /// BL4003. A RANGE used as a subscript (`A(1..3)`): a slice, which is
     /// planned but not built. Carries the slot's rendered index type.
-    | SubscriptIsRange of slot: string
+    | SubscriptIsArray of slot: string
     /// BL4003. A value of an integer EnumIdx type is a KEY represented as its
     /// position (D2); a use that would compute on it and still call the
     /// result a value of the type (a kernel parameter typed before it met the
@@ -796,10 +796,24 @@ type TypeError =
     /// BL3039: a dimension with no content written in the source (`0..0`, a
     /// reversed static range, an index extent that folds to 0, an empty
     /// literal `[]`; design-finding note 4, G615).
+    /// `c1 @>> c2` whose sides are not two applications of one method loop; `why` says which (BL3045).
+    | ComposeMethLoops of why: string
     | EmptyDimensionErr of string
     /// BL3040: the constraints of a static struct admit no cell of its box
     /// (G537, the owner's ruling of 2026-12-20).
     | EmptyStructDomainErr of string
+    /// BL3041: a value whose scale nothing writes: an unannotated parameter met a quantity at another scale
+    /// of its unit (decision G769, 2026-12-27). The two units, and the binding, as they are shown.
+    | ResultUnitUnwritten of param: string * other: string * binding: string
+    /// BL3041 too: a value of such a scale meets a bare number (`(x + h) > 3.0`), which no annotation further up can
+    /// give a unit. The two units.
+    | BareNumberUnscaled of param: string * other: string
+    /// BL3041 too: such a value goes into a place that writes no unit (a struct's field, a cell), which would drop its
+    /// scale. The two units, and the place.
+    | UnitlessPlace of param: string * other: string * place: string
+    /// BL3043: the `where` clause of a static struct reads an unsigned field or
+    /// static whose values Int64 does not hold (decision G827).
+    | UnsignedPastInt64Err of string
     | Other of string
 
 /// A compile error with source location and context stack
@@ -2080,8 +2094,12 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
                         // it per instance (IRMono), as against Int32
                         | _ when isUnsigned targetE && (litE = ETInt32 || (litE = ETInt64 && targetE = ETNat64)) -> subst.Bind(id, ty); Ok ()
                         | _ -> Error (TypeMismatch (t1, t2))                    // narrow / incompatible
+                    // An integer literal is a position where one is meant, as `checkPattern` and `checkExpr` have it for
+                    // a target known at once: `match i % 2 with | 0 -> ..` met Nat<I> only when the loop gave i (G1361).
+                    | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) | IRTNat _ when litE = ETInt32 || litE = ETInt64 ->
+                        subst.Bind(id, ty); Ok ()
                     | _ ->
-                        // arrays (-> fill coercion), tuples, funcs, idx/nat, strings...
+                        // arrays (-> fill coercion), tuples, funcs, strings...
                         Error (TypeMismatch (t1, t2))
                 | None ->
                     subst.Bind(id, ty); Ok ()

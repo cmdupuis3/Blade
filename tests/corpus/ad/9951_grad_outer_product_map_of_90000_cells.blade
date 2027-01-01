@@ -1,0 +1,41 @@
+// TEST: Reverse Mode Through An Outer-Product Map Of More Than 65536 Cells
+import ad as ad
+type I = Idx<300>
+type A = Array<Float64 like I>
+// was refused past 65536 cells. The sum over i, j of a(i) b(j) is (sum a)(sum b)
+function f(a: A, b: A) -> Float64 = {
+    let y = method_for(a, b) <@> lambda(p, q) -> p * q |> compute
+    reduce(y, (+), axes = 2)
+}
+let a0: A = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
+let b0: A = method_for(range<I>) <@> lambda(i) -> if i > 0 then (1.0: Float64) else 2.0 |> compute
+let mut da: A = 0.0 * a0 |> compute
+let mut db: A = 0.0 * a0 |> compute
+let v = ad.grad(f)(a0, b0, da, db)
+// sum a = 299 * 300 / 2 = 44850, sum b = 301
+let a7 = da(7)
+let a299 = da(299)
+let b0g = db(0)
+let total = reduce(db, (+))
+// a partial fold of 300 rows, and one whose result is larger than a literal may be
+function g(a: A, b: A) -> Float64 = {
+    let y = method_for(a, b) <@> lambda(p, q) -> if p > q then p * p else q |> compute
+    let r = reduce(y, (+))
+    r(0) + r(299)
+}
+let mut ga: A = 0.0 * a0 |> compute
+let mut gb: A = 0.0 * a0 |> compute
+let w = ad.grad(g)(a0, b0, ga, gb)
+// row 0: p = 0 is above no q: sum b = 301; row 299: 300 cells of 299^2
+let g299 = ga(299)
+let gsum = reduce(ga, (+))
+let gb5 = gb(5)
+// EXPECT: v = 13499850.0
+// EXPECT: a7 = 301.0
+// EXPECT: a299 = 301.0
+// EXPECT: b0g = 44850.0
+// EXPECT: total = 13455000.0
+// EXPECT: w = 26820601.0
+// EXPECT: g299 = 179400.0
+// EXPECT: gsum = 179400.0
+// EXPECT: gb5 = 1.0

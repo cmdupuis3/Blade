@@ -1,0 +1,105 @@
+// TEST: a closure another function made over an array of this one keeps that array
+// Gap G641 (deep review 5). `over(t)` hands back a closure that reads `t`; the function that made `t` returns it, alone,
+// beside a closure of its own, in a struct, out of a branch. Every function in the returned value owns the arrays, so
+// they live as long as any of them and no longer. The owned-move test counts the blocks at 40 and at 4 trips.
+type Trips = Idx<40>
+type A = Array<Float64 like Idx<3>>
+struct Op { f: Int64 -> Float64, n: Float64 }
+let a0: A = [1.0, 2.0, 3.0]
+function make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute
+function over(x: A) = lambda(j: Int64) -> x(j) * 2.0
+function both(k: Float64, x: A) = {
+    let r = make(k)
+    lambda(j: Int64) -> r(j) + x(j)
+}
+function boxed(x: A) -> Op = Op { f = lambda(j: Int64) -> x(j) + 1.0, n = x(0) }
+function alone(k: Float64) = {
+    let t = make(k)
+    over(t)
+}
+function two_makers(k: Float64) = {
+    let t = make(k)
+    both(k, t)
+}
+function in_a_struct(k: Float64) -> Op = {
+    let t = make(k)
+    boxed(t)
+}
+// the closure of its own dies first
+function pair(k: Float64) = {
+    let t = make(k)
+    let u = make(k + 1.0)
+    (lambda(j: Int64) -> u(j), over(t))
+}
+function second(k: Float64) = {
+    let (a, b) = pair(k)
+    b
+}
+function branches(k: Float64) = {
+    let t = make(k)
+    if k > 2.0 then {
+        let u = make(k + 5.0)
+        let g = over(u)
+        g
+    } else over(t)
+}
+function by_match(n: Int64, k: Float64) = {
+    let t = make(k)
+    match n with
+    | 0 -> over(t)
+    | 1 -> { let u = make(k + 1.0)
+             over(u) }
+    | _ -> {
+        let v = make(k + 2.0)
+        let g = over(v)
+        lambda(j: Int64) -> t(j) + v(j) - g(j) * 0.5
+    }
+}
+// beside the array they read
+function beside(k: Float64) = {
+    let t = make(k)
+    (t, over(t), boxed(t))
+}
+function field_given_later(k: Float64) -> Op = {
+    let t = make(k)
+    let mut o = boxed(a0)
+    o.f = over(t)
+    o
+}
+function wrapped(k: Float64) = {
+    let g = over(make(k))
+    lambda(j: Int64) -> g(j) + 1.0
+}
+function maker_handed_in(maker: A -> (Int64 -> Float64), k: Float64) = {
+    let t = make(k)
+    maker(t)
+}
+function calls_itself(n: Int64, x: A) -> Int64 -> Float64 = {
+    let t = make(x(0) + 1.0)
+    if n <= 0 then over(x) else calls_itself(n - 1, t)
+}
+function use(k: Float64) -> Float64 = {
+    let a = alone(k)
+    let b = two_makers(k)
+    let c = in_a_struct(k)
+    let d = second(k)
+    let e = branches(k)
+    let f0 = by_match(0, k)
+    let f1 = by_match(1, k)
+    let f2 = by_match(2, k)
+    let (g, h, i) = beside(k)
+    let l = field_given_later(k)
+    let m = wrapped(k)
+    let o = maker_handed_in(over, k)
+    let p = calls_itself(3, a0)
+    let clobber = make(77.0)
+    a(1) + b(1) + c.f(1) + c.n + d(1) + e(1) + f0(1) + f1(1) + f2(1) + g(1) + h(1) + i.f(1) + i.n + l.f(1) + l.n + m(1) + o(1) + p(1) + clobber(0)
+}
+let each = [use(1.0), use(4.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// kept to the end of the program
+let kept = second(3.0)
+let after = kept(1)
+// EXPECT: each = [143.0, 231.0]
+// EXPECT: total = 25330.0
+// EXPECT: after = 8.0

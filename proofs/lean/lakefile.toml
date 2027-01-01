@@ -1,0 +1,19 @@
+name = "BladeProofs"
+version = "0.1.0"
+defaultTargets = ["BladeProofs"]
+
+[leanOptions]
+autoImplicit = false
+
+# Mathlib is pinned by tag; its prebuilt cache comes from cache.mathlib.org
+# (`lake exe cache get`, run by `lake update`).
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.37.1"
+
+# One Lean module per Rocq file: BladeProofs/Core.lean is proofs/BladeCore.v.
+# Every module under BladeProofs/ is built; there is no root import list.
+[[lean_lib]]
+name = "BladeProofs"
+globs = ["BladeProofs.+"]

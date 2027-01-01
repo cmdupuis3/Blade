@@ -1,0 +1,17 @@
+// TEST: Backend Dense Copy Alias Transpose And Store
+// B can share C. A later write through v requires an independent x.
+let M: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let C = transpose(M, [0, 1])
+let B = transpose(transpose(C, [0, 1]), [0, 1])
+let y = B(2, 1)
+let v: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let x = v
+v(1) = 12.0
+let w = x(1)
+// EXPECT: M = [1, 2, 3, 4, 5, 6]
+// EXPECT: C = [1, 4, 2, 5, 3, 6]
+// EXPECT: B = [1, 4, 2, 5, 3, 6]
+// EXPECT: y = 6
+// EXPECT: v = [1.0, 12.0, 3.0]
+// EXPECT: x = [1.0, 2.0, 3.0]
+// EXPECT: w = 2.0

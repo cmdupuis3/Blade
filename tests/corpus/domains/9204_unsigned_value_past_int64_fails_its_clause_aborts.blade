@@ -1,0 +1,9 @@
+// TEST: A Value Past Int64 Fails A Clause That Reads It Signed (aborts)
+// Decision G827: with no declared bound the value itself is checked. Read as Int64 it would
+// be negative and pass `a - b <= 1`.
+static struct Free { a: Nat, b: Nat } where a - b <= 1
+let half = Nat(9223372036854775807)
+let ok = Free { a = half, b = half }
+let bad = Free { a = half + 1, b = 0 }
+// ABORT: BL8001
+// ABORT: 'a' is past Int64's range

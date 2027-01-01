@@ -1,0 +1,10 @@
+// TEST: an `@>>` stage over one loop, given Bool values where it computes with them, is refused (rejects)
+// ERROR: BL3001 @ 9:43
+// ERROR-CONTAINS: `*` meets a Bool
+// R11: the stage is judged against the cells of the stage before it. functions/929, 932 and 934 pinned this over two
+// loops, which BL3045 refuses first.
+let xs = [1.0, 2.0]
+let twice = lambda(x) -> x * 2.0
+let warm = twice(1.0)
+let right = method_for(xs) <@> twice
+let r = ((method_for(xs) <@> lambda(x) -> x > 1.5) @>> right) |> compute

@@ -1,0 +1,17 @@
+// TEST: A Lambda And A Nested Function Of Open Length Take A Filtered Array
+// Decision G1053: a lambda and a function differ in name only.
+let fs: Array<Float64 like Idx<4>> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+let k = lambda(s: Float64^1) -> reduce(s, (+))
+let a = (k(c), k(fs))
+// EXPECT: a = (7.0, 10.0)
+let at = lambda(s: Float64^1, i: Int64) -> s(i)
+let b = at(c, 2)
+// EXPECT: b = 3.0
+function nested_use(s: Float64^1) -> Float64 = {
+    function inner(t: Float64^1) -> Float64 = reduce(t, (+))
+    let twice = lambda(t: Float64^1) -> reduce(t, (+)) * 2.0
+    inner(s) + twice(s)
+}
+let d = (nested_use(c), nested_use(fs))
+// EXPECT: d = (21.0, 30.0)

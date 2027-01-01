@@ -1,4 +1,5 @@
 // TEST: Kernel Bodies Of Every Form Convert Magnitudes
+// (The results write their unit since decision G769 of 27 Dec: a kernel converts to a written unit.)
 // G769: blocks, written lets, tuples, inner maps, fma and complex.
 Unit meter
 Unit second
@@ -8,19 +9,19 @@ let h: Float64<meter> = 500.0
 let t: Float64<second> = 1.5
 let one_d: Float64<km> = 2.0
 let M: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
-let block = method_for(d) <@> lambda(x) -> { let y = x; y + h } |> compute
+let block: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> { let y = x; y + h } |> compute
 let written = method_for(d) <@> lambda(x) -> { let y: Float64<meter> = x; y + h } |> compute
 let dropped = method_for(d) <@> lambda(x) -> { let y: Float64 = x; y + h } |> compute
-let pairs = method_for(d) <@> lambda(x) -> (x, x + h) |> compute
+let pairs: Array<(Float64<km>, Float64<km>) like Idx<2>> = method_for(d) <@> lambda(x) -> (x, x + h) |> compute
 let first = pairs(0)
 let second: Float64<meter> = first[1]
-let taken = method_for(d) <@> lambda(x) -> { let (a, b) = (x, h); a + b } |> compute
-let inner = method_for(M) <@> lambda(row) -> reduce(row <@> lambda(x) -> x + h, (+)) |> compute
+let taken: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> { let (a, b) = (x, h); a + b } |> compute
+let inner: Array<Float64<km> like Idx<2>> = method_for(M) <@> lambda(row) -> reduce(row <@> lambda(x) -> x + h, (+)) |> compute
 let products = method_for(M) <@> lambda(row) -> prodsum(row, row) |> compute
 let area: Float64<meter^2> = products(0)
-let fused = method_for(d) <@> lambda(x) -> fma(x, 1.0, h) |> compute
-let cplx = method_for(d) <@> lambda(x) -> complex(x, h) |> compute
-let applied = (lambda(x) -> x + h)(one_d)
+let fused: Array<Float64<km> like Idx<2>> = method_for(d) <@> lambda(x) -> fma(x, 1.0, h) |> compute
+let cplx: Array<Complex128<km> like Idx<2>> = method_for(d) <@> lambda(x) -> complex(x, h) |> compute
+let applied: Float64<km> = (lambda(x) -> x + h)(one_d)
 // EXPECT: block = [1.5, 2.5]
 // EXPECT: written = [1500.0, 2500.0]
 // EXPECT: dropped = [501.0, 502.0]

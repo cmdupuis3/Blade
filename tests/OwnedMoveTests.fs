@@ -155,12 +155,15 @@ function stash(o: mut Array<F like One>, f: F) -> Float64 = {{
     /// (Counted on the tree with frame_pools, gap G705, 2026-12-25: 31, 14 and 2 where it
     /// was 39, 23 and 45; the closures did not change. 11 where it was 14 since G964,
     /// 2026-12-25: `comp`, a composition over `w` that is only called in the function, beside
-    /// a returned array the call made, in `tuparr`, `tuparrf` and `box`.)
+    /// a returned array the call made, in `tuparr`, `tuparrf` and `box`.
+    /// The closures: 21 where it was 128 since G641, 2026-12-28. A returned closure owns the arrays it reads, and the
+    /// last copy frees them. Left are the 18 of `clarr`, one a use, whose closures lie in the cells of an array, two of
+    /// `closureE` and one of `cltuple`; `stash` keeps its closure in the program's `out`.)
     let groups =
         [ "numbers", [ "scalar"; "let"; "if"; "ifcond"; "match"; "bool"; "fma"; "cast"; "stashret" ], 31L
           "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 11L
           "arrays", [ "map"; "mapE"; "w"; "idw"; "freshw"; "mapsarg"; "choice"; "sort"; "stack" ], 2L
-          "closures", [ "closure"; "closureE"; "keepcl"; "compcl"; "clstruct"; "cltuple"; "clarr" ], 128L ]
+          "closures", [ "closure"; "closureE"; "keepcl"; "compcl"; "clstruct"; "cltuple"; "clarr" ], 21L ]
 
 let runOwnedMoveTests () : BlockResult =
     let blockName = "Owned Move"
@@ -395,7 +398,12 @@ let runOwnedMoveTests () : BlockResult =
           "695_arrays_a_closure_stores_or_hands_back_are_freed.blade", "memfree/695 (G705)", "total = 42220.0", "total = 564.0"
           "696_rebound_arrays_with_other_names_are_freed.blade", "memfree/696 (G710)", "total = 6645125.0", "total = 2567441.0"
           "697_returned_rebound_arrays_are_freed.blade", "memfree/697 (G981)", "total = 129181.0", "total = 706.0"
-          "2300_struct_fields_assigned_and_returned_are_freed.blade", "memfree/2300 (G981)", "total = 8612.0", "total = 152.0" ] do
+          "2300_struct_fields_assigned_and_returned_are_freed.blade", "memfree/2300 (G981)", "total = 8612.0", "total = 152.0"
+          "9400_closures_share_the_arrays_they_capture.blade", "memfree/9400 (G641)", "total = 27190.0", "total = 352.0"
+          "9406_closures_another_function_made_share_the_arrays_too.blade", "memfree/9406 (G641)", "total = 25330.0", "total = 634.0"
+          "9408_filtered_arrays_beside_closures_are_freed.blade", "memfree/9408 (G641)", "total = 47640.0", "total = 876.0"
+          "9409_arrays_assigned_from_a_choice_are_freed.blade", "memfree/9409 (G1107)", "total = 379691.0", "total = 1280.0"
+          "9402_arrays_no_rule_places_are_handed_up.blade", "memfree/9402 (G964, G981, G1107)", "total = 16165.0", "total = 209.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -537,7 +545,8 @@ let runOwnedMoveTests () : BlockResult =
           "2220_choices_between_a_new_array_and_a_named_one_are_freed.blade", "memfree/2220 (G1107)", true, "total = 8710.0", "total = 871.0"
           "2221_chosen_arrays_of_blocks_matches_and_members_are_freed.blade", "memfree/2221 (G1107)", false, "total = 7500.0", "total = 750.0"
           "2260_arrays_beside_a_parameter_in_a_tuple_are_freed.blade", "memfree/2260 (G829, G964)", false, "total = 2440.0", "total = 244.0"
-          "2262_arrays_beside_a_parameter_in_both_compiled_lanes.blade", "memfree/2262 (G829, G964)", true, "total = 677.5", "total = 67.75" ] do
+          "2262_arrays_beside_a_parameter_in_both_compiled_lanes.blade", "memfree/2262 (G829, G964)", true, "total = 677.5", "total = 67.75"
+          "9403_arrays_handed_up_in_both_compiled_lanes.blade", "memfree/9403 (G964, G1107)", true, "total = 28455.0", "total = 125.0" ] do
         match corpusSrc ("memfree/" + file) with
         | None -> fail gap "corpus file not found"
         | Some src ->
@@ -555,6 +564,61 @@ let runOwnedMoveTests () : BlockResult =
                     | Some b, Some s when b = s -> pass name $"{b} blocks at both"
                     | Some b, Some s -> fail name $"{b} blocks at 40 calls, {s} at 4"
                     | _ -> fail name "no pool census line"
+    // A loop frees what each step was handed (deep review 5): not only is nothing left at the end, no more is alive at
+    // one time in 40 trips than in 4. The peak is compared on one thread: on several it depends on how many of them
+    // hold an array at once. A run on four threads compares what is left.
+    (match corpusSrc "memfree/9404_a_loop_frees_what_each_step_was_handed.blade" with
+     | None -> fail "memfree/9404 (G964)" "corpus file not found"
+     | Some src ->
+        use _cells = pinEnv "BLADE_STACK_CELLS" "0"
+        let name = "memfree/9404 (G964): 40 trips leave and hold no more blocks than 4"
+        let peak (t: string) =
+            let m = Text.RegularExpressions.Regex.Match(t, @"peak_blocks=(\d+)")
+            if m.Success then Some (int64 (m.Groups[1].Value)) else None
+        let onThreads (threads: string) (text: string) =
+            use _t = pinEnv "OMP_NUM_THREADS" threads
+            run text true ""
+        match onThreads "1" src, onThreads "1" (src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")), onThreads "4" src with
+        | Error e, _, _ | _, Error e, _ | _, _, Error e when unavailable e -> skip name (snd e)
+        | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name (snd e)
+        | Ok big, Ok little, Ok wide when [ big; little; wide ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") -> fail name (big + little + wide)
+        | Ok big, Ok little, Ok wide when not (big.Contains "total = 48396.0" && wide.Contains "total = 48396.0" && little.Contains "total = 715.5") -> fail name (big + little + wide)
+        | Ok big, Ok little, Ok wide ->
+            match blocks big, blocks little, peak big, peak little with
+            | Some b, Some s, Some pb, Some ps when b = s && pb = ps && blocks wide = Some b -> pass name $"{b} blocks left and {pb} at the peak, at both"
+            | Some b, Some s, Some pb, Some ps -> fail name $"{b} blocks left and {pb} at the peak at 40 trips, {s} and {ps} at 4, {blocks wide |> Option.defaultValue -1L} left on 4 threads"
+            | _ -> fail name "no pool census line")
+    // A program is compiled to the same thing whatever the process compiled before it (gap G1383). The first program
+    // left its functions behind, the second took ids from them that the generator gave out again, and `third` called
+    // the arm of `doubled`: r3 was [2.0, 4.0, 6.0].
+    (let name = "two programs in one process (G1383): the second one's functions have ids of their own"
+     let shared = "type A = Array<Float64 like Idx<3>>\nlet a0: A = [1.0, 2.0, 3.0]\nfunction make(c: Float64) -> A = method_for(0..3) <@> lambda(i) -> c + Float64(i) |> compute\n"
+     let choosing (f: string) = $"function {f}(k: Float64, x: A) = {{\n    let r = if k > 9.0 then x else make(k)\n    (r, k)\n}}\n"
+     let one = shared + choosing "first" + "let p = first(1.0, a0)[1]\n"
+     let two =
+         shared + String.concat "" (List.map choosing [ "first"; "second"; "third"; "fourth"; "fifth" ])
+         + "function doubled(n: Int64, x: A) -> A = if n <= 0 then x else x * 2.0 |> compute\n"
+         + "let r1 = first(10.0, a0)[0]\nlet r3 = third(10.0, a0)[0]\nlet r4 = fourth(10.0, a0)[0]\nlet d = doubled(1, a0)\n"
+     let functions (src: string) = lower src |> Result.map (fun ir -> ir.Modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f.Name)))
+     let alone = functions two
+     match emit one, functions two, emit one, run two false "" with
+     | _, _, _, Error e when unavailable e -> skip name (snd e)
+     | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ -> fail name e
+     | _, _, _, Error e -> fail name (snd e)
+     | Ok _, after, Ok _, Ok text ->
+        if alone <> after then fail name $"lowered alone: {alone}; after another program: {after}"
+        elif not ([ "r1 = [1.0, 2.0, 3.0]"; "r3 = [1.0, 2.0, 3.0]"; "r4 = [1.0, 2.0, 3.0]"; "d = [2.0, 4.0, 6.0]" ] |> List.forall text.Contains) then fail name text
+        else pass name "the same ids after another program, and the values hold")
+    // What no holder is known for stays, and is never freed under the closure that reads it.
+    (let name = "memfree/9407 (G641): arrays under closures in cells and cases stay alive"
+     match corpusSrc "memfree/9407_closures_in_cells_and_cases_keep_what_they_read.blade" with
+     | None -> fail name "corpus file not found"
+     | Some src ->
+        match run src true "" with
+        | Error e when unavailable e -> skip name (snd e)
+        | Error e -> fail name (snd e)
+        | Ok t when t.Contains "ERROR: AddressSanitizer" || not (t.Contains "total = 14160.0") -> fail name t
+        | Ok _ -> pass name "values hold; ASan clean")
     (let name = "memfree/485 (G54): what a returned literal hands out stays alive"
      match corpusSrc "memfree/485_a_returned_literal_keeps_what_it_hands_out.blade" with
      | None -> fail name "corpus file not found"

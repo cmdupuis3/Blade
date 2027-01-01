@@ -1,0 +1,34 @@
+// TEST: A zero in a tuple beside an open scale keeps the value, also where a pattern takes the tuple apart
+// Gap G1328: through the pattern the sum had no unit, 2.5 meters.
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let d: Float64<km> = 2.0
+let half: Float64<km> = 2.5
+let three: Float64 = 3.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let ls: Array<Float64 like Idx<2>> = [3.0, 4.0]
+function members(p: (T, U)) = p[0] + p[1]
+function by_pattern(p: (T, U)) = match p with | (a, c) -> a + c
+function nested(p: ((T, U), Int64)) = p[0][0] + p[0][1]
+function made(x) = (x + h, Float64(0.0))
+function in_place(x) = members((x + h, 0.0))
+function taken(x) = by_pattern((x + h, 0.0))
+function deeper(x) = nested(((x + h, 0.0), 1))
+function returned(x) = members(made(x))
+function beside(x) = by_pattern((x + h, h))
+function either(x) = members((x + h, if x > h then 0.0 else 0.0))
+let b: Float64<meter> = in_place(d)
+let c: Float64<meter> = taken(d)
+let e: Float64<meter> = deeper(d)
+let f: Float64<meter> = returned(d)
+let g: Float64<meter> = beside(d)
+let i: Float64<meter> = by_pattern((half, 0.0))
+let j: Float64<meter> = either(d)
+// EXPECT: b = 2500.0
+// EXPECT: c = 2500.0
+// EXPECT: e = 2500.0
+// EXPECT: f = 2500.0
+// EXPECT: g = 3000.0
+// EXPECT: i = 2500.0
+// EXPECT: j = 2500.0

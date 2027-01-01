@@ -1,0 +1,7 @@
+// TEST: A strict integer quotient cannot hide a zero divisor (aborts)
+// The stored numerator and off-diagonal divisor are both nonzero.
+let A: Array<Int32 like AntisymIdx<2, 2>> = [[6], []]
+let S: Array<Int32 like SymIdx<2, 2>> = [[0, 2], [2]]
+let Q = A / S
+let diagonal = Q(0, 0)
+// ABORT: error[BL8013]: integer division by zero

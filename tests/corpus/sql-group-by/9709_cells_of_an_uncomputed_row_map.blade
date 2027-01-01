@@ -1,0 +1,19 @@
+// TEST: Cells Of An Uncomputed Map Over Grouped Rows
+// Gap G1446: BL6002, "the right operand of `&&` forces the deferred computation `m`", though the program has no `&&`:
+// it is in the range check of the read, which asks the length of the row first. The check belongs to the read.
+let keys: Array<Int64 like Idx<5>> = [0, 1, 0, 1, 1]
+let xs: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let gk = group_keys(keys)
+let ga = group_by(xs, gk)
+let m = method_for(ga) <@> lambda(r) -> r * 2.0
+let s = method_for(m) <@> lambda(r) -> reduce(r, (+)) |> compute
+let z = m(1, 2)
+let m2 = method_for(ga) <@> lambda(r) -> r * 3.0
+let y = 1.0 + m2(0, 1)
+let m3 = method_for(ga) <@> lambda(r) -> r * 4.0
+let w = { let i = 1
+    m3(i, 0) }
+// EXPECT: s = [8.0, 22.0]
+// EXPECT: z = 10.0
+// EXPECT: y = 10.0
+// EXPECT: w = 8.0

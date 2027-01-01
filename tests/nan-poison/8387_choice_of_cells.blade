@@ -1,0 +1,7 @@
+// TEST: a choice between maps is tested where it is stored (aborts)
+let z: Float64 = 0.0
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let r = (method_for(a) <@> lambda(x) -> (x - 1.0) / (x - 1.0)) <|> (method_for(a) <@> lambda(x) -> x) |> compute
+// ABORT: BL8018
+// ABORT: a NaN would be stored in 'r'

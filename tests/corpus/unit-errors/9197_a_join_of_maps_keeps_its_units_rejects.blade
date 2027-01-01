@@ -1,0 +1,59 @@
+// TEST: What a join of maps gives keeps its units in a function whose parameters write none (rejects)
+// Gap G1325: kilometers and seconds were added; the first was 13.0.
+// ERROR: BL3006 @ 46:21
+// ERROR: BL3006 @ 47:19
+// ERROR: BL3006 @ 48:21
+// ERROR: BL3006 @ 49:20
+// ERROR: BL3006 @ 50:20
+// ERROR: BL3006 @ 51:20
+// ERROR: BL3006 @ 52:18
+// ERROR: BL3006 @ 53:23
+// ERROR: BL3006 @ 54:20
+// ERROR: BL3006 @ 56:20
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let hs: Array<Float64<meter> like Idx<1>> = [500.0]
+let ss: Array<Float64<second> like Idx<1>> = [5.0]
+function members(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[0] + t[1] }
+function named(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    let x = t[0]
+    let y = t[1]
+    x + y }
+function pattern(a, c) = { let L = method_for(a)
+    let (p, q) = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    p + q }
+function stored(a, c) = { let L = method_for(a)
+    let (p, q) = (L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c) |> compute
+    p(1) + q(1) }
+function beside(a, c) = { let L = method_for(a)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[0] + c }
+function given(a, c) = { let L = method_for(a)
+    reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+)) }
+function over(a: T^2, c) = { let L = method_for(range<Idx<2>, Idx<2>>)
+    let t = reduce((L <@> lambda(i, j) -> a(i, j)) <&!> (L <@> lambda(i, j) -> c), (+), axes = 2)
+    t[0] + t[1] }
+function lifted(a, c) = (pure(a) |> compute) + c
+function joined(a: T^1, c) = reduce(join(a, a, 0), (+)) + c
+let t3 = given(xs, s)
+let b = members(xs, s)
+let c = named(xs, s)
+let d = pattern(xs, s)
+let e = stored(xs, s)
+let f = beside(xs, s)
+let g = t3[0] + t3[1]
+let i = over(kk, s)
+let j = lifted(xs(1), s)
+let k = joined(xs, s)
+// in a kernel
+let l = method_for(ss) <@> lambda(c) -> { let L = method_for(xs)
+    let t = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> c), (+))
+    t[0] + t[1] } |> compute

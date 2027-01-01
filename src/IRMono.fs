@@ -2191,13 +2191,24 @@ let elideRealConjugatesModule (modul: IRModule) : IRModule =
 /// instances; the call judgment refused any other, GOFloatInstanceCast). Its unit is the OPERAND's (a cast converts
 /// the value type only), so a count converted at a `Float64<meters>` instance is a plain Float64. Runs right after
 /// monomorphization, before any pass that reads an IRZero: no carrier survives it. A carrier whose result is still
-/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment.
+/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment. An integer literal
+/// (`T(0)`) is the instance's number at an integer element too (GOLiteralInstanceCast).
 let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
+    // WALKER: whitelist -- admits the integer literal-only trees of the type checker (a literal, at the width it was typed, its negation and abs, a binary operator of two; TypeCheckSupport.isLiteralOnly); default false = "not a literal", safe because the two sets are equal, so an operand turned away here is one the call judgment refuses at an integer instance, and the caller refuses it with a code (BL3019)
+    let rec integerLiteral (e: IRExpr) =
+        match e with
+        | IRLit (IRLitInt _) -> true
+        | IRUnaryOp ((IRNeg | IRMath "abs"), x) -> integerLiteral x
+        // the width a literal was typed at (Lowering.lowerTypedLiteral writes it with no place; a cast the program wrote has one)
+        | IRUnaryOp (IRCast ((ETInt32 | ETInt64 | ETNat32 | ETNat64), loc), x) when isNull loc || loc.Span = Blade.Ast.noSpan -> integerLiteral x
+        | IRBinOp (_, _, l, r, _) -> integerLiteral l && integerLiteral r
+        | _ -> false
     let resolve (e: IRExpr) : IRExpr =
         match e with
         | TypeVarCast (arg, resultTy, loc) ->
             match IR.stripUnits resultTy with
             | IRTScalar ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as et) -> IRUnaryOp (IRCast (et, loc), arg)
+            | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) when integerLiteral arg -> IRUnaryOp (IRCast (et, loc), arg)
             // Still open: the generic declaration itself, which no instance runs (monomorphization replaced its uses;
             // an open carrier that reached a back end would be IRValidate's unresolved variable, BL6001).
             | other when not (collectInferIds other).IsEmpty -> e
@@ -2206,7 +2217,7 @@ let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
                 let shown = match other with IRTScalar et -> castNameOf et | _ -> "not a scalar"
                 raise (Blade.Diagnostics.BladeDiagnosticException (
                     Blade.Diagnostics.mkError "BL3019" Blade.Diagnostics.PhTypes span
-                        $"a type-variable cast converts to a floating-point instance only (Float32, Float64, Complex64, Complex128); this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
+                        $"a type-variable cast converts to a floating-point instance (Float32, Float64, Complex64, Complex128), and an integer literal to an integer one too; this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
         | _ -> e
     let has =
         let mutable hit = false
@@ -2411,7 +2422,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let refuseIn (fname: string) (span: Blade.Ast.Span) (tag: string) (what: string) =
             raise (Blade.Diagnostics.BladeDiagnosticException (
                 Blade.Diagnostics.mkError "BL4003" Blade.Diagnostics.PhConstraints span
-                    ($"'{fname}' is specialized at the EnumIdx type '{tag}' and uses its values in a way that reads "
+                    ($"'{fname}' is specialized at the EnumIdx type '{displayTagName tag}' and uses its values in a way that reads "
                      + $"their POSITIONS ({what}): a value of an EnumIdx is a KEY, represented as its position. "
                      + "Spell the keys at the call -- f(Int64(c)), or f(Int64(xs)) for an array -- or in the body.")))
         let rec hasLitPattern (p: IRPattern) =
@@ -2701,7 +2712,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         match e with
         | IRLit (IRLitInt n) when et <> ETNat64 && not (LiteralDefaults.intFits et n) -> Some (LiteralDefaults.intText n)
         | NegIntLit n ->
-            if LiteralDefaults.intFits et (-n) then None else Some ("-" + LiteralDefaults.intText n)
+            if LiteralDefaults.intFits et (-n) then None else Some (LiteralDefaults.negIntText n)
         | IRUnaryOp (IRNeg, x) -> intMisfit et x
         | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit et l |> Option.orElseWith (fun () -> intMisfit et r)
         | _ -> None
@@ -3739,7 +3750,7 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
 // floor is still the cast's direct operand.
 let private abFuseRoundedCasts (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
-    | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
+    | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath name as r), x))) when Blade.GradCommon.isRoundingIntrinsic name ->
         // (arithmetic over arrays, `Int64(floor(x * 1.5))`, is still raw here)
         (match abOperandType x |> Option.orElseWith (fun () -> rawBinOpOperandType x) with
          | Some ((ArrayElem la) as xt) ->

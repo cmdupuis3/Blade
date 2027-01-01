@@ -1,7 +1,7 @@
-// TEST: Canonicalizing compact reads in logical walks the orbit fold declines
-// A walk the orbit-class fold turns away (two coordinate orders of one
-// array, a level coordinate beyond the read, a second array) reads every
-// logical cell through the canonicalizing accessor. The LLVM lane spells that
+// TEST: Canonicalizing compact reads in logical walks
+// The licensed orbit fold can share the two permutations of t. Repro
+// keeps this walk. A coordinate used outside the read still needs the
+// logical walk and canonicalizing accessor. The LLVM lane spells that
 // read as the sorting network plus a pool offset from per-coordinate tables
 // (`SimplexBlocksCore.coordTerm`, bench G34): offset = W0(i0) + W1(i1) + i2
 // at rank 3, W0(i0) + i1 at rank 2. Symmetric rank 3 in permuted orders,

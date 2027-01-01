@@ -1016,6 +1016,10 @@ type OptimizerPlans =
       CallableLets: Map<IRId, IRId>
       /// OptimizeTranspose.fs, AliasElideTable: the elided `let X = Y` copies.
       AliasElide: Set<IRId>
+      /// Newest first, including decisions outside the replay fragment.
+      IdentityInputs: StructuralReplay.Pending list
+      IdentitySites: ProofObligations.Site list
+      ProofSites: ProofObligations.Site list
       InPlace: InPlaceFamily
       Streaming: StreamingFamily
       /// OptimizeAssemblyDest.fs, AssemblyDestTable.
@@ -1068,6 +1072,9 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       CallElideRefs = None
       CallableLets = Map.empty
       AliasElide = Set.empty
+      IdentityInputs = []
+      IdentitySites = []
+      ProofSites = []
       InPlace =
           { LuCompanion = { Factors = Set.empty; Solves = Map.empty; Lasts = Set.empty }
             GroupView = { Groups = Map.empty; Ungroups = Map.empty }

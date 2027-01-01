@@ -1,0 +1,10 @@
+// TEST: A written result does not join two dimensions (rejects)
+// Decision G769 converts between scales of one unit only.
+// ERROR: BL3006 @ 9:24
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function f(x) = x + t
+let r: Float64<km> = f(d)

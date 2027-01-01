@@ -1,0 +1,6 @@
+// TEST: a reversed range as an arm is refused: it has no stored form there (rejects)
+// ERROR: BL4004 @ 5:23
+// ERROR-CONTAINS: is a reversed range, which has no stored cells
+type I = Idx<3>
+let n: Int64 = 3
+let a = if n > 2 then reverse<I> else reverse<I>

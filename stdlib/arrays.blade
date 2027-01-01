@@ -9,8 +9,8 @@
 //
 // The cells keep their type: a row of integers has an integer total, a row in meters a total in meters.
 //
-// An EMPTY row (its length known only when the program runs) has no largest cell and no first total, and stops the
-// program (BL8006). `any` of an empty mask is false and `all` is true.
+// An EMPTY row (its length known only when the program runs) has no largest cell, so `argmax` and `argmin` stop the
+// program (BL8006). `cumsum` of it is empty, `any` of an empty mask is false and `all` is true.
 //
 // NOT HERE, because the language cannot say it yet: `reshape`. A function cannot be given an index type, so it could
 // not name the axes of its result; write the map at the place that knows them,
@@ -46,7 +46,10 @@ function argmin(row: T^1) = {
 /// The sum is carried in a variable of this function, which its serial kernel writes. A `let rec` is the usual way to
 /// write a recurrence, but its axis needs a length known at compile time, and a row's is known only by the caller.
 function cumsum(row: T^1) = {
-    let mut total = row(0)
-    let mut first = true
-    method_for(row) <@> lambda(x) -> { total = if first then x else total + x; first = false; total } |> compute
+    let mut total = T(0)
+    method_for(row) <@> lambda(x) -> { total = total + x; total } |> compute
 }
+
+/// The sum of a row: `reduce(row, (+))` by name, at the type and in the unit of the cells. One row in, one number out;
+/// the sum over k axes of an array is `reduce(A, (+), axes = k)`. An empty row stops the program (BL8003).
+function sum(row: T^1) = reduce(row, (+))

@@ -1,0 +1,5 @@
+// TEST: stats: the median of an empty row stops the program (aborts)
+// ABORT: error[BL8006]
+from stats import median
+let k = reduce([1, -1], (+))
+let none = median(Float64(0..k))

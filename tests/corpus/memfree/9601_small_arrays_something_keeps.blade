@@ -1,0 +1,104 @@
+// TEST: A small array something keeps stays out of the frame of the block that made it
+// Decision G685 design: which small arrays live in the frame is decided on the IR, by what may still name them when
+// their block is over. Each function below makes one that something keeps: a closure, a member, a name given another
+// array, a waiting map, a call that hands its argument back, a store. Each also makes one that dies.
+type R = Idx<3>
+type V = Array<Float64 like R>
+type M = Array<Float64 like R, R>
+struct Held { v: V, s: Float64 }
+let base: V = [1.0, 2.0, 3.0]
+function make(k: Float64) -> V = (range<R> <@> lambda(i) -> k * base(i)) |> compute
+function same(x: mut Array<Float64 like R>) -> V = { x(0) = x(0) + 1.0
+    x }
+// a closure over the array, returned
+function closure(k: Float64) = {
+    let a = make(k)
+    let gone = make(2.0 * k)
+    let t = reduce(gone, (+))
+    lambda(q: Float64) -> q * a(1) + t
+}
+// a member of a tuple, and of a struct
+function pair(k: Float64) -> (V, Float64) = {
+    let a = make(k)
+    let b = make(k + 1.0)
+    (a, reduce(b, (+)))
+}
+function held(k: Float64) -> Held = {
+    let a = make(k)
+    let b = make(k + 1.0)
+    Held { v = a, s = b(2) }
+}
+// a name given another array, in a branch and in a loop
+function moved(k: Float64) -> Float64 = {
+    let mut a = make(k)
+    let b = make(k + 1.0)
+    if k > 1.0 then a = b else a(0) = 7.0
+    let c = make(3.0)
+    a(0) + b(1) + c(2)
+}
+function chased(n: Int64) -> Float64 = {
+    let mut a = make(1.0)
+    let mut i = 0
+    let t = method_for(range<R>) <@> lambda(j) -> { let w = make(Float64(Int64(j)))
+        w(2) } |> compute
+    a = t
+    reduce(a, (+)) + Float64(n)
+}
+// a row of a matrix, a second name, and an argument handed back
+function row(k: Float64) -> V = {
+    let m: M = (range<R, R> <@> lambda(i, j) -> k * base(i) * base(j)) |> compute
+    m(1)
+}
+function handed(k: Float64) -> V = {
+    let mut a = make(k)
+    same(a)
+}
+function renamed(k: Float64) -> V = {
+    let a = make(k)
+    let b = a
+    b
+}
+// a waiting map read after the block that made what it reads
+function waits(k: Float64) -> Float64 = {
+    let g = { let a = make(k)
+        a * 2.0 }
+    let c = make(5.0)
+    reduce(g, (+)) + c(0)
+}
+// kept in an array of the program
+let mut last: V = [0.0, 0.0, 0.0]
+function stored(k: Float64) -> Float64 = {
+    let a = make(k)
+    last = a
+    a(0) = 100.0
+    a(0) + last(0)
+}
+let f = closure(2.0)
+let r1 = f(10.0)
+let (p, ps) = pair(1.0)
+let h = held(1.5)
+let r2 = h.v(2) + h.s
+let r3 = moved(2.0) + moved(0.5)
+let r4 = chased(2)
+let r5 = row(2.0)
+let r6 = handed(2.0)
+let r7 = renamed(4.0)
+let r8 = waits(1.0)
+let r9 = stored(3.0)
+let clobber = reduce(make(9.0), (+)) + reduce(make(8.0), (+))
+let again = f(1.0) + p(1) + h.v(0) + r5(0) + r6(0) + r7(0) + last(1)
+// EXPECT: last = [3.0, 6.0, 9.0]
+// EXPECT: r1 = 64.0
+// EXPECT: p = [1.0, 2.0, 3.0]
+// EXPECT: ps = 12.0
+// EXPECT: h = Held { v = [1.5, 3.0, 4.5], s = 7.5 }
+// EXPECT: r2 = 12.0
+// EXPECT: r3 = 37.0
+// EXPECT: r4 = 11.0
+// EXPECT: r5 = [4.0, 8.0, 12.0]
+// EXPECT: r6 = [3.0, 4.0, 6.0]
+// EXPECT: r7 = [4.0, 8.0, 12.0]
+// EXPECT: r8 = 17.0
+// EXPECT: r9 = 103.0
+// EXPECT: clobber = 102.0
+// EXPECT: again = 48.5

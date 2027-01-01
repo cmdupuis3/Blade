@@ -1380,7 +1380,7 @@ let rec private parityOf (resolver: IRId -> SignParity list option)
         // so it must fall through to the chain rule, not stop at PBottom.
         // Answering PBottom here was sound but INCOMPLETE, and it let a wrong
         // `anticomm` pin on such a body through unrefuted
-        // (proofs/BladeDeduceExact.v: shipped_rule_incomplete, parfix_exact).
+        // (proof link deduce-exact: shipped_rule_incomplete, parfix_exact).
         if mirrorEq pi pj l r && opSwapClass op <> PBottom && not (joinsText e) then opSwapClass op
         else
             // A SIGN law proved from the children outranks the conjugate
@@ -1857,7 +1857,7 @@ let private exactKey (ctx: NfCtx) (ren: IRId -> IRId) (e0: TypedExpr) : string o
             both l r |> Option.map (fun (a, b) ->
                 match op with
                 // Commutative in IEEE arithmetic too: the operands are sorted.
-                | OpAdd | OpMul | OpEq | OpNeq when not (op = OpAdd && isText e.Type) ->
+                | OpAdd | OpMul | OpEq | OpNeq | OpMinMax | OpMath2 "hypot" when not (op = OpAdd && isText e.Type) ->
                     let (p, q) = ordered a b
                     $"({p} {opText op} {q})"
                 | OpGt -> $"({b} OpLt {a})"
@@ -2229,11 +2229,11 @@ let private polyNormalFormWith (ctx: NfCtx) (ren0: IRId -> IRId) (body: TypedExp
             nf x |> Option.bind singleAtom |> Option.map (fun k -> atomArg[k])
         | TExprUnaryOp (OpMath name, x) ->
             let even = [ "abs"; "cos"; "cosh" ]
-            let odd = [ "sin"; "tan"; "tanh"; "asin"; "atan"; "sinh" ]
-            let continuous = [ "exp"; "log"; "log10"; "sqrt"; "acos" ]
+            let odd = [ "sin"; "tan"; "tanh"; "asin"; "atan"; "sinh"; "erf" ]
+            let continuous = [ "exp"; "log"; "log10"; "log2"; "log1p"; "expm1"; "sqrt"; "acos" ]
             // log(p / q): (p, q), when the argument is a quotient.
             let quotient (a: Poly) =
-                if (name = "log" || name = "log10") && isFloatNode x then
+                if (name = "log" || name = "log10" || name = "log2") && isFloatNode x then
                     Pn.clearDenominators atomArg a |> Option.filter (fun (_, m) -> not (Pn.isConstant m))
                 else None
             (match nf x with
@@ -2256,9 +2256,9 @@ let private polyNormalFormWith (ctx: NfCtx) (ren0: IRId -> IRId) (body: TypedExp
                       if name = "sqrt" || name = "log" then atomArg[key] <- a
                       Some (Pn.atom key))
              | Some a when isIntNode x ->
-                 // floor / ceil of an integer are the identity; any other
+                 // floor / ceil / round / trunc of an integer are the identity; any other
                  // intrinsic of an exact integer argument is a function of it.
-                 if name = "floor" || name = "ceil" then Some a
+                 if Blade.GradCommon.isRoundingIntrinsic name then Some a
                  else Some (Pn.atom (name + "[" + Pn.render a + "]"))
              | _ -> None)
         | TExprUnaryOp (OpCast name, x) ->
@@ -3633,7 +3633,7 @@ type FloatPairLaw =
       DiagonalZero: bool }
 
 /// Resolve a prefix of signed floating literals for the law query only
-/// (BladeLiteralUses.prefix_substitution). The general let reducer limits
+/// (proof link literal-prefix). The general let reducer limits
 /// duplication by size. Here every binding is a linear chain of signs over
 /// one literal or earlier binder. Each read shares that immutable tree.
 /// Keep the signs for structural comparison. Do not fold them by parity.
@@ -3710,14 +3710,14 @@ let private floatLawBody (body: TypedExpr) =
 ///     rounded cells, has ONE value, and no model of what a compiler
 ///     contracts inside it is needed. (What a build may still fuse at the
 ///     kernel's EDGES is not excluded by this: docs/proofs.md,
-///     BladeFloatMirror, "What is proved, and what is not".) A first cut admitted sums of products and
+///     "What is proved, and what is not", under the float mirror.) A first cut admitted sums of products and
 ///     listed the contractions (a product, or a negated one, fused into its
 ///     sum); three Codex passes kept finding spellings a compiler
 ///     simplifies exactly and then fuses outside the list (`-(-(a * c)) +
 ///     ..`, `x / 2.0 + c`, `(a * c) * 1.0 + ..`, `l - (-(a * c))`, `abs(a *
 ///     a) + ..`). `a * a * a + b * b * b` therefore stays dense until such
 ///     a kernel can be evaluated with contraction off.
-///   * THE MODEL is proofs/BladeFloatMirror.v (`plain_antisymmetric_cell`,
+///   * THE MODEL (proof link float-pair-law: `plain_antisymmetric_cell`,
 ///     `plain_diagonal`): under these judgments the value stored for a cell
 ///     is, up to the sign of a zero, THE value of the mirrored dense cell,
 ///     at every input; and the diagonal is a zero unless an intermediate
@@ -4533,6 +4533,8 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                 else Some (WInt (narrow (p % q)))
             | OpCaret -> Some (WInt (narrow (intPow p q)))
             | OpMath2 "atan2" -> Some (WFloat (System.Math.Atan2 (float p, float q)))
+            | OpMath2 (("min" | "max") as name) -> Some (WInt (Blade.RealFns.integerPick name p q))
+            | OpMath2 name when Map.containsKey name Blade.RealFns.binary -> Some (WFloat (atWidth kind (Blade.RealFns.binary[name] (float p) (float q))))
             | OpEq -> Some (WBool (p = q))
             | OpNeq -> Some (WBool (p <> q))
             | OpLt -> Some (WBool (p < q))
@@ -4565,6 +4567,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                  | WInt n -> Some (WFloat (atWidth kind (floatPowInt p n)))
                  | _ -> Some (WFloat (atWidth kind (Blade.BladeMath.powOfBuild p q))))
             | OpMath2 "atan2" -> Some (WFloat (System.Math.Atan2 (p, q)))
+            | OpMath2 name when Map.containsKey name Blade.RealFns.binary -> Some (WFloat (atWidth kind (Blade.RealFns.binary[name] p q)))
             | OpEq -> Some (WBool (p = q))
             | OpNeq -> Some (WBool (p <> q))
             | OpLt -> Some (WBool (p < q))
@@ -4604,7 +4607,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
         | OpNot, _ -> Some (WBool (not (truthy a)))
         | (OpReal | OpConj), (WInt _ | WFloat _) -> Some a
         | OpMath "abs", WInt i -> Some (WInt (narrow (if i < 0L then 0L - i else i)))
-        | OpMath ("floor" | "ceil"), WInt _ -> Some a
+        | OpMath name, WInt _ when Blade.GradCommon.isRoundingIntrinsic name -> Some a
         | OpMath name, (WInt _ | WFloat _) ->
             let f = asFloat a
             let r =
@@ -4619,7 +4622,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
                 | "abs" -> Some (abs f)
                 | "floor" -> Some (floor f)
                 | "ceil" -> Some (ceil f)
-                | _ -> None
+                | _ -> Map.tryFind name Blade.RealFns.unary |> Option.map (fun fn -> fn f)
             (match r with
              | Some f -> Some (WFloat (atWidth kind f))
              | None -> blocked (describeConstruct e))

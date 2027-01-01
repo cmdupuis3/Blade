@@ -67,7 +67,7 @@ module CompactRowTable =
             | IRBinOp (_, (IRDiv | IRMod | IRCaret), l, r, _) when intTy (typeOf l) || intTy (typeOf r) -> fails <- true
             | IRUnaryOp (IRCast (et, _), _) when (match et with ETInt64 | ETInt32 | ETNat32 | ETNat64 -> true | _ -> false) -> fails <- true
             | IRUnaryOp (IRMath m, _) when m.Contains "gamma" -> fails <- true
-            | IRIndex _ | IRApp _ | IRMatch _ | IRRandAt _ -> fails <- true
+            | IRIndex _ | IRApp _ | IRMatch _ | IRRandAt _ | NanTested _ -> fails <- true
             | _ -> ()) body
         fails
 

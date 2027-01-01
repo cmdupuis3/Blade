@@ -1,0 +1,41 @@
+// TEST: The unit rules read a map over a range of several axes (rejects)
+// Gap G1324: kilometers and seconds, or kilometers and meters, were added in and after such a kernel.
+// ERROR: BL3006 @ 33:16
+// ERROR: BL3006 @ 34:16
+// ERROR: BL3006 @ 35:15
+// ERROR: BL3006 @ 36:20
+// ERROR: BL3006 @ 37:15
+// ERROR: BL3006 @ 38:22
+// ERROR: BL3006 @ 39:24
+// ERROR: BL3006 @ 40:22
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let kk: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function same(x) = x
+function beside(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) |> compute
+    m(0, 1) + s }
+function inside(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j) + s |> compute
+    m(0, 1) }
+function pairs(a: T^2) = { let m = method_for(range<SymIdx<2, 2>>) <@> lambda(i, j) -> a(i, j) |> compute
+    m(0, 1) + s }
+function in_a_tuple(a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> (a(i, j), 1) |> compute
+    m(0, 1)[0] + s }
+function total(a: T^2) = reduce(method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> a(i, j), (+), axes = 2) + s
+// in a body that is handed a function (decision G849)
+function handed(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) + h |> compute
+    m(0, 0) }
+function compared(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) > h |> compute
+    m(0, 0) }
+function summed(g, a: T^2) = { let m = method_for(range<Idx<2>, Idx<2>>) <@> lambda(i, j) -> g(a(i, j)) |> compute
+    reduce(m, (+), axes = 2) + h }
+let b = beside(kk)
+let c = inside(kk)
+let e = pairs(kk)
+let f = in_a_tuple(kk)
+let g = total(kk)
+let i = handed(same, kk)
+let j = compared(same, kk)
+let k = summed(same, kk)

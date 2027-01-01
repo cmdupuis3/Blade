@@ -76,7 +76,8 @@ let rec ppIRType = function
                 $"Idx<{extentStr}>#{id}"
             | IRefAny -> "_"
         match inner with
-        | IRTScalar ETInt64 | IRTScalar ETInt32 -> $"Nat<{tagStr}>"
+        | IRTScalar ETInt64 -> $"Nat<{tagStr}>"
+        | IRTScalar ETInt32 -> $"Nat32<{tagStr}>"
         | other -> $"({ppIRType other})<{tagStr}>"
     | IRTDist (order, elem, axes) ->
         let axesStr = axes |> List.map ppIndexType |> String.concat ", "
@@ -149,6 +150,7 @@ and ppIndexType (idx: IRIndexType) =
     | _ ->
         match idx.Symmetry with
         | SymNone when (userIndexName idx).IsSome -> extentStr
+        | SymNone when (ppKeptSubset idx).IsSome -> (ppKeptSubset idx).Value
         | SymNone -> $"Idx<{extentStr}>"
         | SymSymmetric -> $"SymIdx<{idx.Rank}, {extentStr}>"
         | SymAntisymmetric -> $"AntisymIdx<{idx.Rank}, {extentStr}>"
@@ -156,6 +158,19 @@ and ppIndexType (idx: IRIndexType) =
         // Round-trippable surface spelling: the level list IS the type, so a
         // diagnostic that showed only the rank would name a different class.
         | SymWreath -> $"OrbIdx<{ppOrbitLevels (orbitLevelsOf idx)}, {ppExtentOf (orbitBaseExtent idx)}>"
+
+/// The index of a compound array over NAMED axes: the subset of their values its mask keeps
+/// (decision G1008). An unnamed axis among them prints as `Idx<?>`.
+and ppKeptSubset (idx: IRIndexType) : string option =
+    match idx.IxKind, idx.Extent with
+    | IxKCompound, IRCompoundMask _ ->
+        let axes = coordinateTags idx
+        if axes |> List.forall Option.isNone then None
+        else
+            match axes |> List.map (Option.map displayTagName >> Option.defaultValue "Idx<?>") with
+            | [ one ] -> Some $"subset of {one}"
+            | several -> Some $"""subset of ({String.concat ", " several})"""
+    | _ -> None
 
 /// The source-level NAME an index record carries, if any: its Tag, unless the
 /// Tag is a compiler KIND sentinel or a provider identity (both `__`-prefixed:
@@ -284,7 +299,7 @@ and ppIndexTypeIn (names: Map<IRId, string>) (idx: IRIndexType) =
         | SymNone ->
             match nominal with
             | Some name when not (isExtentText name) -> name
-            | _ -> $"Idx<{extentStr}>"
+            | _ -> ppKeptSubset idx |> Option.defaultValue $"Idx<{extentStr}>"
         | _ when (match nominal with
                   | Some name -> not (isExtentText name) && Some name <> ownName
                   | None -> false) -> nominal.Value
@@ -332,6 +347,8 @@ let ppUnaryOp = function
     | IRArg -> "arg"
     | IRMath name -> name
     | IRCast (et, _) -> castNameOf et  // prints like the source spelling: Float32(x)
+    | IRNanTest _ -> "nan_test"
+    | IRIsNan -> "isnan"
 
 /// Pretty print IR expressions with optional name mapping for variables
 // WALKER: evaluator -- the human-readable IR text (debug dumps, plan evidence, messages); default "<expr>" elides an unlisted node, safe only because the text is read by people: it must never be a key or an identity (finding K10-F2)
@@ -430,6 +447,7 @@ let rec ppIRExprWithNames (names: Map<int, string>) indent (expr: IRExpr) =
     | IRUnseededSeed (b, _, r) -> (if r then $"unseeded_seed[repro]({pp b})" else $"unseeded_seed({pp b})")
     | IRNonEmptySeed s -> $"nonempty_seed({pp s})"
     | IRUninit ty -> $"uninit<{ppIRType ty}>"
+    | IRFiltered (a, s, _) -> $"filtered({pp a}, {pp s})"
     | IRRank arr -> $"rank({pp arr})"
     | IRPolyIndex (pack, idx) -> $"{pp pack}[{pp idx}]"
     | IRPolyTail (pack, drop) -> $"{pp pack}[{drop}..]"

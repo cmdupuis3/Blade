@@ -6,6 +6,7 @@
 #include <complex>     // for std::complex / std::conj (conj_scalar, conjugate_pool)
 #include <cstddef>
 #include <functional>
+#include <memory>  // row_table
 #include <tuple>
 #include <type_traits>
 #include <utility>  // for std::index_sequence_for
@@ -782,6 +783,115 @@ namespace nested_array_utilities {
         }
     }
 
+    // FLAT ROWS (decision G1285): the rows of a dense array of rank N >= 2 without a table of pointers. Every cell of
+    // such an array stands in one block in row-major order, so a row is an address computed from its number, not loaded.
+    // `step[d]` is how many cells one step along axis d moves; the view of a leading index keeps the steps of the axes
+    // that are left, so a rank-2 row of a rank-3 array needs nothing but this value. At rank 1 the rows are the cells.
+    //
+    // Only for storage of allocate_flat<> or of a block that is a whole dense array. NOT for a packed, orbit, ragged or
+    // grouped array, whose rows have lengths of their own. The window of a streamed array has flat_window.
+    template<typename T, size_t N>
+    struct flat_rows {
+        static_assert(N >= 2, "flat_rows: rank 2 and more");
+        T* base;
+        size_t step[N - 1];
+        constexpr auto operator[](size_t i) const {
+            if constexpr (N == 2) return base + i * step[0];
+            else {
+                flat_rows<T, N - 1> row{ base + i * step[0], {} };
+                for (size_t d = 0; d + 2 < N; d++) row.step[d] = step[d + 1];
+                return row;
+            }
+        }
+        // the same cells? (an array's address is where its cells begin)
+        friend constexpr bool operator==(const flat_rows& a, const flat_rows& b) { return a.base == b.base; }
+        friend constexpr bool operator!=(const flat_rows& a, const flat_rows& b) { return a.base != b.base; }
+        explicit constexpr operator bool() const { return base != nullptr; }
+        friend constexpr bool operator==(const flat_rows& a, std::nullptr_t) { return a.base == nullptr; }
+        friend constexpr bool operator!=(const flat_rows& a, std::nullptr_t) { return a.base != nullptr; }
+    };
+    template<typename T, size_t N>
+    struct dense_rows { using type = flat_rows<T, N>; };
+    template<typename T>
+    struct dense_rows<T, 1> { using type = T*; };
+
+    template<typename T, size_t N>
+    T* pool_base(flat_rows<T, N> rows) { return rows.base; }
+
+    // The rows of the dense block at `cells`, whose lengths are extents[0 .. N-1].
+    template<typename T, size_t N>
+    constexpr typename dense_rows<T, N>::type flat_over(T* cells, const size_t extents[]) {
+        if constexpr (N == 1) return cells;
+        else {
+            flat_rows<T, N> rows{ cells, {} };
+            size_t below = 1;
+            for (size_t d = N - 1; d > 0; d--) {
+                below *= extents[d];
+                rows.step[d - 1] = below;
+            }
+            return rows;
+        }
+    }
+
+    // What an array's rows are known by: the table, or the cells of an array that has none.
+    template<typename T>
+    constexpr const void* rows_address(T* rows) { return rows; }
+    template<typename T, size_t N>
+    constexpr const void* rows_address(const flat_rows<T, N>& rows) { return rows.base; }
+
+    // The rows of a window of a dense array of rank 2: `cells` holds the rows from `first` on, and a row is asked for by
+    // its number in the whole array. Only rows of the window may be read.
+    template<typename T>
+    flat_rows<T, 2> flat_window(T* cells, size_t first, size_t step) {
+        // (The base is an address ahead of the block, made as a number. A row is still pointer arithmetic from it, which
+        // C++ does not define outside the block: g++ gives the row's address, and no cell outside the window is read. A
+        // view that keeps `first` and subtracts it at each read would be the clean form, a third type of rows.)
+        return { reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(cells) - first * step * sizeof(T)), { step } };
+    }
+
+    // Tables of pointers for a callee that wants them (the BLAS views and the tiles take a `T**`, one of them a `T***`),
+    // as long as this object lives. For an array that has tables they are those.
+    template<typename T>
+    struct borrowed_table {
+        std::unique_ptr<T*[]> rows;
+        operator T**() const { return rows.get(); }
+    };
+    template<typename T>
+    struct borrowed_tables {
+        borrowed_table<T> rows;
+        std::unique_ptr<T**[]> blocks;
+        operator T***() const { return blocks.get(); }
+    };
+    template<typename T>
+    borrowed_table<T> row_table(flat_rows<T, 2> a, const size_t* extents) {
+        borrowed_table<T> t{ std::unique_ptr<T*[]>(new T*[extents[0] > 0 ? extents[0] : 1]) };
+        for (size_t i = 0; i < extents[0]; i++) t.rows[i] = a[i];
+        return t;
+    }
+    template<typename T>
+    borrowed_tables<T> row_table(flat_rows<T, 3> a, const size_t* extents) {
+        const size_t rows = extents[0] * extents[1];
+        borrowed_tables<T> t{ { std::unique_ptr<T*[]>(new T*[rows > 0 ? rows : 1]) }, std::unique_ptr<T**[]>(new T**[extents[0] > 0 ? extents[0] : 1]) };
+        for (size_t i = 0; i < extents[0]; i++) {
+            t.blocks[i] = t.rows.rows.get() + i * extents[1];
+            for (size_t j = 0; j < extents[1]; j++) t.blocks[i][j] = a[i][j];
+        }
+        return t;
+    }
+    // ... of the rows of an array that has tables, and of cells in one row, which need none.
+    template<typename T>
+    T* row_table(T* a, const size_t*) { return a; }
+
+    // ... of an array without a table: every cell is there (an array that is absent has no cells at all).
+    // (enable_if: at rank 1 `flat_rows` does not exist, and the call names T and N)
+    template<typename T, size_t N>
+    std::enable_if_t<(N >= 2)> fallback_copy(flat_rows<T, N> dst, flat_rows<T, N> a, flat_rows<T, N> b, const size_t* ext) {
+        size_t cells = 1;
+        for (size_t d = 0; d < N; d++) cells *= ext[d];
+        const T* from = a.base != nullptr ? a.base : b.base;
+        for (size_t i = 0; i < cells; i++) dst.base[i] = from[i];
+    }
+
     // fallback_copy<>: the <|:> allocated-fallback read (formalism 2.6).
     //
     // dst[i...] = a[i...] where a's pointer chain to the cell is fully non-null, else b[i...]. The allocation check runs
@@ -1198,6 +1308,23 @@ namespace nested_array_utilities {
         }
     }
 
+    // allocate_flat / deallocate_flat: allocate<> and deallocate<> of a dense array without its table (flat_rows). One
+    // block, from the same pool, with the same rule for an array without cells (a block of one).
+    template<typename T, size_t N>
+    typename dense_rows<T, N>::type allocate_flat(const size_t extents[]) {
+        size_t total = 1;
+        for (size_t d = 0; d < N; d++) total *= extents[d];
+        return flat_over<T, N>(blade_pool::alloc<T>(total > 0 ? total : 1), extents);
+    }
+    template<typename T, size_t N>
+    void deallocate_flat(typename dense_rows<T, N>::type rows, const size_t extents[]) {
+        size_t total = 1;
+        for (size_t d = 0; d < N; d++) total *= extents[d];
+        T* cells;
+        if constexpr (N == 1) cells = rows; else cells = rows.base;
+        blade_pool::release(cells, total > 0 ? total : 1);
+    }
+
     // SMALL STORAGE (BLADE_STACK_CELLS; the compiler's CodeGenSmallStorage.fs): the cells and row tables of one dense
     // array of fixed shape, as automatic storage. rows() links the tables and returns what allocate<> returns for that
     // shape: the row table at rank >= 2, the cells at rank 1. The cells are ONE contiguous block in the pool's order, so
@@ -1226,6 +1353,15 @@ namespace nested_array_utilities {
     struct blade_fixed_cells {
         blade_fixed_level<T, 1, N...> level;
         typename blade_fixed_level<T, 1, N...>::ptr rows() { level.link(); return level.block(0); }
+    };
+    // ... and the cells alone, for an array without a table.
+    template<typename T, size_t... N>
+    struct blade_flat_cells {
+        T cells[(N * ...)];
+        typename dense_rows<T, sizeof...(N)>::type rows() {
+            constexpr size_t extents[] = { N... };
+            return flat_over<T, sizeof...(N)>(cells, extents);
+        }
     };
 
     // deallocate_ragged* / deallocate_compound* -- teardown for the NON-dense layouts (CSR-ish ragged, masked-product

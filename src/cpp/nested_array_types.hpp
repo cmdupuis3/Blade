@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <functional>      // std::less over pointers into different pools
 #include <initializer_list>
+#include <memory>          // the holder a returned closure shares
 #include <mutex>           // block_table's one build
 #include <stdexcept>
 #include <string>
@@ -70,6 +71,24 @@ namespace nested_array_utilities {
         constexpr operator typename promote<T, N>::type() const { return data; }
     };
 
+    // A dense array of rank 2 and more without a table of row pointers (flat_rows, decision G1285): `a[i][j]`,
+    // `a.data[i]` and `a.extents[d]` read as an Array's do. It does not convert to `Array<T, N>`, and there is no
+    // implicit pointer to its rows: code that needs the table does not compile over it.
+    template<typename T, size_t N>
+    struct DenseArray {
+        typename dense_rows<T, N>::type data;
+        const size_t* extents;
+        template<typename I, typename = std::enable_if_t<std::is_integral<I>::value>>
+        constexpr decltype(auto) operator[](I i) const { return data[(size_t)i]; }
+    };
+
+    // The block of a dense array that leading subscripts leave, as an array without a table: `rows` is what they select,
+    // of an array that has a table (its cells are one block all the same) or of one that has none.
+    template<typename T, size_t N>
+    constexpr DenseArray<T, N> dense_view(const flat_rows<T, N>& rows, const size_t* extents) { return { rows, extents }; }
+    template<typename T, size_t N, typename ROW>
+    DenseArray<T, N> dense_view(ROW** rows, const size_t* extents) { return { flat_over<T, N>(pool_base(rows), extents), extents }; }
+
     // Extents known when the program is compiled, at an address that outlives every view: what an Array<T, N> over
     // cells that carry no extents of their own points at (the row of a Compound or a Sparse).
     template<size_t... E>
@@ -82,11 +101,18 @@ namespace nested_array_utilities {
     inline auto sub_view(const Array<T, N>& a, size_t i, SUBS... rest) {
         return sub_view(Array<T, N - 1>{ a.data[i], a.extents + 1 }, rest...);
     }
+    template<typename T, size_t N>
+    inline DenseArray<T, N> sub_view(const DenseArray<T, N>& a) { return a; }
+    template<typename T, size_t N, typename... SUBS>
+    inline auto sub_view(const DenseArray<T, N>& a, size_t i, SUBS... rest) {
+        if constexpr (N == 2) return sub_view(Array<T, 1>{ a.data[i], a.extents + 1 }, rest...);
+        else return sub_view(DenseArray<T, N - 1>{ a.data[i], a.extents + 1 }, rest...);
+    }
 
     // The same array over a heap copy of its shape table. A function whose caller frees that table (CodeGenExprSupport,
     // returnedTypeOwnsTable) returns through this when the table it holds is static, or another array's.
-    template<typename T, size_t N>
-    inline Array<T, N> with_own_extents(const Array<T, N>& a) {
+    template<template<typename, size_t> class ARRAY, typename T, size_t N>
+    inline ARRAY<T, N> with_own_extents(const ARRAY<T, N>& a) {
         size_t* extents = new size_t[N];
         for (size_t d = 0; d < N; d++) extents[d] = a.extents[d];
         return { a.data, extents };
@@ -122,8 +148,8 @@ namespace nested_array_utilities {
         // `to` takes over the array `from`, whose heap table goes with it. Where the lengths agree, `to` keeps the table
         // it has. Otherwise the table that nobody will answer for waits here: the one `to` had when it owns that one
         // (`owns`; whoever frees `to` frees the table it holds then), and `from`'s when it borrowed it.
-        template<typename T, size_t N>
-        void take(Array<T, N>& to, const Array<T, N>& from, bool owns) {
+        template<template<typename, size_t> class ARRAY, typename T, size_t N>
+        void take(ARRAY<T, N>& to, const ARRAY<T, N>& from, bool owns) {
             bool same = to.extents != nullptr;
             for (size_t d = 0; same && d < N; d++) same = to.extents[d] == from.extents[d];
             if (same) {
@@ -135,8 +161,8 @@ namespace nested_array_utilities {
             }
         }
         // The same for an array whose table is somebody else's: `to` never holds that one.
-        template<typename T, size_t N>
-        void adopt(Array<T, N>& to, const Array<T, N>& from, bool owns) {
+        template<template<typename, size_t> class ARRAY, typename T, size_t N>
+        void adopt(ARRAY<T, N>& to, const ARRAY<T, N>& from, bool owns) {
             bool same = to.extents != nullptr;
             for (size_t d = 0; same && d < N; d++) same = to.extents[d] == from.extents[d];
             if (same) to.data = from.data;
@@ -153,8 +179,8 @@ namespace nested_array_utilities {
     // function may hand back a row of its argument or an array it made (CodeGenExprSupport, mayBeNewCall); its caller
     // frees the second only. Empty arrays share no cell to tell them by: true, so nothing is freed. The end of the pool
     // counts as inside for the same reason.
-    template<typename T, size_t N, size_t M>
-    inline bool stands_in(const Array<T, N>& part, const Array<T, M>& whole) {
+    template<template<typename, size_t> class PART, template<typename, size_t> class WHOLE, typename T, size_t N, size_t M>
+    inline bool stands_in(const PART<T, N>& part, const WHOLE<T, M>& whole) {
         size_t cells = 1, own = 1;
         for (size_t d = 0; d < M; d++) cells *= whole.extents[d];
         for (size_t d = 0; d < N; d++) own *= part.extents[d];
@@ -163,6 +189,8 @@ namespace nested_array_utilities {
         const T* at = pool_base(part.data);
         return !std::less<const T*>()(at, first) && !std::less<const T*>()(first + cells, at);
     }
+
+    template<typename T> struct Ragged;
 
     // THE ARRAYS ONE CALL HOLDS TO ITS END (gaps G705, G710, G981). An array that an assignment, a view or a closure of the
     // call may name after the statement that made it has no one place where its last name dies. The function that knows
@@ -193,9 +221,11 @@ namespace nested_array_utilities {
             explicit operator bool() const { return run_ != nullptr; }
             void end(bool free) { if (run_) { auto run = run_; run_ = nullptr; run(buf_, free); } }
             void drop() { end(false); }
+            void forget() { run_ = nullptr; }                // another holder has the closure now
             void operator()() { end(true); }
         };
-        struct held { const void* key; const void* first; const void* last; const size_t* table; release_fn free; };
+        // `counted`: the entry is one more owner of another holder, not of the array itself (leave_shared)
+        struct held { const void* key; const void* first; const void* last; const size_t* table; release_fn free; bool counted = false; };
         static constexpr size_t kHere = 8;
         held here_[kHere];
         std::vector<held> more_;
@@ -204,6 +234,17 @@ namespace nested_array_utilities {
         void push(const held& h) {
             if (n_ < kHere) here_[n_] = h; else more_.push_back(h);
             n_++;
+        }
+        // `h` leaves this holder, for `to` or for nobody, with its table of lengths where `table`
+        void hand(held& h, bool table, frame_pools* to) {
+            if (to != nullptr) {
+                held up = h;                                 // (the closure is plain bytes, or a pointer that goes along)
+                if (!table) up.table = nullptr;
+                to->add(up);
+                h.free.forget();
+            } else if (h.counted) h.free.forget();           // nobody answers for the array: its owners never reach zero
+            else h.free.drop();
+            if (table) h.table = nullptr;
         }
         void add(const held& h) {
             // a kernel of a threaded nest may make one
@@ -223,36 +264,74 @@ namespace nested_array_utilities {
         // `cells`: how many the pool holds, so that a row of it is told from another array; 0 when only the array as a
         // whole can be named. `table`: the heap table of lengths that goes with it, or null. `free` gets the array over
         // lengths of its own: the table it has now may be another array's, and gone by then.
-        template<typename T, size_t N, typename F>
-        void hold(const Array<T, N>& a, size_t cells, const size_t* table, F free) {
+        template<template<typename, size_t> class ARRAY, typename T, size_t N, typename F>
+        void hold(const ARRAY<T, N>& a, size_t cells, const size_t* table, F free) {
             const T* first = cells ? pool_base(a.data) : nullptr;
             std::array<size_t, N> lengths;
             for (size_t d = 0; d < N; d++) lengths[d] = a.extents[d];
             auto data = a.data;
-            add({ a.data, first, first + cells, table, release_fn([data, lengths, free]() { free(Array<T, N>{ data, lengths.data() }); }) });
+            add({ rows_address(a.data), first, first + cells, table, release_fn([data, lengths, free]() { free(ARRAY<T, N>{ data, lengths.data() }); }) });
         }
         // Storage of another shape, or a table alone.
         template<typename F>
         void hold_block(const void* key, F free) { add({ key, nullptr, nullptr, nullptr, release_fn(free) }); }
+        // The holder itself, as a caller hands it to a function that hands up what it returns (`leave`, `to`).
+        frame_pools* here() { return this; }
         // The caller of the function takes `a`, or the array `a` is a row of. A table `a` does not bring stays.
-        template<typename T, size_t N>
-        void leave(const Array<T, N>& a) {
+        // `to`: the caller's own holder, when the caller cannot tell by itself whether the array is its to free (gaps
+        // G964, G981, G1107): the array and the table `a` brings go there, and the caller frees them where that ends.
+        // Null: nobody answers for them from here on.
+        template<template<typename, size_t> class ARRAY, typename T, size_t N>
+        void leave(const ARRAY<T, N>& a, frame_pools* to = nullptr) {
             size_t own = 1;
             for (size_t d = 0; d < N; d++) own *= a.extents[d];
             const void* base = own ? pool_base(a.data) : nullptr;
             std::less<const void*> before;
             for (size_t k = 0; k < n_; k++) {
                 held& h = at(k);
-                if (h.free && (h.key == a.data || h.key == a.extents || (own && h.first != h.last && !before(base, h.first) && before(base, h.last)))) {
-                    h.free.drop();
-                    if (h.table == a.extents) h.table = nullptr;
+                bool table = h.table != nullptr && h.table == a.extents;
+                if (h.free && (h.key == rows_address(a.data) || h.key == a.extents || (own && h.first != h.last && !before(base, h.first) && before(base, h.last)))) {
+                    hand(h, table, to);
+                } else if (table && to != nullptr) {
+                    // lengths of an array that stays behind, which `a` reads
+                    to->hold_block(h.table, [t = h.table]() { delete[] t; });
+                    h.table = nullptr;
                 }
             }
         }
-        // The same for a keyed array, of which no part is returned by itself.
+        // The same for a keyed or a ragged array, of which no part is returned by itself.
         template<typename A>
-        void leave_whole(const A& a) {
-            for (size_t k = 0; k < n_; k++) if (at(k).key == a.data) at(k).free.drop();
+        void leave_whole(const A& a, frame_pools* to = nullptr) {
+            for (size_t k = 0; k < n_; k++) if (at(k).free && at(k).key == a.data) hand(at(k), false, to);
+        }
+        // (a ragged one reads its tables of lengths, which may be blocks of their own here)
+        template<typename T>
+        void leave_whole(const Ragged<T>& a, frame_pools* to = nullptr) {
+            for (size_t k = 0; k < n_; k++) {
+                held& h = at(k);
+                if (h.free && (h.key == a.data || h.key == a.extents || h.key == a.lens || h.key == a.offsets)) hand(h, false, to);
+            }
+        }
+        // The same for a function that returns a closure too, whose copies share `own` (gap G641): the array stays there,
+        // and the caller's holder becomes one more owner of all of it. The last owner frees.
+        template<template<typename, size_t> class ARRAY, typename T, size_t N>
+        static void leave_shared(const std::shared_ptr<frame_pools>& own, const ARRAY<T, N>& a, frame_pools* to) {
+            if (to == nullptr) { own->leave(a); return; }
+            size_t cells = 1;
+            for (size_t d = 0; d < N; d++) cells *= a.extents[d];
+            const void* base = cells ? pool_base(a.data) : nullptr;
+            std::less<const void*> before;
+            for (size_t k = 0; k < own->n_; k++) {
+                const held& h = own->at(k);
+                bool names = h.key == rows_address(a.data) || h.key == a.extents || (h.table != nullptr && h.table == a.extents)
+                             || (cells && h.first != h.last && !before(base, h.first) && before(base, h.last));
+                if (names) to->add({ h.key, h.first, h.last, nullptr, release_fn([own]() {}), true });
+            }
+        }
+        template<typename A>
+        static void leave_whole_shared(const std::shared_ptr<frame_pools>& own, const A& a, frame_pools* to) {
+            if (to == nullptr) { own->leave_whole(a); return; }
+            to->add({ a.data, nullptr, nullptr, nullptr, release_fn([own]() {}), true });
         }
         ~frame_pools() {
             // two entries may be one pool (scratch reuse); the tables go last, a pool's free reads one
@@ -278,6 +357,19 @@ namespace nested_array_utilities {
             for (size_t k = 0; k < n_; k++) if (at(k).table && freed.insert(at(k).table).second) delete[] at(k).table;
         }
     };
+
+    // A closure that a closure returned (`lambda(i) -> lambda(j) -> r(i, j)`): it keeps the arrays of the first one's maker
+    // alive as the first does.
+    template<typename R, typename... A>
+    std::function<R(A...)> keep_alive(std::function<R(A...)> f, const std::shared_ptr<frame_pools>& own);
+    template<typename R>
+    R keep_alive_result(R r, const std::shared_ptr<frame_pools>&) { return r; }
+    template<typename R, typename... A>
+    std::function<R(A...)> keep_alive_result(std::function<R(A...)> f, const std::shared_ptr<frame_pools>& own) { return keep_alive(std::move(f), own); }
+    template<typename R, typename... A>
+    std::function<R(A...)> keep_alive(std::function<R(A...)> f, const std::shared_ptr<frame_pools>& own) {
+        return [f = std::move(f), own = own](A... args) mutable -> R { return keep_alive_result(f(args...), own); };
+    }
 
     // A single row of a Ragged array. Bundles a row pointer with its runtime length, so callers receiving a row can
     // query `.len` without holding a reference back to the parent Ragged. Minimal by design: just operator[] for
@@ -315,8 +407,8 @@ namespace nested_array_utilities {
     // The store of a whole row, `g(i) = v` (gap G512): v's cells are copied into
     // the row g already has, so no pointer of v's is left in g. `row` is g's row,
     // `extents` its trailing extents. False: the two shapes differ.
-    template<typename P, typename T, size_t N>
-    bool store_row(P row, const size_t* extents, const Array<T, N>& v) {
+    template<typename P, template<typename, size_t> class ARRAY, typename T, size_t N>
+    bool store_row(P row, const size_t* extents, const ARRAY<T, N>& v) {
         size_t cells = 1;
         for (size_t d = 0; d < N; d++) {
             if (v.extents[d] != extents[d]) return false;
@@ -563,6 +655,12 @@ namespace nested_array_utilities {
         const auto whole = a.blocks->at(a.data, a.idx->cardinality, a.trailing_extents, r);
         return sub_view(whole, subs...);
     }
+    // ... in a program whose dense arrays have no row table (DenseArray): the same cells and lengths.
+    template<typename T, size_t N>
+    auto table_free(const Array<T, N>& a) {
+        if constexpr (N >= 2) return dense_view<T, N>(a.data, a.extents);
+        else return a;
+    }
 
     // Sparse partial indexing -- always a gather. A sparse key table is kept in GIVEN order (see sparse_index_t), so
     // there is no lex-sorted contiguity to exploit and no prefix/window family: every partial (wildcard) index is the
@@ -688,6 +786,15 @@ namespace nested_array_utilities {
         return { build_rows<T, TRAIL + 1>(pool, 1, ext), ext };
     }
 
+    // What a gather made, without its row tables: the same cells and lengths, which its teardown frees. (An array that
+    // matched nothing has cells too, a block of one: row 0 names it, make_sparse_gather_dense_trail.)
+    template<typename T, size_t N>
+    DenseArray<T, N> without_table(Array<T, N> a) {
+        T* cells = pool_base(a.data);
+        free_rows<T, N>(a.data);
+        return { flat_over<T, N>(cells, a.extents), a.extents };
+    }
+
     // Wrapper-shaped teardown -- ONE routine per PRODUCER shape.
     //
     // The dense family (deallocate<> / deallocate_strict<> in nested_array_utilities.hpp) can be a single pair of
@@ -730,10 +837,25 @@ namespace nested_array_utilities {
     }
 
     // Compound owning BOTH buffer and index: `compound(dense, mask)` and the provider compound read. NEVER pass a partial/window view here -- its data is a slice of the parent buffer and `delete[]` on it is an interior free.
+    //
+    // A map over a stored compound, a mask over one and a copy of one read its index: each takes a share of it
+    // (share_compound_index), each is freed here, and the last holder frees the index. So a result may outlive its source.
+    template<size_t RANK>
+    ::compound_index_t<RANK>* share_compound_index(::compound_index_t<RANK>* idx) {
+        if (idx) idx->holders.fetch_add(1, std::memory_order_relaxed);
+        return idx;
+    }
+
+    template<size_t RANK>
+    void deallocate_compound_index_only(::compound_index_t<RANK>* idx) {
+        if (idx && idx->holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete idx;
+    }
+
     template<typename T, size_t RANK, size_t TRAIL>
     void deallocate_compound(Compound<T, RANK, TRAIL>& c) {
         free_block_table(c);
-        deallocate_compound_storage(c.data, c.idx);
+        deallocate_compound_data_only(c.data);
+        deallocate_compound_index_only(c.idx);
         c.data = nullptr;
         c.idx = nullptr;
     }
@@ -775,6 +897,10 @@ namespace nested_array_utilities {
         s.idx = nullptr;
     }
 
+    // One teardown name for the keyed arrays, for the sites that know no more than that.
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_sparse(Compound<T, RANK, TRAIL>& c) { deallocate_compound(c); }
+
     // Sparse owning ONLY its buffer: an output whose emitter took no share of the index it reads.
     template<typename T, size_t RANK, size_t TRAIL>
     void deallocate_sparse_shared_index(Sparse<T, RANK, TRAIL>& s) {
@@ -813,6 +939,17 @@ namespace nested_array_utilities {
         a.data = nullptr;
         a.extents = nullptr;
     }
+
+    // ... of gathers without row tables (without_table).
+    template<typename T, size_t N>
+    void deallocate_gather_dense_blocks(DenseArray<T, N>& a) {
+        delete[] a.data.base;
+        delete[] a.extents;
+        a.data = {};
+        a.extents = nullptr;
+    }
+    template<typename T>
+    void deallocate_gather_dense_trail(DenseArray<T, 2>& a) { deallocate_gather_dense_blocks(a); }
 
     // Gather of whole blocks (make_sparse_gather_dense_blocks): pool, row tables and extents.
     template<typename T, size_t N>

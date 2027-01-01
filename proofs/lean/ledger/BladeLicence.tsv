@@ -1,0 +1,97 @@
+rocq_name	status	lean_ref	note
+Kcls_R_Ksym_R	ported	Blade.Licence.Kcls_R_Ksym_R	
+Ksym_R_Kcls_R	ported	Blade.Licence.Ksym_R_Kcls_R	
+Ksym_R_iff_Kcls_R	ported	Blade.Licence.Ksym_R_iff_Kcls_R	
+Ksym_eq_iff	ported	Blade.Licence.Ksym_eq_iff	R is Eq; true by definition
+Kcls_eq_iff	ported	Blade.Licence.Kcls_eq_iff	R is Eq; true by definition
+kwf_R_Ksym_R	ported	Blade.Licence.kwf_R_Ksym_R	
+kwf_kwf_R	ported	Blade.Licence.kwf_kwf_R	
+rle_mult_pos	ported	Blade.Surface.rle_mult_pos	the same statement, already proved as a helper of Surface
+apply_kernel_canon_R	ported	Blade.Licence.apply_kernel_canon_R	
+binding_app_is_quotient_R	ported	Blade.Licence.binding_app_is_quotient_R	
+binding_appO_is_quotient_R	ported	Blade.Licence.binding_appO_is_quotient_R	
+kwf_eq_iff	ported	Blade.Licence.kwf_eq_iff	R is Eq; true by definition
+has_ty_has_ty_R	ported	Blade.Licence.has_ty_has_ty_R	
+has_ty_R_eq_iff	ported	Blade.Licence.has_ty_R_eq_iff	
+canon_loop_R	ported	Blade.Licence.canon_loop_R	
+canon_zip_R	ported	Blade.Licence.canon_zip_R	
+canon_obj_R	ported	Blade.Licence.canon_obj_R	
+ty_appM_method_R	ported	Blade.Licence.ty_appM_method_R	
+ty_appM_zip_R	ported	Blade.Licence.ty_appM_zip_R	
+ty_appO_R	ported	Blade.Licence.ty_appO_R	
+cvalue_ty_R	ported	Blade.Licence.cvalue_ty_R	
+value_arr_R	ported	Blade.Licence.value_arr_R	
+value_comp_R	ported	Blade.Licence.value_comp_R	
+progress_R	ported	Blade.Licence.progress_R	
+preservation_R	ported	Blade.Licence.preservation_R	
+star_preservation_R	ported	Blade.Licence.star_preservation_R	
+normalizes_R	ported	Blade.Licence.normalizes_R	
+eval_sound_R	ported	Blade.Licence.eval_sound_R	
+not_kwf_untypable	ported	Blade.Licence.not_kwf_untypable	
+typed_app_is_quotient_R	ported	Blade.Licence.typed_app_is_quotient_R	
+typed_appO_is_quotient_R	ported	Blade.Licence.typed_appO_is_quotient_R	
+typed_app_is_quotient_eq	ported	Blade.Licence.typed_app_is_quotient_eq	
+typed_app_is_quotient_any_R	ported	Blade.Licence.typed_app_is_quotient_any_R	
+has_ty_RC_has_ty_R	ported	Blade.Licence.has_ty_RC_has_ty_R	
+has_ty_RC_eq_iff	ported	Blade.Licence.has_ty_RC_eq_iff	
+qread_pipe	ported	Blade.Licence.qread_pipe	
+typed_is_quotient_RC	ported	Blade.Licence.typed_is_quotient_RC	
+Rmod2_refl	ported	Blade.Licence.Rmod2_refl	
+Rmod2_sym	ported	Blade.Licence.Rmod2_sym	
+Rmod2_trans	ported	Blade.Licence.Rmod2_trans	
+swap01_perm	ported	Blade.Licence.swap01_perm	
+mod2_3	ported	Blade.Licence.mod2_3	
+f3_swap_R	ported	Blade.Licence.f3_swap_R	
+f3_not_swap_eq	ported	Blade.Licence.f3_not_swap_eq	
+perm_pair_2_cases	ported	Blade.Surface.perm_pair_2	the same statement as BladeSurface.v perm_pair_2
+kmod2_kwf_R	ported	Blade.Licence.kmod2_kwf_R	
+kmod2_not_kwf	ported	Blade.Licence.kmod2_not_kwf	
+licensed_not_exact	ported	Blade.Licence.licensed_not_exact	
+s01_env_ok	ported	Blade.Licence.s01_env_ok	
+pipe_breaks_R_old	ported	Blade.Licence.pipe_breaks_R_old	
+div2_not_Rmod2_congruent	ported	Blade.Licence.div2_not_Rmod2_congruent	
+pipe_refused_RC	ported	Blade.Licence.pipe_refused_RC	
+congruent_pipe_keeps_R	ported	Blade.Licence.congruent_pipe_keeps_R	
+tab_perm	ported	Blade.Licence.tab_perm	
+tab_local	ported	Blade.Licence.tab_local	
+fold_left_perm	ported	Blade.Licence.fold_left_perm	fold_left op l a is l.foldl op a; proved by List.Perm.foldl_eq'
+fold_perm_invariant	ported	Blade.Licence.fold_perm_invariant	
+kfold_kwf	ported	Blade.Licence.kfold_kwf	
+fold_left_R_acc	ported	Blade.Licence.fold_left_R_acc	
+fold_left_perm_R	ported	Blade.Licence.fold_left_perm_R	
+fold_perm_invariant_R	ported	Blade.Licence.fold_perm_invariant_R	
+kfold_kwf_R	ported	Blade.Licence.kfold_kwf_R	
+kfold_typable_R	ported	Blade.Licence.kfold_typable_R	
+kfold_quotient_R	ported	Blade.Licence.kfold_quotient_R	
+fold_left_acc_R	ported	Blade.Licence.fold_left_acc_R	
+fold_split_R	ported	Blade.Licence.fold_split_R	
+fold_chunks_R	ported	Blade.Licence.fold_chunks_R	concat is List.flatten
+tree_reduce_R	ported	Blade.Licence.tree_reduce_R	
+reassoc_licence	ported	Blade.Licence.reassoc_licence	
+fold_split_needs_identity	ported	Blade.Licence.fold_split_needs_identity	fold_left op l a is l.foldl op a
+op3_mod2	ported	Blade.Licence.op3_mod2	
+op3_cong	ported	Blade.Licence.op3_cong	
+op3_assoc_R	ported	Blade.Licence.op3_assoc_R	
+op3_comm_R	ported	Blade.Licence.op3_comm_R	
+fold_licensed_not_exact	ported	Blade.Licence.fold_licensed_not_exact	
+opr_comm	ported	Blade.Licence.opr_comm	for every integer p; fadd is NumericContract's
+rot3_perm	ported	Blade.Licence.rot3_perm	
+pow2_ge4	ported	Blade.Licence.pow2_ge4	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_small	ported	Blade.Licence.opr_small	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_0_P	ported	Blade.Licence.opr_0_P	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_P_1	ported	Blade.Licence.opr_P_1	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rne_P2	ported	Blade.Licence.rne_P2	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_2_P	ported	Blade.Licence.opr_2_P	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_P1_tie	ported	Blade.Licence.opr_P1_tie	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+opr_1_P1	ported	Blade.Licence.opr_1_P1	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+P2_neq_P	ported	Blade.Licence.P2_neq_P	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rounded_fold_values	ported	Blade.Licence.rounded_fold_values	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rounded_fold_not_exact	ported	Blade.Licence.rounded_fold_not_exact	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+kfold_opr_not_kwf	ported	Blade.Licence.kfold_opr_not_kwf	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rounded_licence_coarse	ported	Blade.Licence.rounded_licence_coarse	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+assoc_congruence_collapses	ported	Blade.Licence.assoc_congruence_collapses	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rounded_fold2_not_exact	ported	Blade.Licence.rounded_fold2_not_exact	the section's P := Z.to_nat (2^p) is PP p = ((2:Int)^p.toNat).toNat; 2^p for the integer p >= 2 is 2^p.toNat as in NumericContract
+rounded_fold2_exact	ported	Blade.Licence.rounded_fold2_exact	
+assoc_congruence_collapses_p2	ported	Blade.Licence.assoc_congruence_collapses_p2	
+pin_mod2_swap	ported	Blade.Licence.pin_mod2_swap	
+pin_rounded_fold	ported	Blade.Licence.pin_rounded_fold	

@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+vbind_ret_l	mathlib	List.flatMap_singleton	vret x is [x], vbind is List.flatMap
+vbind_ret_r	mathlib	List.flatMap_singleton'	vret x is [x], vbind is List.flatMap
+vbind_assoc	mathlib	List.flatMap_assoc	vbind is List.flatMap
+vbind_zero_l	ported	Blade.Monad.vbind_zero_l	
+vbind_zero_r	ported	Blade.Monad.vbind_zero_r	
+vbind_plus_l	ported	Blade.Monad.vbind_plus_l	
+mveval_zero	ported	Blade.Monad.mveval_zero	
+mveval_plus_hom	ported	Blade.Monad.mveval_plus_hom	
+mpipe_hom	ported	Blade.Monad.mpipe_hom	
+veval_blocks	ported	Blade.Monad.veval_blocks	
+curry_concat	ported	Blade.Monad.curry_concat	concat is List.flatten
+rank_changing_pipe	ported	Blade.Monad.rank_changing_pipe	
+pipe_pipe	ported	Blade.Monad.pipe_pipe	
+in_sprod	ported	Blade.Monad.in_sprod	
+in_enumShape_app	ported	Blade.Monad.in_enumShape_app	
+parallel_associative	ported	Blade.Monad.parallel_associative	
+parallel_commutative	ported	Blade.Monad.parallel_commutative	Permutation is List.Perm; firstn and skipn are List.take and List.drop
+application_not_commutative	ported	Blade.Monad.application_not_commutative	

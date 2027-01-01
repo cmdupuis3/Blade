@@ -1,0 +1,32 @@
+// TEST: Under Repro The Reverse Sweep Decides A Guard As The Value Did
+import ad as ad
+type I = Idx<4>
+type S = Array<Float64 like I>
+// d = a b - c with a = b = 1 + 2^-27 and c the rounded product, as in ad/9907. The condition of a
+// guard is computed again by the sweep; under `where repro` both computations round alike, so the
+// gradient by a is 10 beside a value 10 a, and 0 beside 0.
+function f(a: S, b: S, c: S) where repro -> Float64 = {
+    let y = method_for(zip(a, b, c)) <@> lambda(p, q, r) -> guard(p * q - r > 0.0, 10.0 * p) |> compute
+    reduce(y, (+))
+}
+let e: Float64 = 7.450580596923828125e-9
+let a: S = [1.0 + e, 1.0 + e, 2.0, 1.0 + e]
+let c: S = [1.0 + 2.0 * e, 1.0 + 2.0 * e, 0.0, 1.0 + 2.0 * e]
+let mut da: S = [0.0, 0.0, 0.0, 0.0]
+let mut db: S = [0.0, 0.0, 0.0, 0.0]
+let mut dc: S = [0.0, 0.0, 0.0, 0.0]
+let v = ad.grad(f)(a, a, c, da, db, dc)
+let agrees = abs(v - reduce(da * a, (+))) < 0.5
+let big = da(2)
+// a position that exists only where the guard holds
+function g(x: S) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i) -> guard(i > 0, x(i - 1) * x(i)) |> compute
+    reduce(y, (+))
+}
+let x0: S = [1.0, 2.0, 3.0, 4.0]
+let mut dx: S = [0.0, 0.0, 0.0, 0.0]
+let w = ad.grad(g)(x0, dx)
+// EXPECT: agrees = true
+// EXPECT: big = 10.0
+// EXPECT: w = 20.0
+// EXPECT: dx = [2.0, 4.0, 6.0, 3.0]

@@ -1,0 +1,33 @@
+// TEST: Nothing writes the unit of a callable's result (rejects)
+// Decision G769 (27 Dec): kilometers and meters meet at a parameter that writes no unit, and the
+// result is given none. One rule for a function, a named lambda and a lambda in place.
+// ERROR: BL3041 @ 21:9
+// ERROR: BL3041 @ 22:9
+// ERROR: BL3041 @ 23:9
+// ERROR: BL3041 @ 24:9
+// ERROR: BL3041 @ 25:9
+// ERROR: BL3041 @ 26:9
+// ERROR: BL3041 @ 27:9
+// ERROR: BL3041 @ 29:9
+// ERROR: BL3041 @ 30:11
+// ERROR: BL3041 @ 32:18
+Unit meter
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+let k = lambda(x) -> x - h
+function choose(x) = if x > h then x else h
+let a = f(d)
+let b = k(d)
+let c = method_for(xs) <@> lambda(x) -> x + h |> compute
+let e = method_for(xs) <@> f |> compute
+let g = f(d) * 2.0
+let i = choose(d)
+let j = (lambda(x) -> x % h)(d)
+function ap(f, v) = f(v)
+let l = ap(f, d)
+let m = { let y = f(d)
+    y * 2.0 }
+let n: Float64 = f(d)

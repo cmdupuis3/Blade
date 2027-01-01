@@ -1,0 +1,6 @@
+// TEST: A Subscript By A Range Past The End Of A Known Axis (rejects)
+// Known bounds against a known length are judged by the compiler, over several axes too.
+// ERROR: BL4004 @ 5:17
+// ERROR-CONTAINS: the range 1..4 is out of bounds: dimension 1 has the positions 0..3
+let m = Float64([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+let w = m(0..2, 1..4)

@@ -63,7 +63,7 @@ and private exprReads (id: IRId) (expr: IRExpr) : bool =
      let indices (xs: IRIndexType list) =
          if xs |> List.exists (fun ix -> List.contains id ix.Dependencies || exprReads id ix.Extent) then found <- true
      iterIRExpr (function
-        | IRZero ty | IRUninit ty -> types [ty]
+        | IRZero ty | IRUninit ty | IRFiltered (_, _, ty) -> types [ty]
         | IRArrayLit (_, at) -> types [mkArrayLike at]
         | IRApplyCombinator info ->
             types (info.OutputType :: (info.ArrayTypes |> List.map mkArrayLike))

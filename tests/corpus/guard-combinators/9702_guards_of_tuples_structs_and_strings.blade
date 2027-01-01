@@ -1,0 +1,36 @@
+// TEST: Guards Over Tuples, Structs And Strings
+// Gap G1441: `guard(c, m)` over a map of tuples was BL9002 ("operands to '?:' have different types"), and so was one
+// over a zip, a struct or a String; the interpreter left the cells of a false guard over a stored array of tuples as
+// they were. A cell where the condition is false is the zero of its type (formalism 10.4).
+struct K { k: Float64, n: Int32 }
+let p = 1
+let xs: Array<Float64 like Idx<2>> = [1.5, 2.5]
+let ys: Array<Int64 like Idx<2>> = [4, 5]
+let ts = [(1, 2.0), (3, 4.0)]
+let ss = ["a", "b"]
+let a = guard(p > 3, method_for(zip(xs, ys)) <@> lambda(x, y) -> (x, y)) |> compute
+let b = guard(p < 3, method_for(zip(xs, ys)) <@> lambda(x, y) -> (x, y)) |> compute
+let c = guard(p > 3, zip(xs, ys)) |> compute
+let d = guard(p < 3, zip(xs, ys)) |> compute
+let e = guard(p > 3, method_for(xs) <@> lambda(x) -> K { k = x, n = 1 }) |> compute
+let f = guard(p > 3, ts) |> compute
+let g = guard(p < 3, ts) |> compute
+let h = guard(p > 3, ss) |> compute
+let i = guard(p > 3, method_for(xs) <@> lambda(x) -> (x, (true, "s"))) |> compute
+let j = guard(p > 3, (1, 2.5))
+let k = guard(p < 3, (1, 2.5))
+let l = guard(p > 3, K { k = 1.0, n = 2 })
+let m = guard(p > 3, "text")
+let empty = (h(0) == "", h(1) == "", m == "", guard(p < 3, "text") == "text")
+// EXPECT: a = [(0.0, 0), (0.0, 0)]
+// EXPECT: b = [(1.5, 4), (2.5, 5)]
+// EXPECT: c = [(0.0, 0), (0.0, 0)]
+// EXPECT: d = [(1.5, 4), (2.5, 5)]
+// EXPECT: e = [K { k = 0.0, n = 0 }, K { k = 0.0, n = 0 }]
+// EXPECT: f = [(0, 0.0), (0, 0.0)]
+// EXPECT: g = [(1, 2.0), (3, 4.0)]
+// EXPECT: i = [(0.0, (false, )), (0.0, (false, ))]
+// EXPECT: j = (0, 0.0)
+// EXPECT: k = (1, 2.5)
+// EXPECT: l = K { k = 0.0, n = 0 }
+// EXPECT: empty = (true, true, true, true)

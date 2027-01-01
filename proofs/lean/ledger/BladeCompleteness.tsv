@@ -1,0 +1,12 @@
+rocq_name	status	lean_ref	note
+lsum_perm	mathlib	List.Perm.sum_eq	lsum is List.sum; Permutation is List.Perm
+lsum_zero_all	ported	Blade.Completeness.lsum_zero_all	
+lsum_ind_out	ported	Blade.Completeness.lsum_ind_out	the Boolean test p =? k is decidable equality
+lsum_ind_in	ported	Blade.Completeness.lsum_ind_in	
+fsum_ext	ported	Blade.Completeness.fsum_ext	
+map_s_perm	ported	Blade.Completeness.map_s_perm	
+fsum_max_symmetric	ported	Blade.Completeness.fsum_max_symmetric	
+stab_violation_core	ported	Blade.Completeness.stab_violation_core	
+stab_violation_detected	ported	Blade.Completeness.stab_violation_detected	
+kernel_invariance_necessary	ported	Blade.Completeness.kernel_invariance_necessary	
+license_exactness	ported	Blade.Completeness.license_exactness	the section variables r and B are explicit arguments

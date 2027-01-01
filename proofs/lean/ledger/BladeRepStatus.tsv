@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+add_zero_r	ported	Blade.RepStatus.add_zero_r	
+neg_l	ported	Blade.RepStatus.neg_l	
+group_idempotent_is_zero	ported	Blade.RepStatus.group_idempotent_is_zero	
+add_cancel_l	ported	Blade.RepStatus.add_cancel_l	
+rho_zero	ported	Blade.RepStatus.rho_zero	V stays an abstract carrier with explicit add, zero, neg and their laws, as in Rocq
+rho_neg	ported	Blade.RepStatus.rho_neg	
+neg_covariant	ported	Blade.RepStatus.neg_covariant	
+sum_covariant	ported	Blade.RepStatus.sum_covariant	
+diff_covariant	ported	Blade.RepStatus.diff_covariant	
+scalar_scale_covariant	ported	Blade.RepStatus.scalar_scale_covariant	
+inv_closure_binop	ported	Blade.RepStatus.inv_closure_binop	
+const_invariant	ported	Blade.RepStatus.const_invariant	
+certified_call_sound	ported	Blade.RepStatus.certified_call_sound	
+certified_call_inv_arg_sound	ported	Blade.RepStatus.certified_call_inv_arg_sound	
+inv_call_inv	ported	Blade.RepStatus.inv_call_inv	Forall is a bounded quantifier over membership
+branch_agree_sound	ported	Blade.RepStatus.branch_agree_sound	
+equivariance_downward	ported	Blade.RepStatus.equivariance_downward	as in Rocq after the section closes, the statement has no group or subgroup hypothesis (the proof uses none)
+subgroup_action_and_representation	ported	Blade.RepStatus.subgroup_action_and_representation	takes the four action and representation laws its proof uses, as Rocq keeps them

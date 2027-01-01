@@ -1,0 +1,28 @@
+// TEST: a literal under a cast must fit the cast's type (rejects)
+// Decision D15: a cast is a width context for a literal, as an annotation is.
+// ERROR: BL3020 @ 15:15
+// ERROR: BL3020 @ 16:17
+// ERROR: BL3020 @ 17:17
+// ERROR: BL3020 @ 18:17
+// ERROR: BL3020 @ 19:15
+// ERROR: BL3020 @ 20:15
+// ERROR: BL3020 @ 21:19
+// ERROR: BL3020 @ 22:36
+// ERROR: BL3020 @ 23:19
+// ERROR: BL3020 @ 24:9
+// ERROR: BL3020 @ 25:15
+// ERROR: BL3020 @ 26:22
+// ERROR: BL3020 @ 27:43
+let w = Int32(5000000000)
+let f = Float32(1e40)
+let g = Float32(1e-46)
+let h = Float32(-1e-45)
+let n = Nat32(-1)
+let k = Nat64(0 - 5)
+let a = Int32([1, 5000000000])
+let b = Float32([[1.0, 2.0], [3.0, 1e40]])
+let c = Complex64(1e40)
+let p = 5000000000 |> Int32
+let r = Int64(18446744073709551615)
+let static s = Int32(2147483648)
+function scaled(x: Float32) = x * Float32(1e40)

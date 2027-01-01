@@ -216,6 +216,33 @@ let rec provenanceOfSurface (env: TypeEnv) (e: Expr) : Set<string> =
                   (fin |> Option.map prov |> Option.defaultValue Set.empty)
     | _ -> Set.empty
 
+/// An extent that CALLS, reads a type or chooses, `Idx<triangle(n)>`, `Idx<rank(xs)>`, is a static expression (formalism
+/// 5.4, decision G864): one that does not fold is refused with the evaluator's reason. (A bare name or arithmetic over
+/// names may still be a length only the run or an instance knows.)
+let private refuseUnfoldedCall (env: TypeEnv) (expr: Expr) : unit =
+    let mutable calls = false
+    Blade.Unfold.mapExprPre (fun x ->
+        (match x.Kind with
+         | ExprKind.ExprApp _ | ExprKind.ExprRank _ | ExprKind.ExprExtents _ | ExprKind.ExprIf _
+         | ExprKind.ExprTupleIndex _ | ExprKind.ExprField _ -> calls <- true
+         | _ -> ())
+        None) expr |> ignore
+    if calls then
+        let runTime =
+            StaticEval.collectFreeNames expr |> Set.filter (fun n ->
+                not (env.StaticValues.ContainsKey n)
+                && (match lookupVar n env with
+                    | Some info -> (match env.Shared.Subst.Resolve info.Type with FuncElem _ -> false | _ -> true)
+                    | None -> false))
+        let why =
+            match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
+            | Error _ when not runTime.IsEmpty ->
+                let names = runTime |> Seq.map (fun n -> $"`{n}`") |> String.concat ", "
+                $"{names} is known only when the program runs. Compute the length in a `let` and write `Idx<n>`, or make every part of it `static`"
+            | Error reason -> reason
+            | Ok _ -> "its value is no integer"
+        raise (TypeErrorRaised (StaticValueErr $"the extent of an index type is computed when the program is compiled, and this one is not known then: {why}", None))
+
 /// Lower an extent expression to IRExpr, preserving as much info as possible.
 let lowerExtentExpr (env: TypeEnv) (expr: Expr) : IRExpr =
     // Full static contract (`let static`, static functions) BEFORE the
@@ -245,6 +272,7 @@ let lowerExtentExpr (env: TypeEnv) (expr: Expr) : IRExpr =
             | Some name ->
                 raise (TypeErrorRaised (StaticValueErr $"the static '{name}' reads a type, so it has a value only from its declaration on -- declare it above the type that names it", None))
             | None ->
+            refuseUnfoldedCall env expr
             match expr.Kind with
             | ExprKind.ExprVar name -> IRParam (name, 0, IRTNat None)
             | _ -> IRParam ("?", 0, IRTNat None)
@@ -293,6 +321,7 @@ let rec substituteAndLowerExtent (env: TypeEnv) (paramName: Ident) (subst: IRExp
             | ExprKind.ExprUnaryOp (OpNeg, e) ->
                 IRUnaryOp (IRNeg, substituteAndLowerExtent env paramName subst e)
             | _ ->
+                refuseUnfoldedCall env expr
                 IRParam ("?", 0, IRTNat None)
 
 // ---------------------------------------------------------------------------
@@ -408,12 +437,6 @@ let internal builtinScalarSet : Set<string> = Set.ofList builtinScalarNames
 /// copy of the list is exactly the drift the hoist exists to prevent.
 let isBuiltinScalar (name: string) : bool = Set.contains name builtinScalarSet
 
-/// `Nat32<I>` or `Nat64<I>` over an index type: an index value has one width,
-/// and it is signed, so neither unsigned name spells it (formalism 3.10).
-let private indexValueNameMessage (name: string) (axis: string) : string =
-    $"`{name}<{axis}>` is not a type: an index value is a position in 64 signed bits, and its type is written `Nat<{axis}>` whatever the index type (formalism 3.10). "
-    + $"`{name}` is an unsigned integer, which may carry a unit (`{name}<meters>`) but no index type -- write `Nat<{axis}>`, or the bare `{name}`"
-
 /// Names that can never be a type VARIABLE: `builtinScalarNames` above PLUS
 /// `Dist`. Nearly the list `prescanTypeVarNames` tests, and used for the same
 /// decision from the other side -- the `T<u>^k` head (array-expression plan
@@ -517,6 +540,30 @@ let productFactors env factors : (TypeEnv * TypeExpr) list =
         | _ -> [(env, ty)]
     List.collect (expand env Set.empty) factors
 
+/// The binding a mask's name ends at (SharedTables.CompoundMaskTokens): through a chain of plain
+/// aliases (`let k2 = keep`) to its ROOT binder, but never past a binder the module may write
+/// or reassign (the never-written proof of the stored alias classes, which judges
+/// MODULE-LEVEL binders only: a block or a callable body is not resolved).
+let compoundMaskRoot (env: TypeEnv) (name: string) (vid: IRId) : IRId =
+    let rec root (seen: Set<IRId>) (name: string) (vid: IRId) : IRId =
+        if env.InCallableBody || not (env.Shared.ModuleLetBinders.Contains vid) then vid
+        else
+        match Map.tryFind name env.Variables with
+        | Some vi when vi.VarId = vid ->
+            (match vi.TypedValue with
+             | Some { Kind = TExprVar (src, srcVid, _) }
+                 when not (seen.Contains srcVid) && not (src.Contains ".")
+                      && env.Shared.ModuleLetBinders.Contains srcVid
+                      && (match Map.tryFind src env.Variables with
+                          | Some si -> si.VarId = srcVid
+                          | None -> false) ->
+                 (match env.Shared.StoredAliasNeverWritten.Value src false [ src; name ] with
+                  | Ok _ -> root (seen.Add vid) src srcVid
+                  | Error _ -> vid)
+             | _ -> vid)
+        | _ -> vid
+    root (Set.singleton vid) name vid
+
 /// The labels of the STRING-valued EnumIdx a tag names (through `type A = P`
 /// aliases), in declaration (= ordinal) order.
 let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
@@ -528,6 +575,58 @@ let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
         | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
         | _ -> None
     go 16 tag
+
+/// What a mask known at compile time keeps of the one EnumIdx axis it is over.
+type KeptEnum =
+    /// Every value: the axis is the EnumIdx itself.
+    | KeepsAll of parent: string
+    | KeepsNone of parent: string
+    /// These values, in their order: an EnumIdx of its own (decision G1008, step 2).
+    | Keeps of identity: string * parent: string * values: EnumValue list
+
+/// The index of an array filtered by the `let static` mask `name`, where the mask is over one EnumIdx
+/// axis (`let static keep: Array<Bool like P> = [..]`). None: a mask only the run knows, one over
+/// a plain axis or over several.
+let keptEnumOf (env: TypeEnv) (name: string) : KeptEnum option =
+    match Map.tryFind name env.StaticValues, lookupVar name env with
+    | Some value, Some info ->
+        (match StaticEval.normalizeStatic value, IR.stripUnits (env.Shared.Subst.Resolve info.Type) with
+         | StaticEval.SVArray cells, ArrayElem { IndexTypes = [ { IxKind = IxKPlain; Symmetry = SymNone; Tag = Some parent } ] } ->
+             (match Map.tryFind parent env.TypeDefs with
+              | Some (TDIEnumIdx (parent, _, values, _)) when values.Length = cells.Length ->
+                  let keeps = cells |> List.choose (function StaticEval.SVBool b -> Some b | _ -> None)
+                  if keeps.Length <> cells.Length then None
+                  else
+                      let kept = List.zip values keeps |> List.filter snd |> List.map fst
+                      if kept.IsEmpty then Some (KeepsNone parent)
+                      elif kept.Length = values.Length then Some (KeepsAll parent)
+                      else
+                          let text = values @ (EVString "|" :: kept) |> List.map (function EVString s -> "s" + s | EVInt n -> $"i{n}") |> String.concat "\n"
+                          let hash = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes text)).Substring(0, 12).ToLowerInvariant()
+                          Some (Keeps ($"{parent}__kept_{hash}", parent, kept))
+              | _ -> None)
+         | _ -> None)
+    | _ -> None
+
+/// A dense axis or a packed group: what may stand behind the axis a static mask filters.
+let plainAxis (ix: IRIndexType) =
+    ix.IxKind = IxKPlain && (ix.Symmetry = SymNone || ix.Symmetry = SymSymmetric || ix.Symmetry = SymAntisymmetric)
+
+/// `CompoundIdx<keep>` as an axis of an array or of a range: with a static mask over one EnumIdx it
+/// names the EnumIdx of the kept values.
+let keptAxis (env: TypeEnv) (ty: TypeExpr) : TypeExpr =
+    let rec maskOf fuel ty =
+        match ty with
+        | TyCompoundIdx { Kind = ExprKind.ExprVar m } -> Some m
+        | TyNamed (n, []) when fuel > 0 ->
+            (match lookupTypeDef n env with
+             | Some (TDIIndexType (_, _, body)) -> maskOf (fuel - 1) body
+             | _ -> None)
+        | _ -> None
+    match maskOf 16 ty |> Option.bind (keptEnumOf env) with
+    | Some (Keeps (identity, _, _)) when env.TypeDefs.ContainsKey identity -> TyNamed (identity, [])
+    | Some (KeepsAll parent) -> TyNamed (parent, [])
+    | _ -> ty
 
 let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     match ty with
@@ -556,10 +655,10 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     | TyNamed (name, [TyWildcard]) ->
         // Bare Nat is the unsigned integer, and `Nat<_>` an index value whose
         // index type is left open: its inner is what a tagged index VALUE
-        // carries, int64 (elemTypeForIterationIndex).
+        // carries, a signed integer of the name's width (decision G825).
         let inner =
-            if name = "Nat" then IRTScalar ETInt64
-            elif name = "Nat32" || name = "Nat64" then raise (TypeErrorRaised (IndexTypeErr (indexValueNameMessage name "_"), None))
+            if name = "Nat" || name = "Nat64" then IRTScalar ETInt64
+            elif name = "Nat32" then IRTScalar ETInt32
             else lowerTypeExpr env (TyNamed (name, []))
         IRTIdxTagged (inner, IRefAny)
 
@@ -622,10 +721,16 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                     // imported `Cell` is `Geo.Cell`), the scope key only how
                     // this module spells it.
                     match lookupTypeDef argName env with
-                    | Some (TDIIndexType (ident, _, _)) ->
-                        IRTIdxTagged (taggedInner, IRefNamed ident)
+                    | Some (TDIIndexType (ident, ix, _)) ->
+                        (match ix.Extent, taggedInner with
+                         | IRLit (IRLitInt n), IRTScalar ETInt32 when n > 2147483648L ->
+                             raise (TypeErrorRaised (IndexTypeErr $"`{name}<{argName}>` is a position in 32 bits, which reach to 2147483647, and `{argName}` has {n} positions: write `Nat<{argName}>`, a position in 64 bits", None))
+                         | _ -> IRTIdxTagged (taggedInner, IRefNamed ident))
+                    // (the members of an integer EnumIdx, in the width the name says; those of a text one are texts)
                     | Some (TDIEnumIdx (ident, _, values, _)) ->
-                        IRTIdxTagged (IRTScalar (EnumValue.underlyingElemType values),
+                        IRTIdxTagged ((match EnumValue.underlyingElemType values, taggedInner with
+                                       | ETInt64, IRTScalar ETInt32 -> taggedInner
+                                       | et, _ -> IRTScalar et),
                                       IRefNamed ident)
                     | None when env.AmbiguousTypes.ContainsKey argName ->
                         raise (TypeErrorRaised (AmbiguousImport ("type", argName, env.AmbiguousTypes[argName]), None))
@@ -666,14 +771,10 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
         // `String<title>` carry their (typically dimensionless-quantity) tag.
         | "Bool" -> tryResolveUnitArg (IRTScalar ETBool) args
         | "Void" -> IRTUnit
-        // Bare `Nat` and `Nat<unit>` are the unsigned integer Nat64; `Nat<I>` is an
-        // index value, an Int64 under its index type (formalism 2.4, 3.10).
-        | "Nat" -> tryResolveTagArg (IRTScalar ETNat64) (IRTScalar ETInt64) args
-        | "Nat32" | "Nat64" ->
-            let baseType = IRTScalar (if name = "Nat32" then ETNat32 else ETNat64)
-            (match tryResolveUnitArg baseType args, args with
-             | IRTIdxTagged _, [ TyNamed (axis, []) ] -> raise (TypeErrorRaised (IndexTypeErr (indexValueNameMessage name axis), None))
-             | t, _ -> t)
+        // `Nat` is Nat64: bare, and with a unit, the unsigned integer. `Nat64<I>` (`Nat<I>`) and `Nat32<I>` are
+        // index values, positions in 64 and in 32 SIGNED bits under their index type (formalism 2.4, 3.10; G825).
+        | "Nat" | "Nat64" -> tryResolveTagArg (IRTScalar ETNat64) (IRTScalar ETInt64) args
+        | "Nat32" -> tryResolveTagArg (IRTScalar ETNat32) (IRTScalar ETInt32) args
         | "String" -> tryResolveUnitArg (IRTScalar ETString) args
         | "Char" -> IRTScalar ETInt32
         | "Poly" ->
@@ -762,7 +863,11 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             // Index types are normally one IRIndexType per surface index, but
             // dependent forms like DepIdx produce TWO records (outer + inner with
             // Dependencies linking them). lowerIndexTypeList handles the expansion.
-            let indices = indexTys |> List.mapi (fun i ity -> lowerIndexTypeList env i ity) |> List.concat
+            let written = indexTys |> List.mapi (lowerIndexTypeList env)
+            // (a packed group behind the mask: the array is a compound, inferKeptByStaticMask)
+            let indices =
+                if written |> List.exists (List.exists (fun ix -> not (plainAxis ix) && ix.IxKind <> IxKCompound)) then List.concat written
+                else indexTys |> List.mapi (fun i ity -> match keptAxis env ity with kept when kept = ity -> written[i] | kept -> lowerIndexTypeList env i kept) |> List.concat
             // Nested-array normalization: `Array<Array<T like Idx<n>> like
             // Idx<m>>` flattens to `Array<T like Idx<m>, Idx<n>>` so all
             // downstream rank-N machinery keys off IndexTypes count, not
@@ -1466,7 +1571,11 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                IxKind = IxKErrorPgIrrepsBadSpec; Kind = SDimension; Dependencies = [] })
     | TyNamed (name, _) ->
         match lookupTypeDef name env with
-        | Some (TDIIndexType (_, idx, _)) -> { idx with Id = id }
+        | Some (TDIIndexType (_, idx, _)) ->
+            (match env.Shared.CompoundMaskTokens.TryGetValue idx.Id with
+             | true, mask -> env.Shared.CompoundMaskTokens[id] <- mask
+             | _ -> ())
+            { idx with Id = id }
         | Some (TDIEnumIdx (_, idx, _, _)) -> { idx with Id = id }
         // A `static struct` name stands where an index type stands
         // (docs/plans/structural/06): its solution set is the key
@@ -1483,7 +1592,8 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                  let levels =
                      (plan.Levels, fields) ||> List.map2 (fun level field ->
                          match field.Type with
-                         | TyNamed ("Nat", [TyNamed (axis, [])]) when not (env.Units.ContainsKey axis) ->
+                         // (a coordinate is 64 bits wide whatever its field writes, as every one a range hands out)
+                         | TyNamed (("Nat" | "Nat32" | "Nat64"), [TyNamed (axis, [])]) when not (env.Units.ContainsKey axis) ->
                              match lookupTypeDef axis env with
                              | Some (TDIIndexType (ident, { Extent = IRLit (IRLitInt n) }, TyIdx _)) ->
                                  // Only issue a proof for a box wholly within its factor.
@@ -1543,6 +1653,10 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                           | other ->
                               raise (TypeErrorRaised (TypeMismatchErr $"CompoundIdx<{name}>: the mask must be an array of Bool (Array<Bool like ...>), but '{name}' has type {ppIRType other}", Some "BL3001")))
                      let axes = match vi.Type with ArrayElem arr -> arr.IndexTypes |> List.collect coordinateTags | _ -> []
+                     // (the array built over the same mask binding is over this index: keptIndexClash)
+                     (match vi.TypedValue with
+                      | Some { Kind = TExprVar _ } when env.InCallableBody -> ()
+                      | _ -> env.Shared.CompoundMaskTokens[id] <- compoundMaskRoot env name vi.VarId)
                      IRVar (vi.VarId, vi.Type), rank, axes
                  | None -> lowerExtentExpr env maskExpr, 1, [])
             | _ -> lowerExtentExpr env maskExpr, 1, []
@@ -1983,7 +2097,7 @@ let private axisSplitSuffix (a: IRIndexType) (b: IRIndexType) : string =
 let indexShapeClashDetail (labelA: string) (labelB: string)
                           (a: IRIndexType list) (b: IRIndexType list) : string =
     let nameOf (ix: IRIndexType) =
-        match ix.Tag with
+        match coIterName ix with
         | Some t -> displayTagName t
         | None -> "<unnamed>"
     if a.Length <> b.Length then
@@ -2007,7 +2121,7 @@ let indexShapeClashDetail (labelA: string) (labelB: string)
 /// contract `zipHeadClash` follows.
 let private multiAxisShapeClash (shape0: IRIndexType list) (rest: IRArrayType list) : string =
     let head =
-        "co-iteration over multi-axis arrays requires all operands to have identical index shapes (same records: tags, extents, symmetry)"
+        "co-iteration over multi-axis arrays requires all operands to have the same index shape (records of the same kind and symmetry, in one order)"
     let detail =
         rest
         |> List.mapi (fun i at -> (i + 2, at.IndexTypes))
@@ -2016,6 +2130,46 @@ let private multiAxisShapeClash (shape0: IRIndexType list) (rest: IRArrayType li
             | "" -> None
             | d -> Some d)
     head + defaultArg detail ""
+
+/// The first of these records that has a name (a user's or a provider's, no kind sentinel), if one has.
+let private firstNamed (records: IRIndexType list) : IRIndexType option =
+    records |> List.tryFind (fun ix ->
+        isPlainDenseIx ix && (match coIterName ix with Some t -> not (t.StartsWith "__") || isProviderAxisTag t | None -> false))
+
+/// The record a co-iterated axis has, from the operands' records on it: the first operand's, under the name of the first
+/// one that has a name (decision G1091: a name beside no name pairs, and the result's axis has the name).
+let private sharedRecord (records: IRIndexType list) : IRIndexType =
+    let first = records.Head
+    match firstNamed records with
+    | Some n when isPlainDenseIx first && (coIterName first).IsNone -> { first with Tag = n.Tag }
+    | _ -> first
+
+/// Dense operands of one rank pair their axes by POSITION (decision G1091). On each axis two names must be one name
+/// (BL3027), and two literal lengths one length (BL3016); a length only the run knows is compared before the walk
+/// starts (BL8011). Nothing is reordered to make names meet.
+let private multiAxisDisagreement (arrayTypes: IRArrayType list) : TypeError option =
+    let axes =
+        List.init arrayTypes.Head.IndexTypes.Length (fun d -> arrayTypes |> List.mapi (fun i at -> (i + 1, at.IndexTypes[d])))
+    let name (ix: IRIndexType) = displayTagName (defaultArg ix.Tag "?")
+    let namesClash =
+        axes |> List.indexed |> List.tryPick (fun (d, records) ->
+            firstNamed (List.map snd records) |> Option.bind (fun named ->
+                let (p0, _) = records |> List.find (fun (_, ix) -> obj.ReferenceEquals (ix, named))
+                records |> List.tryFind (fun (_, ix) -> not (indexNamesCoIterable named ix))
+                |> Option.map (fun (pos, ix) -> (d, p0, named, pos, ix))))
+    match namesClash with
+    | Some (d, p0, a, pos, b) ->
+        Some (IndexSpaceErr ($"co-iteration pairs the axes of its operands in order, and two names on one axis must be the same name: they first differ at index record {d + 1} of {axes.Length} -- operand {p0} has '{name a}' and operand {pos} has '{name b}'."
+                             + axisSplitSuffix a b
+                             + " Nothing is reordered to make names meet: `transpose(x, [i, j])` swaps two axes of an operand. An unnamed axis goes beside any name."))
+    | None ->
+        axes |> List.indexed |> List.tryPick (fun (d, records) ->
+            match records |> List.choose (fun (pos, ix) -> tryEvalIntIR ix.Extent |> Option.map (fun e -> (pos, e))) with
+            | [] -> None
+            | (p0, e0) :: rest ->
+                rest |> List.tryFind (fun (_, e) -> e <> e0)
+                |> Option.map (fun (pos, e) ->
+                    ExtentErr $"co-iteration: operand {pos} has length {e} on axis {d + 1} of {axes.Length}, and operand {p0} has length {e0} there. A zip and an elementwise operator walk ONE index space, so the lengths must agree on every axis (Blade does not broadcast mismatched lengths)."))
 
 /// The shared-axis disagreement in a single-record co-iteration, if any --
 /// every operand's HEAD record against the FIRST operand's, which is the
@@ -2055,6 +2209,13 @@ let private zipHeadClash (arrayTypes: IRArrayType list) : TypeError option =
                         match tryEvalIntIR h0.Extent, tryEvalIntIR h.Extent with
                         | Some e0, Some e when e0 <> e -> Some (ZipExtentMismatch (pos, e0, e))
                         | _ ->
+                            // (an unnamed first operand says nothing about the names of two others)
+                            let named = arrayTypes |> List.choose (fun a -> List.tryHead a.IndexTypes) |> firstNamed
+                            let h0, p0 =
+                                match named with
+                                | Some n when (coIterName h0).IsNone ->
+                                    n, 1 + (arrayTypes |> List.findIndex (fun a -> match a.IndexTypes with x :: _ -> obj.ReferenceEquals (x, n) | [] -> false))
+                                | _ -> h0, 1
                             if not (indexNamesCoIterable h0 h) then
                                 // Names, not raw Tags. A provider axis tag is a
                                 // provenance IDENTITY ("__icaxis|lat@wx:9f3a1c
@@ -2067,35 +2228,19 @@ let private zipHeadClash (arrayTypes: IRArrayType list) : TypeError option =
                                 // the old text for everything that is not a
                                 // provider axis.
                                 Some (IndexSpaceErr (sprintf
-                                        "co-iteration operands are over DIFFERENT index types: operand 1 is indexed by '%s' and operand %d by '%s'. A named index type carries provenance, so two of them do not interoperate merely by having the same extent (%s) -- that is what makes a subscript bounds-safe by construction. Index one of them through the other's space, or drop the annotation on one operand if they really are the same axis (an UNNAMED index co-iterates with either).%s"
-                                        (displayTagName (defaultArg h0.Tag "?")) pos
+                                        "co-iteration operands are over DIFFERENT index types: operand %d is indexed by '%s' and operand %d by '%s'. A named index type carries provenance, so two of them do not interoperate merely by having the same extent (%s) -- that is what makes a subscript bounds-safe by construction. Index one of them through the other's space, or drop the annotation on one operand if they really are the same axis (an UNNAMED index co-iterates with either).%s"
+                                        p0 (displayTagName (defaultArg h0.Tag "?")) pos
                                         (displayTagName (defaultArg h.Tag "?")) (ppExtentOf h0.Extent)
                                         (axisSplitSuffix h0 h)))
                             else None)
-
-/// `indexShapesAgree` for the operands of a multi-axis zip: a dense axis whose length only
-/// the run knows (a `T^2` parameter's, minted or abstract) may agree with any other of its
-/// kind and tag. The walk compares the two lengths before it starts (BL8011), as it does for
-/// rank-1 operands, whose rule (`zipHeadClash`) compares literal lengths only.
-let private indexShapesMayAgree (xs: IRIndexType list) (ys: IRIndexType list) : bool =
-    let knownAtRunTime (ix: IRIndexType) =
-        match ix.Extent with
-        | IRParam (n, _, _) -> n = "?" || (n.StartsWith "__" && n.Contains "_inferred_n")
-        | _ -> false
-    let mayAgree (a: IRIndexType) (b: IRIndexType) =
-        indexRecordsAgree a b
-        || (isPlainDenseIx a && isPlainDenseIx b && (knownAtRunTime a || knownAtRunTime b)
-            && indexRecordsAgree { a with Extent = b.Extent } b)
-    xs.Length = ys.Length && List.forall2 mayAgree xs ys
 
 /// Shared iteration records for a zip co-iteration, from the operands' array
 /// types. Single-record operands (dense rank-1, packed symmetric) co-iterate
 /// the FIRST operand's record, and every other operand's head record must
 /// agree with it (`zipHeadClash`) -- shape first, then literal extents.
-/// Multi-record operands (dense rank >= 2) span the FULL product of records
-/// and require structural agreement + all-plain-dense records (mixed
-/// dense/packed multi-axis rejects), with the grouped-ragged shape as the one
-/// non-dense exception.
+/// Multi-record operands (dense rank >= 2) span the FULL product of records,
+/// paired by position (`multiAxisDisagreement`); mixed dense/packed multi-axis
+/// shapes are refused, with the grouped-ragged shape as the one non-dense exception.
 let zipSharedRecords (arrayTypes: IRArrayType list) : Result<IRIndexType list, TypeError> =
     match arrayTypes with
     | [] -> Ok []
@@ -2144,8 +2289,12 @@ let zipSharedRecords (arrayTypes: IRArrayType list) : Result<IRIndexType list, T
                      + $"and operand {b + 1} over ({shapeOf (at b)}) (rank {(at b).IndexTypes.Length}). A zip walks every axis of its operands as ONE index space, "
                      + "and the lower-rank operand has no cells on the extra axes. To pair each row of the higher-rank operand with one cell of the lower-rank one, "
                      + "iterate the shared leading axis and read both: `method_for(range<I>) <@> lambda(i) -> A(i) + t(i)`."))
-            else Ok (if minRank > 0 then [shape0.Head] else [])
-        elif not (rest |> List.forall (fun at -> indexShapesMayAgree at.IndexTypes shape0)) then
+            else Ok (if minRank > 0 then [ sharedRecord (arrayTypes |> List.map _.IndexTypes.Head) ] else [])
+        elif arrayTypes |> List.forall (fun at -> at.IndexTypes.Length = shape0.Length && at.IndexTypes |> List.forall isPlainDenseIx) then
+            match multiAxisDisagreement arrayTypes with
+            | Some e -> Error e
+            | None -> Ok (List.init shape0.Length (fun d -> sharedRecord (arrayTypes |> List.map (fun at -> at.IndexTypes[d]))))
+        elif not (rest |> List.forall (fun at -> indexShapesAgree at.IndexTypes shape0)) then
             Error (IndexSpaceErr (multiAxisShapeClash shape0 rest))
         elif isGroupedRaggedShape shape0 then
             // All operands grouped: the ragged member axis is NOT a product

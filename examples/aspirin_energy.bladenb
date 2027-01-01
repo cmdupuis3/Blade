@@ -60,8 +60,8 @@ let z_atoms: Array<Int64 like Atom> = store.vars.z_atoms |> z.read
 
 // The molecule (test geometry 0, viewed down z): every pair closer than 1.6
 // Angstrom drawn as a bond, atoms on top by species. Entries 0 .. 1322 are
-// bond segments (pair q = k / 3, NaN-separated); the last 42 are the atoms,
-// each followed by the NaN that keeps it from joining the next.
+// bond segments (pair q = k / 3), the last 42 the atoms. A gap follows each
+// segment and each atom: an entry of no group (-1), which is not drawn.
 function atom_xy(a: Int64, c: Int64) -> Float64 = pos_te(0, (a : Atom), (c : Xyz))
 function bond_len(a: Int64, b: Int64) -> Float64 = {
     let dx = atom_xy(a, 0) - atom_xy(b, 0)
@@ -72,14 +72,19 @@ function bond_len(a: Int64, b: Int64) -> Float64 = {
 function mol_point(k: Int64, c: Int64) -> Float64 = {
     let a = (k / 3) / 21
     let b = (k / 3) % 21
-    let j = k - 1323
-    if k >= 1323 then (if j % 2 == 1 then 0.0 / 0.0 else atom_xy(j / 2, c))
-    else (if k % 3 == 2 || a >= b || bond_len(a, b) > 1.6 then 0.0 / 0.0 else atom_xy(if k % 3 == 0 then a else b, c))
+    if k >= 1323 then atom_xy((k - 1323) / 2, c) else atom_xy(if k % 3 == 0 then a else b, c)
 }
 function species_of(a: Int64) -> Int64 = if z_atoms((a : Atom)) == 6 then 1 else (if z_atoms((a : Atom)) == 8 then 2 else 3)
+function group_of(k: Int64) -> Int64 = {
+    let a = (k / 3) / 21
+    let b = (k / 3) % 21
+    let j = k - 1323
+    if k >= 1323 then (if j % 2 == 1 then -1 else species_of(j / 2))
+    else (if k % 3 == 2 || a >= b || bond_len(a, b) > 1.6 then -1 else 0)
+}
 let mol_x = method_for(range<Idx<1365>>) <@> lambda(k) -> mol_point(k, 0) |> compute
 let mol_y = method_for(range<Idx<1365>>) <@> lambda(k) -> mol_point(k, 1) |> compute
-let mol_g = method_for(range<Idx<1365>>) <@> lambda(k) -> (if k < 1323 then 0 else species_of((k - 1323) / 2)) |> compute
+let mol_g = method_for(range<Idx<1365>>) <@> lambda(k) -> group_of(k) |> compute
 let fig_molecule = plot.groups(mol_x, mol_y, mol_g, ["bond", "C", "O", "H"], 2: mode,
                                "aspirin, CCSD test geometry 0": title, "x (A)": xlabel, "y (A)": ylabel)
 

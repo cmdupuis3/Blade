@@ -1,0 +1,12 @@
+// TEST: Two Maps Of Different Lengths In A Join, Read Again After It (aborts)
+// Gap G1452: a map that something else reads too is stored, and the C++ lane compared no length of a stored map that is
+// a leg itself: (7, 11, 24), with three of the four cells of `v` in the second fold.
+// ABORT: BL8011
+function f(n: Int64, m: Int64) = {
+    let w = method_for(0..n) <@> lambda(k) -> k * 2
+    let v = method_for(0..m) <@> lambda(k) -> k * 3
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), 1), reduce(v, (+), 2))
+    (a, b, reduce(w, (+)) + reduce(v, (+)))
+}
+let r = f(3, 3)
+let s = f(3, 4)

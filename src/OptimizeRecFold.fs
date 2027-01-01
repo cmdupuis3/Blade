@@ -331,11 +331,12 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRFunctorMap.func", ChChild; "IRExpr.IRFunctorMap.comp", ChChild; "IRExpr.IRPure.Item", ChChild;
       "IRExpr.IRCompute.Item", ChChild; "IRExpr.IRReynolds.kernel", ChChild; "IRExpr.IRGuard.cond", ChChild;
       "IRExpr.IRGuard.body", ChChild; "IRExpr.IRSequence.Item", ChChild; "IRExpr.IRReplicate.count", ChChild;
-      "IRExpr.IRReplicate.body", ChChild; "IRExpr.IRMask.array", ChChild; "IRExpr.IRMask.pred", ChChild;
+      "IRExpr.IRReplicate.body", ChChild; "IRExpr.IRMask.array", ChChild; "IRExpr.IRMask.pred", ChChild; "IRExpr.IRFiltered.source", ChChild; "IRExpr.IRFiltered.selector", ChChild;
+      "IRExpr.IRFiltered.ty", ChType;
       "IRExpr.IRIntersect.Item1", ChChild; "IRExpr.IRIntersect.Item2", ChChild; "IRExpr.IRUnion.Item1", ChChild;
       "IRExpr.IRUnion.Item2", ChChild; "IRExpr.IRUnique.array", ChChild; "IRExpr.IRContains.array", ChChild;
       "IRExpr.IRContains.value", ChChild; "IRExpr.IRDisplayEmit.data", ChChild; "IRExpr.IRDisplayEmit.id", ChChild;
-      "IRExpr.IRDisplayJson.rank", ChInert; "IRExpr.IRDisplayJson.data", ChChild; "IRExpr.IRDisplayNum.data", ChChild;
+      "IRExpr.IRDisplayJson.rank", ChInert; "IRExpr.IRDisplayJson.data", ChChild; "IRExpr.IRDisplayJson.mask", ChChild; "IRExpr.IRDisplayNum.data", ChChild;
       "IRExpr.IRDisplayStr.data", ChChild; "IRExpr.IRGroupBy.values", ChChild; "IRExpr.IRGroupBy.grouping", ChChild;
       "IRExpr.IRGroupKeys.keys", ChChild; "IRExpr.IRGroupBucket.grouping", ChChild;
       "IRExpr.IRUngroupGrid.grouped", ChChild; "IRExpr.IRUngroupGrid.sources", ChType;
@@ -348,6 +349,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRAlign.arrays", ChChild; "IRExpr.IRAlign.spec", ChContainer; "IRExpr.IRStack.Item", ChChild;
       "IRExpr.IRTranspose.array", ChChild; "IRExpr.IRTranspose.dim1", ChInert; "IRExpr.IRTranspose.dim2", ChInert;
       "IRExpr.IRSubset.array", ChChild; "IRExpr.IRSubset.dim", ChInert;
+      "IRExpr.IRSubset.lo", ChChild; "IRExpr.IRSubset.hi", ChChild;
       "IRExpr.IRDecompact.array", ChChild; "IRExpr.IRDecompact.dim", ChInert; "IRExpr.IRGram.left", ChChild;
       "IRExpr.IRGram.right", ChChild; "IRExpr.IRGramApply.left", ChChild; "IRExpr.IRGramApply.right", ChChild;
       "IRExpr.IRGramApply.vec", ChChild; "IRExpr.IRMatmul.left", ChChild; "IRExpr.IRMatmul.right", ChChild;
@@ -837,6 +839,7 @@ let private wrTryRegion (ctx: WrContext) (enclosingRepro: bool) (tId: IRId) (blo
                         not (callables.ContainsKey id) && not (boundInBody.Contains id) && not (assigned.Contains id)
                         && (match ty with IRTScalar _ -> true | _ -> false)
                     | IRBinOp (_, _, a, b, _) -> closed a && closed b
+                    | NanTested _ -> false
                     | IRUnaryOp (_, a) -> closed a
                     | IRIf (c, a, b) -> closed c && closed a && closed b
                     | _ -> false

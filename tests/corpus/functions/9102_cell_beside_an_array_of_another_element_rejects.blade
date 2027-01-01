@@ -1,0 +1,7 @@
+// TEST: Functions: a cell handed on beside an array still has the array's element type (rejects)
+// Gap G1147: the call is judged again when the operand has decided the cell.
+// ERROR: BL3024 @ 6:55
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+function mul(a, b) = a * b
+let a = method_for(m) <@> lambda(z) -> reduce(mul(ys, z), (+)) |> compute

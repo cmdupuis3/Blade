@@ -121,6 +121,8 @@ and Keyword =
     | KwZip
     | KwStack
     | KwJoin
+    | KwSubset
+    | KwSplit
     | KwArity
     | KwNth
     | KwZero
@@ -242,6 +244,8 @@ let keywordEntries : (string * Keyword) list =
       "zip", KwZip
       "stack", KwStack
       "join", KwJoin
+      "subset", KwSubset
+      "split", KwSplit
       "arity", KwArity
       "nth", KwNth
       "zero", KwZero

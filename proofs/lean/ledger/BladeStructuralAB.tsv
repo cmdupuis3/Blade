@@ -1,0 +1,13 @@
+rocq_name	status	lean_ref	note
+sharing_exact	ported	Blade.StructuralAB.sharing_exact	
+share_version	ported	Blade.StructuralAB.share_version	
+neutral_key	ported	Blade.StructuralAB.neutral_key	
+replace_argument	ported	Blade.StructuralAB.replace_argument	
+a_and_b_differ	ported	Blade.StructuralAB.a_and_b_differ	
+key_read	ported	Blade.StructuralAB.key_read	
+substituteA	ported	Blade.StructuralAB.substituteA	
+exactA	ported	Blade.StructuralAB.exactA	
+b_forward	ported	Blade.StructuralAB.b_forward	
+b_exchange	ported	Blade.StructuralAB.b_exchange	
+b_exact	ported	Blade.StructuralAB.b_exact	
+b_context	ported	Blade.StructuralAB.b_context	

@@ -1,0 +1,47 @@
+// TEST: Reverse Mode Through A Match On A Sum Type Holds The Payload Fixed
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+type Op =
+    | Scale : Float64
+    | Mix : (Float64, Int64)
+    | Clear
+    | Square
+function f(x: Float64, o: Op) -> Float64 = match o with
+    | Scale(s) if s > 3.0 -> { let a = x * s
+        a * a }
+    | Scale(s) -> s + x
+    | Mix((p, q)) -> p * x ^ 2 + Float64(q)
+    | Clear -> 0.0
+    | Square -> x * x
+let (v1, d1) = ad.grad(f)(Float64(2.0), Scale(4.0))
+let (v2, d2) = ad.grad(f)(Float64(2.0), Scale(1.0))
+let (v3, d3) = ad.grad(f)(Float64(2.0), Mix((5.0, 3)))
+let (v4, d4) = ad.grad(f)(Float64(2.0), Clear)
+let (v5, d5) = ad.grad(f)(Float64(2.0), Square)
+// in a kernel: the operation is the same for each cell, the guard is not
+function g(x: S, o: Op) -> Float64 = {
+    let y = method_for(x) <@> lambda(c) -> match o with
+        | Scale(s) if c * s + c > 6.5 -> s * c * c
+        | Scale(s) -> s * c
+        | _ -> c |> compute
+    reduce(y, (+))
+}
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let w = ad.grad(g)(x0, Scale(2.0), dx)
+let (z, dz) = ad.jvp(f)(Float64(2.0), Scale(4.0), Float64(1.0))
+// EXPECT: v1 = 64.0
+// EXPECT: d1 = 64.0
+// EXPECT: v2 = 3.0
+// EXPECT: d2 = 1.0
+// EXPECT: v3 = 23.0
+// EXPECT: d3 = 20.0
+// EXPECT: v4 = 0.0
+// EXPECT: d4 = 0.0
+// EXPECT: v5 = 4.0
+// EXPECT: d5 = 4.0
+// EXPECT: w = 24.0
+// EXPECT: dx = [2.0, 2.0, 12.0]
+// EXPECT: z = 64.0
+// EXPECT: dz = 64.0

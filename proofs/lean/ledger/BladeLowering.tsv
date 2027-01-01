@@ -1,0 +1,19 @@
+rocq_name	status	lean_ref	note
+output_symmetry_soundness	ported	Blade.Lowering.output_symmetry_soundness	
+invariant_id	ported	Blade.Lowering.invariant_id	
+stabilizes_id	ported	Blade.Lowering.stabilizes_id	
+invariant_compose	ported	Blade.Lowering.invariant_compose	
+stabilizes_compose	ported	Blade.Lowering.stabilizes_compose	
+output_antisymmetry_soundness	ported	Blade.Lowering.output_antisymmetry_soundness	
+f2_ext	ported	Blade.Lowering.f2_ext	
+f2_swap_invariant	ported	Blade.Lowering.f2_swap_invariant	
+swap_stab_const	ported	Blade.Lowering.swap_stab_const	
+lower_2_1	ported	Blade.Lowering.lower_2_1	
+g_comm	ported	Blade.Lowering.SharedUnitsInsufficient.g_comm	
+shared_units_insufficient	ported	Blade.Lowering.SharedUnitsInsufficient.shared_units_insufficient	
+E_sym	ported	Blade.Lowering.InputSymmetryConsumed.E_sym	
+input_symmetry_not_sufficient	ported	Blade.Lowering.InputSymmetryConsumed.input_symmetry_not_sufficient	
+raise_1_2	ported	Blade.Lowering.raise_1_2	
+diagonal_group_law	ported	Blade.Lowering.diagonal_group_law	
+f2_swap_antiinvariant	ported	Blade.Lowering.f2_swap_antiinvariant	
+antisym_lower_2_1	ported	Blade.Lowering.antisym_lower_2_1	

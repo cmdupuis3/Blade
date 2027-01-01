@@ -1,0 +1,23 @@
+// TEST: A Function That Calls Another Only In A Range Bound
+// Gap G1453: BL9002, "'note' was not declared in this scope". `note` writes a variable of the program, so it is a local
+// function of the C++ main, and so must be what calls it; a call that stands in a bound alone was not seen.
+let mut order: Int64 = 0
+function note(v: Int64) -> Int64 = { order = order * 10 + v; v }
+function before_and_after(n: Int64) = {
+    let w = method_for(0..note(n)) <@> lambda(k) -> k * 2
+    let r0 = reduce(w, (+))
+    let (a, b) = object_for(<&!>) <@> (reduce(w, (+), 1), reduce(w, (+), 2))
+    let r1 = reduce(w, (+), 5)
+    (r0, a, b, r1)
+}
+function start(n: Int64) -> Int64 = {
+    let w = method_for(note(n)..5) <@> lambda(k) -> k |> compute
+    reduce(w, (+))
+}
+function outer(n: Int64) -> Int64 = start(n) + 1
+let d = before_and_after(3)
+let e = outer(2)
+let od = order
+// EXPECT: d = (6, 7, 8, 11)
+// EXPECT: e = 10
+// EXPECT: od = 32

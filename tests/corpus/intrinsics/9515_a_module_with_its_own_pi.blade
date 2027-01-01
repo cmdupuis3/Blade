@@ -1,0 +1,7 @@
+// TEST: a module that binds pi keeps its own everywhere
+let pi: Float64 = 3.0
+let twice = 2.0 * pi
+function f(x: Float64) -> Float64 = x * pi
+let y = f(2.0)
+// EXPECT: twice = 6.0
+// EXPECT: y = 6.0

@@ -1,0 +1,17 @@
+// TEST: AD: log2, log1p, expm1, erf, hypot, min and max have derivatives; round, trunc and sign have none
+// Each answer is the value and then the derivatives. By hand at x = 0.5, y = 2.0: 1/(x ln 2), 1/(1 + x), e^x, 2/sqrt(pi) e^(-x^2), x/h and y/h with h = hypot(x, y).
+import ad
+function logs(x: Float64) -> Float64 = log2(x) + log1p(x) + expm1(x) + erf(x)
+function length(x: Float64, y: Float64) -> Float64 = hypot(x, y)
+function low(x: Float64, y: Float64) -> Float64 = 3.0 * min(x, y) + max(x, 4.0) * y
+function steps(x: Float64) -> Float64 = x * 2.0 + round(x) + trunc(x) + sign(x)
+let half: Float64 = 0.5
+let two: Float64 = 2.0
+let g = ad.grad(logs)(half)
+let l = ad.grad(length)(half, two)
+let m = ad.grad(low)(half, two)
+let s = ad.grad(steps)(half)
+// EXPECT: g = (0.574686256621339, 6.07956059808017)
+// EXPECT: l = (2.06155281280883, 0.242535625036333, 0.970142500145332)
+// EXPECT: m = (9.5, 3.0, 4.0)
+// EXPECT: s = (2.0, 2.0)

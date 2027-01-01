@@ -1750,7 +1750,8 @@ let private adaptVarData (d: ZarrProvider.ZarrVarData) : Blade.ProviderRegistry.
       Payload =
         match d.Payload with
         | ZarrProvider.ZFloats xs -> Blade.ProviderRegistry.PFloats xs
-        | ZarrProvider.ZInts xs -> Blade.ProviderRegistry.PInts xs }
+        | ZarrProvider.ZInts xs -> Blade.ProviderRegistry.PInts xs
+        | ZarrProvider.ZNats (xs, elem) -> Blade.ProviderRegistry.PNats (xs, elem) }
 
 /// Whole-variable read for `let static A = ic.read(ck.vars.A)`. Structured
 /// through the real gates -- key parse, repo file, ref resolution, snapshot,
@@ -2703,7 +2704,7 @@ module CppIcechunk =
         (if declare then
             extentDecls
             @ [ $"""size_t {v}_extents[] = {{ {(String.concat ", " extentNames)} }};"""
-                $"Array<{elemCpp}, {rank}> {v} = {{ allocate<typename promote<{elemCpp}, {rank}>::type, nullptr>({v}_extents), {v}_extents }};" ]
+                Blade.EmitCpp.denseDeclAs false "" elemCpp rank v ($"{v}_extents") ]
          else [])
         @ openLoops
         @ [ $"{bodyInd}{v}{nestedSub} = {v}_flat[{flatIdx}];" ]

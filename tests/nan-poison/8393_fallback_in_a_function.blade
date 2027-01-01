@@ -1,0 +1,10 @@
+// TEST: a fallback of two stored arrays has no cell to test
+type I = Idx<4>
+let a: Array<Float64 like I> = [1.0, 0.0, 3.0, 0.0]
+let b: Array<Float64 like I> = [9.0, 8.0, 7.0, 6.0]
+function fb_sum(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let c = x <|:> y
+    reduce(c, (+))
+}
+let s = fb_sum(a, b)
+// EXPECT: s = 4.0

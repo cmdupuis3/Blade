@@ -20,6 +20,7 @@ child to one CPU and reads its peak working set.
 from __future__ import annotations
 
 import argparse
+import collections
 import ctypes
 import dataclasses
 import datetime as dt
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-HARNESS_VERSION = "2.3"
+HARNESS_VERSION = "2.4"
 MEMORY_REPORT_SCHEMA = 1             # additive to session schema 2
 
 # ---------------------------------------------------------------------------
@@ -141,8 +142,9 @@ DQ_RUN_S = 2.5                     # README 6: a run longer than 2.5 s disqualif
 RUN_TIMEOUT_CAP_S = 3 * DQ_RUN_S   # M19: child watchdog = 3x the run cap
 MEMORY_BOUND_S = 0.05              # README 6: < 50 ms full-size -> memory-bound rounds
 MIN_ROUNDS = {"serial": 11, "mt": 7, "memory_bound": 21}   # M15 (keyed by thread CLASS)
-THERMAL_FACTOR = 3.0               # M19: any run > 3x its running median aborts the session
+THERMAL_FACTOR = 3.0               # M19: a CONTROL run > 3x its running median aborts the session
 THERMAL_MIN_MEDIAN_S = 0.005       # ... once that median is above the timer-noise floor
+STALL_FACTOR = 2.0                 # G1209: a run is set aside when it loses more than 2x the SLOWEST arm's median
 TREND_LIMIT = 0.05                 # M18: first-half vs second-half median within a block
 CONTROL_LIMIT = 0.07               # M18: rolling control threshold
 
@@ -1835,8 +1837,10 @@ class RoundBootstrap:
 
     def __init__(self, series: dict[str, dict[int, float]], resamples: int, seed: int) -> None:
         self.series = series
-        # The union of rounds: an arm may lack a round whose sample was dropped as an isolated
-        # excursion; each draw then uses that arm's samples in the drawn rounds it has.
+        # The union of rounds: an arm lacks a round whose sample was set aside as a stall; each
+        # draw then uses that arm's samples in the drawn rounds it has. A draw that has none of
+        # them takes the arm's own median (at most half of an arm's rounds can be set aside, so
+        # that is under 1% of the draws at 7 rounds).
         self.rounds = sorted(set().union(*(set(v) for v in series.values()))) if series else []
         rng = random.Random(seed)
         self.draws = [[rng.choice(self.rounds) for _ in self.rounds] for _ in range(resamples)] if self.rounds else []
@@ -1845,11 +1849,11 @@ class RoundBootstrap:
 
     def medians(self, arm: str) -> list[float]:
         if arm not in self._med:
-            s = self.series[arm]
+            s, point = self.series[arm], self.point(arm)
             out = []
             for d in self.draws:
                 vals = [s[r] for r in d if r in s]
-                out.append(statistics.median(vals) if vals else math.nan)
+                out.append(statistics.median(vals) if vals else point)
             self._med[arm] = out
         return self._med[arm]
 
@@ -2132,7 +2136,8 @@ class Session:
             "kernel_cooldown_s": self.opt.kernel_cooldown, "session_cooldown_s": SESSION_COOLDOWN_S, "run_timeout_s": self.run_timeout(),
             "build_timeout_s": self.opt.build_timeout, "bootstrap": "round-block", "resamples": self.opt.resamples,
             "seed": self.opt.seed, "order": "seeded random permutation per round (arms, twins, controls)",
-            "thermal_factor": THERMAL_FACTOR, "thermal_min_median_s": THERMAL_MIN_MEDIAN_S, "dq_run_s": DQ_RUN_S,
+            "thermal_factor": THERMAL_FACTOR, "thermal_min_median_s": THERMAL_MIN_MEDIAN_S,
+            "stall_factor": STALL_FACTOR, "dq_run_s": DQ_RUN_S,
             "trend_limit": TREND_LIMIT, "control_limit": CONTROL_LIMIT, "verdict_delta": self.delta,
             "memory_bound_s": MEMORY_BOUND_S, "serial_affinity_mask": hex(self.serial_mask),
             "config": self.opt.config, "config_sha256": config_hash(self.opt.config)}
@@ -2175,7 +2180,7 @@ class Session:
             self.flags.append("tainted: --allow-unpinned (blade-cpp cross-check instead of the oracle)")
         if self.opt.drop_control_excursions:
             self.flags.append("--drop-control-excursions: an isolated control excursion is dropped and recorded per block "
-                              "(the arms' rule) instead of aborting the session")
+                              "instead of aborting the session")
         if problems:
             raise HarnessError("pre-session checks failed:\n  " + "\n  ".join(problems[:40])
                                + (f"\n  ... {len(problems) - 40} more" if len(problems) > 40 else ""))
@@ -2423,6 +2428,8 @@ class Session:
                     sleep_logged(opt.cooldown, "between runs")
                 log(f"  round {rnd + 1}/{nrounds}: " + " ".join(parts))
         # 5. statistics
+        if bench:
+            self._set_stalls_aside(k, regime, blk, state)
         self._statistics(k, regime, blk, state, ratio_ref, bench)
         blk["finished"] = dt.datetime.now().isoformat(timespec="seconds")
         self.checkpoint()
@@ -2444,8 +2451,8 @@ class Session:
 
     def _run_validated(self, k: Kernel, regime: Regime, a: ArmSpec, b: Build, ref: dict[str, Any] | None,
                        kind: str, rnd: int | None, state: dict[str, dict[str, Any]]) -> Sample:
-        """Run one arm once, validate BOTH checksums (M12), apply the 2.5 s DQ and the
-        thermal rule (M19).  Any failure invalidates the arm for the whole block."""
+        """Run one arm once, validate BOTH checksums (M12), apply the 2.5 s DQ.  Any failure
+        invalidates the arm for the whole block.  A slow run is no failure (`_set_stalls_aside`)."""
         s = run_exe(b, regime, self.run_timeout(), kind, self.affinity_for(regime))
         s.round = rnd
         if ref is not None:
@@ -2453,11 +2460,6 @@ class Session:
         if s.ok and s.time_s is not None and s.time_s > DQ_RUN_S:
             s.ok, s.reason = False, f"DQ: run longer than {DQ_RUN_S} s ({s.time_s:.2f} s)"
         entry = state[a.name]
-        prev = [x["time_s"] for x in entry["samples"]
-                if x["ok"] and x["time_s"] is not None and not x.get("excursion_dropped")]
-        ratio = self._excursion(s, prev)
-        if ratio is not None:
-            self._arm_excursion(k, regime, a, s, ratio, kind)
         entry["samples"].append(dataclasses.asdict(s))
         if not s.ok:
             entry["status"] = "dq" if s.reason.startswith("DQ") else "invalid"
@@ -2476,8 +2478,10 @@ class Session:
 
     @staticmethod
     def _excursion(s: Sample, prev: list[float]) -> float | None:
-        """The run's multiple of its running median when that exceeds THERMAL_FACTOR (once the
-        median is above the timer-noise floor), else None."""
+        """A CONTROL run's multiple of its running median when that exceeds THERMAL_FACTOR (once
+        the median is above the timer-noise floor), else None.  Only a slow control stops a
+        block (decision G1209): heat slows the controls too, and a slow run of one arm beside
+        normal controls is a stall of that process."""
         if not s.ok or s.time_s is None or not prev:
             return None
         med = statistics.median(prev)
@@ -2485,29 +2489,35 @@ class Session:
             return s.time_s / med
         return None
 
-    def _arm_excursion(self, k: Kernel, regime: Regime, a: ArmSpec, s: Sample, ratio: float, kind: str) -> None:
-        """Charter 2.5 as amended 2026-10-18 (user-approved): an ISOLATED arm excursion -- one
-        run > 3x the arm's running median in this block -- is dropped from inference and
-        recorded; a SECOND excursion in the same block aborts the session.  Control
-        excursions always abort (see `_thermal`); a control excursion in this round would
-        already have aborted, so reaching here means the round's controls were in bounds."""
-        blk = self.blocks[-1]
-        what = f"{k.name}/{regime.name}/{a.name} " + (f"round {s.round}" if kind == "round" else kind)
-        prior = blk.setdefault("excursions", [])
-        if prior:
-            raise SessionAbort(f"second excursion in block {k.name}/{regime.name}: {what} took {s.time_s:.3f}s, "
-                               f"{ratio:.1f}x its running median (first: {prior[0]['what']}) -- stopping (charter 2.5)")
-        s.excursion_dropped, s.excursion_ratio = True, round(ratio, 2)
-        prior.append({"what": what, "time_s": s.time_s, "ratio": round(ratio, 2)})
-        self.warnings.append(f"excursion dropped (isolated; recorded): {what}: {s.time_s:.3f}s = {ratio:.1f}x running median")
-        log(f"  EXCURSION (dropped, recorded): {what}: {s.time_s:.3f}s = {ratio:.1f}x running median")
-
-    def _thermal(self, what: str, s: Sample, prev: list[float]) -> None:
-        """Controls: any control run > 3x its own running median aborts the session (M19)."""
-        ratio = self._excursion(s, prev)
-        if ratio is not None:
-            raise SessionAbort(f"{what}: run took {s.time_s:.3f}s, {ratio:.1f}x its running median -- "
-                               f"stopping (charter 2.5)")
+    def _set_stalls_aside(self, k: Kernel, regime: Regime, blk: dict[str, Any], state: dict[str, dict[str, Any]]) -> None:
+        """Decision G1209: a round's run that lost too much time is a stall of that process.  It
+        stays in the bundle, marked, and the statistics do not use it; it stops nothing, however
+        many there are.  The threshold is a LOSS in milliseconds over the arm's own median, and
+        every arm of the block has the same one, so a loss of 50 ms is judged alike in an arm of
+        13 ms and in one of 66 ms: STALL_FACTOR times the median of the slowest arm (twins
+        included; never under the timer-noise floor).  Judged when the block is over, on the
+        medians of all its runs, so the order of the runs does not matter; a loss is positive, so
+        at most half of an arm's runs can go."""
+        rounds = {name: [x for x in e["samples"] if x["kind"] == "round" and x["ok"] and x["time_s"] is not None]
+                  for name, e in state.items() if e["status"] == "ok"}
+        medians = {name: statistics.median([x["time_s"] for x in xs]) for name, xs in rounds.items() if xs}
+        if not medians:
+            return
+        limit = STALL_FACTOR * max(THERMAL_MIN_MEDIAN_S, max(medians.values()))
+        blk["stall_threshold_s"] = limit
+        aside = blk.setdefault("excursions", [])
+        for name, med in medians.items():
+            for x in rounds[name]:
+                if x["time_s"] - med > limit:
+                    x["excursion_dropped"], x["excursion_ratio"] = True, round(x["time_s"] / med, 2)
+                    aside.append({"arm": name, "round": x["round"], "time_s": x["time_s"], "loss_s": x["time_s"] - med,
+                                  "ratio": x["excursion_ratio"]})
+        if aside:
+            total = sum(len(xs) for xs in rounds.values())
+            what = (f"{k.name}/{regime.name}: {len(aside)} of {total} runs set aside (recorded): more than "
+                    f"{limit * 1e3:.4g} ms over their arm's median")
+            self.warnings.append(what)
+            log("  SLOW RUNS " + what)
 
     def _ratio_reference(self, regime: Regime, live: list[ArmSpec]) -> str | None:
         names = {a.name for a in live}
@@ -2821,9 +2831,11 @@ def render_summary(data: dict[str, Any]) -> str:
                 lines.append("| " + " | ".join(str(c).replace("|", "/") for c in row) + " |")
             if b.get("flags"):
                 lines.append(f"\n> {b['kernel']} {rg}: inference suppressed -- " + "; ".join(b["flags"]) + "\n")
-            for x in b.get("excursions", []):
-                lines.append(f"\n> {b['kernel']} {rg}: isolated excursion DROPPED from inference (sample kept, "
-                             f"flagged excursion-dropped): {x['what']} {x['time_s']:.4g} s = {x['ratio']}x running median\n")
+            if b.get("excursions"):
+                per_arm = collections.Counter(x["arm"] for x in b["excursions"])
+                lines.append(f"\n> {b['kernel']} {rg}: {len(b['excursions'])} slow run(s) SET ASIDE from the statistics "
+                             f"(samples kept, marked `excursion_dropped`): more than {b['stall_threshold_s'] * 1e3:.4g} ms over "
+                             "the arm's median; " + ", ".join(f"{n} of {arm}" for arm, n in sorted(per_arm.items())) + "\n")
     if data.get("controls"):
         lines += ["", "## Controls", ""]
         for c in data["controls"]:
@@ -2854,7 +2866,7 @@ def render_memory_report(data: dict[str, Any]) -> str:
              "Resident/commit distributions describe per-run high waters; page faults are cumulative "
              "per-run counts. Neither measures live allocation peaks.", "",
              f"- Collection: {coverage['collection']}.", f"- Scope: {coverage['scope']}.",
-             "- Primary bench population: successful measured rounds, including isolated excursions "
+             "- Primary bench population: successful measured rounds, including the slow runs "
              "excluded from timing. Check/smoke contract runs, warm-ups, failed runs and drift controls "
              "are separate populations. Timing-excluded rows are a subset, not additional runs.",
              "- A successful sample can belong to an arm later disqualified; arm status remains visible. "
@@ -3039,7 +3051,7 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--allow-battery", action="store_true", help="run on battery; taints the session")
     pb.add_argument("--allow-unpinned", action="store_true", help="measure kernels without pins; taints the session")
     pb.add_argument("--drop-control-excursions", action="store_true",
-                    help="apply the arms' isolated-excursion rule to the drift controls (one dropped and recorded per "
+                    help="tolerate one slow run of a drift control (> 3x its running median: dropped and recorded, one per "
                          "control per block, a second aborts) instead of aborting on the first; for shared VMs; flags the session")
     pb.add_argument("--skip-smoke-check", action="store_true", help="skip the smoke-evidence check; taints the session")
     common(pb)

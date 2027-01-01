@@ -539,7 +539,10 @@ let private presentExpr (span: Span) (r: Blade.ProviderRegistry.MissingRule) (x:
           match r.Hi with Some hi -> yield bin OpLe (d ()) (flt hi) | None -> ()
           // An integer variable's sentinels compare in the element's own type.
           let v () = mk (ExprKind.ExprVar x)
-          let ilit (n: int64) = mk (ExprKind.ExprLit (LitInt n))
+          // (an unsigned one past Int64's range is the wrap of its 64 bits: `Nat64(-2)` is 18446744073709551614)
+          let ilit (n: int64) =
+              let lit = mk (ExprKind.ExprLit (LitInt n))
+              if r.Unsigned && n < 0L then mk (ExprKind.ExprApp (mk (ExprKind.ExprVar "Nat64"), [ lit ])) else lit
           for sv in r.IntSentinels do yield bin OpNeq (v ()) (ilit sv)
           match r.IntLo with Some lo -> yield bin OpGe (v ()) (ilit lo) | None -> ()
           match r.IntHi with Some hi -> yield bin OpLe (v ()) (ilit hi) | None -> () ]

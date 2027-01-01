@@ -255,6 +255,10 @@ type WriteFacts = {
     /// The whole assignment `T = R` proved to MOVE R's pool into T (the C++ generator's owned move, G92): R -> T. It leaves
     /// no reference to anything the body was handed, so it retains nothing. No entry before that proof exists.
     MovesInto: IRId -> IRId option
+    /// The functions proved to keep no reference to any storage once a call of theirs has
+    /// ended, but in the value they return (CodeGenLoopNest.computeClosedFrames: a closure of
+    /// such a body may store into the body's own lets, which its own walk cannot tell).
+    KeepsNothing: IRId -> bool
 }
 
 /// The summary of one callable: does a call write storage the caller can
@@ -378,7 +382,7 @@ let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
 ///     `let mut` deep copy, or an alias chain / view / field / tuple
 ///     projection of such a local. A view of a captured array (`let t = G(0)`),
 ///     a call's array result (`let t = get_G()`), anything not proved fresh is
-///     external.
+///     external. A store into a FIELD of a struct let changes the let, not storage.
 ///   * ARGUMENT-AWARE calls: a callee's summary says which parameters it
 ///     writes; the write lands on the provenance of the caller's argument, so
 ///     a callee filling the caller's fresh scratch writes nothing observable.
@@ -518,6 +522,8 @@ let private writeAnalyzer (facts: WriteFacts) =
             | IRTupleProj (IRTuple es, i, false) when i >= 0 && i < es.Length -> prov seen (es[i])
             | IRTupleProj (b, _, _) -> prov seen b
             | IRTuple es -> es |> List.map (prov seen) |> List.fold writeJoin writeNone
+            // (a struct holds its fields' storage, as a tuple does its members')
+            | IRStructLit (_, fields) -> fields |> List.map (snd >> prov seen) |> List.fold writeJoin writeNone
             | IRIf (_, a, b) -> writeJoin (prov seen a) (prov seen b)
             | IRMatch (_, cases) -> cases |> List.map (fun c -> prov seen c.Body) |> List.fold writeJoin writeNone
             | IRLet (_, _, b) -> prov seen b
@@ -530,6 +536,15 @@ let private writeAnalyzer (facts: WriteFacts) =
             match t with
             | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> targetBase b
             | other -> other
+        // Does the target name a cell of an array? If not (`h.a = v`, `t[0].x = v`), the
+        // store changes the variable itself: a struct and a tuple are values, and a let of
+        // one is a copy, so nothing outside a let of this body sees it (gap G1465).
+        // WALKER: spine -- the element, field and projection steps of an assignment target; default false = "no step reads an array's cell", safe because the walk ends at the target's root, which visit then judges by itself
+        let rec throughCells (t: IRExpr) =
+            match t with
+            | IRIndex _ -> true
+            | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> throughCells b
+            | _ -> false
         let mutable acc = writeNone
         let mutable firstWrite : IRExpr voption = ValueNone
         let mutable firstExternal : IRExpr voption = ValueNone
@@ -552,6 +567,8 @@ let private writeAnalyzer (facts: WriteFacts) =
                      // (a let or a parameter), an observable write otherwise.
                      | IRVar (id, _) when locals.ContainsKey id || paramIdx.ContainsKey id -> ()
                      | IRVar _ | IRParam _ -> add { writeNone with External = true }
+                     | _ when not (throughCells target)
+                              && (match rootVar target with Some id -> locals.ContainsKey id | None -> false) -> ()
                      | _ -> add (prov Set.empty (targetBase target)))
                     visitChildren target
                     visit value
@@ -1032,7 +1049,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                     // WALKER: whitelist -- retaining callee / callback candidates / combinator heads; default = found when an unresolved head gets a storage-bearing argument (the documented fail-closed rule), and visit walks the head itself afterwards
                     let rec callAt (seenCb: Set<IRId>) (h: IRExpr) =
                         match facts.Resolve h with
-                        | Some c -> if retainsOf c then found <- true
+                        | Some c -> if not (facts.KeepsNothing c.Id) && retainsOf c then found <- true
                         | None ->
                             match h with
                             | IRVar (cid, _) when (facts.Callbacks cid).IsSome ->
@@ -1054,7 +1071,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                     let rec kernelRef (seenCb: Set<IRId>) (h: IRExpr) : bool =
                         match facts.Resolve h with
                         | Some c ->
-                            if retainsOf c then found <- true
+                            if not (facts.KeepsNothing c.Id) && retainsOf c then found <- true
                             true
                         | None ->
                             match h with
@@ -1299,6 +1316,7 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
           OuterLet = (fun id -> match lets.TryGetValue id with | true, v -> Some v | _ -> None)
           CopiedLet = copied
           UnknownIsWrite = true
+          KeepsNothing = (fun _ -> false)
           MovesInto = (fun _ -> None)
           Callbacks = (fun _ -> None) }
     if not withCallbacks then facts
@@ -1306,6 +1324,7 @@ and scheduleFactsWith (withCallbacks: bool) (programFuncs: IRCallable list) (mod
         let table =
             callbackTable resolve (programFuncs @ modul.Functions) (modul.Bindings |> List.map (fun b -> (b.Id, b.Value)))
         { facts with
+            KeepsNothing = (fun _ -> false)
             MovesInto = (fun _ -> None)
             Callbacks = (fun id ->
                 match Map.tryFind id table with

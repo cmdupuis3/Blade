@@ -95,6 +95,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
             printfn "  SKIP: %s -- requires a system with a spool file layer and g++" label
         else
             let headers = Path.Combine(AppContext.BaseDirectory, "cpp")
+            let source = Path.Combine(AppContext.BaseDirectory, "runtime-tests", "private_spool_tests.cpp")
             let exe = Path.Combine(directory, (if OperatingSystem.IsWindows() then "protocol.exe" else "protocol.out"))
             let root = Path.Combine(directory, "protocol")
             Directory.CreateDirectory root |> ignore
@@ -107,7 +108,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                 else
                     (try p.Kill true with _ -> ())
                     -1, "timed out\n" + out.Result + err.Result
-            let built, log = started "g++" [ "-std=c++17"; "-O1"; "-I" + headers; Path.Combine(headers, "private_spool_tests.cpp"); "-o"; exe ]
+            let built, log = started "g++" [ "-std=c++17"; "-O1"; "-I" + headers; source; "-o"; exe ]
             if built <> 0 then check label false log
             else
                 let code, output = started exe [ root ]

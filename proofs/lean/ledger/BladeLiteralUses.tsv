@@ -1,0 +1,6 @@
+rocq_name	status	lean_ref	note
+sign_retained	ported	Blade.LiteralUses.sign_retained	
+all_uses	ported	Blade.LiteralUses.all_uses	
+prefix_substitution	ported	Blade.LiteralUses.prefix_substitution	
+all_decisions	ported	Blade.LiteralUses.all_decisions	
+prefix_sound	ported	Blade.LiteralUses.prefix_sound	

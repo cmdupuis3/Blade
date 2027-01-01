@@ -1,0 +1,11 @@
+// TEST: lie: a spiral allows the one rotation of the plane
+// The Jacobian is 0.7 times a turn by 0.8 radians: a complex pair of eigenvalues.
+import lie
+import rand as r
+type N = Idx<200>
+type D = Idx<2>
+let x: Array<Float64 like N, D> = r.normal_at(16, 1, 0, [200, 2])
+let turn: Array<Float64 like D, D> = [[0.48769469654, -0.50214926363], [0.50214926363, 0.48769469654]]
+let spiral: Array<Float64 like N, D> = gram(x, turn)
+let (cap, evidence) = lie.allowed(x, spiral, 5)
+// EXPECT: cap = 1

@@ -1,0 +1,21 @@
+rocq_name	status	lean_ref	note
+fnma_comm	ported	Blade.FloatMirror.fnma_comm	
+ev_total	ported	Blade.FloatMirror.ev_total	
+exchange	ported	Blade.FloatMirror.exchange	
+flip_add	ported	Blade.FloatMirror.flip_add	
+neg_mul_r	ported	Blade.FloatMirror.neg_mul_r	
+flip_mul	ported	Blade.FloatMirror.flip_mul	
+flip_fma	ported	Blade.FloatMirror.flip_fma	
+flip_neg	ported	Blade.FloatMirror.flip_neg	
+joint_sign	ported	Blade.FloatMirror.joint_sign	
+mirrored_cell	ported	Blade.FloatMirror.mirrored_cell	
+symmetric_cell	ported	Blade.FloatMirror.symmetric_cell	
+antisymmetric_cell	ported	Blade.FloatMirror.antisymmetric_cell	
+diagonal	ported	Blade.FloatMirror.diagonal	
+ev_value	ported	Blade.FloatMirror.ev_value	
+pfree_plain	ported	Blade.FloatMirror.pfree_plain	
+plain_single	ported	Blade.FloatMirror.plain_single	
+plain_mirrored_cell	ported	Blade.FloatMirror.plain_mirrored_cell	
+plain_symmetric_cell	ported	Blade.FloatMirror.plain_symmetric_cell	
+plain_antisymmetric_cell	ported	Blade.FloatMirror.plain_antisymmetric_cell	
+plain_diagonal	ported	Blade.FloatMirror.plain_diagonal	

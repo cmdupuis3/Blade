@@ -790,6 +790,49 @@ int main() {
         check("rect_noncube_contiguous", check_contiguous_rect3(a, ext));
     }
 
+    // ----- Dense arrays without a row table (flat_rows, decision G1285) -----
+    {
+        static const size_t ext[3] = {2, 3, 4};
+        using T3 = promote<double, 3>::type;
+        auto a = allocate_flat<double, 3>(ext);
+        T3 t = allocate<T3, nullptr>(ext);
+        double c = 0;
+        for (size_t i = 0; i < 2; i++) for (size_t j = 0; j < 3; j++) for (size_t k = 0; k < 4; k++) { a[i][j][k] = c; t[i][j][k] = c; c++; }
+        const double* p = pool_base(a);
+        const double* q = pool_base(t);
+        bool same = true;
+        for (size_t k = 0; k < 24; k++) same = same && p[k] == q[k] && p[k] == (double)k;
+        check("flat3_row_major", same);
+        // a rank-2 row of it keeps the steps of its own axes
+        auto row = a[1];
+        check("flat3_row_view", row[2][3] == 23 && pool_base(row) == p + 12 && row[1] == p + 16);
+        DenseArray<double, 3> w{ a, ext };
+        check("flat3_sub_view", sub_view(w, 1, 2)[0] == 20 && sub_view(w, 1).extents[1] == 4 && w[0][2][1] == 9 && w.data[1][0][0] == 12);
+        double** table = nullptr;
+        auto rows = row_table(row, ext + 1);
+        table = rows;
+        check("flat3_row_table", table[0] == p + 12 && table[2][3] == 23);
+        double one[2] = { 0, 0 }, other[2] = { 5, 6 }; const size_t two[1] = { 2 };
+        fallback_copy<double, 1>(one, nullptr, other, two);
+        check("fallback_rank1", one[0] == 5 && one[1] == 6);
+        auto blocks = row_table(a, ext);
+        double*** tables = blocks;
+        check("flat3_tables", tables[1][2] == p + 20 && tables[0][0][0] == 0);
+        deallocate_flat<double, 3>(a, ext);
+        deallocate<T3, nullptr>(t, ext);
+        static const size_t none[2] = {3, 0};
+        auto e = allocate_flat<float, 2>(none);
+        check("flat2_empty", e[0] == e[2]);
+        deallocate_flat<float, 2>(e, none);
+        blade_flat_cells<int64_t, 2, 3> cells;
+        auto f = cells.rows();
+        for (size_t i = 0; i < 2; i++) for (size_t j = 0; j < 3; j++) f[i][j] = (int64_t)(10 * i + j);
+        check("flat_cells", cells.cells[5] == 12 && pool_base(f) == cells.cells && sizeof(cells) == 6 * sizeof(int64_t));
+        blade_flat_cells<float, 5> line;
+        line.rows()[4] = 2.5f;
+        check("flat_cells_rank1", line.cells[4] == 2.5f);
+    }
+
     // ----- Symmetric {1,1,1} n=3 : C(5,3)=10 -----
     {
         static const size_t ext[3] = {3, 3, 3};

@@ -1,0 +1,15 @@
+// TEST: Math eig: a run of moduli, each within the tolerance of the next, is one tie
+// The tolerance at n = 3 is 1.2e-11 of the largest modulus. In `run` the moduli are 1, 1 - 1e-11 and 1 - 2e-11: the first
+// and the last are not within it, and the one between joins them, so the positive one comes first. In `apart` the two
+// moduli differ by 2e-11 and are not a tie, so the larger modulus comes first though it is negative.
+import math as m
+let run: Array<Float64 like Idx<3>, Idx<3>> = [[-1.0, 0.0, 0.0], [0.0, -0.99999999999, 0.0], [0.0, 0.0, 0.99999999998]]
+let apart: Array<Float64 like Idx<3>, Idx<3>> = [[-1.0, 0.0, 0.0], [0.0, 0.99999999998, 0.0], [0.0, 0.0, 0.5]]
+let (re, im) = m.eig(run)
+let positive_first = re(0) > 0.0
+let then_by_real_part = re(1) > re(2)
+let (re2, im2) = m.eig(apart)
+let by_modulus = re2(0) < 0.0 && re2(1) > 0.0
+// EXPECT: positive_first = true
+// EXPECT: then_by_real_part = true
+// EXPECT: by_modulus = true

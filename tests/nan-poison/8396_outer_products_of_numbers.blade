@@ -1,0 +1,12 @@
+// TEST: outer products whose cells are numbers
+type I = Idx<2>
+let a: Array<Float64 like I> = [1.0, 2.0]
+let b: Array<Float64 like I> = [3.0, 0.5]
+let c = a [*] b
+function f(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let q = x [+] y
+    q(1, 0)
+}
+let e = f(a, b)
+// EXPECT: c = [[3.0, 0.5], [6.0, 1.0]]
+// EXPECT: e = 5.0

@@ -1,0 +1,16 @@
+// TEST: eigh names the line of the call that did not converge, of two in one declaration (aborts)
+// ABORT: error[BL8008]
+// ABORT: eigh: the Jacobi iteration did not converge
+// ABORT: .blade:12
+import math as m
+let good: Array<Float64 like Idx<2>, Idx<2>> = [[2.0, 1.0], [1.0, 2.0]]
+let nought: Float64 = 0.0
+let bad: Array<Float64 like Idx<2>, Idx<2>> = good / nought
+function sum_of_first(a: Array<Float64 like Idx<2>, Idx<2>>, b: Array<Float64 like Idx<2>, Idx<2>>) -> Float64 = {
+    let (q, first) = m.eigh(a)
+    let half = first(0) * 0.5
+
+    let (r, second) = m.eigh(b)
+    half + second(0)
+}
+let both = sum_of_first(good, bad)

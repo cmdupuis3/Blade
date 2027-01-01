@@ -1,15 +1,348 @@
 # Latent symmetry learning — discovery as deduction over data
 
-Status: PLANNED 2026-10-08 (Fable + two Opus passes: a 46-program probe campaign
+Status: P0 + the additive bits BUILT 2026-10-08 on `feat/lie-stdlib-p0` (unmerged) —
+the build note after this paragraph says what; P3 onward is not built. Originally PLANNED 2026-10-08 (Fable + two Opus passes: a 46-program probe campaign
 against the 2026-10-07 binary, §2, and a rigor review with numerical checks, §3 —
 both preserved under [`docs/research/latent-symmetry/`](../research/latent-symmetry/))
-— nothing built. The exact-discovery half (P0) needs no compiler work; the learning
-half's compiler items are small and sized in §6. Two compiler bugs the campaign
+— nothing built at that point. The exact-discovery half (P0) needed no compiler work;
+the learning half's compiler items are small and sized in §6.
+
+**Build note (2026-10-08, `feat/lie-stdlib-p0`).** `stdlib/lie.blade` carries the §4.2
+helpers that are generic over extents (`mm`, `bracket`, `frob`, `structure_constants`,
+`killing`, `casimir`, `comb`, `closure_defect`, `derivation2`/`annihilation2`) plus the
+P1 statistics (`mmd2_poly_u`, `mmd2_gauss_u`, `gauss_hessian_pair`); the nullspace and
+eigen steps need a declared operand shape and are spelled per program. Corpus
+`tests/corpus/lie/`: `001` so(3) structure/Killing/Casimir, `002` the derivation action at
+orders 2 and 3, `003` cell D1 (isotropic vs cubic order-4 tensors: nullity 3/3/0, pinned
+singular values), `004` cell D6 (the Lorentz form's stabilizer so(2,1), Killing eigenvalues
+(1, 1, −1)), `005` the U-statistic MMDs and the Gaussian Hessian form, `006` the whitening
+theorem (K = 2 gives all of so(3), six singular values exactly 2), `007` cell D4 — the full
+canonicalization of a disguised 0⊕1⊕1⊕2 representation (d = 12) into the certifier's tables:
+orthonormal span, invariant metric by the Casimir projector (computed as a Riesz projector
+`(δ(Ω+δI)⁻¹)^32` from 144 `m.solve`s, because two 144×144 `m.svd(Ω, 20)` exceed the
+interpreter's step budget; M ≻ 0 by theorem, pinned entry by entry against the oracle),
+R = M^{1/2}, the oriented (−κ/2) frame, the Casimir spectrum (0, −2×6, −6×5), per-l
+intertwiners whose singular values are the closed forms √(L(L+1)), U Uᵀ = I, and the final
+residual max |U Jₐ Uᵀ − ⊕Dₐ| = 8e-15 — all green in both lanes (the interpreter takes ~15 s
+on `007`).
+`m.expm` is a new synthesized math op (Taylor-18 scaling-and-squaring, `math/217`–`219`),
+and a let-bound `m.matmul` inside a differentiated body is normalized to the `gram` form the
+sweeps own, so it differentiates in reverse and forward mode (`ad/259`). Two spelling rules
+the build added to §2.2's list: a function body cannot read a tuple-destructured module
+binding (unvec nullspace vectors at module level from `transpose(V, [0, 1])`), and index
+arithmetic lives in `Int64` helpers over ANONYMOUS-axis arrays (a named tag refuses
+arithmetic and warns on untagged reads). Two compiler bugs the campaign
 surfaced: an `AntisymIdx` parameter under `ad.grad` corrupted memory — FIXED
 2026-10-08 (element writes into compact storage now fold to the canonical cell in
 both lanes, formalism §3.4; corpus `index-types/486`, `ad/041`–`042`); `ppl.moments`
 returns flat canonical cells, not the documented `SymIdx` storage — chipped. The verdict this plan rests on is the 2026-10-01 readiness assessment:
 static certified groups strong, learned Lie symmetry weak.
+
+**Build note 2 (2026-11-20, same branch, master `0c39e4a9` merged in).** The merge met three
+of master's rulings: literal widths (the stdlib's scalar parameters are `Float64` now, the
+cells spell their `Int64` / `Float64` lets), an unconverged Jacobi iteration is BL8008 (`lie/007`'s
+60-unknown intertwiner nullspace takes `m.svd(A, 12)`; no pin moved), and no duplicate corpus
+numbers (`ad/043` → `ad/185`, `math/092`–`093` → `math/129`–`130`, moved again to `ad/259` and
+`math/217`–`218` when master `2a5d2f36` was merged in on 2026-12-22, which also gave `m.expm` the
+width of its operand, `math/219`). The remaining §5 cells that
+need no trainer are built: `lie/008` cell D5 (the functional lane on the equivariant dynamics
+`F(z) = (1 + |z|²) z`, Jacobian columns from `ad.jvp`: the kernel on `gl(3) ⊕ gl(3)` is the pairs
+`(A, A)`, `A ∈ so(3)`, dimension 3, and the homogeneous twin `|z|² z` adds Euler's pair,
+dimension 4), `lie/009` cell M1 (the `K = 2` polynomial MMD between a whitened sample and its
+rotation by `m.expm` is zero, `K = 3` is not; `F″(0) = 2q(A)` to 4e-7 by a central difference),
+`lie/010` cell M2 (the pairing trap as the exact identity `V = (n−1)/n·U + (2/n²)Σ(1 − k(x_a, g x_a))`,
+and the same split of the Hessian forms), `lie/011` cell D1′ (the Gaussian-kernel Hessian ladder
+by polarization on an octahedral orbit: `3 | 3 | 2 | 1` by Schur, `so(3)` at the bottom, 155× gap),
+`lie/012` cell N2 (three rings of eight points: one rung, charge 1 after the snap, commutant
+`2 + 1`). The stdlib gained `mmd2_poly_v` (the exact sample moment-matching distance),
+`mmd2_poly_u_paired` / `mmd2_gauss_u_paired` (the cross diagonal dropped too — the unbiased form
+for `y_a = g x_a`; `mmd2_*_u` assumes independent samples) and `poly_hessian_pair`. M1's
+statistical half ("zero to U-noise" at `N ≈ 2000`) and M2's data-space half belong to the
+trainer's data (P3), and are not pinned here: every pin in `lie/008`–`012` is a theorem or an
+exact identity, replayed in numpy (`checks/check_m1_m2.py`, `checks/check_d1prime_n2.py`).
+`lie/013` is cell T2, the bridge, end to end at `d = 4`: three generators of a disguised
+`0 ⊕ 1` representation are canonicalized by `lie/007`'s recipe (multiplicities `(1, 1)`, encoder
+`W = U·R`), the proposed spec `[(0, 0, 1), (1, 0, 1)]` is pinned as `IrrepsIdx<SPEC>`, and a
+`derive_linear` + `gated` + `norms` readout `where ml.equiv(SO3)` is ACCEPTED by the certifier;
+its output, loss and weight gradient are unchanged (5e-15) under `m.expm` of a combination of
+the DISCOVERED generators acting on the original coordinates (the input moves by 7.0 in norm),
+and a shear moves them. One finding: the certifier raises BL4011 — with the proposed parities
+the readout is O(3)-equivariant too — which the cell pins and declines: the algebra cannot see
+the reflection, so the O(3) upgrade waits for §3.4's finite `−I` test. The proposal PRINTOUT
+(§4.5's `proposed:` lines emitted by a program) and the `U` provider store are not built; the
+cell states the proposal in its header and checks the pinned spec against the discovered
+multiplicities.
+
+**Build note 3 (2026-11-20): cell T1 at corpus size, `lie/014`.** Mode B runs, with no compiler
+work. The true latent is a 26-point octahedral design; the data are `x = (z₀ + z₁²/2, z₁, z₂)`
+(the symmetry is nonlinear in `x`) with the invariant label `y = |z|²`; the encoder is
+`z = x + θ·m(x)` over the six quadratic monomials (18 weights). A round discovers (the
+Gaussian-Hessian ladder of the encoded sample, three bottom eigenvectors snapped to `so(3)`),
+trains 20 gradient steps on `task + 10·Σₐ q_G(Aₐ)` with the generators frozen (the Hessian form
+spelled with `gram`, so `ad.grad` differentiates it inside a `let rec` epoch loop), and keeps
+the weights only if the round's objective fell. Three rounds against a control taking the same
+60 steps on the task alone: the control's ladder gap goes 7.4 → 30.6 with its bottom rungs 16×
+apart (the task loss has near-flat directions — fields `δ` with `x·δ = 0` are invisible at third
+order); with the frozen-generator term the gap reaches 627, the three rungs agree to 13%, the
+task loss is 23× lower (3.0e-4 against 7.0e-3), every round is accepted, and the found algebra
+closes with Killing form `−2·I` to 5e-4. So at this size the alternation is not a tie-breaker
+but the thing that makes the representation learnable in the budget. What the cell is NOT: the
+§5 experiment (`N ≈ 2000` sampled from a law, a 16-dimensional `tanh` embedding, a decoder and
+the data-space MMD term, the dynamics rows as the task) — it has no decoder, its task is an
+invariant label, its sample is an exact design so the ladder is a theorem's shape rather than
+a statistic, and its realism term is the Hessian form only (the finite-`t` paired-U MMD of
+`lie/010` is not in the loss). The numpy replay (`checks/check_t1.py`) uses finite-difference
+gradients for the Hessian term and agrees to the digits printed. Costs: 0.6 s compiled, 34 s
+in the interpreter differential (a busy box).
+
+**Build note 4 (2026-12-25): counting symmetries from a sample, `lie.discover`.** §4.3 reads
+the count off the largest gap in the ladder. On random samples that rule is wrong for most
+laws: it cannot answer 0, and it called a law with one rotation three in 48 of 48 runs at
+`N = 2000`. `lie.discover(x, key)` replaces it with a test, and returns −1 when the sample
+cannot tell. For `m = d(d−1)/2 .. 1` the statistic is the sum of the `m` lowest eigenvalues of
+the Gaussian Hessian form over affine generators `(A, b)` (diagonal pairs dropped, `σ² = d/3`);
+its null law comes from 400 random-sign draws with the estimated directions projected out
+(`−Σ Z_ij²/λ_j` over the other directions `j`). The projection is a first-order argument, not a
+theorem; its calibration was checked by simulation only. The count is the largest `m` not
+rejected. It is −1 when the 5% and 1/401 levels disagree, when three null standard deviations
+per direction exceed 1% of a non-symmetry's eigenvalue, or when the directions do not close.
+Scores with the thresholds frozen (`checks/check_count.py`; 20 runs per law, 15 laws in 3 to 6
+dimensions, three of them new):
+
+| N | right | cannot tell | wrong |
+|---|---|---|---|
+| 1000 | 164 | 131 | 5 |
+| 2000 | 285 | 15 | 0 |
+
+Four of the five wrong counts are one new law (two vectors turned together, `d = 6`, 4 for 3).
+At `N = 500` it almost always says −1 unless the count is 0. What a count does NOT say: a
+break weaker than about 1% is counted as a symmetry, and discrete symmetries stay invisible
+(§3.4). Rows of the evidence table below the answer are not evidence against it: they split
+equal directions. Cost grows as `N²`: 2.5 s at `d = 3`, 12 s at `d = 6`, one thread. Not
+built: the functional rows of §4.3 step 2, the `G_ψ` normalization, and classification.
+`m.eigh` now also takes operands whose size is known only at run time (`math/329`, `330`), so a
+library function can call it. Pins: `lie/015`, `examples/12_counting_symmetries.blade`.
+
+**Build note 5 (2026-12-25): the negative control, cell N1.** `examples/13_invented_symmetry.blade`
+trains an invertible encoder (six coupling layers, 492 weights) on points of a law with one
+symmetry. Its only aim is that all of `so(3)` should look exact on its output, with the output
+held at unit covariance. On 2000 fresh points `lie.discover` counts 1 before and 3 after, as
+§3.5 predicts. It differs from the cell as planned: the observations are three-dimensional,
+there is no decoder term (the inverse is exact), and `so(3)` is fixed, not rediscovered in
+rounds. Counts after training, 12 seeds a row, in JAX (`checks/check_invented.py`):
+
+| law | steps | 3 | cannot tell | 1 | 0 |
+|---|---|---|---|---|---|
+| one symmetry | 700 | 9 | 2 | 1 | 0 |
+| one symmetry | 1500 | 11 | 1 | 0 | 0 |
+| no symmetry | 700 | 0 | 8 | 0 | 4 |
+| no symmetry | 1500 | 3 | 7 | 0 | 2 |
+
+In Blade at 700 steps one key of the three tried ended at 3 and two at −1; the example pins the
+one that ended at 3. The step and batch counts were chosen so that the control succeeds, so the
+rates say that invention is easy, not how often it happens in practice. The JAX and Blade
+gradients agree to 4e-14.
+
+Consequences for T1. A count on a learned representation is not evidence about the law. What
+did separate the real symmetry from the invented ones is a known fact: carried back to the
+data, each found generator must keep the quantities the law's symmetry keeps (here height and
+radius). The real one moved them at a mean square speed of 0.012 or less, every invented
+one at 0.08 or more, in units of their variance. That needs a quantity known beforehand; T1's dynamics
+rows must play the same part, on data not used for training, and an encoder trained without
+them must be scored beside it.
+
+**Build note 6 (2026-12-25): cell T1 in three dimensions, prototype only (JAX; nothing in Blade
+yet).** Each sample is a state and its next state, seen through one distortion. A symmetry of
+the dynamics turns both together, so the count of Build note 4 runs on pairs with one generator
+for both members. An encoder is trained to make `so(3)` or `so(2)` look exact on pairs, and
+symmetries are counted on 2000 held-out pairs. 3000 steps, four seeds (`checks/check_pairs.py`):
+
+| law | true count | aim `so(3)` | aim `so(2)` | cap from the screen, 20 samples |
+|---|---|---|---|---|
+| spindle | 1 | 0 0 0 0 | 1 1 1 1 | 1 |
+| round | 3 | 3 3 −1 −1 | 3 −1 −1 −1 | no isolated fixed point |
+| shrink: next state 0.6 × state | 0 | not run (1500 steps, three seeds: 0 0 −1) | 1 1 1 −1 | 3 |
+| still: real rates 0.45, 0.6, 0.75 | 0 | 0 −1 −1 −1 | 1 1 1 −1 | 1 |
+| apart: real rates 0.25, 0.6, 0.95 | 0 | 0 0 0 0 | 1 1 1 1 | 0 |
+| none: moves round a closed loop | 0 | not run (1500 steps, three seeds: 0 0 0) | 1 0 0 −1 | 1 (17), no answer (3) |
+
+The dynamics did stop the invented `so(3)`. They did NOT stop an invented circle: held-out pairs
+pass it at the 1% resolution, even for `apart`, where an exact one is impossible. So the
+expectation in §3.5 that dynamics identify the symmetry fails in practice for `so(2)`.
+
+The screen (`checks/check_screen.py`) needs no encoder. At an isolated fixed point a connected
+compact symmetry acts linearly in suitable coordinates and commutes with the Jacobian, whose
+eigenvalues do not depend on the coordinates. In three dimensions, three different real
+eigenvalues allow 0, a triple one 3, anything else at most 1. A count is ruled out when the
+fitted Jacobian is more than 3 uncertainties (disagreement between local fits and resamples) from
+every matrix that allows it. The factor was 2 at first and wrongly capped `shrink` at 1; scored
+again on new draws, 100 random laws of each kind at `N = 2000`, no possible symmetry was ruled out,
+and laws that allow none were capped at 0 in 72, at 1 in 17, with no answer in 11.
+
+What it does not do: a cap is not a count; it needs an isolated fixed point inside the data;
+rates that are close together (`still`) stay undecided. And `shrink` shows that dynamics can
+allow a symmetry the law lacks, where neither check helps.
+
+Two corrections to §5. A rotation about the current axis fixes the state, so it is no dynamics:
+for a single vector in three dimensions every `so(3)`-equivariant map is `f(|z|)·z`. Such maps
+commute with many others, so a count of 3 there is weakly supported whatever the encoder. A
+convincing `so(3)` cell needs a richer state, such as position and velocity.
+
+**Build note 7 (2026-12-25): the screen and the pair counter in Blade.** `lie.allowed(now, next,
+key)` is the screen of Build note 6, for up to 8 coordinates. It needs no general eigenvalue
+routine: all eigenvalues are real and different exactly when the matrix of traces `tr(J^(i+j))` is
+positive definite (Hermite), and the distance to a double eigenvalue is a singular value
+(Malyshev), so `m.eigh` does everything. Above three dimensions the middle cap is coarse.
+`lie.discover_steps(x, key)` counts on samples of several steps, `x(step, sample, coordinate)`;
+`lie.discover` is now its one-step case, with the same evidence to rounding. On the samples of
+`examples/14_symmetries_of_dynamics.blade` its ladders equal the numpy ones to the four digits
+compared.
+
+The screen is stricter than in Build note 6: the fixed point must be shown to be isolated (the
+Jacobian more than 3 uncertainties from having the eigenvalue 1), as the argument requires. So
+that note's `apart` law, with a rate of 0.95, now gets no answer instead of 0. Scores of the
+stricter screen on new draws, 100 laws a row, `N = 2000` (`checks/check_screen.py`):
+
+| the motion allows | cap 0 | cap 1 | cap 3 | no answer |
+|---|---|---|---|---|
+| 0 | 62 | 12 | 0 | 26 |
+| 1, two equal rates | 0 | 92 | 8 | 0 |
+| 1, a complex pair | 0 | 100 | 0 | 0 |
+| 3 | 0 | 0 | 100 | 0 |
+
+No cap was below the truth. Pins: `lie/016` to `018`, example 14. Not built: training against
+pairs in Blade, and a law with position and velocity.
+
+**Build note 8 (2026-12-25): cell T1 with position and velocity, prototype only (JAX,
+`checks/check_motion.py`; nothing in Blade yet).** The lens and the encoder act on positions,
+and their derivative on velocities, so a symmetry is one of space. An encoder of the whole phase
+space would be the wrong test: near rest every damped oscillator also commutes with rotations of
+its own (position, velocity) plane, whether or not space has a symmetry. A sample is four vectors
+(position, velocity, and both one step later) that one generator turns together; no translation
+acts on a velocity, which `lie.discover_steps` cannot say yet.
+
+Counts on 2000 held-out samples, by seed. Caps are from 4000 samples, 4 of 4 draws each:
+
+| law | true | aim `so(3)`, 1500 / 3000 steps | aim `so(2)`, 1500 / 3000 steps | cap |
+|---|---|---|---|---|
+| central force | 3 | 3 3 −1 3 / not run | 1 −1 −1 −1 / not run | 3 |
+| axis: turning force about one axis | 1 | 0 0 0 0 / not run | 1 1 1 1 / not run | 1 |
+| springs: three stiffnesses | 0 | 0 0 0 0 / −1 0 −1 −1 | 0 0 0 0 / 1 0 −1 0 | 0 |
+| lumps: central force, lopsided points | 0 | −1 −1 0 0 / −1 0 −1 0 | −1 0 0 −1 / 1 0 0 −1 | 3 |
+| linear: one stiffness, lopsided points | 0 | 0 0 0 0 / 0 0 0 0 | 0 −1 0 0 / −1 0 −1 0 | 3 |
+
+- The true symmetry is found, and it is the right one: carried back to the law's positions, at
+  most 6% of a found generator is not explained by a true rotation.
+- `so(3)` was never invented. A circle was, for 1 seed of 4 on `springs` and on `lumps` at 3000 steps
+  and none at 1500. More training makes it likelier; no longer run was made.
+- What protects is not the next state, as far as the circle goes. On `springs` with 12 seeds
+  (3000 steps, aim `so(2)`), pairs gave 1 in 2, 0 in 4 and −1 in 6; position and velocity
+  without the next state gave 1 in 2, 0 in 2 and −1 in 8. Build note 6 had 4 of 4 on its nearest
+  law, with other states and points, so that the velocity is what helps is likely but not shown.
+- The next state does matter for `axis` with the aim `so(3)`: 0 in 4 of 4 with it, −1 in 4 of 4
+  without.
+
+The cap. At rest a symmetry of space commutes with each of the four 3 × 3 blocks of the
+Jacobian of (position, velocity), so the smallest cap of the four holds. Energy may be
+conserved: the rest point is isolated as long as the force is not flat there. Random laws and
+lenses, 60 a kind, 4000 samples, exact data:
+
+| the law allows | cap 0 | cap 1 | cap 3 |
+|---|---|---|---|
+| 0 | 43 | 17 | 0 |
+| 1, two equal stiffnesses | 0 | 60 | 0 |
+| 1, a turning force | 0 | 60 | 0 |
+| 3 | 0 | 0 | 60 |
+
+The widths of the local fits were changed after a first score (cap 0 in 5 of 60) and the table is
+on new draws. The margin is thin: the largest evidence against a symmetry that was possible was
+2.9, and 3 rules it out. With noise nothing has been tried.
+
+So the cap refutes the invented circle on `springs`. On `lumps` nothing here does: the law allows
+one and only the points lack it. What a port needs: vector steps in `lie.discover_steps`, a block
+form of `lie.allowed`, and training on samples of several steps.
+
+**Build note 9 (2026-12-25): the caps under measurement noise (`checks/check_noise.py`).** Each
+measured number of both steps gets independent noise, given as a share of that coordinate's own
+spread. The mistake to look for is a cap below what the law allows. Noise in the measured state
+pulls every fitted slope towards 0, by the same amount in all fits, so their disagreement can miss it.
+
+Screen of the state alone (`lie.allowed`), random laws:
+
+| noise | samples | wrong caps, of the laws that allow a symmetry |
+|---|---|---|
+| 0.3% to 10%, all coordinates | 2000 | 1 of 1200 (one `so(3)` law, 3%) |
+| 1% to 6%, all coordinates or one | 2000 or 16000 | 0 of 1440 |
+| 10%, 20%, 30%, all coordinates | 16000 | 1, 2, 2 of 180 each |
+| 10%, 20%, 30%, one coordinate | 16000 | 1, 11, 24 of 180 each |
+
+Every wrong cap was 1 for a law that allows 3. So the danger is one bad sensor together with much
+data: the scatter shrinks and the bias stays. Otherwise noise costs power, not correctness: laws that
+allow none are capped at 0 in 69 of 100 without noise, 61 at 1%, 28 at 3%, none at 10%.
+
+A first remedy (commit e24288d1) bounded the bias by (size of the Jacobian) × (residual variance) / (spread
+inside the fitting window). It brought the 11 and 24 down to 0 and 1, but failed when the next state
+is measured without noise. Build note 10 replaces it.
+
+Position and velocity: 4000 samples, 0.3% to 10% on all coordinates, 0 wrong of 360; 12000 samples,
+3% and 10%, all or one coordinate, 0 wrong of 144; 8000 samples, one coordinate at 20% and 30%, 1 wrong
+of 60.
+
+**Build note 10 (2026-12-25): a limit on the noise bias, for both caps.** With noise of covariance N
+in the measured state, the true state lies on average `N ∇log p(x)` from the measured one (Tweedie), so
+the slopes lose `J N H`, `H = −∇∇log p`. Three things follow.
+
+- The bias depends on the density of the points, not on the width of the fit. `H` is the inverse
+  covariance of the weighted samples less `1/h²`.
+- N is not known, but the fit's residual covariance is `R = N' + J N Jᵀ`, N' the noise of the next
+  state. So `J N` is at most `R J⁻ᵀ`, however the noise is shared, and the limit is `R J⁻ᵀ H`.
+- It is a matrix. The position and velocity cap reads each 3 × 3 block of it by itself.
+
+The uncertainty is the larger of the fits' disagreement and this limit. It is in `lie.allowed`
+(`lie.slope_bias`), `check_screen.py` and `check_motion.py`. Terms with the curvature of the lens are
+left out, so it is a limit to first order in N.
+
+Wrong caps out of the laws that allow all three rotations (every other kind had none, but for 2 of 40
+`pair` laws without a limit in the second row):
+
+| cap | noise, on one coordinate | samples | no limit | first remedy | this limit |
+|---|---|---|---|---|---|
+| state | 20% / 30%, both steps | 16000 | 11 / 24 of 60 | 0 / 1 | 0 / 0 |
+| state | 30%, current state only | 16000 | 37 of 40 | 6 | 0 |
+| position, velocity | 20%, both steps | 12000 | 1 of 16 | not run | 0 |
+| position, velocity | 20%, current state only | 12000 | 1 of 16 | not run | 0 |
+
+The cost: none up to 3% noise (the tables of caps are the same), more answers of "no answer" under
+heavy noise. In the first row at 20% `pair` laws get their cap of 1 in 0 of 60 where 38 did without
+a limit.
+
+Two other ways were tried and are worse: solving `R = N + J N Jᵀ`, which assumes equal noise in both
+steps and left 7 and 14 wrong in the first row, and adding the estimated noise again and refitting (SIMEX), which
+makes the same assumption and left 5 and 12.
+
+**Build note 11 (2026-12-25): position and velocity in Blade.** `lie.allowed_motion(q, v, q2, v2,
+key)` is the cap of Build note 8 with the limit of note 10, for up to four dimensions of space.
+`lie.discover_motion` is the matching count: positions turn about a fitted centre, velocities about
+zero. `allowed` and `allowed_motion` share their fits, and the three counters share one body.
+
+On 100 new random laws and lenses (25 a kind, 4000 samples, exact data), Blade and
+`check_motion.py` on the same samples:
+
+| the law allows | cap 0, Blade / numpy | cap 1 | cap 3 |
+|---|---|---|---|
+| 0 | 19 / 18 | 6 / 7 | 0 / 0 |
+| 1, two equal stiffnesses | 0 / 0 | 25 / 25 | 0 / 0 |
+| 1, a turning force | 0 / 0 | 25 / 25 | 0 / 0 |
+| 3 | 0 / 0 | 0 / 0 | 25 / 25 |
+
+No cap was below the truth. The two disagree on 3 laws, all with evidence near 3 and none wrong; they
+draw different resamples. The largest evidence against a possible symmetry was 2.7. The counts have the
+same ladders as numpy to the digits compared. Noise was compared on two laws at 3% and 15% only.
+
+`lie.spd_solve` now eliminates by blocks. It took the eigenvalues of the whole matrix, which for the
+210 monomials of six variables was ten times slower and once failed to converge.
+
+Pins: example 15 for the whole cap, `lie/020` and `lie/021` for the parts and the count. Not built: training against position and velocity in Blade.
 
 ## 0. The pitch
 
@@ -431,8 +764,8 @@ ordinary Blade so `ad.grad` differentiates through it and codegen is unchanged.
 
 | Item | Why | Shape |
 |---|---|---|
-| `m.expm(A)` forward | finite group elements for augmentation, Haar sampling, the finite-`t` check | Taylor-18 scaling-and-squaring (§3.6) as a synthesized `__math_N` function in the `svdDecl` style (`MathElaborate.fs`), the squarings `gram` products, `(m, s)` fixed at elaboration from a static `‖A‖₁` bound or chosen at run time by a `while`-guarded budget; oracle pins from an F# replay |
-| `m.matmul` adjoint | today BL5500 under `ad.grad`; `gram(a, lt)` with a bound transpose is the spelling that differentiates | route the `__math_matmul` marker through the `gram` adjoint (both adjoints are matmuls, BLAS-routed) — a `GradSweeps` arm beside `__math_lu_solve`. Optional: the Gram spelling is adequate |
+| `m.expm(A)` forward — BUILT 2026-10-08 (`math/217`–`219`) | finite group elements for augmentation, Haar sampling, the finite-`t` check | Taylor-18 scaling-and-squaring (§3.6) as a synthesized `__math_N` function in the `svdDecl` style (`MathElaborate.fs`), the squarings `gram` products, `(m, s)` fixed at elaboration from a static `‖A‖₁` bound or chosen at run time by a `while`-guarded budget; oracle pins from an F# replay |
+| `m.matmul` adjoint — BUILT 2026-10-08 (`ad/259`) | was BL5500 under `ad.grad` | the AD normalizer rewrites a let-bound `__math_matmul(a, b)` to `let __mt = transpose(b, [0, 1])`, `gram(a, __mt)` before the sweeps, so the existing gram rules carry both modes; a matmul anywhere but a let initializer keeps its refusal |
 | `m.expm` derivative (v2) | joint generator training | AD through the synthesized body if grad can inline `__math_N` bodies (§7 D7), else the explicit `L(Aᵀ, G)` rule; the block-triangular identity is the corpus check |
 | `eigh` jvp/vjp (v2) | spectral regularizers inside a loss | closed form for distinct eigenvalues; a refusal (not a NaN) below a gap tolerance |
 | reverse-over-forward (v2) | training `φ` against the Lie-derivative residual | a `grad` rule for `__jvp` calls, or the hand-assembled `2Jᵀr xᵀ` adjoint as a named-call rule |
@@ -581,8 +914,8 @@ radial scale-mixture — `heavy` — already exists in
 `examples/tools/make_moments_zarr.fsx`; it is `so(3)`-invariant with non-Gaussian
 order-4 moments, so the order-4 algebra is exactly `so(3)` — dimension 3 — with no
 `so(d)` inflation from whitening). A latent DYNAMICS `z_{t+1} = F(z_t)` that is
-rotation-EQUIVARIANT and non-linear (a radial-dependent rotation about the
-current axis, say) supplies Mode B's task rows. Observation `x = Ψ(z) ∈ R¹⁶` for a
+rotation-EQUIVARIANT and non-linear (NOT a rotation about the current axis, which
+fixes `z`: Build note 6) supplies Mode B's task rows. Observation `x = Ψ(z) ∈ R¹⁶` for a
 fixed random smooth embedding (two `tanh` layers, full-rank Jacobian — the data
 symmetry is NONLINEAR in `x`). `N ≈ 2000` samples, seeded, one `.fsx`, one zarr
 store.
@@ -600,7 +933,7 @@ store.
 | M2 | Gaussian `MMD²_U` in DATA space between `X` and `Ψ(e^{tA}Z)`; V- vs U-statistic at a true symmetry | U ≈ 0, V = `O(1/n) > 0` (the pairing trap as a pin) |
 | T1 | Mode B on `(X, dynamics)`: alternating rounds with the safeguard | final discovery on `φ(X)`: dimension 3, signature `(0,3,0)`, the dynamics rows' residual at the found algebra ≈ 0; the objective monotone across rounds |
 | T2 | the bridge: pin the proposed spec, re-encode by `U`, train `ml.derive_linear` + `ml.gated` on a rotation-invariant target `where ml.equiv(SO3)` | the certificate ACCEPTED at compile time; readout invariant under fresh baked rotations of `z` to 1e-13 |
-| N1 | THE NEGATIVE CONTROL: Mode C (no task) with a Gaussianizing-capable encoder on a latent whose true symmetry is `so(2)` | discovery returns `so(3)` at the end of training — the Knothe–Rosenblatt vacuity as a pinned outcome, not a surprise; the printout carries the "consistent with" sentence |
+| N1 (BUILT in three dimensions, Build note 5) | THE NEGATIVE CONTROL: Mode C (no task) with a Gaussianizing-capable encoder on a latent whose true symmetry is `so(2)` | discovery returns `so(3)` at the end of training — the Knothe–Rosenblatt vacuity as a pinned outcome, not a surprise; the printout carries the "consistent with" sentence |
 | N2 | an `so(2)`-invariant latent with `z₃` free, Mode A | dimension 1, abelian (`κ = 0`), commutant with a complex-type block (`dim End = 2`), charge snapped to 1 |
 
 T1's honest outcome space is the same as NB3's: a failure is a finding. The findings
@@ -613,11 +946,11 @@ rows remove it.
 
 | phase | deliverable | compiler work | gate |
 |---|---|---|---|
-| P0 discovery lane, Blade source | `stdlib/lie.blade` v0 (algebra ops, derivation action, the three quadratic forms, `eigh`/`svd` solve, decomposition, classification, `canonicalize_so3`); corpus `lie/` with pins from a new oracle verb (`oracles/ml`: `lie` dump — Killing, Casimir, canonicalization against `blockGenerator`, in plain F#); cells D1–D6, N2 | none expected (§2) | D1–D6 pins green; `blade test interp lie` agrees |
-| P1 the statistics | `mmd2_poly_u`, `mmd2_gauss_u`, `hess_poly`, `hess_gauss`, `G_ψ`; cells M1–M2; the factor-2 and pairing-trap identities as corpus pins; jvp-vs-grad residual pins on both MMDs (`ad-jvp-comb` style) | optional `m.matmul` adjoint | M1–M2 green |
-| P2 `m.expm` + sampling | synthesized Taylor-18 `expm`; oracle pins (rotation, nilpotent, the block-triangular identity at 1e-12 even though v1 never differentiates it, the `so(2)` closed form); Haar sampler on `SO(3)` | one `MathElaborate` declaration in the `svdDecl` shape | `math/` pins across the `‖A‖₁` scaling thresholds |
-| P3 Mode B trainer | cell T1 on the dynamics data, compiled lane (`blade compile` + run the exe — the 120 s `run` ceiling), `plot.stream` channels for the objective and the ladder per round | whatever it surfaces (expected: literal extents in grad code, census #29/#36; the rec-arm `ad` quirk) | T1 pins |
-| P4 the bridge | `canonicalize_so3` proposal printout, the `U` store, cell T2 | none — `IrrepsIdx`, `ml.derive_*`, the discharger untouched | T2: certificate accepted, invariance to 1e-13 |
+| P0 discovery lane, Blade source — BUILT 2026-10-08 (D5, D1′, N2: `lie/008`, `011`, `012`, 2026-11-20) | `stdlib/lie.blade` v0 (algebra ops, derivation action, the three quadratic forms, `eigh`/`svd` solve, decomposition, classification, `canonicalize_so3`); corpus `lie/` with pins from a new oracle verb (`oracles/ml`: `lie` dump — Killing, Casimir, canonicalization against `blockGenerator`, in plain F#); cells D1–D6, N2 | none expected (§2) | D1–D6 pins green; `blade test interp lie` agrees |
+| P1 the statistics — BUILT 2026-10-08 (`lie/005`; the Hessian form is the per-pair term plus a two-range map); M1–M2 as identities `lie/009`–`010` (2026-11-20); the jvp-vs-grad residual pins remain | `mmd2_poly_u`, `mmd2_gauss_u`, `hess_poly`, `hess_gauss`, `G_ψ`; cells M1–M2; the factor-2 and pairing-trap identities as corpus pins; jvp-vs-grad residual pins on both MMDs (`ad-jvp-comb` style) | optional `m.matmul` adjoint | M1–M2 green |
+| P2 `m.expm` — BUILT 2026-10-08 (`math/217`–`219`; the Haar sampler and the oracle's derivative pins remain) | synthesized Taylor-18 `expm`; oracle pins (rotation, nilpotent, the block-triangular identity at 1e-12 even though v1 never differentiates it, the `so(2)` closed form); Haar sampler on `SO(3)` | one `MathElaborate` declaration in the `svdDecl` shape | `math/` pins across the `‖A‖₁` scaling thresholds |
+| P3 Mode B trainer — corpus-size cell T1 BUILT 2026-11-20 (`lie/014`: label task, quadratic encoder, Hessian term; Build note 3 says what it is not); the §5 experiment proper remains | cell T1 on the dynamics data, compiled lane (`blade compile` + run the exe — the 120 s `run` ceiling), `plot.stream` channels for the objective and the ladder per round | whatever it surfaces (expected: literal extents in grad code, census #29/#36; the rec-arm `ad` quirk) | T1 pins |
+| P4 the bridge — the canonicalization half is `lie/007` (BUILT 2026-10-08); cell T2 is `lie/013` (BUILT 2026-11-20, `d = 4`); the proposal printout and the `U` store remain | `canonicalize_so3` proposal printout, the `U` store, cell T2 | none — `IrrepsIdx`, `ml.derive_*`, the discharger untouched | T2: certificate accepted, invariance to 1e-13 |
 | P5 research | Mode C + the geometric regularizers (N1 as the control); joint generator training (needs the `expm` derivative); training `φ` against the Lie-derivative residual (needs reverse-over-forward); the multiplicity parity search; non-roster soft equivariance (D6) | §4.1 rows 3–5 | each its own plan row when scheduled |
 
 Sizes relative to recent arcs: P0 ≈ a corpus directory plus one oracle verb (the ml

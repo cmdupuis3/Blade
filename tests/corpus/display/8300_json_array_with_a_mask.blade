@@ -1,0 +1,21 @@
+// TEST: json_array writes null where a mask is false
+// The second form of display.json_array: a Bool array of the same shape. A cell
+// where it is false goes out as `null`, whatever its value, so a gap in a line
+// needs no NaN (decision G848). The first form is unchanged.
+import display as d
+type I = Idx<4>
+let x: Array<Float64 like I> = [0.5, 1.0, 2.25, -3.0]
+let near = method_for(x) <@> lambda(v) -> v < 2.0 |> compute
+let g: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let even = method_for(g) <@> lambda(v) -> v % 2 == 0 |> compute
+let a = d.json_array(x, near)
+let b = d.json_array(g, even)
+let c = d.json_array(x)
+// a mask computed in place
+let e = d.json_array(x, method_for(x) <@> lambda(v) -> v > 0.75 |> compute)
+// EXPECT: near = [true, true, false, true]
+// EXPECT: even = [[false, true, false], [true, false, true]]
+// EXPECT: a = "[0.5,1,null,-3]"
+// EXPECT: b = "[[null,2,null],[4,null,6]]"
+// EXPECT: c = "[0.5,1,2.25,-3]"
+// EXPECT: e = "[null,1,2.25,null]"

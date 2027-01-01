@@ -1,0 +1,7 @@
+// TEST: a sort key that is a parameter of a function decides (aborts)
+let nought: Float64 = 0.0
+let a: Array<Float64 like Idx<3>> = [1.0, 0.0, 3.0]
+function by(k: Float64 -> Float64) -> Array<Float64 like Idx<3>> = sort(a, k)
+let c = by(lambda(x) -> x / x)
+// ABORT: BL8018
+// ABORT: a NaN would decide `a sort key`

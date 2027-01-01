@@ -1,0 +1,8 @@
+// TEST: `sqrt` of a complex number loses a NaN: it decides (aborts)
+let z: Float64 = 0.0
+let inf = 1.0 / z
+let one: Complex128 = complex(1.0, 1.0)
+function f(x: Float64) = sqrt(complex(x, z / z))
+let y = f(0.0 - inf)
+// ABORT: BL8018
+// ABORT: a NaN would decide `sqrt` while computing 'f'

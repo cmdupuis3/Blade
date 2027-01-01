@@ -1,0 +1,8 @@
+rocq_name	status	lean_ref	note
+C_zero	mathlib	Nat.choose_zero_right	C is Nat.choose
+C_small	mathlib	Nat.choose_eq_zero_of_lt	C is Nat.choose
+C_4_2	ported	Blade.Binomial.C_4_2	
+hockey	ported	Blade.Binomial.hockey	C is Nat.choose; proved in the list shape of the Rocq statement from Nat.choose_succ_succ' (Mathlib has it over a Finset as Nat.sum_Icc_choose)
+mscard_binom	ported	Blade.Binomial.mscard_binom	C is Nat.choose
+enum_length_binom	ported	Blade.Binomial.enum_length_binom	
+storage_cardinality	ported	Blade.Binomial.storage_cardinality	

@@ -1,0 +1,80 @@
+// TEST: an array that a name is given from a choice is freed: dense, over a CompoundIdx, over a SparseIdx
+// Gap G1107 (deep review 5, found after the merge). `d = if c then d * k else d` makes an array on one side only, and
+// nothing said whose it was. The arm that makes one hands it over where it stands, and the other side hands on what the
+// name had. The owned-move test counts the blocks at 40 and at 4 trips.
+type Trips = Idx<40>
+type I = Idx<6>
+let base: Array<Float64 like I> = [4.0, 1.0, 3.0, 2.0, 6.0, 5.0]
+let m = mask(base, lambda(v) -> v > 2.5)
+let top = compound(base, m)
+let ks: Array<(Int64, Int64) like Idx<4>> = [(0, 1), (1, 2), (3, 4), (5, 0)]
+let vs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let sp = sparse(vs, ks)
+type Dense = Array<Float64 like I>
+type Kept = Array<Float64 like CompoundIdx<m>>
+type Keyed = Array<Float64 like SparseIdx<ks>>
+struct Pair { a: Dense, n: Float64 }
+function dense(c: Dense, k: Float64) -> Float64 = {
+    let mut d = c * 1.0
+    d = if k > 2.0 then d * k else d
+    d = if k > 3.0 then d + 1.0 else c
+    reduce(d, (+))
+}
+function kept(c: Kept, k: Float64) -> Float64 = {
+    let mut d = c * 1.0
+    d = if k > 2.0 then d * k else d
+    d = if k > 3.0 then d + 1.0 else c
+    reduce(d, (+))
+}
+function keyed(c: Keyed, k: Float64) -> Float64 = {
+    let mut d = c * 1.0
+    d = if k > 2.0 then d * k else d
+    d = if k > 3.0 then d + 1.0 else c
+    reduce(d, (+))
+}
+// ... and handed back
+function kept_back(c: Kept, k: Float64) = {
+    let mut d = c
+    d = if k > 2.0 then c * k else d
+    d
+}
+function keyed_back(c: Keyed, k: Float64) = {
+    let mut d = c
+    d = if k > 2.0 then c * k else d
+    d
+}
+// between assignments that move
+function mixed(c: Dense, k: Float64) -> Float64 = {
+    let mut d = c * 2.0
+    d = c + k
+    d = if k > 2.0 then d * k else d
+    let first = d(1)
+    d = c - k
+    d = if k > 5.0 then d * k else c
+    first + reduce(d, (+))
+}
+function by_match(c: Kept, n: Int64) -> Float64 = {
+    let mut d = c * 1.0
+    d = match n with
+        | 0 -> d * 3.0
+        | 1 -> c
+        | _ -> d + 1.0
+    reduce(d, (+))
+}
+// a field
+function field(c: Dense, k: Float64) -> Float64 = {
+    let mut p = Pair { a = c * 1.0, n = k }
+    p.a = if k > 2.0 then c * k else c
+    reduce(p.a, (+)) + p.n
+}
+function use(k: Float64) -> Float64 = {
+    let b = kept_back(top, k)
+    let c = kept_back(b, k + 1.0)
+    let e = keyed_back(sp, k)
+    let clobber = base * 0.0
+    dense(base, k) + kept(top, k) + keyed(sp, k) + reduce(b, (+)) + reduce(c, (+)) + reduce(e, (+)) + mixed(base, k) + by_match(top, 0) + by_match(top, 1) + by_match(top, 2) + field(base, k) + reduce(clobber, (+))
+}
+let each = [use(1.0), use(2.5), use(7.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> use(Float64(t)), (+))
+// EXPECT: each = [234.0, 455.25, 1718.0]
+// EXPECT: total = 379691.0

@@ -1,0 +1,12 @@
+// TEST: The Clause Of A Plain Struct Keeps Its Fields' Types
+// Decision G827 is about a `static struct`. A cast the program wrote reads what it says, and a
+// static of the clause is the module's beside a parameter of the same name (gap G1340).
+struct S { a: Nat } where Int64(a) != 5
+let half = Nat(9223372036854775807)
+let s = S { a = half + 1 }
+// EXPECT: s = S { a = 9223372036854775808 }
+let static n = 3
+struct P { a: Int64 } where a <= n
+function f(n: Int64) = P { a = n }.a
+let r = f(2)
+// EXPECT: r = 2

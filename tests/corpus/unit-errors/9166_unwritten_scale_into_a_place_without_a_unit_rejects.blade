@@ -1,0 +1,51 @@
+// TEST: A value whose scale nobody wrote goes where no unit is written (rejects)
+// Decision G769 (27 Dec), point 3. The place dropped the scale: the field held 2.5, kilometers that
+// nobody chose, where meters give 2500.
+// ERROR: BL3041 @ 24:26
+// ERROR: BL3041 @ 25:17
+// ERROR: BL3041 @ 27:49
+// ERROR: BL3041 @ 28:19
+// ERROR: BL3041 @ 31:5
+// ERROR: BL3041 @ 33:56
+// ERROR: BL3041 @ 37:9
+// ERROR: BL3041 @ 43:32
+// ERROR: BL3041 @ 44:42
+// ERROR: BL3041 @ 45:29
+// ERROR: BL3041 @ 48:24
+// ERROR: BL3041 @ 50:22
+Unit meter
+Unit km = 1000 * meter
+struct Q { v: Float64, n: Int64 }
+struct QA { vs: Array<Float64 like Idx<2>>, n: Int64 }
+type Step = Idx<3>
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function f(x) = x + h
+function mk(x) = Q { v = x + h, n = 1 }
+let a = Q { v = f(d), n = 1 }
+let b = mk(d)
+let c = method_for(xs) <@> lambda(x) -> Q { v = x + h, n = 1 } |> compute
+let e = QA { vs = [f(d), f(d)], n = 1 }
+// a field and a cell assigned to
+let g = { let mut q = Q { v = 0.0, n = 1 }
+    q.v = f(d)
+    q.v }
+function set(w: mut Array<Float64 like Idx<2>>, v) = { w(0) = v
+    0 }
+let mut w: Array<Float64 like Idx<2>> = [0.0, 0.0]
+let i = set(w, f(d))
+let rec z: Array<Float64 like Step> =
+    match z with
+    | zero -> zero
+    | zero :: s -> zero :: f(d)
+    | prefix :: n -> prefix :: prefix(n - 1)
+// names a pattern binds
+let j = match f(d) with | v -> v > 3.0
+let k = match (f(d), 1) with | (v, n) -> v > 3.0
+let l = match d with | x if f(x) > 3.0 -> 1 | _ -> 0
+// an array made of such values and of bare numbers
+let bare: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let m = { let t = join(method_for(xs) <@> lambda(x) -> x + h |> compute, bare, 0)
+    reduce(t, (+)) > d }
+let o = reduce(union([f(d)], [1.0]), (+)) > d

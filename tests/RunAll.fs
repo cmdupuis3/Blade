@@ -485,6 +485,8 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // for real; machine-dependent statuses are not asserted.
     // (Also `blade test doctor`.)
     let doctorBlock = Blade.Tests.DoctorTests.runDoctorTests ()
+    // The compiler's citations of theorems (src/ProofLinks.fs): needs no Lean.
+    let proofLinks = Blade.Tests.ProofBridgeTests.runProofLinksTests ()
     // `blade setup` pure halves: parseArgs + the toolchain-file
     // merge/remove roundtrip through the live reader. (Also `blade test setup`.)
     let setupBlock = Blade.Tests.SetupTests.runSetupTests ()
@@ -558,6 +560,14 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // count. Needs g++ (ASan arms the memcheck toolchain), Skipped without.
     // (Also `blade test owned-move`.)
     let ownedMove = slow Blade.Tests.OwnedMoveTests.runOwnedMoveTests
+    // Decision G1285: in a reproducible build, dense arrays without a row table (BLADE_FLAT_ROWS=1) print the same.
+    // Needs g++, Skipped without. (Also `blade test flat-rows`.)
+    let flatRows = slow Blade.Tests.FlatRowsTests.runFlatRowsTests
+    // Decision G848: the NaN rule, on, over tests/nan-poison. (Also `blade test nan-poison`.)
+    let nanPoison = slow Blade.Tests.NanPoisonTests.runNanPoisonTests
+    // Gap G685: the two halves of the storage decision of small arrays, each alone and against each other over the
+    // corpus. No toolchain. (Also `blade test small-storage`.)
+    let smallStorage = slow Blade.Tests.SmallStorageTests.runSmallStorageTests
     // The precompiled prelude (Build.fs, BLADE_PCH): built at a block's second
     // sighting, used after, and a compile that fails with it re-run without
     // it. Against a private store. Needs g++, Skipped without. (Also
@@ -686,15 +696,15 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // Pinned-oracle differential gate: this binary vs the pinned ./oracle build
     // over the dense corpus slice, identical printed VALUES required. Opt-in
     // because it depends on an external resource nothing in the build produces:
-    // a second, previously-gated Blade at ./oracle/Blade.exe. It reports a
+    // a second, previously-gated Blade in ./oracle (DiffOracle.pinnedExe). It reports a
     // clean SKIP (not a failure) when that exe or g++ is missing, so enabling
     // it on a machine without a pinned oracle is harmless — it is off by
     // default so a plain `blade test` doesn't spend the corpus twice.
     let diffOracle =
         if opts.IncludeDiffOracle then
-            Some (Blade.Tests.DiffOracle.runDiffOracleTests "./oracle/Blade.exe" Blade.Tests.DiffOracle.denseSlice)
+            Some (Blade.Tests.DiffOracle.runDiffOracleTests false Blade.Tests.DiffOracle.denseSlice)
         else
-            printfn "Diff vs pinned oracle: not run (opt-in; enable with 'blade test --diff-oracle' or run 'blade test diff-oracle'; needs a pinned ./oracle/Blade.exe, else it skips)."
+            printfn "Diff vs pinned oracle: not run (opt-in; enable with 'blade test --diff-oracle' or run 'blade test diff-oracle'; needs a pinned build in ./oracle, else it skips)."
             None
     // The example programs, run where they sit and held to their pins. Opt-in:
     // some are long.
@@ -735,7 +745,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         [ yield r1; yield r2; yield integrity; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield interpLengths; yield orbWreath
-          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield vectorMath; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
+          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield vectorMath; yield rowTile; yield blasTier; yield doctorBlock; yield proofLinks; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield! Option.toList flatRows; yield! Option.toList smallStorage; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm; yield! Option.toList nanPoison
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()
           yield bufType

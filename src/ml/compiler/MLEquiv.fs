@@ -525,7 +525,8 @@ let private shapeOfStatic (sv: StaticValue) : InvShape =
 /// The scalar builtins a certified body may apply to invariants.
 let private isKnownScalarBuiltin (n: string) =
     n.StartsWith "__ml_stat_"
-    || List.contains n [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "tanh"; "abs"; "floor"; "ceil"; "min"; "max"; "pow" ]
+    || List.contains n [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "tanh"; "abs"; "floor"; "ceil"; "round"; "trunc"; "sign";
+                      "erf"; "log2"; "log1p"; "expm1"; "hypot"; "min"; "max"; "pow" ]
 
 let rec private judge (ctx: Ctx) (env: Map<string, RepStatus>) (e: Expr)
     : Result<RepStatus, Blade.Diagnostics.Diagnostic> =
@@ -1172,7 +1173,7 @@ module private Engine =
             | Opaque -> None)
 
     /// The word set as `ElementAction`s: ALL |G| <= 8 elements (word closure
-    /// says the generators would suffice -- proofs/BladeWordClosure.v -- and
+    /// says the generators would suffice -- proof link word-closure -- and
     /// at this size the redundancy is free).
     let pointActions (gn: string) (cert: CertSig) : PX.ElementAction list option =
         let grp = PS.pointGroup gn

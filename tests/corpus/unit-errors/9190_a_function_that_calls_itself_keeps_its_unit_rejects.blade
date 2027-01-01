@@ -1,0 +1,28 @@
+// TEST: A function that calls itself keeps the unit of its result (rejects)
+// Gap G1327: these were 5.5 seconds, and 0.5 meter for the last.
+// ERROR: BL3006 @ 22:19
+// ERROR: BL3006 @ 23:25
+// ERROR: BL3006 @ 24:23
+// ERROR: BL3006 @ 25:24
+// ERROR: BL3006 @ 26:35
+// ERROR: BL3006 @ 27:39
+Unit meter
+Unit km = 1000 * meter
+Unit second
+let h: Float64<km> = 0.5
+let hm: Float64<meter> = 500.0
+let s: Float64<second> = 5.0
+let hi: Int64<km> = 3
+function down(n: Int64) = if n == 0 then h else down(n - 1)
+function down_first(n: Int64) = if n > 0 then down_first(n - 1) else h
+function down_match(n: Int64) = match n with | 0 -> h | _ -> down_match(n - 1)
+function given(x: Float64<km>, n: Int64) = if n == 0 then x else given(x, n - 1)
+function grown(x: Float64<km>, n: Int64) = if n == 0 then x else grown(x + h, n - 1)
+function beside(x, n: Int64) = if n == 0 then h else beside(x, n - 1)
+function two_scales(x, n: Int64) = if n == 0 then hm else if n == 1 then x else two_scales(x, n - 1)
+let b = down(2) + s
+let c = down_match(2) + s
+let d = given(h, 1) + s
+let e = beside(s, 2) + s
+let f: Float64<second> = grown(h, 1)
+let g: Float64<meter> = two_scales(h, 3)

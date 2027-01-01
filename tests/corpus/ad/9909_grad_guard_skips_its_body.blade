@@ -1,0 +1,31 @@
+// TEST: Reverse Mode Through Guard Does Not Evaluate What The Guard Skipped
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+// was nan: a cotangent of 0 times the infinite slope of sqrt at 0
+function f(x: Float64) -> Float64 = guard(x > 0.0, sqrt(x)) + 3.0 * x
+let (v, d) = ad.grad(f)(Float64(0.0))
+let (same, slope) = ad.jvp(f)(Float64(0.0), Float64(1.0))
+function g(x: S) -> Float64 = {
+    let y = method_for(x) <@> lambda(a) -> guard(a > 0.0, sqrt(a)) |> compute
+    reduce(y, (+))
+}
+let x0: S = [0.0, 1.0, 4.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let w = ad.grad(g)(x0, dx)
+// a guard over a whole array
+function h(x: S, s: Float64) -> Float64 = {
+    let y = guard(s > 0.0, sqrt(x)) |> compute
+    reduce(y, (+)) + s
+}
+let mut hx: S = [0.0, 0.0, 0.0]
+let (hv, hs) = ad.grad(h)(x0, Float64(-1.0), hx)
+// EXPECT: v = 0.0
+// EXPECT: d = 3.0
+// EXPECT: same = 0.0
+// EXPECT: slope = 3.0
+// EXPECT: w = 3.0
+// EXPECT: dx = [0.0, 0.5, 0.25]
+// EXPECT: hv = -1.0
+// EXPECT: hs = 1.0
+// EXPECT: hx = [0.0, 0.0, 0.0]

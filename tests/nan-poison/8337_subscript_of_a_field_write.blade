@@ -1,0 +1,11 @@
+// TEST: a comparison in the subscript of `c(i).x = v` decides (aborts)
+struct P { x: Float64 }
+let nought: Float64 = 0.0
+let mut c = [P { x = 1.0 }, P { x = 2.0 }]
+function f(q: Float64) -> Int64 = {
+    c(if q / q > 0.5 then 1 else 0).x = 5.0
+    1
+}
+let z = f(nought)
+// ABORT: BL8018
+// ABORT: a NaN would decide `>` while computing 'f'

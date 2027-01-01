@@ -1,0 +1,18 @@
+// TEST: Independent symmetric and strict groups under logical folds
+type N = Idx<4>
+type M = Idx<3>
+let T: Array<Int64 like SymIdx<2, N>, AntisymIdx<2, M>> = method_for(range<SymIdx<2, N>>, range<AntisymIdx<2, M>>) <@> lambda(i,j,k,l) -> Int64(i)*1000 + Int64(j)*100 + Int64(k)*10 + Int64(l) |> compute
+let sample = T((1 : N),(2 : N),(2 : M),(0 : M))
+let power = reduce(method_for(range<N,N,M,M>) <@> lambda(i,j,k,l) -> T(i,j,k,l) * T(i,j,k,l) + 1, (+), axes = 4)
+let total = reduce(T, (+), axes = 4)
+let partial = reduce(T, (+), axes = 2)
+let result = partial((1 : N), (3 : N))
+let tails = reduce(T, (+))
+let tail = tails((1 : N),(2 : N),(0 : M))
+let skew = reduce(method_for(range<N,N,M,M>) <@> lambda(i,j,k,l) -> if T(i,j,k,l) > 0 then T(i,j,k,l) else 1, (+), axes = 4)
+// EXPECT: sample = -1202
+// EXPECT: power = 205408912
+// EXPECT: total = 0
+// EXPECT: result = 0
+// EXPECT: skew = 52536
+// EXPECT: tail = 2403

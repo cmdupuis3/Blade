@@ -1,0 +1,8 @@
+// TEST: Last partial transpose block followed by indexed arithmetic
+type Row = Idx<257>
+type Col = Idx<2>
+let orig = method_for(range<Row, Col>) <@> lambda(i,j) -> Float64(i) - Float64(j) |> compute
+let rotated = transpose(orig, [0, 1])
+let mixed = method_for(range<Col, Row>) <@> lambda(c,r) -> rotated(c,r) + orig(r,c) * 2.0 |> compute
+let tailValue = mixed(1,256)
+// EXPECT: tailValue = 765.0

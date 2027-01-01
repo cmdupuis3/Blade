@@ -1,0 +1,4 @@
+// TEST: A caret on a built-in that is no element type is refused (rejects)
+// `Dist` names no array element. (`Nat^1` was refused here too, functions/174.)
+// ERROR: BL1004 @ 3:15
+function f(x: Dist^1) = x

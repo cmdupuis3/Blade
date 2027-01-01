@@ -7,7 +7,7 @@
 //     named names(k). One trace per NAME: `d` below names two of the three
 //     rows and gets exactly two traces.
 //   * `groups` draws group k of a scatter as its own trace: every point whose
-//     g(i) is not k is blanked to NaN, which serializes as `null` and which
+//     g(i) is not k is masked out, which serializes as `null` and which
 //     both renderers skip. A group with no name (`gg` has no group 3) is not
 //     drawn at all.
 //   * `mode` routes by nominal like every other slot: 0 lines, 1 markers,
@@ -16,7 +16,7 @@
 //
 // Through `blade test interp display`, the interpreter and the compiled
 // binary put byte-identical frames on stdout -- the recursive trace assembly
-// and the NaN blanking included.
+// and the masking included.
 // ============================================================================
 import plot
 

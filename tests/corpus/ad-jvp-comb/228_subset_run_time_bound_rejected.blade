@@ -1,6 +1,6 @@
 // TEST: Differentiating A Subset With A Run-Time Bound Is Refused (rejects)
-// The reverse sweep sizes the cotangent of `w` from the bounds. The subset is refused undifferentiated too
-// (stack-join/030); the derivative is judged first.
+// The reverse sweep sizes the cotangent of `w` from the bounds. Undifferentiated the subset is legal
+// (stack-join/030).
 // ERROR: BL5500
 // ERROR-CONTAINS: whose shape is not statically known here
 import ad

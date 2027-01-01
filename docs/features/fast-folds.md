@@ -39,9 +39,10 @@ without them.
 
 Three forms need no freedom, because they answer what the ordered fold answers:
 
-- **A maximum or a minimum** (`lambda(a, b) -> if a > b then a else b`, in any spelling) runs in vectors. It still
-  treats a NaN as its comparison does: `if a > b then a else b` forgets what came before one,
-  `if b > a then b else a` skips it. `argmax` and `argmin` find the place in vectors and build the pair once.
+- **A maximum or a minimum** (`max`, `min`, or `lambda(a, b) -> if a > b then a else b` in any spelling) runs in
+  vectors. With `max` and `min` a NaN is the answer. A comparison still treats a NaN as it does alone:
+  `if a > b then a else b` forgets what came before one, `if b > a then b else a` skips it. `argmax` and `argmin`
+  find the place in vectors and build the pair once.
 - **A fold of every column** of a row-major array runs row by row, each column's additions in the written order:
   `reduce(transpose(A, [0, 1]), (+))`, or a map over columns whose kernel folds one. `blade plan` says
   `[column-fold]`, and the transpose is not built.
@@ -51,10 +52,15 @@ reorderable and leaves the splitting to LLVM; it has no threads.
 
 A fold of a few cells whose length is known when compiling (fewer than 8 `Float64`, 16 `Float32`) is written
 out in place, first to last: at that length it is the same sum, bit for bit. `blade plan` says `[short-fold]`.
+Each product is rounded before it is added. `BLADE_SHORT_FUSE=1` leaves that out (C++ back end, off by default and not
+timed): the last digits may then differ, also between two places that spell the same fold.
 
 A maximum or a minimum of fewer than 32 cells of known length stays first to last, cell by cell.
 
-Separately, `a * b + c` may be rounded once instead of twice.
+Separately, `a * b + c` may be rounded once instead of twice. For
+[orbit sums](symmetric-arrays.md#automatic-fused-multiply-add), this applies
+to written products by default. Fusing a compiler-derived count as a
+weight also requires explicit `BLADE_FP_REASSOC=1`.
 
 ## Asking for reproducible results
 

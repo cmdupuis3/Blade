@@ -60,7 +60,8 @@ let private netcdfAdapt (d: Blade.NetcdfProvider.NcVarData) : Blade.ProviderRegi
       Payload =
         match d.Payload with
         | Blade.NetcdfProvider.NcFloats xs -> Blade.ProviderRegistry.PFloats xs
-        | Blade.NetcdfProvider.NcInts xs -> Blade.ProviderRegistry.PInts xs }
+        | Blade.NetcdfProvider.NcInts xs -> Blade.ProviderRegistry.PInts xs
+        | Blade.NetcdfProvider.NcNats (xs, elem) -> Blade.ProviderRegistry.PNats (xs, elem) }
 
 let netcdfSpec : Blade.ProviderRegistry.ProviderSpec = {
     Name = "netcdf"
@@ -161,6 +162,8 @@ let private readAndFoldUncached (provider: string) (path: string) (varName: stri
                     match data.Payload with
                     | Blade.ProviderRegistry.PFloats xs -> "Float64", shapeValue data.DimLengths (fun i -> SVFloat xs[i])
                     | Blade.ProviderRegistry.PInts xs -> "Int64", shapeValue data.DimLengths (fun i -> SVInt xs[i])
+                    | Blade.ProviderRegistry.PNats (xs, Blade.Types.ETNat32) -> "Nat32", shapeValue data.DimLengths (fun i -> SVNat32 (uint32 xs[i]))
+                    | Blade.ProviderRegistry.PNats (xs, _) -> "Nat64", shapeValue data.DimLengths (fun i -> SVNat64 xs[i])
                 Ok (value, { Provider = provider; Path = path; Variable = varName; Hash = h
                              Elem = elem; DimLengths = data.DimLengths })
 

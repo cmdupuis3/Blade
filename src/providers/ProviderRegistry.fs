@@ -13,7 +13,7 @@ open Blade.IR
 open Blade.Types
 
 /// Provider-neutral compile-time payload for the static fold: dimension
-/// extents plus the row-major flat buffer (float or int64 per elem type).
+/// extents plus the row-major flat buffer (float, int64 or uint64 per elem type).
 type ProviderVarData = {
     DimLengths: int list
     Payload: ProviderPayload
@@ -21,6 +21,8 @@ type ProviderVarData = {
 and ProviderPayload =
     | PFloats of float[]
     | PInts of int64[]
+    /// The cells of an unsigned variable and the type it is read as, Nat32 or Nat64.
+    | PNats of cells: uint64[] * elem: ElemType
 
 /// Options for a packed (SymIdx/AntisymIdx) read emission.
 type PackedReadOpts = {
@@ -41,6 +43,8 @@ let poolElemCpp (t: IRType) : string =
     | IRTScalar ETFloat32 -> "float"
     | IRTScalar ETInt32 -> "int"
     | IRTScalar ETInt64 -> "int64_t"
+    | IRTScalar ETNat32 -> "uint32_t"
+    | IRTScalar ETNat64 -> "uint64_t"
     | _ -> "double"
 
 /// THE PROVIDER BOUNDARY RULE: a missing value never crosses a provider
@@ -84,6 +88,9 @@ type MissingRule = {
     IntSentinels: int64 list
     IntLo: int64 option
     IntHi: int64 option
+    /// The variable is UNSIGNED: the three fields above hold the 64 bits of
+    /// unsigned values, and the range is compared unsigned.
+    Unsigned: bool
     /// What makes a cell missing, for the message ("NaN or infinite;
     /// _FillValue -999.0").
     Describe: string
@@ -93,7 +100,7 @@ type MissingRule = {
 /// integer NetCDF variable without a fill attribute).
 let noMissingRule : MissingRule =
     { NonFinite = false; Sentinels = []; Lo = None; Hi = None
-      IntSentinels = []; IntLo = None; IntHi = None; Describe = "" }
+      IntSentinels = []; IntLo = None; IntHi = None; Unsigned = false; Describe = "" }
 
 /// The floating-point floor of the rule: NaN and +-Inf.
 let nonFiniteRule : MissingRule =
@@ -114,8 +121,8 @@ let isMissing (r: MissingRule) (x: float) : bool =
 /// then the floating ones (empty for an integer variable's rule).
 let isMissingInt (r: MissingRule) (n: int64) : bool =
     List.contains n r.IntSentinels
-    || (match r.IntLo with Some lo -> n < lo | None -> false)
-    || (match r.IntHi with Some hi -> n > hi | None -> false)
+    || (match r.IntLo with Some lo -> (if r.Unsigned then uint64 n < uint64 lo else n < lo) | None -> false)
+    || (match r.IntHi with Some hi -> (if r.Unsigned then uint64 n > uint64 hi else n > hi) | None -> false)
     || isMissing r (float n)
 
 /// An int64 as a C++ literal (INT64_MIN has no literal spelling).
@@ -135,10 +142,11 @@ let missingCpp (r: MissingRule) (x: string) : string =
           for s in r.Sentinels do yield $"{d} == {ruleLiteral s}"
           match r.Lo with Some lo -> yield $"{d} < {ruleLiteral lo}" | None -> ()
           match r.Hi with Some hi -> yield $"{d} > {ruleLiteral hi}" | None -> ()
-          let i = $"((long long)({x}))"
-          for s in r.IntSentinels do yield $"{i} == {int64Cpp s}"
-          match r.IntLo with Some lo -> yield $"{i} < {int64Cpp lo}" | None -> ()
-          match r.IntHi with Some hi -> yield $"{i} > {int64Cpp hi}" | None -> () ]
+          let i = if r.Unsigned then $"((unsigned long long)({x}))" else $"((long long)({x}))"
+          let lit (n: int64) = if r.Unsigned then $"{uint64 n}ULL" else int64Cpp n
+          for s in r.IntSentinels do yield $"{i} == {lit s}"
+          match r.IntLo with Some lo -> yield $"{i} < {lit lo}" | None -> ()
+          match r.IntHi with Some hi -> yield $"{i} > {lit hi}" | None -> () ]
     match terms with
     | [] -> "false"
     | ts -> "(" + String.concat " || " ts + ")"
@@ -149,21 +157,22 @@ let missingMessage (var: string) (path: string) (r: MissingRule) (count: int64) 
     let coords = first |> List.map string |> String.concat ", "
     $"provider read of '{var}' from '{path}': {count} cell(s) hold a missing value (first at [{coords}]; missing here: {r.Describe}) -- read it with .read_present for the present cells as a compound array, or .present for the presence mask"
 
-/// Scan a row-major payload of shape `dims`: None, or the refusal sentence.
-let checkPayload (r: MissingRule) (var: string) (path: string) (dims: int list) (payload: ProviderPayload) : string option =
+/// Scan the cells `inScope` names of a row-major payload of shape `dims`: None, or the refusal sentence.
+let checkCells (r: MissingRule) (var: string) (path: string) (dims: int list) (inScope: int -> bool) (payload: ProviderPayload) : string option =
     if isTrivialRule r then None
     else
         let mutable count = 0L
         let mutable first = -1L
         let note (i: int) (x: float) =
-            if isMissing r x then
+            if isMissing r x && inScope i then
                 if first < 0L then first <- int64 i
                 count <- count + 1L
         (match payload with
          | PFloats xs -> xs |> Array.iteri note
-         | PInts xs ->
-             xs |> Array.iteri (fun i n ->
-                 if isMissingInt r n then
+         | PInts _ | PNats _ ->
+             let bits = match payload with PInts xs -> xs | PNats (xs, _) -> Array.map int64 xs | PFloats _ -> [||]
+             bits |> Array.iteri (fun i n ->
+                 if isMissingInt r n && inScope i then
                      if first < 0L then first <- int64 i
                      count <- count + 1L))
         if count = 0L then None
@@ -179,6 +188,10 @@ let checkPayload (r: MissingRule) (var: string) (path: string) (dims: int list) 
                     else 0L ]
                 |> List.rev
             Some (missingMessage var path r count coords)
+
+/// `checkCells` over the whole payload.
+let checkPayload (r: MissingRule) (var: string) (path: string) (dims: int list) (payload: ProviderPayload) : string option =
+    checkCells r var path dims (fun _ -> true) payload
 
 /// The masked read's escape from the rule: emitters consult `refusing ()`,
 /// and codegen generates the hidden raw read of `alias.read_present` /

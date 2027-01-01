@@ -133,7 +133,7 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
         | v when isDeferredForm v -> Error $"`{b.Name}` is a deferred computation"
         | IRArrayLit _ -> Ok ("an array literal", [ b ])
         | IRCompute _ -> Ok ("a `|> compute`", [ b ])
-        | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> Ok ("an eager set operation", [ b ])
+        | IRMask _ | IRFiltered _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> Ok ("an eager set operation", [ b ])
         | IRApp _ -> Ok ("a call's array result", [ b ])
         | IRGram _ | IRMatmul _ -> Ok ("a matrix product, computed at its site", [ b ])
         | _ -> Error $"`{b.Name}`'s value is not a form v1 proves stored (an array literal, `|> compute`, a compound, an eager set operation, a call's result or a provider read, through aliases)"

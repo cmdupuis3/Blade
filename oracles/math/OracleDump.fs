@@ -128,6 +128,14 @@ let dumpAll () =
     let (ret, imt) = Eig.eig 90 rot3
     printfn "eig [[0,-1,0],[1,0,0],[0,0,3]]: RE = %s IM = %s (pair +im first)" (fmtArr ret) (fmtArr imt)
 
+    // --- eig: two eigenvalues of one modulus (corpus math/9503): 0.7, -0.7, 0.3 ---
+    // (H D H with D the diagonal and H the Householder reflector of (1, 2, 3))
+    let refl = Array2D.init 3 3 (fun i j -> (if i = j then 1.0 else 0.0) - 2.0 * float ((i + 1) * (j + 1)) / 14.0)
+    let d3 = [| 0.7; -0.7; 0.3 |]
+    let pm = Array2D.init 3 3 (fun i j -> (refl[i, 0] * d3[0] * refl[j, 0] + refl[i, 1] * d3[1] * refl[j, 1]) + refl[i, 2] * d3[2] * refl[j, 2])
+    let (rep, imp) = Eig.eig 90 pm
+    printfn "eig of 0.7, -0.7, 0.3: RE = %s IM = %s (larger real part first)" (fmtArr rep) (fmtArr imp)
+
     // --- hosvd rank-3 fixture (corpus math/04x): 3x3x3 ---
     let dims33 = [3; 3; 3]
     let x33 =
