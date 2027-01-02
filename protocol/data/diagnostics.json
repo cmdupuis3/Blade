@@ -232,8 +232,8 @@
     },
     "BL3003": {
       "title": "invalid application",
-      "explanation": "Something that is neither a function nor an indexable array was applied. In Blade `()` is application AND indexing -- an `Array<T like I, J>` is the function `I -> J -> T` -- so this fires when the head of a call is a plain scalar, a tuple, or a value of a type with no such reading.",
-      "fix": "Check what the head actually is. `[]` is only for tuple and pack structural access (`t[0]`); array element access is `A(i)`, and applying a scalar is always an error.",
+      "explanation": "Something that is neither a function nor an indexable array was applied. In Blade `()` is application AND indexing -- an `Array<T like I, J>` is the function `I -> J -> T` -- so this fires when the head of a call is a plain scalar, a tuple, or a value of a type with no such reading. A loop object (`method_for`, `object_for`) has no such reading either: its one application is `<@>`.",
+      "fix": "Check what the head actually is. `[]` is only for tuple and pack structural access (`t[0]`); array element access is `A(i)`, and applying a scalar is always an error. For a loop object write `object_for(f) <@> (a, b)` or `method_for(a) <@> f`, or call the function itself: `f(a, b)`.",
       "examples": [],
       "docs": [
         "docs/formalism.md"

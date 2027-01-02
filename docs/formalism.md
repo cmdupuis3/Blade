@@ -3637,6 +3637,19 @@ any other partial specification is redundant or detection-incomplete
 specified) achieves the speedup but cannot compose; composition requires this
 decomposition.
 
+**`<@>` is the only application of a loop object.** A loop object is not a function: applying one with
+parentheses is refused (BL3003), whatever the arguments are: `object_for(f)(a, b)`, `method_for(a)(f)`,
+`a |> object_for(f)`, a side of `f >> g`. Parentheses call the function itself, `f(a, b)`, or read the
+array itself, `a(0)`. Passing a loop object to a function is not built (BL3001): pass `f`, not
+`object_for(f)`, and the array, not `method_for` of it.
+
+```blade rejects
+function f(a: Float64, b: Float64) -> Float64 = a * b
+let x: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let c = object_for(f)(x, x)      // write object_for(f) <@> (x, x)
+// ERROR: BL3003
+```
+
 ### 7.2 S-dimensions and T-dimensions
 
 - **S-dimensions**: from iterating input arrays; count =

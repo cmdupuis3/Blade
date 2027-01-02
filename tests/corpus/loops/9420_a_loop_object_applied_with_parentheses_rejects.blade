@@ -1,0 +1,43 @@
+// TEST: A Loop Object Applied With Parentheses (rejects)
+// G1523: a loop object has one application, `<@>` (formalism 7.1). These calls passed the check. Then
+// `object_for(f)(a, b)` printed a pointer, and the others failed in code generation or in g++.
+function f(a: Float64, b: Float64) -> Float64 = a * b + 1.0
+function h(x: Float64) -> Float64 = x * 2.0
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let b: Array<Float64 like Idx<3>> = [4.0, 5.0, 6.0]
+let M: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let over_f = object_for(f)
+let over_a = method_for(a)
+let chain = object_for(h) >>@ object_for(h)
+let in_place = object_for(f)(a, b)
+let named = over_f(a, b)
+let method = method_for(a)(h)
+let method_named = over_a(h)
+let subscript = over_a(0)
+let no_arguments = over_f()
+let composed = chain(a)
+let product = (method_for(a) <*> method_for(b))(f)
+let chosen = (if a(0) > 0.0 then object_for(h) else object_for(h))(a)
+let piped = a |> object_for(h)
+let folded = reduce(object_for(h)(a), (+))
+function in_body(x: Array<Float64 like Idx<3>>) = {
+    let t = object_for(h)
+    t(x)
+}
+let in_kernel = method_for(M) <@> lambda(r: Float64^1) -> reduce(object_for(h)(r), (+)) |> compute
+// ERROR: BL3003 @ 11:16
+// ERROR: BL3003 @ 12:13
+// ERROR: BL3003 @ 13:14
+// ERROR: BL3003 @ 14:20
+// ERROR: BL3003 @ 15:17
+// ERROR: BL3003 @ 16:20
+// ERROR: BL3003 @ 17:16
+// ERROR: BL3003 @ 18:15
+// ERROR: BL3003 @ 19:14
+// ERROR: BL3003 @ 20:18
+// ERROR: BL3003 @ 21:21
+// ERROR: BL3003 @ 24:5
+// ERROR: BL3003 @ 26:66
+// ERROR-CONTAINS: Write `object_for(f) <@> (a, b)`. For one plain call, call the function itself: `f(a, b)`.
+// ERROR-CONTAINS: Write `over_f <@> (a, b)`.
+// ERROR-CONTAINS: Write `method_for(a) <@> h`.

@@ -3251,7 +3251,9 @@ and inferMethodCall (env: TypeEnv) (callSpan: Span) obj method args : TypeResult
                 let mangledName = $"{Blade.Types.TypeOrigins.sourceName typeName}__{method}"
                 let retTy = match funcType with FuncElem (_, ret) -> ret | _ -> env.Shared.Subst.Fresh()
                 let tFunc = mkTyped (TExprVar (mangledName, funcVarId, None)) funcType
-                Ok (mkTyped (TExprApp (tFunc, tObj :: tArgs)) retTy)
+                match loopArgumentClash env (Some method) tArgs with
+                | Some e -> Error e
+                | None -> Ok (mkTyped (TExprApp (tFunc, tObj :: tArgs)) retTy)
             | None ->
                 // Not an impl method -- treat as struct field access +
                 // application. Same BL3018 refusal as the bare-access arm:
@@ -4871,6 +4873,15 @@ and inferComposeOp (env: TypeEnv) (left: Expr) (right: Expr) (op: BinOp) : TypeR
             | _ -> t.Type
         let lInst, rInst = instOperand tL, instOperand tR
         match env.Shared.Subst.Resolve lInst, env.Shared.Subst.Resolve rInst with
+        // `>>` calls both its sides, and a loop object is not called (loopCalledError).
+        | (IRTLoop _ as lt), rt | lt, (IRTLoop _ as rt) ->
+            let at = if lt.IsIRTLoop then left else right
+            if at.Span.StartLine > 0 then setCurrentExprSpan at.Span
+            let other = if lt.IsIRTLoop then rt else lt
+            let instead =
+                if other.IsIRTLoop then "Compose two loop objects with `>>@`: `object_for(f) >>@ object_for(g)`."
+                else "Compose the functions and make one loop object of them, `object_for(f >> g)`."
+            Error (InvalidApplicationErr $"`>>` composes functions, and this side is a loop object, which is applied with `<@>` only. {instead}")
         | FuncElem (fArgs, fRet), FuncElem (gArgs, gRet) ->
             // f's return is g's argument: they must agree (the unify
             // result used to be discarded, so `(Float -> Float) >>

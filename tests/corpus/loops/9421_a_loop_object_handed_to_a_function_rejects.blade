@@ -1,0 +1,42 @@
+// TEST: A Loop Object Handed To A Function (rejects)
+// G1523: no parameter stands for a loop object (formalism 7.1), whatever the body does with it. These calls passed the
+// type checker and failed behind it (BL6001, BL7004).
+function f(a: Float64, b: Float64) -> Float64 = a * b + 1.0
+function h(x: Float64) -> Float64 = x * 2.0
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let b: Array<Float64 like Idx<3>> = [4.0, 5.0, 6.0]
+function on_arrays(g) = g(a, b)
+function on_index(g) = g(0)
+function forwards(g) = on_index(g)
+function in_map(g) = method_for(a) <@> lambda(x) -> g(x) |> compute
+function declared(g: (Float64) -> Float64) -> Float64 = g(2.0)
+function total(x: Array<Float64 like Idx<3>>) -> Float64 = reduce(x, (+))
+function maps(g) = g <@> h |> compute
+function unused(g) = 1.0
+let lam = lambda(g) -> g(a)
+let c1 = on_arrays(object_for(f))
+let c2 = on_index(method_for(a))
+let c3 = forwards(object_for(h))
+let c4 = in_map(object_for(h))
+let c5 = declared(object_for(h))
+let c6 = total(method_for(a))
+let c7 = lam(object_for(h))
+let c8 = maps(method_for(a))
+let c9 = unused(object_for(h))
+struct P { k: Float64 }
+interface Applies { function at_k(self, g: (Float64) -> Float64) -> Float64 }
+impl Applies for P { function at_k(self, g: (Float64) -> Float64) -> Float64 = g(self.k) }
+let p = P { k = 2.0 }
+let c10 = p.at_k(object_for(h))
+// ERROR: BL3001 @ 16:20
+// ERROR: BL3001 @ 17:19
+// ERROR: BL3001 @ 18:19
+// ERROR: BL3001 @ 19:17
+// ERROR: BL3001 @ 20:19
+// ERROR: BL3001 @ 21:16
+// ERROR: BL3001 @ 22:14
+// ERROR: BL3001 @ 23:15
+// ERROR: BL3001 @ 24:17
+// ERROR: BL3001 @ 29:18
+// ERROR-CONTAINS: Pass the array itself, not `method_for` of it
+// ERROR-CONTAINS: Pass the function itself, not `object_for` of it.

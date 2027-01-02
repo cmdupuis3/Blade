@@ -1,0 +1,11 @@
+// TEST: A Loop Object As A Side Of A Function Composition (rejects)
+// G1523: `f >> g` calls both its sides, and a loop object is not called. `>>@` composes two loop objects.
+function h(x: Float64) -> Float64 = x * 2.0
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let both = object_for(h) >> object_for(h)
+let left = object_for(h) >> h
+let right = h >> object_for(h)
+// ERROR: BL3003 @ 4:12
+// ERROR: BL3003 @ 5:12
+// ERROR: BL3003 @ 6:18
+// ERROR-CONTAINS: `object_for(f) >>@ object_for(g)`

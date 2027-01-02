@@ -6157,9 +6157,8 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
     match p, a with
     | IRTUnitAnnotated (pi, _), _ -> recur widen litKind pi a
     | _, IRTUnitAnnotated (ai, _) -> recur widen litKind p ai
-    // Deferred / variadic forms have their own seams (a loop object reaching
-    // an array parameter is materialized at the call; a pack is
-    // monomorphization's).
+    // Deferred / variadic forms have their own seams (a loop object:
+    // loopArgumentClash; a pack is monomorphization's).
     | _, (IRTLoop _ | IRTPoly _) | IRTPoly _, _ -> None
     | _, IRTComputation ai -> recur widen litKind p ai
     | IRTComputation pi, _ -> recur widen litKind pi a
@@ -13313,6 +13312,66 @@ let private shapeOpenProjections (env: TypeEnv) (paramTys: IRType list) (tArgs: 
                 requireArrayArgMinRank env arg "call" rank |> ignore
             | _ -> ()) (List.truncate n paramTys) (List.truncate n tArgs)
 
+/// The name the program wrote for a value, if it is one. (A function in a kernel's place stands in a lambda that hands it
+/// its own parameters.)
+let rec private writtenName (env: TypeEnv) (e: TypedExpr) : string option =
+    match e.Kind with
+    | TExprVar (n, _, _) when not (env.Shared.Builder.IsCompilerName n) -> Some n
+    | TExprLambda { Params = p :: _; Body = { Kind = TExprApp (f, args) } }
+            when env.Shared.Builder.IsCompilerName p.Name && args |> List.forall (fun a -> a.Kind.IsTExprVar && (writtenName env a).IsNone) ->
+        writtenName env f
+    | _ -> None
+
+/// A LOOP OBJECT APPLIED WITH PARENTHESES, `object_for(f)(a, b)` or `method_for(a)(f)`. A loop object has one
+/// application, `<@>` (formalism 7.1); no stage after this one knows another.
+let private loopCalledError (env: TypeEnv) (kind: LoopKind) (loop: TypedExpr) (args: TypedExpr list) : TypeError =
+    // (None: one of them is no name)
+    let namesOf (es: TypedExpr list) =
+        let names = es |> List.choose (writtenName env)
+        if names.IsEmpty || names.Length < es.Length then None else Some names
+    let list (names: string list) = String.concat ", " names
+    let given = namesOf args
+    let shown =
+        match loop.Kind with
+        | TExprObjectFor o -> writtenName env o.Kernel |> Option.map (fun k -> $"object_for({k})")
+        | TExprMethodFor m when m.SharedIndexTypes.IsEmpty -> namesOf m.Arrays |> Option.map (fun arrays -> $"method_for({list arrays})")
+        | _ -> writtenName env loop
+        |> Option.defaultValue "loop"
+    let what = "a loop object is applied with `<@>`, never with parentheses"
+    match kind with
+    | LKObject ->
+        let call =
+            match loop.Kind, given with
+            | TExprObjectFor o, Some names -> writtenName env o.Kernel |> Option.map (fun k -> $": `{k}({list names})`") |> Option.defaultValue ""
+            | _ -> ""
+        let write =
+            match given with
+            | Some [ a ] -> $"`{shown} <@> {a}`"
+            | Some names -> $"`{shown} <@> ({list names})`"
+            | None -> $"`{shown} <@> (a, b)`, with its arrays on the right"
+        InvalidApplicationErr $"{what}. Write {write}. For one plain call, call the function itself{call}."
+    | LKMethod ->
+        let write =
+            match given with
+            | Some [ k ] -> $"`{shown} <@> {k}`"
+            | _ -> $"`{shown} <@> f`, with a function `f` on the right"
+        InvalidApplicationErr $"{what}. Write {write}. To read a cell, apply the array itself."
+
+/// A LOOP OBJECT HANDED TO A FUNCTION. Not built, no parameter stands for one: a body that applies its parameter with parentheses
+/// wants a function or an array, and one that applies it with `<@>` makes the loop object itself, from an array.
+let internal loopArgumentClash (env: TypeEnv) (callee: string option) (tArgs: TypedExpr list) : TypeError option =
+    tArgs |> List.indexed |> List.tryPick (fun (i, arg) ->
+        match env.Shared.Subst.Resolve arg.Type with
+        | IRTLoop lt ->
+            atArgOf tArgs i
+            let callee = match callee with Some name -> $"'{name}'" | None -> "this function"
+            let instead =
+                match lt.Kind with
+                | LKObject -> "Pass the function itself, not `object_for` of it"
+                | LKMethod -> "Pass the array itself, not `method_for` of it, and write `<@>` in the body"
+            Some (TypeMismatchErr $"argument {i + 1} of {callee} is a loop object, and passing one to a function is not built. {instead}.")
+        | _ -> None)
+
 let rec internal dispatchAppOrIndex (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) : TypeResult<TypedExpr> =
     // MATCH ON THE RESOLVED HEAD, when the head is a bare inference var.
     //
@@ -13359,6 +13418,9 @@ let rec internal dispatchAppOrIndex (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Ty
     // meets attempts 1-6, a function head attempt 7 alone, any other head attempts 8-10, and every
     // chain ends in the catch-all.
     match headTy with
+    | IRTLoop lt ->
+        if tFunc.Span.StartLine > 0 then setCurrentExprSpan tFunc.Span
+        Error (loopCalledError env lt.Kind tFunc tArgs)
     | ArrayElem arrTy when (signlessAntisymRead env.Shared.Subst.Resolve arrTy tArgs.Length).IsSome ->
         Error (signlessAntisymRead env.Shared.Subst.Resolve arrTy tArgs.Length).Value
     | ArrayElem arrTy ->
@@ -13433,6 +13495,9 @@ and private tryOverIndexing (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
 /// the callee's parameters.
 and private applyFunction (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (paramTys: IRType list) (retTy: IRType)
                           : TypeResult<TypedExpr> =
+    match loopArgumentClash env (match tFunc.Kind with TExprVar (name, _, _) -> Some name | _ -> None) tArgs with
+    | Some e -> Error e
+    | None ->
     match prepareCallArgs env tFunc paramTys tArgs with
     | Error e -> Error e
     | Ok tArgs ->
@@ -14282,6 +14347,7 @@ and internal dischargeArrowApp (env: TypeEnv) (app: ArrowApplication) : TypeResu
     // rather than left to dispatch, whose catch-all does not judge a
     // synthesized `__` head -- a kernel's eta parameter.)
     | IRTScalar _ | IRTNat _ | IRTTuple _ as t -> Error (InvalidApplication t)
+    | IRTLoop lt -> Error (loopCalledError env lt.Kind app.Head app.Args)
     | IRTIdxTagged (_, IRefNamed tag) as t when not (tag.StartsWith "__") -> Error (InvalidApplication t)
     // A halo window reaching a DECLARATION's applied parameter: the
     // application was re-recorded on the caller's argument by
