@@ -1,0 +1,39 @@
+// TEST: An Alias Of A Map Whose Kernel Is A Parameter Is One Array
+// Gap G1524 (was BL9001). `f` calls a function it was handed. That function
+// can write only what its own text names, so `out` is never written and each
+// pair below is one array: the products are packed.
+type I = Idx<3>
+type Pair = Idx<2>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let m: Array<Float64 like Pair, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function f(xs: Array<Float64 like I>, k: Float64 -> Float64) = method_for(xs) <@> k |> compute
+function cells(xs: Array<Float64 like Pair, I>, k: Float64 -> Float64) = method_for(xs) <@> k |> compute
+function rows(xs: Array<Float64 like Pair, I>, k: Array<Float64 like I> -> Float64) = method_for(xs) <@> k |> compute
+function dbl(v: Float64) -> Float64 = 2.0 * v
+let inc = lambda(v: Float64) -> v + 1.0
+
+// a lambda in place
+let out = f(a, lambda(v) -> -v)
+let second = out
+let p = method_for(out, second) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+// a declared function, and an alias of the alias
+let out2 = f(a, dbl)
+let mid2 = out2
+let last2 = mid2
+let p2 = method_for(out2, last2) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+// a lambda under a name
+let out3 = f(a, inc)
+let second3 = out3
+let p3 = method_for(out3, second3) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+// two axes, and a kernel over rows
+let n = cells(m, dbl)
+let n2 = n
+let g = gram(n, n2)
+let s = rows(m, lambda(r) -> reduce(r, (+)))
+let s2 = s
+// EXPECT: second = [-1.0, -2.0, -3.0]
+// EXPECT: p = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
+// EXPECT: p2 = [[4.0, 8.0, 12.0], [16.0, 24.0], [36.0]]
+// EXPECT: p3 = [[4.0, 6.0, 8.0], [9.0, 12.0], [16.0]]
+// EXPECT: g = [[56.0, 128.0], [308.0]]
+// EXPECT: s2 = [6.0, 15.0]

@@ -1,0 +1,46 @@
+// TEST: A Handed Kernel That Writes Keeps The Alias A Copy
+// Gap G1524, the other side: a kernel handed to `f` that writes an array (or
+// a local copy of it) keeps every alias of that array a second array, whether
+// the write comes before the alias or after it. The products are then dense.
+// `out` and `second`, and what makes them, meet no write (was BL9001): packed.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function f(xs: Array<Float64 like I>, k: Float64 -> Float64) = method_for(xs) <@> k |> compute
+function g(xs: Array<Float64 like I>, k: Float64 -> Float64) = method_for(xs) <@> k |> compute
+let a0: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let out = g(a0, lambda(v) -> -v)
+let second = out
+let p = method_for(out, second) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+
+// written after the alias, by a declared function
+let mut b: Array<Float64 like I> = [5.0, 6.0, 7.0]
+function put(v: Float64) -> Float64 = { b(0) = b(0) + v
+    v }
+let c = b
+let bo = f(a, put)
+let bo2 = bo
+let q = method_for(b, c) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+// the map's own result, written later by a lambda handed to the same function
+let mut r = f(a, lambda(v) -> v + 1.0)
+let r2 = r
+let w = f(a, lambda(v) -> { r(1) = 10.0 * v
+    v })
+// written before the alias
+let r3 = r
+// a local copy of `d2` written inside the kernel
+let d = f(a, lambda(v) -> 10.0 * v)
+let d2 = d
+let e = f(a, lambda(v) -> { let mut t: Array<Float64 like I> = d2
+    t(0) = v
+    t(0) + t(1) })
+// EXPECT: p = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
+// EXPECT: b = [11.0, 6.0, 7.0]
+// EXPECT: c = [5.0, 6.0, 7.0]
+// EXPECT: bo2 = [1.0, 2.0, 3.0]
+// EXPECT: q = [[55.0, 66.0, 77.0], [30.0, 36.0, 42.0], [35.0, 42.0, 49.0]]
+// EXPECT: r = [2.0, 30.0, 4.0]
+// EXPECT: r2 = [2.0, 3.0, 4.0]
+// EXPECT: r3 = [2.0, 30.0, 4.0]
+// EXPECT: d = [10.0, 20.0, 30.0]
+// EXPECT: d2 = [10.0, 20.0, 30.0]
+// EXPECT: e = [21.0, 22.0, 23.0]

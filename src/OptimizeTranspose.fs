@@ -380,10 +380,21 @@ let private aliasAnalysis (programFuncs: IRCallable list) (foreignRefs: Set<IRId
     // here) or a parameter, so when every name in the head's value that may
     // carry code is a callable, a binding of this module or a local value of
     // the same kind, whatever it calls is REFERENCED by the code that reads it,
-    // and the write fixpoint below judges it through those references. A
-    // parameter, a name some statement assigns and another module's value stay
-    // possible writes. (The checker's half reads the same source and never
-    // counted the local call: the two disagreed, BL9001, gap G611.)
+    // and the write fixpoint below judges it through those references. A name
+    // some statement assigns and another module's value stay possible writes.
+    // (The checker's half reads the same source and never counted the local
+    // call: the two disagreed, BL9001, gap G611.)
+    // A PARAMETER counts as named too (gap G1524: `method_for(xs) <@> k` calls
+    // `k` for every cell). The callee writes nothing by calling it; what runs
+    // is code the CALLER named, and both ways it could reach a member are
+    // judged without knowing which code it is:
+    //   * every function value is a callable of the program, and it can write
+    //     only what it names (one with a `mut` parameter is no value, BL4005).
+    //     One that names a member is a member itself and is judged as one,
+    //     whoever calls it;
+    //   * whoever passes it names both it and the callee. A callee that reads
+    //     or returns members is a member, so the passing statement is judged,
+    //     and the passed code is one of its references.
     let mayCarryCode (t: IRType) =
         not ((try holdsNoStorage t with _ -> false)
              || (match stripUnits t with
@@ -460,16 +471,16 @@ let private aliasAnalysis (programFuncs: IRCallable list) (foreignRefs: Set<IRId
                     s <- s.Add id
                     changed <- true
         s
+    let paramIds = lazy (callables |> List.collect (fun f -> f.Params |> List.map _.VarId) |> Set.ofList)
     // The definitions that name, directly or through others, a value that may
     // carry code and that nothing here resolves (another module's loop object).
     let openDefs =
         lazy (
-            let paramIds = callables |> List.collect (fun f -> f.Params |> List.map _.VarId) |> Set.ofList
             spread (List.exists (existsIRExpr (fun n ->
                 match n with
                 | IRVar (id, t) ->
                     mayCarryCode t
-                    && not (letValue.ContainsKey id || localValues.ContainsKey id || paramIds.Contains id)
+                    && not (letValue.ContainsKey id || localValues.ContainsKey id || paramIds.Value.Contains id)
                     && (resolveId Set.empty id).IsNone
                 | _ -> false))))
     let rec codeIsNamed (seen: Set<IRId>) (value: IRExpr) : bool =
@@ -482,7 +493,7 @@ let private aliasAnalysis (programFuncs: IRCallable list) (foreignRefs: Set<IRId
                      assigned.Contains id || openDefs.Value.Contains id
                      || (match Map.tryFind id localValues with
                          | Some v -> not (codeIsNamed (seen.Add id) v)
-                         | None -> not (letValue.ContainsKey id)))
+                         | None -> not (letValue.ContainsKey id || paramIds.Value.Contains id)))
             | IRParam (_, _, t) -> mayCarryCode t && not (isConstructor n)
             | _ -> false))
     let directlyWrites1 (e: IRExpr) =

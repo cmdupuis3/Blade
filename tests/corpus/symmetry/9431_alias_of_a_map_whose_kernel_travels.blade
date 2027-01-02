@@ -1,0 +1,55 @@
+// TEST: An Alias Of A Map Whose Kernel Travels To It Is One Array
+// Gap G1524 (was BL9001): the handed kernel goes through a second function, a
+// loop object, a composition, a struct field, a tuple, an array of functions
+// or a parameter's default.
+type I = Idx<3>
+struct Rule { k: Float64 -> Float64 }
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function neg(v: Float64) -> Float64 = -v
+function dbl(v: Float64) -> Float64 = 2.0 * v
+function f(xs: Array<Float64 like I>, k: Float64 -> Float64) = method_for(xs) <@> k |> compute
+function through(xs: Array<Float64 like I>, k: Float64 -> Float64) = f(xs, k)
+function pairs(xs: Array<Float64 like I>, k: (Float64, Float64) -> Float64) = object_for(k) <@> zip(xs, xs) |> compute
+function stages(xs: Array<Float64 like I>, k: Float64 -> Float64, h: Float64 -> Float64) =
+    (object_for(k) >>@ object_for(h)) <@> xs |> compute
+function by_rule(xs: Array<Float64 like I>, r: Rule) = method_for(xs) <@> lambda(v) -> r.k(v) |> compute
+function by_tuple(xs: Array<Float64 like I>, t: (Float64 -> Float64, Float64)) = {
+    let (k, c) = t
+    method_for(xs) <@> k |> compute
+}
+function by_default(xs: Array<Float64 like I>, k: Float64 -> Float64 = lambda(v: Float64) -> v - 1.0) =
+    method_for(xs) <@> k |> compute
+function squares(z: Array<Float64 like I>) = {
+    let o = f(z, neg)
+    let o2 = o
+    method_for(o, o2) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+}
+let fs = [neg, dbl]
+let rule = Rule { k = lambda(v: Float64) -> v * v }
+
+let t1 = through(a, neg)
+let u1 = t1
+let p1 = method_for(t1, u1) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let t2 = pairs(a, lambda(x, y) -> x + y)
+let u2 = t2
+let p2 = method_for(t2, u2) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let t3 = stages(a, neg, lambda(v) -> v + 1.0)
+let u3 = t3
+let t4 = by_rule(a, rule)
+let u4 = t4
+let t5 = by_tuple(a, (neg, 1.0))
+let u5 = t5
+let t6 = f(a, fs(1))
+let u6 = t6
+let t7 = by_default(a)
+let u7 = t7
+let t8 = squares(a)
+let u8 = t8
+// EXPECT: p1 = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]
+// EXPECT: p2 = [[4.0, 8.0, 12.0], [16.0, 24.0], [36.0]]
+// EXPECT: u3 = [0.0, -1.0, -2.0]
+// EXPECT: u4 = [1.0, 4.0, 9.0]
+// EXPECT: u5 = [-1.0, -2.0, -3.0]
+// EXPECT: u6 = [2.0, 4.0, 6.0]
+// EXPECT: u7 = [0.0, 1.0, 2.0]
+// EXPECT: u8 = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]

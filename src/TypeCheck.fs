@@ -1550,10 +1550,13 @@ let private arrayParameterNames (d: Decl) (scopes: (Set<string> * Expr) list) : 
 let private assignsAnything (arrays: Set<string>) (scopes: (Set<string> * Expr) list) : bool * bool =
     let mutable assigns = false
     let mutable qualified = false
-    // The IR alias proof treats an unresolved call as possibly writing.
-    // A call through a parameter is unresolved here too (G510). Track
-    // lambda parameters as well as the declaration's parameters; an
-    // application of one whose annotation is an array is a read (G612).
+    // A call through a parameter is unresolved here and counts as a write
+    // (G510; stricter than the IR alias proof, which judges the code where
+    // it is passed). Track lambda parameters as well as the declaration's
+    // parameters; an application of one whose annotation is an array is a
+    // read (G612). A parameter handed on as a kernel (`<@> k`) is no write
+    // here: a function value writes only what its own declaration names, and
+    // that declaration is judged (G1524).
     let parameterNames =
         let mutable all = scopes |> List.map fst |> Set.unionMany
         for (_, e) in scopes do
@@ -2029,9 +2032,10 @@ let private namersAcrossImports (modules: Map<string, NeverWrittenModule>) (me: 
 /// MEMBERS are S plus every top-level binder whose declaration names a member
 /// (a view, alias, tuple, map or call result derived from one may share its
 /// storage), to a fixpoint. Ok iff no other module of the program imports
-/// this one and no declaration that names a member is writing. Higher-order
-/// through parameters are conservatively writing, like unresolved calls in
-/// the IR proof. Other writing definitions propagate through named references.
+/// this one and no declaration that names a member is writing. A call written
+/// through a parameter (`k(x)`) is conservatively writing; a parameter handed
+/// on as a kernel is judged where the function value is named, as in the IR
+/// proof. Other writing definitions propagate through named references.
 /// Builtins are assumed to write
 /// nothing (no builtin takes a `mut` argument). For one module without imports the
 /// closure is modelled (proof link stored-alias); the crossing of imports is not.

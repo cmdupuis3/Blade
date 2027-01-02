@@ -6918,6 +6918,15 @@ let private planStoredAliasCaptureSrc =
     + "let E = scale(A, 2.0)\n"
     + "let F = E\n"
 
+/// ... and a call root whose kernel is the callee's parameter (gap G1524):
+/// what `k` may write is judged where the passed function is named.
+let private planStoredAliasHandedKernelSrc (kernel: string) =
+    "type I = Idx<3>\n"
+    + "let A: Array<Float64 like I> = [1.0, 2.0, 3.0]\n"
+    + "function f(X: Array<Float64 like I>, k: Float64 -> Float64) = method_for(X) <@> k |> compute\n"
+    + $"let E = f(A, {kernel})\n"
+    + "let F = E\n"
+
 /// The alias written later: declined, dense (tests/corpus/symmetry/150).
 let private planStoredAliasWrittenSrc =
     planStoredAliasSrc + "B((0 : I)) = 9.0\n"
@@ -7792,6 +7801,13 @@ let private planCases () =
       planCase "plan_alias_identity_applied_captured_parameter" planStoredAliasCaptureSrc "alias-identity"
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the read-only alias plan admits the same alias" d)
           "a call root whose kernel captures the callee's parameter: both halves admit it"
+      planCase "plan_alias_identity_applied_handed_kernel" (planStoredAliasHandedKernelSrc "lambda(v) -> -v") "alias-identity"
+          (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+          "a call root whose kernel is a parameter: both halves judge the passed function where it is named"
+      planCase "plan_transpose_alias_declined_handed_kernel_writes"
+          (planStoredAliasHandedKernelSrc "lambda(v) -> { let mut t: Array<Float64 like I> = [v, v, v]\n t(0) = 1.0\n t(0) + t(1) }") "transpose-normal-form"
+          (fun d -> d.Subject = "F" && declinedMentioning "`E` names `A`, `f`" d && declinedMentioning "may write" d)
+          "a passed function that assigns anything makes the statement that passes it a writer: the alias stays a copy"
       planCase "plan_transpose_alias_applied_call_root" planStoredAliasCallSrc "transpose-normal-form"
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "a call of `mk` (its reach is never written either)" d)
           "the read-only alias plan shares a call root's storage when its reach is never written"

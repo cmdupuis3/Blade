@@ -4149,7 +4149,10 @@ two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1)
   member (a view, alias, tuple, map or call result derived from one may share
   its storage) -- holds an assignment of any kind (a write to local storage
   counts) or a call through a parameter (an application of a parameter
-  annotated as an array is a read, `symmetry/505`), or names a definition that may write
+  annotated as an array is a read, `symmetry/505`; a parameter handed on as a
+  kernel, as in `method_for(xs) <@> k`, is not such a call: the function passed
+  for it writes only what its own declaration names, and that declaration is
+  judged, `symmetry/9430`-`9432`), or names a definition that may write
   (one that does any of that, transitively; every expression counts, a lambda
   parameter's default included, `symmetry/160`). A name of another module
   counts as its declaration there does, and what that names in turn, through
