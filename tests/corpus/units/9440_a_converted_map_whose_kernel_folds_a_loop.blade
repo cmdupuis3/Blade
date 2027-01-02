@@ -1,0 +1,52 @@
+// TEST: A map at an open scale converts into the written unit when its kernel folds a stored loop
+// Gap G1529: BL9002, the conversion's factor was a name that nothing declared. xs are 1 and 2 km.
+Unit meter
+Unit km = 1000.0 * meter
+type I = Idx<2>
+let xs: Array<Float64<km> like I> = [1.0, 2.0]
+let cs: Array<Float64<meter> like I> = [500.0, 250.0]
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let b: Array<Float64<meter> like I> = method_for(cs) <@> lambda(c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute
+// the unit is kept: 2 km more is 2000 more
+let b2 = method_for(b) <@> lambda(x: Float64<meter>) -> x + d |> compute
+// one conversion in the kernel of another
+let e: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> {
+    let row: Array<Float64<meter> like I> = method_for(cs) <@> lambda(c) -> {
+        let L = method_for(xs)
+        let q = reduce(L <@> lambda(v) -> v, (+))
+        q + c
+    } |> compute
+    let M = method_for(row)
+    let r = reduce(M <@> lambda(v) -> v, (+))
+    x + r
+} |> compute
+// a function's result, its argument, a member of a tuple
+function f(ps: Array<Float64<km> like I>, qs: Array<Float64<meter> like I>) -> Array<Float64<meter> like I> =
+    method_for(qs) <@> lambda(c) -> {
+        let L = method_for(ps)
+        let q = reduce(L <@> lambda(v) -> v, (+))
+        q + c
+    } |> compute
+let g = f(xs, cs)
+function total(a: Array<Float64<meter> like I>) = reduce(a, (+))
+let i = total(method_for(cs) <@> lambda(c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute)
+let (k, n): (Array<Float64<meter> like I>, Int64) = (method_for(cs) <@> lambda(c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute, 3)
+// EXPECT: b = [3500.0, 3250.0]
+// EXPECT: b2 = [5500.0, 5250.0]
+// EXPECT: e = [7750.0, 8750.0]
+// EXPECT: g = [3500.0, 3250.0]
+// EXPECT: i = 6750.0
+// EXPECT: k = [3500.0, 3250.0]

@@ -1,0 +1,31 @@
+// TEST: A converted map as a struct's field, and over complex cells
+// Gap G1529, beside units/9440 and 9441: apart, because the LLVM lane declines both forms. xs are 1 and 2 km.
+Unit meter
+Unit km = 1000.0 * meter
+type I = Idx<2>
+let xs: Array<Float64<km> like I> = [1.0, 2.0]
+let cs: Array<Float64<meter> like I> = [500.0, 250.0]
+struct S { v: Array<Float64<meter> like I>, n: Int64 }
+let s = S { v = method_for(cs) <@> lambda(c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute, n = 1 }
+let j = s.v
+let xz: Array<Complex128<km> like I> = [complex(1.0, 2.0), complex(2.0, 0.5)]
+let cz: Array<Complex128<meter> like I> = [complex(500.0, 1.0), complex(250.0, 2.0)]
+let p: Array<Complex128<meter> like I> = method_for(cz) <@> lambda(c) -> {
+    let L = method_for(xz)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute
+let xw: Array<Complex64<km> like I> = [complex(1.0, 2.0), complex(2.0, 0.5)]
+let cw: Array<Complex64<meter> like I> = [complex(500.0, 1.0), complex(250.0, 2.0)]
+let q: Array<Complex64<meter> like I> = method_for(cw) <@> lambda(c) -> {
+    let L = method_for(xw)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute
+// EXPECT: j = [3500.0, 3250.0]
+// EXPECT: p = [(3500.0,2501.0), (3250.0,2502.0)]
+// EXPECT: q = [(3500.0,2501.0), (3250.0,2502.0)]

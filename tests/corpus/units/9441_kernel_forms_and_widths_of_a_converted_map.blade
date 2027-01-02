@@ -1,0 +1,59 @@
+// TEST: The kernel forms and the cell types of a map that is converted into a written unit
+// Gap G1529: each was BL9002 alone. xs are 1 and 2 km.
+Unit meter
+Unit km = 1000.0 * meter
+Unit second
+type I = Idx<2>
+let xs: Array<Float64<km> like I> = [1.0, 2.0]
+let cs: Array<Float64<meter> like I> = [500.0, 250.0]
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+// a nested map that is stored, one that waits
+let a: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> {
+    let row = method_for(cs) <@> lambda(c) -> x + c |> compute
+    reduce(row, (+))
+} |> compute
+let b: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> {
+    let M = method_for(cs) <@> lambda(c) -> x + c
+    reduce(M, (+))
+} |> compute
+// a branch after the fold
+let c: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> {
+    let L = method_for(cs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    if x > d / 2.0 then x + q else x
+} |> compute
+// two folds in one pass, and two captured values
+let e: Array<Float64<meter> like I> = method_for(xs) <@> lambda(x) -> {
+    let L = method_for(xs)
+    let (p, q) = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> v * 2.0), (+))
+    p + q + x + h
+} |> compute
+// two arrays walked together
+let f: Array<Float64<meter> like I> = method_for(zip(xs, cs)) <@> lambda(x, c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c + x
+} |> compute
+// a unit made in the kernel
+let g: Array<Float64<meter / second> like I> = method_for(cs) <@> lambda(c) -> {
+    let t: Float64<second> = 2.0
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    (q + c) / t
+} |> compute
+// Float32
+let xs32: Array<Float32<km> like I> = [1.0, 2.0]
+let cs32: Array<Float32<meter> like I> = [500.0, 250.0]
+let i: Array<Float32<meter> like I> = method_for(cs32) <@> lambda(c) -> {
+    let L = method_for(xs32)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute
+// EXPECT: a = [2750.0, 4750.0]
+// EXPECT: b = [2750.0, 4750.0]
+// EXPECT: c = [1000.0, 2750.0]
+// EXPECT: e = [10500.0, 11500.0]
+// EXPECT: f = [4500.0, 5250.0]
+// EXPECT: g = [1750.0, 1625.0]
+// EXPECT: i = [3500.0, 3250.0]

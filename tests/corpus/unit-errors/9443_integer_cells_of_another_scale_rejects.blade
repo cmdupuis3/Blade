@@ -1,0 +1,13 @@
+// TEST: Integer cells computed in the larger unit are not converted (rejects)
+// Beside gap G1529: a float map of this form converts, an integer one is asked for both units in the kernel.
+// ERROR: BL3006
+// ERROR-CONTAINS: these integer cells were computed in 1000 * meter
+Unit meter
+Unit km = 1000 * meter
+let xs: Array<Int64<km> like Idx<2>> = [1, 2]
+let cs: Array<Int64<meter> like Idx<2>> = [500, 250]
+let b: Array<Int64<meter> like Idx<2>> = method_for(cs) <@> lambda(c) -> {
+    let L = method_for(xs)
+    let q = reduce(L <@> lambda(v) -> v, (+))
+    q + c
+} |> compute

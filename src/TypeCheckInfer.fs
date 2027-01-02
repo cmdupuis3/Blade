@@ -6950,26 +6950,19 @@ and intoWrittenScale (env: TypeEnv) (expected: IRType) (t: TypedExpr) : TypeResu
         (match env.Shared.Subst.Resolve t.Type with
          | ArrayElem arr ->
              (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-              | IRTScalar (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) ->
-                  // `cells * k`, `k` the number of `dst` in one `src`: the ordinary broadcast.
-                  let factorElem = match et with ETComplex64 -> ETFloat32 | ETComplex128 -> ETFloat64 | _ -> et
-                  let factor =
-                      mkTyped (TExprLit (LitFloat (scaleToFloat (unitConversionFactor src dst))))
-                              (IRTUnitAnnotated (IRTScalar factorElem, unitMul dst (unitPow src (-1))))
-                  let sp = t.Span
-                  let cells, k = env.Shared.Builder.FreshId (), env.Shared.Builder.FreshId ()
-                  let inner =
-                      env
-                      |> bindVarFull "__cells" cells t.Type None ReadOnly (Some t)
-                      |> bindVarFull "__scale" k factor.Type None ReadOnly (Some factor)
-                  let times = mkExpr sp (ExprKind.ExprBinOp (Elementwise, OpMul, mkExpr sp (ExprKind.ExprVar "__cells"), mkExpr sp (ExprKind.ExprVar "__scale")))
-                  Some (inferExpr inner times |> Result.map (fun product ->
-                          let rec put (e: TypedExpr) =
-                              match e.Kind with
-                              | TExprVar (_, id, _) when id = cells -> t
-                              | TExprVar (_, id, _) when id = k -> { factor with Span = sp }
-                              | _ -> typedExprMapChildren put e
-                          { put product with Span = sp }))
+              | IRTScalar (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) ->
+                  // A map over `t` whose kernel is a cell's own conversion, built typed. Typing `cells * factor` over two
+                  // names and putting the values in afterwards left the names in the kernel's captures (gap G1529).
+                  let id = env.Shared.Builder.FreshId ()
+                  let cell = mkTyped (TExprVar ("__bx", id, None)) arr.ElemType
+                  Some (convertScaleTo env "a value under a written unit" dst cell |> Result.bind (fun body ->
+                        let kernel : TypedLambdaInfo =
+                            { Params = [ { Name = "__bx"; Type = arr.ElemType; Index = 0; VarId = id; Default = None; Stated = []; NameSpan = noSpan } ]
+                              Body = body; ReturnType = body.Type; CommGroups = []; AntisymGroups = []; SignParities = []
+                              Captures = []; IsCommutative = false; Parallel = []; SelfBinding = None }
+                        methodForTypedOperands env [ t ] |> Result.bind treeLoopOperandGuard |> Result.bind (fun loop ->
+                        inferApply env loop (mkTyped (TExprLambda kernel) (mkFuncArrow [ arr.ElemType ] body.Type)) |> Result.map (fun map ->
+                        mkTypedSpan (TExprCompute map) (match map.Type with IRTComputation made -> made | made -> made) t.Span))))
               | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) ->
                   Some (Error (UnitMagnitudeErr ($"these integer cells were computed in {ppUnitSig src}, and the type they are given writes {ppUnitSig dst}: an integer converts by a "
                                                  + $"whole number only, so the sum has to be made in the smaller unit. Write both units in the kernel: `lambda(x: Int64<a>) -> {{ let y: Int64<b> = ..; y }}`, a the unit of the cells and b that of the result")))
