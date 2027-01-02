@@ -6333,8 +6333,8 @@ and private assignOwnedArray (c: Ctx) (id: IRId) (value: IRExpr) (target: ArrVal
 /// negative key drops its row from every pass, and a key at or past N aborts
 /// BL8006. ENUM (int EnumIdx): bucket is the value's position in the declared
 /// list via a select chain, a key outside the list aborts BL8006, and nothing
-/// drops. DYNAMIC: first-occurrence discovery by a linear scan. Multi-key
-/// tuple hashing and string keys are refused by name.
+/// drops. DYNAMIC: first-occurrence discovery through the C core's key -> group
+/// map. Multi-key tuple hashing and string keys are refused by name.
 ///
 /// The four pools are ordinary `blade_alloc_cells` allocations, so the
 /// existing scope machinery owns their lifetime. They arrive UNINITIALIZED
@@ -6357,6 +6357,13 @@ and private emitGroupKeysBinding (c: Ctx) (id: IRId) (keys: IRExpr list) (gkTy: 
         match keyArr.Groups with
         | [ GDense n ] -> n
         | _ -> refuse "group_keys over a key array that is not a dense rank-1 axis"
+    // STORED KEYS ONLY: the passes below read the key column once each, and the
+    // later ones must read what the first did. The IR lift stores a key array
+    // that is written in place (a map, a range), so nothing else arrives here;
+    // a map evaluated once per pass could run a writing kernel three times.
+    (match keyArr.Src with
+     | APool _ -> ()
+     | _ -> refuse "group_keys over keys that are not a stored array")
     // (one table entry per group: the C++ lane refuses the same count, G736)
     (match ngroupsOpt with
      | Some n when n > int64 System.Int32.MaxValue -> refuse $"group_keys over an index type of {n} positions"
@@ -6459,16 +6466,7 @@ and private emitGroupKeysBinding (c: Ctx) (id: IRId) (keys: IRExpr list) (gkTy: 
                     panicUnless ok ($"index out of bounds: a group_keys key outside 0 .. {n - 1L}")
                     kReg
                 (string n, bucket, true)
-            | None when (match keyArr.Src with APool _ -> true | _ -> false) ->
-                // ONLY OVER A STORED KEY POOL (Codex second look at e6eadfa2,
-                // BLOCKER): the passes below read the key column once each, and
-                // a pool reads the same cells every time. A key PRODUCER (an
-                // inline map left unforced, its kernel possibly writing) is
-                // evaluated once per pass -- pre-existing -- and could answer
-                // keys the discovery never saw; a find-or-insert would then
-                // number groups past the CSR it already sized. Such a source
-                // keeps the linear scan below, whose unknown key lands in
-                // bucket 0 (bounded writes), exactly as before.
+            | None ->
                 // First-occurrence discovery through the C core's key ->
                 // group map (blade_member.h; W3-1 retired the O(n * G) linear
                 // scan of the distinct keys): the discovery pass inserts each
@@ -6501,56 +6499,6 @@ and private emitGroupKeysBinding (c: Ctx) (id: IRId) (keys: IRExpr list) (gkTy: 
                 let ngReg = freshReg c
                 ln c ($"{ngReg} = call i64 @blade_gkmap_count_llvm(ptr {slot})")
                 (ngReg, groupOf, true)
-            | None ->
-                // First-occurrence discovery. distinct[] can hold at most
-                // nsrc keys; the running count lives in a slot so the scan
-                // loop's bound is the value discovered SO FAR.
-                let distinct = allocPool c ScI64 (string nsrc)
-                let ngSlot = allocaOf c "i64"
-                ln c (sprintf "store i64 0, ptr %s" ngSlot)
-                emitCountedLoop c nsrc (fun ki ->
-                    let k = readKey ki
-                    let ok = freshReg c
-                    ln c (renderCmp { Dest = ok; Kind = "icmp"; Pred = "sge"; Ty = ScI64; Lhs = k; Rhs = "0" })
-                    ifThen ok (fun () ->
-                        let ng = freshReg c
-                        ln c (sprintf "%s = load i64, ptr %s" ng ngSlot)
-                        let foundSlot = allocaOf c "i1"
-                        ln c (sprintf "store i1 false, ptr %s" foundSlot)
-                        emitCountedLoopTo c ng (fun d ->
-                            let dk = loadCell c ScI64 (i64At distinct d)
-                            let eq = freshReg c
-                            ln c (renderCmp { Dest = eq; Kind = "icmp"; Pred = "eq"; Ty = ScI64; Lhs = dk.Reg; Rhs = k })
-                            let f = freshReg c
-                            ln c (sprintf "%s = load i1, ptr %s" f foundSlot)
-                            let nf = freshReg c
-                            ln c (sprintf "%s = or i1 %s, %s" nf f eq)
-                            ln c (sprintf "store i1 %s, ptr %s" nf foundSlot))
-                        let f = freshReg c
-                        ln c (sprintf "%s = load i1, ptr %s" f foundSlot)
-                        let fresh = freshReg c
-                        ln c (sprintf "%s = xor i1 %s, true" fresh f)
-                        ifThen fresh (fun () ->
-                            storeCell c ScI64 (i64At distinct ng) { Reg = k; Ty = ScI64 }
-                            ln c (sprintf "store i64 %s, ptr %s" (i64Bin c "add" ng "1") ngSlot))))
-                let ngReg = freshReg c
-                ln c (sprintf "%s = load i64, ptr %s" ngReg ngSlot)
-                let bucket (kReg: string) =
-                    let bSlot = allocaOf c "i64"
-                    ln c (sprintf "store i64 0, ptr %s" bSlot)
-                    emitCountedLoopTo c ngReg (fun d ->
-                        let dk = loadCell c ScI64 (i64At distinct d)
-                        let eq = freshReg c
-                        ln c (renderCmp { Dest = eq; Kind = "icmp"; Pred = "eq"; Ty = ScI64; Lhs = dk.Reg; Rhs = kReg })
-                        let cur = freshReg c
-                        ln c (sprintf "%s = load i64, ptr %s" cur bSlot)
-                        let sel = freshReg c
-                        ln c (sprintf "%s = select i1 %s, i64 %s, i64 %s" sel eq d cur)
-                        ln c (sprintf "store i64 %s, ptr %s" sel bSlot))
-                    let b = freshReg c
-                    ln c (sprintf "%s = load i64, ptr %s" b bSlot)
-                    b
-                (ngReg, bucket, true)
     let ngPlus1 =
         match tryLitI64 ngOp with
         | Some n -> string (n + 1L)

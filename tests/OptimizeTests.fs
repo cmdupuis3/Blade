@@ -10049,14 +10049,13 @@ let private groupAggLlvmEmission () =
             false
     | Error e, _ | _, Error e -> resultLine Fail name e; false
 
-/// The LLVM lane's ordinary dynamic discovery takes the C-core map ONLY over a
-/// stored key pool (Codex second look at e6eadfa2): an inline, unforced key
-/// producer (here one whose kernel writes a captured counter, evaluated once
-/// per CSR pass) keeps the linear scan -- no `blade_gkmap` call at all -- so a
-/// later pass can never number a group past the CSR it sized; the stored key
-/// pool of `gaDynSrc` takes the map (`group_agg_llvm_one_pass_map`).
-let private groupKeysLlvmInlineProducerScan () =
-    let name = "group_keys_llvm_inline_key_producer_keeps_the_scan"
+/// A key producer written in place is computed ONCE, into a stored array the
+/// grouping then reads (gap G1348): here one whose kernel writes a captured
+/// counter. The LLVM text calls the kernel at one place, before the key -> group
+/// map is made, and the discovery runs through that map in both gates, as over a
+/// stored key pool (`group_agg_llvm_one_pass_map`).
+let private groupKeysLlvmInlineProducerStored () =
+    let name = "group_keys_llvm_inline_key_producer_is_computed_once"
     let src =
         "type One = Idx<1>\ntype Two = Idx<2>\nlet mut calls: Array<Int64 like One> = [0]\nlet rows: Array<Int64 like Two> = [0, 0]\n"
         + "function next_key(c: mut Array<Int64 like One>, x: Int64) -> Int64 = {\n    c(0) = c(0) + 1\n    c(0)\n}\n"
@@ -10070,11 +10069,15 @@ let private groupKeysLlvmInlineProducerScan () =
             | Error r -> Error ($"the llvm lane refused: {r}")
     match withGate "BLADE_GROUP_AGG" "0" llOf, llOf () with
     | Ok off, Ok on ->
-        if not (off.Contains "@blade_gkmap") && not (on.Contains "@blade_gkmap") then
-            resultLine Pass name "an inline key producer: the linear scan in both gates (no map call)"
+        let once (ll: string) =
+            let calls = System.Text.RegularExpressions.Regex.Matches(ll, @"call i64 @bl_next_key_\d+\(")
+            let map = ll.IndexOf "call i32 @blade_gkmap_init_llvm("
+            calls.Count = 1 && map > calls[0].Index && ll.Contains "call i64 @blade_gkmap_group_llvm("
+        if once off && once on then
+            resultLine Pass name "an inline key producer: one call of its kernel, ahead of the key -> group map, in both gates"
             true
         else
-            resultLine Fail name "expected no @blade_gkmap call for an inline (non-pool) key producer"
+            resultLine Fail name "expected one call of the key kernel, before the key -> group map, in both gates"
             false
     | Error e, _ | _, Error e -> resultLine Fail name e; false
 
@@ -13712,7 +13715,9 @@ let private hashJoinCorpusRoutes () =
           // (BLADE_JOIN_SELECTION default on since round 4 wave 6)
           ("024_equijoin_payload_mask_then_compound.blade", admitted [ (m, "a mask over the compact buffer", "compound_index_t<2>::cardinality_only") ])
           ("025_equijoin_payload_mask_inline.blade", admitted [ (m, "", "compound_index_t<2>::cardinality_only") ])
-          ("026_equijoin_payload_mask_keyed_read_declines.blade", Error [ (m, "the mask `keep` over `matched` as an operand") ]) ]
+          ("026_equijoin_payload_mask_keyed_read_declines.blade", Error [ (m, "the mask `keep` over `matched` as an operand") ])
+          // in a function (G1348): the plan reads the module's compounds only, so there is no record, and the passes run as written
+          ("9454_inline_equijoin_in_a_function.blade", Error []) ]
     if not (System.IO.Directory.Exists dir) then
         resultLine Fail "hash_join_corpus_route_census" $"missing {dir} (run from the repo root)"
         [ false ]
@@ -13759,12 +13764,13 @@ let private hashJoinCorpusRoutes () =
                                     yield $"no cardinality-only constructor for `{s}`"
                                 if cpp.Contains $"{s}_idx_maskvec" then yield $"`{s}` still builds the N x M bit vector" ]
                         | Error decl ->
-                            [ for (s, needle) in decl do
+                            [ if decl.IsEmpty && not mine.IsEmpty then yield "a record for a join the plan does not read"
+                              for (s, needle) in decl do
                                 if not (mine |> List.exists (fun d -> d.Subject = s && declinedMentioning needle d)) then
                                     yield $"no decline for `{s}` naming `{needle}`"
                               if cpp.Contains "blade_join_build_i64(&" then yield "a CSR is emitted for a declined join" ]
                     let problems = problems @ (if offCsr then [ "BLADE_HASH_JOIN=0 still emits a CSR" ] else [])
-                    let what = match route with Ok subs -> $"""applied ({subs |> List.map (fun (s, _, _) -> s) |> String.concat ", "}), CSR + cardinality-only index emitted""" | Error _ -> "declined with its reason, no CSR"
+                    let what = match route with Ok subs -> $"""applied ({subs |> List.map (fun (s, _, _) -> s) |> String.concat ", "}), CSR + cardinality-only index emitted""" | Error [] -> "not planned (no record), no CSR" | Error _ -> "declined with its reason, no CSR"
                     if problems.IsEmpty then
                         resultLine Pass name ($"{what}; gate off: no CSR")
                         yield true
@@ -15274,7 +15280,7 @@ let runOptimizeTests () =
           groupAggCppEmission ()
           groupAggCppPositional ()
           groupAggLlvmEmission ()
-          groupKeysLlvmInlineProducerScan ()
+          groupKeysLlvmInlineProducerStored ()
           compactionV2UngroupIndexExtentCensus ()
           yield! intervalPayloadDecisionCases ()
           // Compact row classes (round 2 item B3).

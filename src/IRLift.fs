@@ -2599,7 +2599,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRGroupBy (v, k) -> IRGroupBy (liftExpr lc v, liftExpr lc k)
     // A key array written in place is read by name in the emitted passes, so it is bound first (gap G1051).
     | IRGroupKeys ks ->
-        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindStoredOperand lc expr) |> orderLiftedSiblings lc
+        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindRangeOperand builder >> bindStoredOperand lc expr) |> orderLiftedSiblings lc
         wrapLets binds (IRGroupKeys ks')
     | IRSegments _ -> expr
     | IRUngroup (g, src) -> IRUngroup (liftExpr lc g, src)

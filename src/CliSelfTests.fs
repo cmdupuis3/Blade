@@ -2508,15 +2508,11 @@ let private groupAggMixedTypeFold (ctx: CliSmokeContext) (dir: string) : unit =
          && wtypeFirst.StartsWith "error[BL3020]" && not (wtypeFirst.EndsWith "<no location>"))
         (wtypeRuns |> List.map (fun (c, d) -> $"exit {c}: {d}") |> String.concat "; ")
 
-/// THE INLINE EFFECTFUL KEY PRODUCER (Codex second look at e6eadfa2,
-/// BLOCKER): a top-level `group_keys` over an unforced inline map
-/// whose kernel bumps a captured counter. Every lane evaluates the
-/// producer once per CSR pass (pre-existing: calls = [6] over two
-/// rows and three passes); the LLVM lane's C-core map route is taken
-/// ONLY over a stored key pool, so this program keeps the linear scan
-/// (an unknown key lands in bucket 0: sizes = [2, 0]) and never
-/// numbers a group past the CSR it sized. The C++ lane refuses the
-/// program (BL7004, pre-existing). Per lane, both gates, routed.
+/// THE INLINE EFFECTFUL KEY PRODUCER: a top-level `group_keys` over a map
+/// written in place whose kernel bumps a captured counter. The map is
+/// computed ONCE, before the grouping reads it (gap G1348), so the kernel
+/// runs once a row (calls = [2]) and its two keys make two groups
+/// (sizes = [1, 1]), the interpreter's answer. Per lane, both gates, routed.
 let private groupAggInlineKeyProducer (ctx: CliSmokeContext) (dir: string) : unit =
     File.WriteAllText(Path.Combine(dir, "winline.blade"),
         "type One = Idx<1>\ntype Two = Idx<2>\nlet mut calls: Array<Int64 like One> = [0]\nlet rows: Array<Int64 like Two> = [0, 0]\n"
@@ -2527,12 +2523,10 @@ let private groupAggInlineKeyProducer (ctx: CliSmokeContext) (dir: string) : uni
         let (c0, o0, e0, oe0) = groupAggRun ctx dir "winline" (groupAggEnv llvm "0" false [])
         let (c1, o1, e1, oe1) = groupAggRun ctx dir "winline" (groupAggEnv llvm null false [])
         let ok =
-            if isNull llvm then
-                c0 <> 0 && c1 <> 0 && (o0 + e0).Contains "error[BL7004]" && (o1 + e1).Contains "error[BL7004]" && o0 = o1 && e0 = e1
-            else
-                groupAggRoutedLl oe0 && groupAggRoutedLl oe1 && c0 = 0 && c1 = 0 && o0 = o1 && e0 = e1
-                && o1.Contains "sizes = [2, 0]" && o1.Contains "calls = [6]"
-        let expectText = if isNull llvm then "BL7004 in both gates (the C++ lane refuses it, pre-existing)" else "routed, exit 0, sizes = [2, 0], calls = [6] in both gates (the linear scan: no group past the CSR)"
+            (isNull llvm || (groupAggRoutedLl oe0 && groupAggRoutedLl oe1))
+            && c0 = 0 && c1 = 0 && o0 = o1 && e0 = e1
+            && o1.Contains "sizes = [1, 1]" && o1.Contains "calls = [2]"
+        let expectText = "routed, exit 0, sizes = [1, 1], calls = [2] in both gates (the keys are computed once, then read)"
         ctx.RecordCase $"cli: group keys ({lane}, winline) an inline writing key producer: {expectText}"
             ok ($"exit {c0}/{c1}; {o1.Trim()} {e1.Trim()}")
 

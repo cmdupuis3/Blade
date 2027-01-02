@@ -1,6 +1,6 @@
 // TEST: G1348 Group Keys That Are An Uncomputed Map
 // The keys are computed before the grouping reads them: written in place or named, at top
-// level, in a function, and named by a function when the module holds the map.
+// level, in a function, and named by a function when the module holds the map. So is a range.
 type R = Idx<5>
 let x: Array<Float64 like R> = [1.0, 2.0, 3.0, 4.0, 5.0]
 let xs: Array<Int64 like R> = [3, 1, 2, 1, 3]
@@ -9,6 +9,8 @@ let by_name = group_keys(doubled)
 let named_sums = reduce(group_by(x, by_name), (+))
 let in_place = group_keys(method_for(xs) <@> lambda(v) -> v / 3)
 let in_place_sums = reduce(group_by(x, in_place), (+))
+let by_range = group_keys(0..5)
+let range_sums = reduce(group_by(x, by_range), (+))
 function total(k: Int64) -> Float64 = {
     let gk = group_keys(method_for(xs) <@> lambda(v) -> v * k)
     let sums = reduce(group_by(x, gk), (+))
@@ -23,5 +25,6 @@ let t = total(2)
 let u = of_module()
 // EXPECT: named_sums = [6.0, 6.0, 3.0]
 // EXPECT: in_place_sums = [6.0, 9.0]
+// EXPECT: range_sums = [1.0, 2.0, 3.0, 4.0, 5.0]
 // EXPECT: t = 66.0
 // EXPECT: u = 63.0

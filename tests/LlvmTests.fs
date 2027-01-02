@@ -657,6 +657,8 @@ let memberHoistRoutes : MemberHoistRoute list =
       row "sql-semijoins" "Semijoin Then Mask" [] 0 None
       // G126 (round 4 wave 5 lane c): two bare top-level probes, no host; `unique` has no LLVM arm
       row "sql-set-ops" "Set Ops NaN One Value" [] 0 (Some "the IR node IRUnique in array position -- no arm in the llvm lane")
+      // G1348: every probe is in a function, where no host is planned
+      row "sql-set-ops" "G1348 A Set Operation Computes A Map In Its Operand Slot" [] 0 (Some "the IR node IRUnique in array position -- no arm in the llvm lane")
       // compaction fusion T4c's membership-probe certificate (round 3 W2-2)
       row "index-types" "Compaction fusion T4c: a membership-probe predicate certified by member-hoist's admission" [ "keep" ] 0 None
       row "index-types" "Compaction fusion T4c: a probe membership hoisting declines is not certified" [] 0 None

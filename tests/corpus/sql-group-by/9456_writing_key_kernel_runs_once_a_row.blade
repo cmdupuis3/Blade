@@ -1,0 +1,25 @@
+// TEST: G1348 A Key Kernel That Writes Runs Once A Row
+// The keys are one stored array, so the count is the number of rows, and the two rows,
+// whose keys are 1 and 2, are two groups. The LLVM lane ran the kernel once in each of
+// the three passes over the keys: calls = [6], sizes = [2, 0].
+type One = Idx<1>
+type Two = Idx<2>
+let mut calls: Array<Int64 like One> = [0]
+let rows: Array<Int64 like Two> = [0, 0]
+function next_key(c: mut Array<Int64 like One>, x: Int64) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let gk = group_keys(method_for(rows) <@> lambda(x) -> next_key(calls, x))
+let sizes = extents(gk)
+let after_first = calls(0)
+function again(k: Int64) -> Int64 = {
+    let keys = group_keys(method_for(rows) <@> lambda(x) -> next_key(calls, x) * k)
+    extents(keys)(0)
+}
+let first_size = again(1)
+let after_second = calls(0)
+// EXPECT: sizes = [1, 1]
+// EXPECT: after_first = 2
+// EXPECT: first_size = 1
+// EXPECT: after_second = 4

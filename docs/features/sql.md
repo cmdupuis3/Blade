@@ -444,7 +444,7 @@ non-total kernel, float keys, a conjunctive key kernel (v1.1) or the NAMED spell
 (`let equal_keys = method_for(..) <@> lambda(l, r) -> l == r |> compute`,
 `let keep = mask(equal_keys, ..)`, `let products = .. |> compute`, `compound(products,
 keep)` — every named array stays stored) keep the as-written passes, with the reason in
-the plan. The LLVM lane refuses rank-2 compounds (the program falls back to C++) and
+the plan. An equijoin written in a function keeps them too, and the plan has no line for it. The LLVM lane refuses rank-2 compounds (the program falls back to C++) and
 records the decline; the interpreter runs the as-written passes. Tests: `sql-joins/001–019`
 (014–019 are failure witnesses: a payload or key kernel that can panic on a NON-matching
 pair keeps the as-written passes, so the panic stays).
