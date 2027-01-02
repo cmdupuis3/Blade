@@ -1465,6 +1465,13 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                     match m with
                     | IRVar (aid, _) when Map.containsKey aid currentDeferred && not (operands.Contains aid) -> operands.Add aid
                     | _ -> ()
+            // an ARRAY OPERATION over a module map (`sort(w, k)`, `group_keys(w)`): its
+            // materializer reads every operand by name (gap G1348)
+            | _ when e.IsIRGroupKeys || IRLift.isEagerArrayForm e ->
+                childrenOf e |> List.iter (fun o ->
+                    match o with
+                    | IRVar (aid, _) when Map.containsKey aid currentDeferred && not (operands.Contains aid) -> operands.Add aid
+                    | _ -> ())
             | _ -> ()) ignore
         // G246: the STRUCTURAL SOURCE of a range index the statement builds --
         // the keys of a `range<SparseIdx<keys>>`, the mask of a

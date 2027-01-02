@@ -1,0 +1,15 @@
+// TEST: G1348 An Equijoin Written In Place In A Function
+type LeftRow = Idx<3>
+type RightRow = Idx<4>
+let left_key: Array<Int64 like LeftRow> = [1, 2, 9]
+let left_amount: Array<Int64 like LeftRow> = [2, 3, 7]
+let right_key: Array<Int64 like RightRow> = [1, 2, 1, 2]
+let right_amount: Array<Int64 like RightRow> = [10, 10, 20, 10]
+function total(k: Int64) -> Int64 = {
+    let matched = compound(method_for(left_amount, right_amount) <@> lambda(l, r) -> l * r * k, mask(method_for(left_key, right_key) <@> lambda(l, r) -> l == r, lambda(e) -> e))
+    reduce(matched, (+), 0) + extents(matched)
+}
+let t = total(1)
+let u = total(2)
+// EXPECT: t = 124
+// EXPECT: u = 244

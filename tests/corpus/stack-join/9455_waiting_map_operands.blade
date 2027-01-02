@@ -1,0 +1,26 @@
+// TEST: G1348 Stack, Join, Subset, Transpose And Gram Over A Map In A Function
+type R = Idx<2>
+type C = Idx<3>
+type X = Idx<5>
+let a: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let x: Array<Float64 like X> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function stacked(k: Float64) -> Float64 = stack(method_for(x) <@> lambda(v) -> v * k, x)(0, 1)
+function joined(k: Float64) -> Float64 = join(x, method_for(x) <@> lambda(v) -> v * k, 0)(6)
+function part(k: Float64) -> Float64 = subset(method_for(x) <@> lambda(v) -> v * k, 0, 1..3)(0)
+function turned(k: Float64) -> Float64 = transpose(method_for(a) <@> lambda(v) -> v * k, [1, 0])(2, 1)
+function negated(k: Float64) -> Float64 = reduce(-(method_for(x) <@> lambda(v) -> v * k), (+))
+function crossed(k: Float64) -> Float64 = gram(method_for(a) <@> lambda(v) -> v * k, a)(0, 1)
+let s = stacked(2.0)
+let j = joined(2.0)
+let p = part(2.0)
+let t = turned(2.0)
+let n = negated(2.0)
+let g = crossed(2.0)
+let top = gram(method_for(a) <@> lambda(v) -> v * 2.0, a)(1, 1)
+// EXPECT: s = 4.0
+// EXPECT: j = 4.0
+// EXPECT: p = 4.0
+// EXPECT: t = 12.0
+// EXPECT: n = -30.0
+// EXPECT: g = 64.0
+// EXPECT: top = 154.0

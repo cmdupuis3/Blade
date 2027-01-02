@@ -4882,7 +4882,11 @@ map (one that writes nothing, so it keeps the deferred reading above) is
 evaluated where a FORCING USE of it executes: a positional read, an eager
 array operation (`sort`, the set operations, `group_by`, an array or struct
 literal that holds it whole, `[g, a]` or `P { v = g }`, ...), a call
-argument, or `|> compute`. An EXTENT or RANK read (`extents(g)`, `rank(g)`, a range bound
+argument, or `|> compute`. A map WRITTEN IN PLACE in the operand slot of such an
+operation (`mask(method_for(x) <@> f, p)`, `compound`, `sparse`, `sort`,
+`contains`, the base of a subscript) is evaluated there, once and whole, as
+writing `|> compute` on it does -- at top level, in a function or kernel body
+and in an arm alike (`sql-masks/9450`). An EXTENT or RANK read (`extents(g)`, `rank(g)`, a range bound
 `0..extents(g)`) is not a forcing use: it reads the static shape the map's
 type carries and evaluates nothing (gap G218; a cell-for-cell map whose extent
 is known only at run time -- a map over a compound, a co-iteration, a chain of

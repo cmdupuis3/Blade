@@ -1,0 +1,10 @@
+// TEST: G1348 A Failing Map In The Slot Of A Mask (aborts)
+// The map is computed where the mask stands, so its division stops the program there, as
+// at top level; the arm that is not taken (`f(1, 0)`) divides nothing.
+type R = Idx<3>
+let xs: Array<Int64 like R> = [3, 1, 2]
+function f(pick: Int64, d: Int64) -> Int64 =
+    if pick > 1 then reduce(Int64(mask(method_for(xs) <@> lambda(v) -> v / d, lambda(v) -> v > 1)), (+)) else 7
+let fine = f(1, 0)
+let stops = f(2, 0)
+// ABORT: BL8013

@@ -1,0 +1,52 @@
+// TEST: G1348 An Array Operation Computes A Map In Its Operand Slot
+// A mask, a compound, a sparse, a sort and a subscript read stored cells, so a map
+// written in their operand slot is computed there: in a function, a kernel, an arm.
+type R = Idx<5>
+type S = Idx<2>
+let x: Array<Float64 like R> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let a: Array<Float64 like S, S> = [[1.0, 2.0], [3.0, 4.0]]
+let static keys = [(0, 1), (1, 0), (2, 2), (2, 3), (3, 1)]
+function square(v: Float64) -> Float64 = v * v
+
+function one(k: Float64) -> Int64 = {
+    let m = mask(method_for(x) <@> lambda(v) -> v * k, lambda(v) -> v > 4.0)
+    reduce(Int64(m), (+))
+}
+function joined(k: Float64) -> Int64 = reduce(Int64(mask(method_for(x) <@> lambda(v) -> v * k, lambda(v) -> v > 4.0) && mask(square <$> x, lambda(v) -> v < 20.0)), (+))
+function selected(k: Float64) -> Float64 = reduce(compound(method_for(x) <@> lambda(v) -> v * k, mask(method_for(x) <@> lambda(v) -> v * k, lambda(v) -> v > 4.0)), (+))
+function grid(k: Float64) -> Float64 = reduce(compound(a, mask(method_for(a) <@> lambda(v) -> v * k, lambda(v) -> v > 4.0)), (+))
+function keyed(k: Float64) -> Float64 = sparse(method_for(x) <@> lambda(v) -> v * k, keys)((2, 2))
+function counted(k: Int64) -> Int64 = reduce(Int64(mask(method_for(0..5) <@> lambda(i) -> i * k, lambda(v) -> v > 4)) + Int64(mask(0..5, lambda(v) -> v > 3)), (+))
+function largest(k: Float64) -> Float64 = if k > 0.0 then sort(method_for(x) <@> lambda(v) -> v * k, lambda(v) -> -v)(0) else 0.0
+function second(k: Float64) -> Float64 = (method_for(x) <@> lambda(v) -> v * k)(1)
+
+let one_count = one(2.0)
+let joined_count = joined(2.0)
+let selected_sum = selected(2.0)
+let grid_sum = grid(2.0)
+let keyed_cell = keyed(2.0)
+let range_count = counted(2)
+let largest_cell = largest(2.0)
+let rows = method_for(1..4) <@> lambda(i) -> reduce(Int64(mask(method_for(x) <@> lambda(v) -> v * Float64(i), lambda(v) -> v > 4.0)), (+)) |> compute
+let in_arm = if x(0) > 0.0 then { let m = mask(method_for(x) <@> lambda(v) -> v * 2.0, lambda(v) -> v > 4.0); reduce(Int64(m), (+)) } else 0
+let named = method_for(x) <@> lambda(v) -> v * 3.0
+let s = sparse(named, keys)
+let top_cell = s((3, 1))
+let pairs = method_for(0..5) <@> lambda(i) -> (i, i + 1)
+let by_pairs = sparse(x, pairs)
+let pair_cell = by_pairs((2, 3))
+let second_cell = second(2.0)
+let second_top = (method_for(x) <@> lambda(v) -> v * 2.0)(1) + 1.0
+// EXPECT: one_count = 3
+// EXPECT: joined_count = 2
+// EXPECT: selected_sum = 24.0
+// EXPECT: grid_sum = 7.0
+// EXPECT: keyed_cell = 6.0
+// EXPECT: range_count = 3
+// EXPECT: largest_cell = 10.0
+// EXPECT: rows = [1, 3, 4]
+// EXPECT: in_arm = 3
+// EXPECT: top_cell = 15.0
+// EXPECT: pair_cell = 3.0
+// EXPECT: second_cell = 4.0
+// EXPECT: second_top = 5.0

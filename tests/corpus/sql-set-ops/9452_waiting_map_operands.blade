@@ -1,0 +1,32 @@
+// TEST: G1348 A Set Operation Computes A Map In Its Operand Slot
+// `unique`, `intersect`, `union` and `contains` over a map: in a function, in a kernel,
+// in the right operand of `&&` (run only when it is reached), over a range, and over a
+// map of the module that the function names.
+type R = Idx<5>
+let xs: Array<Int64 like R> = [3, 1, 2, 1, 3]
+let ys: Array<Int64 like Idx<3>> = [4, 2, 9]
+let doubled = method_for(xs) <@> lambda(v) -> v * 2
+function distinct(k: Int64) -> Int64 = reduce(unique(method_for(xs) <@> lambda(v) -> v * k), (+))
+function both(k: Int64) -> Int64 = reduce(intersect(method_for(xs) <@> lambda(v) -> v * k, method_for(ys) <@> lambda(v) -> v * 1), (+))
+function either(k: Int64) -> Int64 = reduce(union(ys, method_for(xs) <@> lambda(v) -> v * k), (+))
+function holds(k: Int64, d: Int64) -> Bool = k > 0 && contains(method_for(xs) <@> lambda(v) -> v * k / d, 4)
+function hits(k: Int64) -> Int64 = reduce(Int64(mask(ys, lambda(y) -> contains(method_for(xs) <@> lambda(v) -> v * k, y))), (+))
+function named() -> Int64 = reduce(unique(doubled), (+)) * 100 + sort(doubled, lambda(v) -> -v)(0)
+let d1 = distinct(2)
+let b1 = both(2)
+let e1 = either(2)
+let h1 = holds(2, 1)
+let h2 = holds(0, 0)
+let n1 = hits(2)
+let m1 = named()
+let r1 = reduce(unique(0..4), (+)) + reduce(intersect(0..5, ys), (+))
+let rows = method_for(1..4) <@> lambda(k) -> reduce(unique(method_for(xs) <@> lambda(v) -> v * k), (+)) |> compute
+// EXPECT: d1 = 12
+// EXPECT: b1 = 6
+// EXPECT: e1 = 21
+// EXPECT: h1 = true
+// EXPECT: h2 = false
+// EXPECT: n1 = 2
+// EXPECT: m1 = 1206
+// EXPECT: r1 = 12
+// EXPECT: rows = [6, 12, 18]

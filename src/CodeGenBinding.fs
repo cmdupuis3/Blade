@@ -1233,7 +1233,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     | _ when Map.containsKey binding.Id ctx.CompoundInits ->
         genCompoundInitBinding ctx binding builder
     | _ when Map.containsKey binding.Id ctx.SparseInits ->
-        genSparseInitBinding ctx binding
+        genSparseInitBinding ctx binding builder
     // Compaction fusion (Blade.Optimize.planCompactionFusion, B4a): the lifted
     // `y * y` whose one reader is a planned fold is never materialized -- the
     // fold (renderCompactionFold) reads `y`'s compact buffer itself.
@@ -1249,7 +1249,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
          | BuildsCompound ty ->
              genCompoundInitBinding { ctx with CompoundInits = Map.add binding.Id (source, selector) ctx.CompoundInits } { binding with Type = ty } builder
          | BuildsSparse ty ->
-             genSparseInitBinding { ctx with SparseInits = Map.add binding.Id source ctx.SparseInits } { binding with Type = ty })
+             genSparseInitBinding { ctx with SparseInits = Map.add binding.Id source ctx.SparseInits } { binding with Type = ty } builder)
     | IRIntersect (aExpr, bExpr) ->
         genIntersectBinding ctx binding builder aExpr bExpr
     | IRUnion (aExpr, bExpr) ->
@@ -2351,7 +2351,17 @@ and genOrderedCallBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         (code @ callCode, ctx')
     | _ -> genScalarExprBinding ctx binding builder
 
-and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IRBuilder) (keys: IRExpr list) : string list * CodeGenContext =
+/// Key arrays that are waiting maps (`let k = method_for(x) <@> f; group_keys(k)`) are
+/// computed under their names first: every pass below reads them by name.
+and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (keys: IRExpr list) : string list * CodeGenContext =
+    let (forceCode, ctx, stored) =
+        keys |> List.indexed |> List.fold (fun (code, ctx, acc) (i, key) ->
+            let (pre, ctx, key) = forceDeferredArrayInput ctx builder ($"{bindingCppName binding}__key{i}") key
+            (code @ pre, ctx, acc @ [ key ])) ([], ctx, [])
+    let (code, ctx) = genGroupKeysOverStored ctx binding stored
+    (forceCode @ code, ctx)
+
+and genGroupKeysOverStored (ctx: CodeGenContext) (binding: IRBinding) (keys: IRExpr list) : string list * CodeGenContext =
     let ind = indentStr ctx
     let name = bindingCppName binding
     // G283: the source row count as a TRUSTED literal (every key a
@@ -5248,7 +5258,7 @@ and genSharedCompanion (ctx: CodeGenContext) (ind: string) (binding: IRBinding) 
                Blade.Optimize.SharedSelectionCpp.AtMask = built.IsSome }
     Some (passLines @ [ idxLine ] @ wrap (bufOf binding.Id (srcs |> List.findIndex (fun (cid, _, _, _) -> cid = binding.Id))) how)
 
-and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string list * CodeGenContext =
+and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     let ind = indentStr ctx
     let name = bindingCppName binding
     // Sparse-construction constructor (`let S = sparse(values, keys)`):
@@ -5265,7 +5275,16 @@ and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string lis
     // exactly the key-major layout the Sparse wrapper indexes.
     // A |values| != |keys| mismatch panics at runtime (BL8001).
     let valuesExpr = ctx.SparseInits[binding.Id]
-    let valuesName = exprToCpp ctx.VarNames valuesExpr
+    // values that are a waiting map, named or written in place, are computed first, as a compound's are
+    let (valuesPre, valuesName, ctx) = materializeCompoundOperand ctx builder ($"{name}__values") valuesExpr
+    // and so are keys that are a named waiting map
+    let (keysPre, ctx) =
+        match binding.Type with
+        | ArrayElem arrTy ->
+            arrTy.IndexTypes
+            |> List.choose (fun ix -> match ix.Extent with IRSparseKeys (SkRuntime (IRVar (kid, _), _)) -> Some kid | _ -> None)
+            |> forceDeferredBindingIds ctx builder ($"{name}__keys")
+        | _ -> ([], ctx)
     (match binding.Type with
      | ArrayElem arrTy when isSparseArrayType arrTy ->
          let sparseIx = arrTy.IndexTypes |> List.find (fun ix -> ix.IxKind = IxKSparse)
@@ -5294,7 +5313,7 @@ and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string lis
                  $$"""{{ind}}nested_array_utilities::Sparse<{{elemCpp}}, {{leadRank}}{{tabulatedTrailArg trailingDimCount}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail{{tabulatedTrailInit trailTerms}} };""" ]
          // Owns BOTH the compact buffer and the freshly built index.
          registerShapedAlloc name "deallocate_sparse" name
-         (lines, addVarName binding.Id name ctx)
+         (valuesPre @ keysPre @ lines, addVarName binding.Id name ctx)
      | _ ->
          ([refusalErrorLine ind ($"sparse() binding '{name}' is not a SparseIdx array type")], addVarName binding.Id name ctx))
 

@@ -653,27 +653,6 @@ let private liftMember (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * I
 let liftChildIncludingArrayLit (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
     liftMember builder child |> bindWrapperOperand builder
 
-/// Like `liftChild`, but ALSO hoists array-typed applications, partial index
-/// reads and forced computations -- i.e. everything `isNestedLoopComputeArg`
-/// covers. Used for the LINALG intrinsic operands (`gram`, `matmul`): their
-/// emission spells each operand's C++ text more than once (`X.extents[0]`,
-/// `X.extents[1]`, `X.data`), so an unhoisted call operand would be
-/// re-invoked per occurrence, allocating a fresh array each time and handing
-/// the contraction two different (if equal-valued) pools. An array of a call's tuple
-/// (`f(k)[0]`) is such an operand too.
-let liftChildEvaluatedOnce (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
-    let (peeled, inner) = peelLetChain child
-    let memberOfCall =
-        match inner with
-        | IRTupleProj (IRApp _, _, _) -> (match IR.stripUnits (typeOf inner) with ArrayElem _ -> true | _ -> false)
-        | _ -> false
-    if isInlineForm inner || isNestedLoopComputeArg inner || isArrayFieldAccess inner || memberOfCall then
-        let id = builder.FreshId()
-        let ty = boundOperandType inner
-        (peeled @ [(id, ty, inner)], IRVar (id, ty))
-    else
-        bindWrapperOperand builder (peeled, inner)
-
 /// A slot's lifted operand that is still a COMPUTED `<$>` stage over an array
 /// (gap G590) -- a tuple member, a struct field, a call argument, the base of a
 /// subscript -- bound to a let of its own, as writing `let t = f <$> c |>
@@ -689,6 +668,42 @@ let bindStageOperand (builder: IRBuilder) (bare: bool) (binds: (IRId * IRType * 
             let id = builder.FreshId()
             (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
         | None -> (binds, residual)
+
+/// A WAITING MAP IN A SLOT THAT READS STORED CELLS (gap G1348): `mask(xs <@> f, p)`,
+/// `sort(xs <@> f, k)`, `contains(xs <@> f, v)`, `gram(xs <@> f, b)`, or a `<$>` stage
+/// there. Such an operation is a use that computes the map (formalism 10.2) and reads
+/// its cells by name, and no expression renders a map, so it is bound COMPUTED to a let
+/// of its own, as writing `|> compute` on it does. Every lane then reads one stored
+/// array, wherever the operation stands.
+let bindWaitingOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    match residual with
+    | IRApplyCombinator _ | IRComposeApply _ | IRCompute (IRApplyCombinator _ | IRComposeApply _) ->
+        let id = builder.FreshId()
+        let ty = typeOf residual
+        let computed = match residual with IRCompute _ -> residual | map -> IRCompute map
+        (binds @ [ (id, ty, computed) ], IRVar (id, ty))
+    | _ -> bindStageOperand builder true (binds, residual)
+
+/// Like `liftChild`, but ALSO hoists array-typed applications, partial index
+/// reads and forced computations -- i.e. everything `isNestedLoopComputeArg`
+/// covers. Used for the LINALG intrinsic operands (`gram`, `matmul`): their
+/// emission spells each operand's C++ text more than once (`X.extents[0]`,
+/// `X.extents[1]`, `X.data`), so an unhoisted call operand would be
+/// re-invoked per occurrence, allocating a fresh array each time and handing
+/// the contraction two different (if equal-valued) pools. An array of a call's tuple
+/// (`f(k)[0]`) is such an operand too, and a waiting map (bindWaitingOperand).
+let liftChildEvaluatedOnce (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    let (peeled, inner) = peelLetChain child
+    let memberOfCall =
+        match inner with
+        | IRTupleProj (IRApp _, _, _) -> (match IR.stripUnits (typeOf inner) with ArrayElem _ -> true | _ -> false)
+        | _ -> false
+    if isInlineForm inner || isNestedLoopComputeArg inner || isArrayFieldAccess inner || memberOfCall then
+        let id = builder.FreshId()
+        let ty = boundOperandType inner
+        (peeled @ [(id, ty, inner)], IRVar (id, ty))
+    else
+        bindWrapperOperand builder (peeled, inner) |> bindWaitingOperand builder
 
 /// AN ARRAY GUARD THAT A FOLD READS IN PLACE (gap G791: `reduce(guard(p, m), (+))`),
 /// bare, under `|> compute`, or as a side of a choice: bound to a let of its own and
@@ -1207,6 +1222,9 @@ type LiftContext =
       /// operand a temporary itself (`markOrderedRoots`), by reference: their
       /// computed `<$>` stages stay in place
       OrderedRoots: System.Collections.Generic.HashSet<IRExpr>
+      /// the array operations that are a whole module binding, by reference, whose
+      /// emitter computes a waiting map in an operand slot itself (`markForcingRoot`)
+      ForcesOperand: System.Collections.Generic.HashSet<IRExpr>
       /// a module binding's source name, for a message
       NameOf: IRId -> string option }
 
@@ -1241,6 +1259,14 @@ and private markArms (roots: System.Collections.Generic.HashSet<IRExpr>) (e: IRE
     | IRIf (_, t, f) ->
         markArms roots t
         markArms roots f
+    | _ -> ()
+
+/// A module binding's value, or the mask of a module `compound`, whose emitter
+/// computes its waiting operands (CodeGenBinding.forceDeferredArrayInput).
+let private markForcingRoot (roots: System.Collections.Generic.HashSet<IRExpr>) (value: IRExpr) : unit =
+    match (match value with IRCompute v -> v | v -> v) with
+    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ | IRTranspose _ | IRDecompact _
+    | IRStack _ | IRJoin _ | IRSubset _ | IRArrayNegate _ | IRArrayConjugate _ as operation -> roots.Add operation |> ignore
     | _ -> ()
 
 /// The storage an assignment target writes: the name at the root of an
@@ -1906,6 +1932,15 @@ let bindEvaluatedOperand (lc: LiftContext) (binds: (IRId * IRType * IRExpr) list
         (binds @ [ (id, ty, residual) ], IRVar (id, ty))
     else (binds, residual)
 
+/// An operand of the array operation `node` (mask, sort, unique, join, transpose, ...),
+/// which reads stored cells: a waiting map is computed first (bindWaitingOperand), a
+/// call runs once (bindEvaluatedOperand). Where `node` is a whole module binding
+/// its emitter computes the map itself, and the plans that read the binding's value
+/// (compaction, equijoin) see the operation there, so the operand stays in place.
+let bindStoredOperand (lc: LiftContext) (node: IRExpr) (operand: (IRId * IRType * IRExpr) list * IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    (if lc.ForcesOperand.Contains node then operand else bindWaitingOperand lc.Builder operand)
+    |> bindEvaluatedOperand lc
+
 /// Lift a list of children, accumulating bindings, in operand order.
 let liftChildren (lc: LiftContext) (children: IRExpr list) : (IRId * IRType * IRExpr) list * IRExpr list =
     children |> List.map (liftChild lc.Builder) |> orderLiftedSiblings lc
@@ -2531,40 +2566,40 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let a' = liftExpr lc a
         let p' = liftExpr lc p
         // (an operand that calls is evaluated once: bindEvaluatedOperand)
-        let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
+        let (binds, aFinal) = bindStoredOperand lc expr (liftChildIncludingArrayLit builder a' |> bindRangeOperand builder)
         let (snaps, aFinal) = match snapshotTraversedNames lc [ p' ] [ aFinal ] with | (s, [ x ]) -> (s, x) | (s, _) -> (s, aFinal)
         wrapLets (binds @ snaps) (IRMask (aFinal, p'))
     | IRFiltered (a, sel, ty) ->
         // The array and its mask or keys are read by name.
-        let (bindsA, a') = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder (liftExpr lc a))
-        let (bindsS, sel') = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder (liftExpr lc sel))
+        let (bindsA, a') = bindStoredOperand lc expr (liftChildIncludingArrayLit builder (liftExpr lc a))
+        let (bindsS, sel') = bindStoredOperand lc expr (liftChildIncludingArrayLit builder (liftExpr lc sel))
         wrapLets (bindsA @ bindsS) (IRFiltered (a', sel', ty))
     | IRSort (a, k) ->
         let a' = liftExpr lc a
         let k' = liftExpr lc k
-        let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
+        let (binds, aFinal) = bindStoredOperand lc expr (liftChildIncludingArrayLit builder a')
         let (snaps, aFinal) = match snapshotTraversedNames lc [ k' ] [ aFinal ] with | (s, [ x ]) -> (s, x) | (s, _) -> (s, aFinal)
         wrapLets (binds @ snaps) (IRSort (aFinal, k'))
     | IRIntersect (a, b) ->
         let a' = liftExpr lc a
         let b' = liftExpr lc b
         let (binds, aFinal, bFinal) =
-            orderPair lc (bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')) (bindEvaluatedOperand lc (liftChildIncludingArrayLit builder b'))
+            orderPair lc (bindStoredOperand lc expr (liftChildIncludingArrayLit builder a' |> bindRangeOperand builder)) (bindStoredOperand lc expr (liftChildIncludingArrayLit builder b' |> bindRangeOperand builder))
         wrapLets binds (IRIntersect (aFinal, bFinal))
     | IRUnion (a, b) ->
         let a' = liftExpr lc a
         let b' = liftExpr lc b
         let (binds, aFinal, bFinal) =
-            orderPair lc (bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')) (bindEvaluatedOperand lc (liftChildIncludingArrayLit builder b'))
+            orderPair lc (bindStoredOperand lc expr (liftChildIncludingArrayLit builder a' |> bindRangeOperand builder)) (bindStoredOperand lc expr (liftChildIncludingArrayLit builder b' |> bindRangeOperand builder))
         wrapLets binds (IRUnion (aFinal, bFinal))
     | IRUnique a ->
         let a' = liftExpr lc a
-        let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
+        let (binds, aFinal) = bindStoredOperand lc expr (liftChildIncludingArrayLit builder a' |> bindRangeOperand builder)
         wrapLets binds (IRUnique aFinal)
     | IRGroupBy (v, k) -> IRGroupBy (liftExpr lc v, liftExpr lc k)
     // A key array written in place is read by name in the emitted passes, so it is bound first (gap G1051).
     | IRGroupKeys ks ->
-        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindStoredOperand lc expr) |> orderLiftedSiblings lc
         wrapLets binds (IRGroupKeys ks')
     | IRSegments _ -> expr
     | IRUngroup (g, src) -> IRUngroup (liftExpr lc g, src)
@@ -2581,7 +2616,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRContains (arr, v) ->
         let arr' = liftExpr lc arr
         let v' = liftExpr lc v
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = liftChild builder arr' |> bindRangeOperand builder |> bindWaitingOperand builder
         // the value is evaluated after the array is named (the reference
         // reading); a value that rebinds the array leaves the searched one as
         // it was (snapshotTraversedNames)
@@ -2668,27 +2703,31 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRIndex (arr, idxs, identity) ->
         let arr' = liftExpr lc arr
         let idxs' = idxs |> List.map (liftExpr lc)
-        let (binds, arrFinal) = liftChild builder arr' |> (if lc.OrderedRoots.Contains expr then id else bindStageOperand builder false)
+        let computed (binds, residual) =
+            match residual with
+            | IRFunctorMap _ -> bindStageOperand builder false (binds, residual)
+            | _ -> bindWaitingOperand builder (binds, residual)
+        let (binds, arrFinal) = liftChild builder arr' |> (if lc.OrderedRoots.Contains expr then id else computed)
         wrapLets binds (IRIndex (arrFinal, idxs', identity))
     | IRCurry (arr, idx, r) ->
         let arr' = liftExpr lc arr
         let idx' = liftExpr lc idx
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = liftChild builder arr' |> bindWaitingOperand builder
         wrapLets binds (IRCurry (arrFinal, idx', r))
     | IRTranspose (arr, d1, d2) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
+        let (binds, arrFinal) = bindStoredOperand lc expr (liftChild builder arr')
         wrapLets binds (IRTranspose (arrFinal, d1, d2))
     // The array, then the bounds (values; literals in most programs), in that order.
     | IRSubset (arr, dim, lo, hi) ->
         let arr' = liftExpr lc arr
         let bound (e: IRExpr) = liftChild builder (liftExpr lc e)
-        (match orderLiftedSiblings lc [ bindEvaluatedOperand lc (liftChildIncludingArrayLit builder arr'); bound lo; bound hi ] with
+        (match orderLiftedSiblings lc [ bindStoredOperand lc expr (liftChildIncludingArrayLit builder arr'); bound lo; bound hi ] with
          | (binds, [ arrFinal; loFinal; hiFinal ]) -> wrapLets binds (IRSubset (arrFinal, dim, loFinal, hiFinal))
          | _ -> Blade.Failure.unreachable "inline-forms lift" "subset: three operands in, three out")
     | IRDecompact (arr, d) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
+        let (binds, arrFinal) = bindStoredOperand lc expr (liftChild builder arr')
         wrapLets binds (IRDecompact (arrFinal, d))
     | IRHaloUnhash (w, o) ->
         // Scalar coordinate read; the window is a param var -- nothing to lift.
@@ -2765,11 +2804,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // position; only the wrapped form fell through.
     | IRArrayNegate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
+        let (binds, arrFinal) = bindStoredOperand lc expr (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayNegate arrFinal)
     | IRArrayConjugate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
+        let (binds, arrFinal) = bindStoredOperand lc expr (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayConjugate arrFinal)
     | IRReverse (arr, d) ->
         let arr' = liftExpr lc arr
@@ -2845,12 +2884,12 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // IRArrayLit (BL7001 "no rule for IRArrayLit in expression position").
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindRangeOperand builder >> bindStoredOperand lc expr) |> orderLiftedSiblings lc
         wrapLets binds (IRJoin (arrsFinal, dim))
     | IRStack arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChild builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChild builder >> bindRangeOperand builder >> bindStoredOperand lc expr) |> orderLiftedSiblings lc
         wrapLets binds (IRStack arrsFinal)
     | IRZip arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
@@ -3385,6 +3424,7 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (foreign: 
           JoinNames = System.Collections.Generic.HashSet<IRId>()
           JoinCopied = System.Collections.Generic.HashSet<IRId>()
           OrderedRoots = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+          ForcesOperand = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
           NameOf = fun id -> Map.tryFind id names }
     // A refusal the sibling order raises is about a REBINDING (`refuseRebinding`),
     // and carries the assignment's span when the walk read one. Inside the
@@ -3440,6 +3480,7 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (foreign: 
     let liftedBindings =
         modul.Bindings |> List.map (fun b ->
             markOrderedRoots lc.OrderedRoots true b.Value
+            markForcingRoot lc.ForcesOperand b.Value
             atDeclaration [ b.Name ] (fun () -> { b with Value = liftLicensedTupleFolds (liftExpr lc b.Value) }))
     // A KERNEL lambda whose whole body is a data-dependent form --
     // `lambda(row) -> sort(row, k)` -- is inlined into the loop nest and its
@@ -3517,6 +3558,8 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (foreign: 
     let liftedCompoundInits =
         modul.CompoundInits
         |> Map.map (fun id (dense, mask) ->
+            markForcingRoot lc.ForcesOperand dense
+            markForcingRoot lc.ForcesOperand mask
             atDeclaration (Map.tryFind id names |> Option.toList) (fun () ->
                 let dense' =
                     match dense with
@@ -3536,6 +3579,15 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (foreign: 
                          | _ -> mask)
                     | computed -> liftExpr lc computed
                 (dense', mask')))
+    // The values of a `sparse(values, keys)` stand outside the binding too.
+    let liftedSparseInits =
+        modul.SparseInits
+        |> Map.map (fun id values ->
+            match values with
+            | IRVar _ | IRParam _ -> values
+            | computed ->
+                markForcingRoot lc.ForcesOperand computed
+                atDeclaration (Map.tryFind id names |> Option.toList) (fun () -> liftExpr lc computed))
     // A map of the module a join alone read is no binding any more: the join reads its copy
     // (orderJoinBounds), and left behind it would be computed and printed at the end.
     let liftedBindings =
@@ -3559,6 +3611,7 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (foreign: 
         Bindings = liftedBindings
         Functions = liftedFunctions
         CompoundInits = liftedCompoundInits
+        SparseInits = liftedSparseInits
         MutableArrayLets = Set.union modul.MutableArrayLets (Set.ofSeq lc.SnapshotCopies) }
 
 /// `liftInlineFormsModuleWith` with no callback table.
